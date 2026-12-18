@@ -206,14 +206,15 @@ export async function connectStarlink(
 
 export async function disconnectStarlink(): Promise<StarlinkStatus> {
   if (isWebStarlinkMode()) {
+    if (isCookieAuthWebHost()) {
+      const response = await fetch("./logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
+      if (!response?.ok) throw new Error("退出失败，请恢复网络后重试，或清除此站点的 Cookie。");
+    }
     starlinkReloading = true;
     clearWebStarlinkSession();
     clearWebAssetCache();
     const status = webStarlinkClient.disconnect();
     setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
-    if (isCookieAuthWebHost()) {
-      await fetch("./logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
-    }
     if (appMountedInWebMode || isCookieAuthWebHost()) {
       window.location.reload();
     }

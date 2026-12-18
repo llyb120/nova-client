@@ -46,7 +46,7 @@ function isImmutableHashedAsset(request) {
   } catch {
     return false;
   }
-  if (url.origin !== self.location.origin) return false;
+  if (!url.href.startsWith(new URL("assets/", self.registration.scope).href) || url.search) return false;
   // 仅缓存 Vite 生成的带哈希 assets/* 子资源，绝不缓存 index.html、manifest 或接口。
   return /(?:^|\/)assets\/.+-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i.test(url.pathname);
 }

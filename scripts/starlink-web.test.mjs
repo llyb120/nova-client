@@ -561,3 +561,65 @@ test("starlink-web-server bridge mode injects Authorization header on WS upgrade
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("disconnect cancels a pending handshake immediately", { timeout: 2000 }, async () => {
+  const client = new mod.WebStarlinkClient(() => ({ close() {} }));
+  const attempt = client.connect("https://relay.test", "", { cookieAuth: true });
+  client.disconnect();
+  await assert.rejects(attempt, /取消/);
+  assert.equal(client.getStatus().state, "disconnected");
+});
+
+test("reconnect subscribes before resync, rejects in-flight actions and never resends them", { timeout: 5000 }, async t => {
+  const sockets = [];
+  const client = new mod.WebStarlinkClient(() => {
+    const ws = {
+      sent: [],
+      readyState: 1,
+      send(data) { this.sent.push(JSON.parse(data)); },
+      close() { this.readyState = 3; this.onclose?.({ code: 1006 }); },
+    };
+    sockets.push(ws);
+    queueMicrotask(() => ws.onmessage?.({ data: JSON.stringify({ op: "ready", targetId: "same-host" }) }));
+    return ws;
+  });
+  t.after(() => client.disconnect());
+  await client.connect("https://relay.test", "", { cookieAuth: true });
+  client.subscribe("acp:update");
+  const pending = client.invoke("send_prompt", { text: "only once" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sockets[0].sent.at(-1).cmd, "send_prompt");
+  const reconnected = new Promise(resolve => client.onStatusChange(status => {
+    if (status.state !== "connected") return;
+    void client.invoke("report_activity", { threadId: "t" }).catch(() => {});
+    resolve();
+  }));
+  sockets[0].close();
+  await assert.rejects(pending, /执行结果未知/);
+  await assert.rejects(client.invoke("send_prompt"), /未在目标机执行/);
+  await reconnected;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sockets[1].sent.map(frame => frame.cmd || frame.op), ["subscribe", "report_activity"]);
+  assert.equal(sockets[1].sent[0].event, "acp:update");
+});
+
+test("cookie relay rejects cross-origin form and websocket requests", async t => {
+  const server = createStarlinkRelayServer({ hostToken: "test" });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const port = server.address().port;
+  const origin = "http://127.0.0.1:" + port;
+  for (const foreign of ["https://elsewhere.invalid", "null"]) {
+    const login = await fetch(origin + "/starlink/login", {
+      method: "POST", headers: { Origin: foreign }, body: "token=test", redirect: "manual",
+    });
+    assert.equal(login.status, 403);
+    assert.equal(login.headers.get("set-cookie"), null);
+    await assert.rejects(connectRawWs(port, "/v2/starlink/client", { Origin: foreign, Cookie: "starlink_token=test" }), /403/);
+  }
+  const same = await fetch(origin + "/starlink/login", {
+    method: "POST", headers: { Origin: origin }, body: "token=test", redirect: "manual",
+  });
+  assert.equal(same.status, 303);
+  assert.match(same.headers.get("set-cookie"), /HttpOnly/);
+});

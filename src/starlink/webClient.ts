@@ -407,6 +407,7 @@ export type RemoteEventListener = (event: { event: string; id: number; payload: 
 export class WebStarlinkClient {
   private wsFactory: WebSocketFactory;
   private socket: WebSocketLike | null = null;
+  private cancelHandshake?: () => void;
   private generation = 0;
   private nextRequestId = 1;
   private sendChain: Promise<void> = Promise.resolve();
@@ -562,6 +563,7 @@ export class WebStarlinkClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.cancelHandshake?.();
     const ws = this.socket;
     this.socket = null;
     if (ws) {
@@ -640,7 +642,10 @@ export class WebStarlinkClient {
         finishFailure("连接 Starlink 超时，请检查中转站地址与目标机是否在线");
       }, CONNECT_TIMEOUT_MS);
 
+      const cancel = () => finishFailure("连接已取消");
+      this.cancelHandshake = cancel;
       const clearHandshakeTimer = () => {
+        if (this.cancelHandshake === cancel) this.cancelHandshake = undefined;
         if (handshakeTimer !== null) {
           clearTimeout(handshakeTimer);
           handshakeTimer = null;
@@ -666,7 +671,6 @@ export class WebStarlinkClient {
         if (generation !== this.generation || this.socket !== ws) return;
         if (!handshakeDone) {
           if (frame.op === "ready") {
-            handshakeDone = true;
             this.reconnectAttempt = 0;
             this.relayBinary = frame.binaryEnvelope === true;
             const hostName = typeof frame.hostName === "string" ? frame.hostName : this.statusValue.hostName;
@@ -685,6 +689,7 @@ export class WebStarlinkClient {
               if (typeof window !== "undefined") window.location.reload();
               return;
             }
+            handshakeDone = true;
             this.statusValue = {
               ...this.statusValue,
               active: true,
@@ -701,11 +706,11 @@ export class WebStarlinkClient {
           }
           if (frame.op === "error") {
             const msg = typeof frame.error === "string" ? frame.error : "目标机拒绝连接";
-            try { ws.close(1008, msg); } catch { /* ignore */ }
+            try { ws.close(4401, "denied"); } catch { /* ignore */ }
             finishFailure(msg);
             return;
           }
-          try { ws.close(1002, "unexpected frame"); } catch { /* ignore */ }
+          try { ws.close(4002, "unexpected frame"); } catch { /* ignore */ }
           finishFailure("目标机未返回 Starlink 握手信息");
           return;
         }
@@ -721,7 +726,7 @@ export class WebStarlinkClient {
           .then(handleDecodedFrame, (error) => {
             const msg = error instanceof Error ? error.message : "Starlink 帧解析失败";
             if (!handshakeDone) {
-              try { ws.close(1002, msg); } catch { /* ignore */ }
+              try { ws.close(4002, "bad frame"); } catch { /* ignore */ }
               finishFailure(msg);
             } else {
               console.error("[starlink-web]", msg);
@@ -752,7 +757,7 @@ export class WebStarlinkClient {
             state: "reconnecting",
             lastError: message,
           };
-          this.failPending("Starlink 连接已中断，请重试");
+          this.failPending("Starlink 连接已中断，执行结果未知，请先确认目标机状态");
           this.emitStatus();
           this.scheduleReconnect(generation);
         }

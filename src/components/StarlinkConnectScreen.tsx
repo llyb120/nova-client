@@ -1,6 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import {
   connectStarlink,
+  disconnectStarlink,
   webAutoConnectError,
   webInitialServer,
   webInitialToken,
@@ -8,6 +9,7 @@ import {
 import {
   defaultWebStarlinkServer,
   isStarlinkWebProxyHost,
+  isCookieAuthWebHost,
   readWebStarlinkProfiles,
   removeWebStarlinkProfile,
   type WebStarlinkProfile,
@@ -22,6 +24,19 @@ export function StarlinkConnectScreen(props: { onConnected: () => void }) {
   const [remember, setRemember] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal(webAutoConnectError() || "");
+  // Cookie 登录失败时只允许同源重试或退出，不能回落到在 WS 网址中传递凭据。
+  if (isCookieAuthWebHost()) {
+    return (
+      <div class="sl-connect-page">
+        <div class="sl-connect-card">
+          <h1>Nova Starlink</h1>
+          <p class="sl-connect-error" role="alert">{error() || "正在连接目标机…"}</p>
+          <button class="btn primary" onClick={() => window.location.reload()}>重新连接</button>
+          <button class="btn secondary" onClick={() => void disconnectStarlink().catch(e => setError(String(e)))}>退出登录</button>
+        </div>
+      </div>
+    );
+  }
   const [profiles, setProfiles] = createSignal<WebStarlinkProfile[]>(readWebStarlinkProfiles());
 
   const doConnect = async (targetServer = server(), targetToken = token(), shouldRemember = remember()) => {

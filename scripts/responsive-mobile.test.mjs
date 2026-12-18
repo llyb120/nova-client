@@ -377,6 +377,11 @@ try {
     await snapshot("chat");
     await page.getByRole("button", { name: "打开工作区", exact: true }).click();
     await page.locator(".global-right-dock .workspace-panel").waitFor();
+    const workspace = page.locator(".global-right-dock .workspace-panel");
+    await workspace.getByRole("button", { name: "文件", exact: true }).click();
+    await workspace.getByRole("treeitem", { name: "README.md", exact: true }).click();
+    await workspace.getByRole("heading", { name: "Demo Project" }).waitFor();
+    assert.equal(await workspace.locator(".workspace-picker").count(), 0);
     await snapshot("workspace");
     await page.getByText("返回会话", { exact: true }).click();
     await page.getByRole("button", { name: "打开导航", exact: true }).click();

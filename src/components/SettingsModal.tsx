@@ -4645,10 +4645,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             <section class="settings-group">
               <h3 class="settings-group-title">连接目标机</h3>
               <Show when={!isWebStarlinkMode()}>
-              <p class="settings-group-desc">
-                用本机前端操作另一台 Nova：填对方机器的团队 Token，验证通过后整个界面（会话、文件、终端、设置）都改为操作对方后端。断开后回到本机。
-              </p>
-
+                <p class="settings-group-desc">
+                  用本机前端操作另一台 Nova：填对方机器的团队 Token，验证通过后整个界面（会话、文件、终端、设置）都改为操作对方后端。断开后回到本机。
+                </p>
               </Show>
               <Show when={starlinkStatus().active}>
                 <div class="starlink-card on">
@@ -4657,7 +4656,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       <span class={`starlink-dot ${starlinkStatus().state}`} aria-hidden="true" /> Starlink · {starlinkStatus().hostName || "目标机"}
                     </span>
                     <button type="button" class="btn danger small" disabled={slBusy()} onClick={() => void doStarlinkDisconnect()}>
-                      {slBusy() ? "断开中…" : "断开并返回本机"}
+                      {slBusy() ? "断开中…" : isWebStarlinkMode() ? "断开连接" : "断开并返回本机"}
                     </button>
                   </div>
                   <span class="starlink-card-sub">
@@ -4674,92 +4673,92 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               </Show>
 
               <Show when={!isWebStarlinkMode()}>
-              <div class="field">
-                <span class="field-label">中转站地址</span>
-                <input
-                  class="field-input"
-                  value={slServer()}
-                  onInput={(e) => setSlServer(e.currentTarget.value)}
-                  placeholder={starlinkStatus().localRelayServer || RELAY_SERVER_PLACEHOLDER}
-                  disabled={slBusy()}
-                />
-                <span class="field-hint">默认与「团队」里的中转站一致；目标机在另一个中转站时才需要改。</span>
-              </div>
-
-              <label class="field">
-                <span class="field-label">目标机团队 Token</span>
-                <div class="relay-token-row">
+                <div class="field">
+                  <span class="field-label">中转站地址</span>
                   <input
                     class="field-input"
-                    type={slShowToken() ? "text" : "password"}
-                    value={slToken()}
-                    onInput={(e) => setSlToken(e.currentTarget.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") void doStarlinkConnect(); }}
-                    placeholder="目标机「团队」页里的身份 token"
+                    value={slServer()}
+                    onInput={(e) => setSlServer(e.currentTarget.value)}
+                    placeholder={starlinkStatus().localRelayServer || RELAY_SERVER_PLACEHOLDER}
                     disabled={slBusy()}
-                    autocomplete="off"
                   />
-                  <button type="button" class="btn secondary small" onClick={() => setSlShowToken(!slShowToken())}>
-                    {slShowToken() ? "隐藏" : "显示"}
-                  </button>
+                  <span class="field-hint">默认与「团队」里的中转站一致；目标机在另一个中转站时才需要改。</span>
                 </div>
-                <span class="field-hint">
-                  对方需要在「Starlink」里开启本机服务，并已配置可用的团队 token；两端必须连同一个中转站。
-                </span>
-              </label>
 
-              <div class="starlink-inline">
-                <button type="button" class="btn primary" disabled={slBusy() || !slToken().trim()} onClick={() => void doStarlinkConnect()}>
-                  {slBusy() ? "验证中…" : starlinkStatus().active ? "切换连接" : "验证并连接"}
-                </button>
-                <Show when={slNotice()}><span class="field-hint" style={{ margin: 0 }}>{slNotice()}</span></Show>
-              </div>
+                <label class="field">
+                  <span class="field-label">目标机团队 Token</span>
+                  <div class="relay-token-row">
+                    <input
+                      class="field-input"
+                      type={slShowToken() ? "text" : "password"}
+                      value={slToken()}
+                      onInput={(e) => setSlToken(e.currentTarget.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") void doStarlinkConnect(); }}
+                      placeholder="目标机「团队」页里的身份 token"
+                      disabled={slBusy()}
+                      autocomplete="off"
+                    />
+                    <button type="button" class="btn secondary small" onClick={() => setSlShowToken(!slShowToken())}>
+                      {slShowToken() ? "隐藏" : "显示"}
+                    </button>
+                  </div>
+                  <span class="field-hint">
+                    对方需要在「Starlink」里开启本机服务，并已配置可用的团队 token；两端必须连同一个中转站。
+                  </span>
+                </label>
+
+                <div class="starlink-inline">
+                  <button type="button" class="btn primary" disabled={slBusy() || !slToken().trim()} onClick={() => void doStarlinkConnect()}>
+                    {slBusy() ? "验证中…" : starlinkStatus().active ? "切换连接" : "验证并连接"}
+                  </button>
+                  <Show when={slNotice()}><span class="field-hint" style={{ margin: 0 }}>{slNotice()}</span></Show>
+                </div>
               </Show>
               <Show when={slError()}><p class="starlink-error">{slError()}</p></Show>
             </section>
 
             <Show when={!isWebStarlinkMode()}>
-            <section class="settings-group">
-              <h3 class="settings-group-title">本机 Starlink 服务</h3>
-              <p class="settings-group-desc">
-                开启后，其他人用你的团队 Token 就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
-              </p>
-              <div class="starlink-card">
-                <div class="starlink-card-head">
-                  <label class="backend-switch">
-                    <input
-                      type="checkbox"
-                      checked={starlinkStatus().host.enabled}
-                      onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
-                    />
-                    <span>允许其他 Nova 或手机浏览器通过 Starlink 连接本机</span>
-                  </label>
-                  <span class="starlink-card-sub">
-                    {(() => {
-                      const host = starlinkStatus().host;
-                      if (!host.enabled) return "未开启";
-                      if (!host.hasToken) return "未配置团队 token";
-                      if (host.lastError) return `错误：${host.lastError}`;
-                      if (host.connected) return host.clients > 0 ? `已就绪 · ${host.clients} 台接入` : "已就绪 · 等待连接";
-                      return "正在连接中转站…";
-                    })()}
-                  </span>
-                </div>
-                <span class="starlink-card-sub">
-                  本机中转站：{starlinkStatus().localRelayServer || "未配置"}
-                  <br />
-                  开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
-                </span>
-                <Show when={!starlinkStatus().active}>
-                  <div>
-                    <button type="button" class="btn secondary small"
-                      disabled={!starlinkStatus().host.connected || !starlinkStatus().host.enabled}
-                      onClick={() => void openStarlinkQr()}>手机扫码接入</button>
-                    <p class="field-hint">需要中转站支持 Starlink Web。二维码包含团队凭据，请仅使用自己的设备扫描。</p>
+              <section class="settings-group">
+                <h3 class="settings-group-title">本机 Starlink 服务</h3>
+                <p class="settings-group-desc">
+                  开启后，其他人用你的团队 Token 就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
+                </p>
+                <div class="starlink-card">
+                  <div class="starlink-card-head">
+                    <label class="backend-switch">
+                      <input
+                        type="checkbox"
+                        checked={starlinkStatus().host.enabled}
+                        onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
+                      />
+                      <span>允许其他 Nova 或手机浏览器通过 Starlink 连接本机</span>
+                    </label>
+                    <span class="starlink-card-sub">
+                      {(() => {
+                        const host = starlinkStatus().host;
+                        if (!host.enabled) return "未开启";
+                        if (!host.hasToken) return "未配置团队 token";
+                        if (host.lastError) return `错误：${host.lastError}`;
+                        if (host.connected) return host.clients > 0 ? `已就绪 · ${host.clients} 台接入` : "已就绪 · 等待连接";
+                        return "正在连接中转站…";
+                      })()}
+                    </span>
                   </div>
-                </Show>
-              </div>
-            </section>
+                  <span class="starlink-card-sub">
+                    本机中转站：{starlinkStatus().localRelayServer || "未配置"}
+                    <br />
+                    开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
+                  </span>
+                  <Show when={!starlinkStatus().active}>
+                    <div>
+                      <button type="button" class="btn secondary small"
+                        disabled={!starlinkStatus().host.connected || !starlinkStatus().host.enabled}
+                        onClick={() => void openStarlinkQr()}>手机扫码接入</button>
+                      <p class="field-hint">需要中转站支持 Starlink Web。二维码包含团队凭据，请仅使用自己的设备扫描。</p>
+                    </div>
+                  </Show>
+                </div>
+              </section>
             </Show>
           </Show>
 

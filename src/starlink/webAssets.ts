@@ -130,7 +130,7 @@ export function installWebAssetBridge(): void {
     });
   }
 
-  // 2) DOM 回落：无论 SW 是否激活，图片挂上 __starlink-asset/ 时都自动拉取并替换为 Blob URL。
+  // 2) 首次加载或无 SW 时用 Blob URL 回落。SW 接管后只在加载失败时重试。
   if (typeof document !== "undefined") {
     document.addEventListener(
       "error",
@@ -161,6 +161,10 @@ export function installWebAssetBridge(): void {
       });
       scanImages(document.body);
     };
+    navigator.serviceWorker?.addEventListener("controllerchange", () => {
+      if (navigator.serviceWorker.controller) observer.disconnect();
+      else startObserve();
+    });
     if (document.body) startObserve();
     else document.addEventListener("DOMContentLoaded", startObserve, { once: true });
   }

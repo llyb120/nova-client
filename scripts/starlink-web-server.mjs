@@ -544,7 +544,8 @@ export function createStarlinkRelayServer(options = {}) {
       res.end("Bad Request");
       return;
     }
-    res.setHeader("Referrer-Policy", "no-referrer");
+    // 允许同源表单发送 Origin，跨站跳转不发送 Referer。
+    res.setHeader("Referrer-Policy", "same-origin");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
     if (req.method === "POST" && !allowedOrigin(req)) {

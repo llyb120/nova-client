@@ -89,7 +89,7 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   page.setDefaultTimeout(10000);
   const errors = [];
   await page.addInitScript(() => {
-    window.__TAURI_INTERNALS__ = {convertFileSrc: path => 'http://asset.localhost/' + encodeURIComponent(path)};
+    window.__TAURI_INTERNALS__ = {invoke: async () => null, convertFileSrc: path => 'http://asset.localhost/' + encodeURIComponent(path)};
   });
   await page.route('http://asset.localhost/**', route => {
     const path = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
@@ -100,15 +100,18 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   await page.goto(`http://127.0.0.1:${port}/${name}.html`, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.evaluate(() => document.documentElement.dataset.theme = 'ink-light');
   console.log('panel loaded');
-  await page.getByRole('link', {name:'下载修复包'}).click({button:'right'});
+  await page.getByRole('button', {name:'下载修复包'}).click({button:'right'});
   await page.getByRole('button', {name:'打开所在目录',exact:true}).click();
   assert.equal(await page.evaluate(() => window.exploredPath), 'C:/Users/测试/修复包 0.1.4.zip');
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).waitFor();
+  await page.getByRole('button', {name:'文件',exact:true}).waitFor();
   assert.equal(await page.locator('.workspace-picker').count(), 0, 'opening panel does not show picker');
   assert.deepEqual(await page.evaluate(() => window.testDirectories()), [], 'opening panel does not read directories');
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).click();
+  await page.getByRole('button', {name:'文件',exact:true}).click();
   await page.locator('.workspace-file').first().click();
   await page.getByRole('heading', {name:'Hello'}).waitFor();
+  // 桌面工作区在选中文件后保留目录，可点面包屑主动收起。
+  assert.equal(await page.locator('.workspace-picker').count(), 1);
+  await page.getByRole('button', { name:'切换目录栏' }).click();
   assert.equal(await page.getByRole('textbox', {name:'文件内容编辑'}).count(), 0, 'Markdown opens in preview');
   for (const path of ['images.md', 'report.html']) {
     await page.evaluate(path => window.dispatchEvent(new CustomEvent('nova:preview-file', {detail:{path}})), path);
@@ -137,7 +140,7 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   await actionToggle.click();
   await actionToggle.press('Escape');
   assert.equal(await actions.evaluate(el => el.open), false, 'Escape dismisses file actions');
-  assert.equal(await page.locator('.workspace-picker').count(), 0, 'file picker collapses after selecting');
+  assert.equal(await page.locator('.workspace-picker').count(), 0, 'breadcrumb collapses the directory panel');
   assert.deepEqual(await page.evaluate(() => window.testDirectories()), [''], 'only load root initially');
   const bounds = await page.locator('.workspace-preview').boundingBox();
   const breadcrumb = await page.locator('.workspace-breadcrumb').boundingBox();
@@ -147,13 +150,13 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   assert.ok(bounds.height > 650, 'content should occupy most of an 800px window');
   await page.getByRole('button', {name:/^产物 ·/}).click();
   assert.equal(await page.getByRole('region', {name:'会话产物'}).getByRole('button', {name:'README.md'}).count(), 1);
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).click();
+  await page.getByRole('button', {name:'文件',exact:true}).click();
   await page.getByRole('textbox', {name:'按文件名搜索项目'}).fill('hidden-result');
   await page.locator('.workspace-search-results').getByRole('button', {name:/hidden-result.md/}).waitFor();
   assert.deepEqual(await page.evaluate(() => window.testSearches()), ['hidden-result']);
   assert.deepEqual(await page.evaluate(() => window.testDirectories()), [''], 'search finds files without expanding directories');
   await page.getByRole('textbox', {name:'按文件名搜索项目'}).fill('');
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).click();
+  await page.getByRole('button', {name:'切换目录栏',exact:true}).click();
   await page.getByRole('button', {name:'编辑',exact:true}).click();
   await page.getByRole('textbox', {name:'文件内容编辑'}).fill('# Edited\n');
   assert.equal(await page.evaluate(() => window.testDisk()), '# Hello\r\n', 'typing must not save');
@@ -165,7 +168,7 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   await page.getByRole('textbox', {name:'文件内容编辑'}).fill('# Draft\n');
   await page.getByRole('button', {name:'预览',exact:true}).click();
   await page.getByRole('heading', {name:'Draft'}).waitFor();
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).click();
+  await page.getByRole('button', {name:'文件',exact:true}).click();
   await page.getByRole('treeitem', {name:'src',exact:true}).click();
   await page.getByRole('treeitem', {name:'main.ts',exact:true}).waitFor();
   assert.deepEqual(await page.evaluate(() => window.testDirectories()), ['', 'src'], 'expand loads only selected directory and reuses root cache');
@@ -177,14 +180,14 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   await page.getByRole('tab', {name:/main.ts/}).click();
   assert.equal(await page.evaluate(() => window.testCode().state.doc.toString()), 'const changed = 2;\n');
   const readsBefore = await page.evaluate(() => window.testReads().length);
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).click();
+  await page.getByRole('button', {name:'文件',exact:true}).click();
   await page.getByRole('treeitem', {name:'main.ts',exact:true}).click();
   assert.equal(await page.getByRole('tab').count(), 2, 'opening same file selects existing tab');
   assert.equal(await page.evaluate(() => window.testReads().length), readsBefore, 'tab switch does not reread disk');
     await page.getByRole('button', {name:'关闭 main.ts',exact:true}).click();
     await page.locator('.workspace-close-modal .modal-foot').getByRole('button', {name:'取消',exact:true}).click();
     assert.equal(await page.getByRole('tab').count(), 2, 'cancel closing dirty tab retains it');
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).click();
+  await page.getByRole('button', {name:'文件',exact:true}).click();
   if (process.env.TEST_SCREENSHOT) await page.screenshot({ path: process.env.TEST_SCREENSHOT });
   await page.getByRole('treeitem', {name:'slow.md',exact:true}).click();
   await page.getByRole('tab', {name:/README.md/}).click();
@@ -194,7 +197,7 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
     await page.getByRole('button', {name:'关闭 main.ts',exact:true}).click();
     await page.locator('.workspace-close-modal .modal-foot').getByRole('button', {name:'不保存',exact:true}).click();
     assert.equal(await page.getByRole('tab').count(), 1);
-  await page.locator('.md-file-ref').click();
+  await page.getByRole('button', {name:'会话中的文件'}).click();
   await page.getByRole('tab', {name:'main.ts',exact:true}).waitFor();
   await page.getByRole('button', {name:'关闭 main.ts',exact:true}).click();
   await page.getByRole('button', {name:'关闭文件面板'}).click();
@@ -212,9 +215,10 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   console.log('conflict protected');
   assert.equal(await page.evaluate(() => window.testCode().state.doc.toString()), '# Draft\n');
   assert.equal(await page.evaluate(() => window.testDisk()), '# external\r\n');
-  await page.getByRole('button', {name:'选择项目文件',exact:true}).click();
+  await page.getByRole('button', {name:'文件',exact:true}).click();
   await page.locator('.workspace-tree .workspace-type-icon.folder').waitFor();
   await page.locator('.workspace-tree .workspace-type-icon.image').waitFor();
+  await page.getByRole('button', {name:'切换目录栏',exact:true}).click();
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('nova:preview-file', {detail: {path:'large.rs'}})));
   await page.getByRole('tab', {name:'large.rs',exact:true}).waitFor();
   await page.waitForFunction(() => document.querySelector('.cm-line span'));

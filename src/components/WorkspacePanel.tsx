@@ -330,6 +330,7 @@ export default function WorkspacePanel(props: {
   const open = async (path: string, reload = false, line?: number) => {
     if (saving()) return;
     if (!(await commitSheet())) return;
+    if (isMobileViewport()) setBrowse(false);
     snapshot();
     const existing = tabs().find(tab => tab.file.path === (aliases.get(path) ?? path));
     if (existing && !reload) { await selectTab(existing.file.path); revealLine(line); return; }
@@ -435,7 +436,6 @@ export default function WorkspacePanel(props: {
                 setExpanded(old => { const next = new Set(old); if (next.has(entry.path)) next.delete(entry.path); else next.add(entry.path); return next; });
               } else {
                 void open(entry.path);
-                if (isMobileViewport()) setBrowse(false);
               }
             }}>
             <span class="workspace-tree-chevron"><Show when={entry.directory}><IconChevron size={14} open={expanded().has(entry.path)} /></Show></span><FileIcon path={entry.path} directory={entry.directory} /><span>{entry.name}</span>

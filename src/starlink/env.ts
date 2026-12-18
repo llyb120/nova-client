@@ -136,8 +136,9 @@ export function scrubLaunchTokenFromUrl(): void {
 
 export function readWebStarlinkSession(): WebStarlinkSession | null {
   if (typeof window === "undefined") return null;
-  for (const storage of [window.sessionStorage, window.localStorage]) {
+  for (const key of ["sessionStorage", "localStorage"] as const) {
     try {
+      const storage = window[key];
       const raw = storage.getItem(SESSION_KEY);
       if (!raw) continue;
       const parsed = JSON.parse(raw) as Partial<WebStarlinkSession> | null;
@@ -145,7 +146,7 @@ export function readWebStarlinkSession(): WebStarlinkSession | null {
         return {
           server: typeof parsed.server === "string" ? parsed.server.trim() : "",
           token: parsed.token.trim(),
-          remember: storage === window.localStorage || parsed.remember === true,
+          remember: key === "localStorage" || parsed.remember === true,
           hostName: typeof parsed.hostName === "string" ? parsed.hostName : undefined,
         };
       }
