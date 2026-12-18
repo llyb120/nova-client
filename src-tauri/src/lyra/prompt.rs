@@ -878,7 +878,7 @@ pub(super) fn scheduler_prompt_for(
             };
             if ctf {
                 format!(
-                    "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 读文件走原生 read（勿用 shell 代替）：读取已知文件的全文或单段直接并发调用 read(path, offset, limit)，读取同一文件的多段不连续行区间传 read(path, ranges=[[start, end], ...]) 一次读齐（零进程开销且享流式投机预读）；不要在 bash 中用 Get-Content / Select-Object / cat / sed -n / head / tail 逐段切读本地源码。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 跨界面工具同轮串联可配 _after + _when 守卫（handoff / urlContains / windowContains / hasClipboard）并用 `$1.路径` 绑定输出；无守卫的跨端/MCP 调用按最新返回推进；同域连续界面步骤直接用 {ui_batch_hint} 批执行。\n- 多步确定性事务流水线（读取提取 → 循环/条件批处理 → 多文件联动修改 + 编译校验）优先合并进一次 ctf_flow（多文件修改用 op=\"transact_edit\" 配 verify 自动原子回滚与报错切片）；最后一步确定性校验命令可附带 _final_if({{when, reply}})，断言成立时由运行时直接交付回复、免去尾轮空转；MCP 已知服务与工具名时可在 op=\"call\" 传 auto_describe=true 一步校验并调用。\n- 失败只处理失败分支，不重放成功项（bash 非零退出已自动附带报错行源码切片，直接据此 edit，不重复 read）。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
+                    "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 读当前工作区文件走独立 read 工具（勿用 shell 绕行）：读取当前工作区文件（含与 HEAD 一致的已跟踪文件）全文或单段直接并发调用独立工具 read({{\"path\": \"...\", \"offset\": 1, \"limit\": 200}})，同一文件的多段不连续行区间传 read({{\"path\": \"...\", \"ranges\": [[start, end], ...]}}) 一次读齐（零进程开销且享流式投机预读；注意 read 是独立工具调用而非 bash/PowerShell 命令）；不要在 bash 中用 Get-Content / cat / sed -n / Select-Object -Skip，也不要对已知路径的当前工作区文件用 git show HEAD:path 顺手切读（git show 仅用于读取 HEAD^1 等历史提交版本；需要依赖前序搜索定位的连续命令如 rg -A 可正常留在 bash）。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 跨界面工具同轮串联可配 _after + _when 守卫（handoff / urlContains / windowContains / hasClipboard）并用 `$1.路径` 绑定输出；无守卫的跨端/MCP 调用按最新返回推进；同域连续界面步骤直接用 {ui_batch_hint} 批执行。\n- 多步确定性事务流水线（读取提取 → 循环/条件批处理 → 多文件联动修改 + 编译校验）优先合并进一次 ctf_flow（多文件修改用 op=\"transact_edit\" 配 verify 自动原子回滚与报错切片）；最后一步确定性校验命令可附带 _final_if({{when, reply}})，断言成立时由运行时直接交付回复、免去尾轮空转；MCP 已知服务与工具名时可在 op=\"call\" 传 auto_describe=true 一步校验并调用。\n- 失败只处理失败分支，不重放成功项（bash 非零退出已自动附带报错行源码切片，直接据此 edit，不重复 read）。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
                 )
             } else {
                 format!(
@@ -1032,10 +1032,14 @@ mod tests {
             ctf.contains("- ctf_flow:")
                 && ctf.contains("_final_if")
                 && ctf.contains("auto_describe=true")
-                && ctf.contains("ranges=[[start, end], ...]")
+                && ctf.contains("\"ranges\": [[start, end], ...]")
+                && ctf.contains("git show HEAD:path")
                 && !ctf.contains("证据收敛纪律")
         );
-        assert!(!prompt.contains("ranges=[[start, end]") && !flow.contains("ranges=[[start, end]"));
+        assert!(
+            !prompt.contains("\"ranges\": [[start, end]")
+                && !flow.contains("\"ranges\": [[start, end]")
+        );
         let (ctf_ro, _) = scheduler_prompt_for(
             &SystemPromptOptions { read_only: true, ..options.clone() },
             crate::settings::LyraScheduler::Ctf,

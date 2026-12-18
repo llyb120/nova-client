@@ -158,7 +158,9 @@ pub fn tool_set(
 }
 
 /// 仅在 `ctf` 调度模式下升级原生 `read` schema（开放多段 `ranges`），对 `default` / `flow` 保持 100% 逐字节零影响。
-pub fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
+pub const CTF_BASH_READ_ROUTING_NOTE: &str = " 读取已知路径的当前工作区文件（无需依赖前序 shell 输出）请直接同轮并发调用独立的 `read` 工具（支持 `ranges` 一次读齐多段行区间且享 0ms 流式投机预读），不要在 bash 中用 `Get-Content` / `cat` / `sed -n` / `git show HEAD:path` 顺手切读；`git show` 仅用于读取 `HEAD^1` 等历史提交版本，依赖前序搜索定位的连续命令（如 `rg -A`）可正常留在 bash。";
+
+pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
     if let Some(read_tool) = tools.iter_mut().find(|t| t.name == "read") {
         read_tool.description = CTF_READ_DESCRIPTION.into();
         read_tool.parameters["properties"]["ranges"] = json!({
@@ -173,6 +175,11 @@ pub fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
                 "items": { "type": "integer", "minimum": 1 }
             }
         });
+    }
+    if let Some(bash_tool) = tools.iter_mut().find(|t| t.name == "bash") {
+        if !bash_tool.description.contains("git show HEAD:path") {
+            bash_tool.description.push_str(CTF_BASH_READ_ROUTING_NOTE);
+        }
     }
 }
 
@@ -1765,33 +1772,58 @@ pub(crate) fn append_reflexive_error_slices(root: &Path, text: &mut String) {
         .iter()
         .map(|l| ANSI_RE.replace_all(l, "").into_owned())
         .collect();
+    // 预标记 `rg -n` / `grep -n` / `Select-String` 搜索代码回显行：
+    // - 含反转色高亮 `\x1b[7m`
+    // - `path:line:\t...`（Tab 缩进代码行）
+    // - 无列号且冒号后紧跟非空白字符（0 缩进顶格代码行，如 `path.go:19:func (...) error {`）或多空格缩进（`path.rs:42:    return Err(...)`）
+    // 真实无列号编译器 / `go test` / `git` 诊断在 `path:line` 后要么结束/接括号，要么固定为单空格 `": message"`。
+    let mut parsed_lines: Vec<Option<(String, usize, bool)>> = Vec::with_capacity(clean_lines.len());
+    let mut is_grep_dump: Vec<bool> = vec![false; clean_lines.len()];
     for (idx, clean_line) in clean_lines.iter().enumerate() {
-        // Select-String / 高亮 grep 反转色命中标记（`\x1b[7m`）直接跳过。
         if raw_lines[idx].contains("\x1b[7m") {
+            is_grep_dump[idx] = true;
+            parsed_lines.push(None);
             continue;
         }
         let Some(cap) = GENERIC_LINE_LOC.captures(clean_line) else {
+            parsed_lines.push(None);
             continue;
         };
         let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) else {
+            parsed_lines.push(None);
             continue;
         };
         let Ok(line) = l.as_str().parse::<usize>() else {
+            parsed_lines.push(None);
             continue;
         };
         let has_col = cap.get(3).is_some();
-        let tail = cap.get(4).or_else(|| cap.get(5)).map(|m| m.as_str()).unwrap_or("");
-        // `rg -n` / `grep -n` 命中缩进代码行形如 `path.go:1219:		logging.ErrorF(..., err)`：
-        // 真实编译器 / linter / git 诊断绝不会输出 `path:line:	` 格式，无条件跳过以避免代码内含 `Error`/`err` 时误切片。
-        if tail.starts_with(":\t") {
+        let tail = cap
+            .get(4)
+            .or_else(|| cap.get(5))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let grep_code_line = tail.starts_with(":\t")
+            || (!has_col
+                && tail.starts_with(':')
+                && tail != ":"
+                && (!tail.starts_with(": ") || tail.starts_with(":  ")));
+        if grep_code_line {
+            is_grep_dump[idx] = true;
+            parsed_lines.push(None);
             continue;
         }
+        parsed_lines.push(Some((p.as_str().trim().to_string(), line, has_col)));
+    }
+    for (idx, entry) in parsed_lines.into_iter().enumerate() {
+        let Some((path_str, line, has_col)) = entry else {
+            continue;
+        };
         let context_start = idx.saturating_sub(3);
-        let near_diag = clean_lines[context_start..=idx]
-            .iter()
-            .any(|cl| line_has_diagnostic_anchor(cl));
+        let near_diag = (context_start..=idx)
+            .any(|k| !is_grep_dump[k] && line_has_diagnostic_anchor(&clean_lines[k]));
         if has_col || near_diag {
-            raw_hits.push((p.as_str().trim().to_string(), line));
+            raw_hits.push((path_str, line));
         }
     }
     if raw_hits.is_empty() {
@@ -5693,11 +5725,22 @@ mod browser_governance_tests {
             "含 ErrorF/err 标识符的 rg `:\t` 代码回显绝不能误切片: {rg_with_error_ident}"
         );
 
-        // 4. ANSI-colored `git apply --check` error (`[22]`) and `go test` vet error with `line:col:` (`[37]`) -> MUST slice!
-        let mut real_errors = "\x1b[31;1merror: patch failed: services/core/bind/attach.go:285\x1b[0m\nFAIL\tdashboard-backend/services/v3 [build failed]\n# [dashboard-backend/services/v3]\nservices\\v3\\store_rank_service_v2.go:224:3: formatting directive %s\nCommand exited with code 1".to_string();
+        // 4. Compound `rg -n` matching top-level (0-indent) Go signature ending in `error {` followed by `os error 123` (`[32]`) -> ZERO slices!
+        std::fs::create_dir_all(cwd.join("services/core/trait")).unwrap();
+        std::fs::write(cwd.join("services/core/trait/use_page_helper.go"), &dummy_go).unwrap();
+        let mut rg_top_level_go_sig = "services/core/trait\\use_page_helper.go:19:func (p *UsePageHelper) BeforeResp(ctx bind.TraitBeforeRespCtx) error {\nservices/core/trait\\use_page_helper.go:29:func (p *UsePageHelper) GetPageSize() int {\nrg: services/v3_source/metric*: os error 123\nCommand exited with code 1".to_string();
+        append_reflexive_error_slices(cwd, &mut rg_top_level_go_sig);
+        assert!(
+            !rg_top_level_go_sig.contains("自反射源码切片"),
+            "0 缩进顶格 rg 函数签名（如 `:func ... error {{`）绝不能误切片: {rg_top_level_go_sig}"
+        );
+
+        // 5. ANSI-colored `git apply --check` error (`[22]`), `go test` vet error with `line:col:` (`[37]`), and `go test` `t.Errorf` (`path:line: msg`) -> MUST slice!
+        let mut real_errors = "\x1b[31;1merror: patch failed: services/core/bind/attach.go:285\x1b[0m\nFAIL\tdashboard-backend/services/v3 [build failed]\n# [dashboard-backend/services/v3]\nservices\\v3\\store_rank_service_v2.go:224:3: formatting directive %s\n--- FAIL: TestPage (0.01s)\n    services/core/trait/use_page_helper.go:42: unexpected error: nil\nCommand exited with code 1".to_string();
         append_reflexive_error_slices(cwd, &mut real_errors);
         assert!(real_errors.contains("services/core/bind/attach.go:273-297"));
         assert!(real_errors.contains("services/v3/store_rank_service_v2.go:212-236"));
+        assert!(real_errors.contains("services/core/trait/use_page_helper.go:30-54"));
     }
 
     #[tokio::test]
