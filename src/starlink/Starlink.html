@@ -20,14 +20,14 @@ button{margin-top:22px;background:#aed4ff;color:#112135;font-weight:600;cursor:p
 <small>NOVA / STARLINK</small>
 <h1>连接电脑</h1>
 <p>使用保存在本机的入口。公网通信加密到中转站，配对码只在本页使用。</p>
-<form autocomplete="off">
+<form autocomplete="off" hidden>
 <label for="server">公网 HTTP 地址</label>
 <input id="server" required type="url" placeholder="http://公网地址:8321" autocapitalize="none" spellcheck="false">
 <label for="code">长期配对码</label>
 <input id="code" required type="password" placeholder="sl1_…" autocomplete="off" autocapitalize="none" spellcheck="false">
 <button id="connect" type="submit">连接</button>
 </form>
-<p id="status" role="status"></p>
+<p id="status" role="status">请在支持脚本的浏览器中单独打开本地文件。</p>
 </main>
 <script>
 "use strict";
@@ -39,9 +39,14 @@ const form = document.querySelector("form");
 const statusLine = document.querySelector("#status");
 const codeInput = document.querySelector("#code");
 const connect = document.querySelector("#connect");
-if (!crypto.subtle || window.origin !== "null" || !window.DecompressionStream) {
-  form.hidden = true;
-  statusLine.textContent = "请使用支持 Web Crypto 和 gzip 解压的浏览器打开本地 HTML 文件。";
+// Origin "null" also occurs on arbitrary sandboxed web pages. Require the
+// separately distributed, top-level local file before showing any input.
+const localEntry = location.protocol === "file:" && !location.host && window.top === window && !window.opener && !location.search && !location.hash;
+if (localEntry && crypto.subtle && window.DecompressionStream) {
+  form.hidden = false;
+  statusLine.textContent = "";
+} else {
+  statusLine.textContent = "请用支持 Web Crypto 和 gzip 解压的浏览器单独打开本地文件。不要在网页或预览窗口输入配对码。";
 }
 const join = (...parts) => {
   const result = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
@@ -86,6 +91,15 @@ async function handshake(code) {
     if (reply[65] !== 4 || (await receive(4, reply.slice(66))).length) throw Error();
     return { send, receive };
   } };
+}
+
+// Consistency check on the authenticated first record, before the frame gets
+// a MessagePort. This label is not a substitute for the full pairing secret.
+async function requireTarget(bytes, code) {
+  const ready = JSON.parse(decoder.decode(bytes));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(code)));
+  const expected = Array.from(digest.slice(0, 8), byte => byte.toString(16).padStart(2, "0")).join("");
+  if (ready.op !== "ready" || ready.targetId !== expected || !ready.clientId) throw Error();
 }
 
 let current;
@@ -145,7 +159,9 @@ function start(server, code, retry = 0) {
       const bytes = await channel.receive(kind, record.subarray(1));
       if (!active() || kind < 1 || kind > 3) throw Error();
       if (!session.port) {
-        if (kind !== 1 || JSON.parse(decoder.decode(bytes)).op !== "ready") throw Error();
+        if (kind !== 1) throw Error();
+        await requireTarget(bytes, code);
+        if (!active() || ws.readyState !== WebSocket.OPEN) return;
         clearTimeout(session.timer);
         session.timer = setTimeout(stop, 60000);
         statusLine.textContent = "正在加载目标机的网页…";
@@ -154,6 +170,7 @@ function start(server, code, retry = 0) {
         const frame = session.frame = document.createElement("iframe");
         frame.title = "Starlink";
         frame.sandbox = "allow-scripts allow-downloads allow-forms";
+        frame.referrerPolicy = "no-referrer";
         frame.hidden = true;
         frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; script-src &#39;unsafe-inline&#39; blob: &#39;wasm-unsafe-eval&#39;; style-src &#39;unsafe-inline&#39;; connect-src blob:; img-src blob: data:; font-src blob: data:; worker-src blob:; base-uri &#39;none&#39;; form-action &#39;none&#39;"><div id="root"></div><script>(' + isolatedApp.toString() + ')()<\/script>';
         frame.addEventListener("load", () => {
@@ -196,11 +213,13 @@ form.onsubmit = event => {
   if (current) return reset();
   try {
     const address = new URL(document.querySelector("#server").value.trim());
-    if (!crypto.subtle || window.origin !== "null" || address.protocol !== "http:" || address.username || address.password ||
+    if (!localEntry || form.hidden || address.protocol !== "http:" || address.username || address.password ||
         address.search || address.hash || !["/", "/starlink/"].includes(address.pathname)) throw Error();
     const raw = codeInput.value.trim();
     const code = raw.startsWith("sl1_") ? raw : new URLSearchParams(new URL(raw).hash.slice(1)).get("token");
-    if (!/^sl1_[a-f0-9]{32}$/i.test(code || "")) throw Error();
+    if (!/^sl1_[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}$/.test(code || "")) {
+      return reset("请使用 Nova 自动生成的完整长期配对码。");
+    }
     start(address.origin, code);
   } catch { reset("请用支持 Web Crypto 的浏览器打开本地文件，填写 HTTP 地址和完整配对码。"); }
 };

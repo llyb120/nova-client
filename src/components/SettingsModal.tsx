@@ -2089,7 +2089,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       if (!path) return;
       const { default: html } = await import("../starlink/Starlink.html?raw");
       const bytes = new TextEncoder().encode(html);
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      const checksum = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
       await invoke("starlink_write_local_file", { path, dataBase64: btoa(String.fromCharCode(...bytes)) });
+      await message("请通过可信渠道传输此文件。打开前用可信工具计算文件的 SHA-256，与本机显示的值核对。\n\n" + checksum,
+        { title: "已保存公网浏览器入口", kind: "info" });
     } catch (error) {
       await message(String(error), { title: "保存浏览器入口失败", kind: "error" });
     }
