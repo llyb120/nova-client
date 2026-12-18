@@ -65,6 +65,7 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "starlink_status",
     "starlink_connect",
     "starlink_disconnect",
+    "starlink_publish_window_tabs",
     "starlink_set_host_enabled",
     "starlink_pairing_code",
     "starlink_subscribe",
@@ -903,7 +904,52 @@ pub(crate) fn regenerate_pairing(dir: &Path) -> Result<String, String> {
     Pairing::generate(dir, pair.scope)
 }
 
+// The main WebView owns tab order. Only IDs travel through Starlink. Local
+// drafts, file paths, window handles and the rest of localStorage stay local.
+#[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowTab {
+    root_id: String,
+    thread_id: String,
+    pinned: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowTabs {
+    version: u8,
+    window: &'static str,
+    source: String,
+    revision: u64,
+    tabs: Vec<WindowTab>,
+    current: Option<String>,
+}
+
+impl WindowTabs {
+    fn new() -> Self {
+        Self {
+            version: 1,
+            window: "main",
+            source: uuid::Uuid::new_v4().to_string(),
+            revision: 0,
+            tabs: Vec::new(),
+            current: None,
+        }
+    }
+
+    fn update(&mut self, tabs: Vec<WindowTab>, current: Option<String>) -> bool {
+        if self.revision != 0 && self.tabs == tabs && self.current == current {
+            return false;
+        }
+        self.tabs = tabs;
+        self.current = current;
+        self.revision += 1;
+        true
+    }
+}
+
 pub struct StarlinkHost {
+    window_tabs: Mutex<WindowTabs>,
     conn: Mutex<Option<HostConn>>,
     pairing: Mutex<Option<String>>,
     notify: tokio::sync::Notify,
@@ -923,6 +969,7 @@ pub struct StarlinkHost {
 impl StarlinkHost {
     fn new() -> Self {
         Self {
+            window_tabs: Mutex::new(WindowTabs::new()),
             conn: Mutex::new(None),
             pairing: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
@@ -1366,6 +1413,7 @@ impl StarlinkHost {
             result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx) => result,
         };
         *self.conn.lock().unwrap() = None;
+        *self.window_tabs.lock().unwrap() = WindowTabs::new();
         self.relay_binary.store(false, Ordering::Relaxed);
         self.clients.lock().unwrap().clear();
         let dropped: Vec<u32> = {
@@ -2423,6 +2471,41 @@ pub fn starlink_disconnect(app: AppHandle) -> StarlinkStatus {
     state.client.status(&app)
 }
 
+// This command is local only. dispatch_invoke rejects starlink_* before
+// constructing an IPC request on behalf of a remote client.
+#[tauri::command]
+pub fn starlink_publish_window_tabs(
+    app: AppHandle,
+    webview: Webview,
+    tabs: Vec<WindowTab>,
+    current: Option<String>,
+) -> Result<(), String> {
+    crate::workspace_terminal::require_main(&webview)?;
+    let state = app.state::<StarlinkState>();
+    let status = state.host.status(&app);
+    if crate::server::is_headless() || state.client.is_active() || !status.enabled || !status.connected {
+        return Ok(());
+    }
+    let changed = state.host.window_tabs.lock().unwrap().update(tabs, current);
+    if changed && status.clients > 0 {
+        // A client can emit events too. This event only invalidates the
+        // snapshot, it never supplies trusted tab IDs or changes focus.
+        let _ = app.emit("window-tabs:changed", ());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_host_window_tabs(app: AppHandle) -> Option<WindowTabs> {
+    let state = app.state::<StarlinkState>();
+    let status = state.host.status(&app);
+    if crate::server::is_headless() || state.client.is_active() || !status.enabled || !status.connected {
+        return None;
+    }
+    let snapshot = state.host.window_tabs.lock().unwrap().clone();
+    Some(snapshot)
+}
+
 #[tauri::command]
 pub fn starlink_pairing_code(app: AppHandle, regenerate: Option<bool>) -> Result<String, String> {
     let state = app.state::<StarlinkState>();
@@ -2715,10 +2798,34 @@ mod tests {
     }
 
     #[test]
+    fn window_tabs_are_scoped_ordered_and_do_not_serialize_drafts() {
+        let mut first = WindowTabs::new();
+        assert_ne!(first.source, WindowTabs::new().source);
+        assert!(first.update(vec![], None));
+        assert!(!first.update(vec![], None));
+        let tab = |id: &str| WindowTab {
+            root_id: id.to_owned(),
+            thread_id: id.to_owned(),
+            pinned: false,
+        };
+        assert!(first.update(vec![tab("a"), tab("b")], Some("b".into())));
+        assert!(first.update(vec![tab("b"), tab("a")], Some("b".into())));
+        assert!(first.update(vec![tab("b"), tab("a")], Some("a".into())));
+        let wire = serde_json::to_value(first).unwrap();
+        assert_eq!(wire["window"], "main");
+        assert_eq!(wire["revision"], 4);
+        assert_eq!(wire["tabs"][0], json!({"rootId":"b", "threadId":"b", "pinned":false}));
+        assert!(serde_json::from_value::<WindowTab>(json!({
+            "rootId":"a", "threadId":"a", "pinned":false, "draft":"private"
+        })).is_err());
+    }
+
+    #[test]
     fn local_only_commands_stay_on_the_frontend_machine() {
         for cmd in [
             "starlink_status",
             "starlink_pairing_code",
+            "starlink_publish_window_tabs",
             "start_window_drag",
             "clipboard_image",
             "read_local_attachment",

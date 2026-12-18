@@ -1,6 +1,7 @@
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
+import { hostWindowTabs, hostWindowTabsNotice } from "../starlink/windowTabs";
 import { isMobileViewport, mobileTabMenu, setMobileTabMenu } from "../responsive";
 import { api } from "../ipc";
 import {
@@ -388,7 +389,7 @@ export function GlobalTitlebarTools() {
                                 <IconSplitRight size={12} />
                               </button>
                             </Show>
-                            <Show when={opened() && !pinned()}>
+                            <Show when={opened() && !pinned() && !hostWindowTabs()}>
                               <button
                                 type="button"
                                 class="all-tabs-row-close"
@@ -660,6 +661,7 @@ export function SessionTabs(props: SessionTabsProps) {
 
   const openGroupContextMenu = (e: MouseEvent, groupKey: string) => {
     e.preventDefault();
+    if (hostWindowTabs()) return;
     e.stopPropagation();
     setCtxMenu(null);
     const menuWidth = 248;
@@ -804,7 +806,7 @@ export function SessionTabs(props: SessionTabsProps) {
             role="tab"
             aria-selected={active() ? "true" : "false"}
             tabindex={active() ? 0 : -1}
-            draggable={!isRenaming() ? "true" : "false"}
+            draggable={!hostWindowTabs() && !isRenaming() ? "true" : "false"}
             title={hoverTitle() ?? (t().title || "未命名会话")}
             onMouseEnter={() => setHoverTitle(buildTooltip())}
             onMouseDown={(e) => {
@@ -1012,35 +1014,37 @@ export function SessionTabs(props: SessionTabsProps) {
               </span>
             </Show>
 
-            <Show
-              when={pinned()}
-              fallback={
+            <Show when={!hostWindowTabs()}>
+              <Show
+                when={pinned()}
+                fallback={
+                  <button
+                    type="button"
+                    class="session-tab-close"
+                    title="关闭标签（后台任务继续运行）"
+                    aria-label={`关闭标签 ${t().title || "未命名会话"}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void closeTab(tabId, { columnId: ownerColOf(tabId) });
+                    }}
+                  >
+                    <IconX size={11} />
+                  </button>
+                }
+              >
                 <button
                   type="button"
-                  class="session-tab-close"
-                  title="关闭标签（后台任务继续运行）"
-                  aria-label={`关闭标签 ${t().title || "未命名会话"}`}
+                  class="session-tab-pin-btn"
+                  title="取消固定标签"
+                  aria-label="取消固定标签"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void closeTab(tabId, { columnId: ownerColOf(tabId) });
+                    togglePinTab(tabId);
                   }}
                 >
-                  <IconX size={11} />
+                  <IconPin size={10} filled />
                 </button>
-              }
-            >
-              <button
-                type="button"
-                class="session-tab-pin-btn"
-                title="取消固定标签"
-                aria-label="取消固定标签"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  togglePinTab(tabId);
-                }}
-              >
-                <IconPin size={10} filled />
-              </button>
+              </Show>
             </Show>
           </div>
         )}
@@ -1147,7 +1151,7 @@ export function SessionTabs(props: SessionTabsProps) {
         <button
           type="button"
           class="chrome-tab-group-pill"
-          draggable="true"
+          draggable={hostWindowTabs() ? "false" : "true"}
           aria-expanded={!collapsed() ? "true" : "false"}
           title={`${groupName} (${groupTabIds().length})\n${groupKey}\n${collapsed() ? "点击展开分组" : "点击折叠分组"} · 拖动可调整顺序或跨屏移动 · 右键更多操作`}
           onClick={() => toggleTabGroupCollapsed(groupKey)}
@@ -1239,6 +1243,10 @@ export function SessionTabs(props: SessionTabsProps) {
       }}
       onDrop={handleEmptyBarDrop}
     >
+      <Show when={!isMobileViewport() && hostWindowTabsNotice()}>
+        <button type="button" class="btn secondary small" title="查看目标机标签或重新读取"
+          onClick={() => openAllSessionsModal("open")}>{hostWindowTabsNotice()}</button>
+      </Show>
       <Show when={canScrollLeft()}>
         <button
           type="button"
@@ -1531,7 +1539,7 @@ export function SessionTabs(props: SessionTabsProps) {
               <div class="tab-ctx-divider" />
 
               {/* 标签横向 N+1 分屏位置切换条：[ 1 ● ] [ 2 ] [ 3 ] [ + ] */}
-              <div class="tab-ctx-split-section">
+              <div class="tab-ctx-split-section" style={{ display: hostWindowTabs() ? "none" : undefined }}>
                 <div class="tab-ctx-section-label">分屏位置</div>
                 <div class="tab-ctx-split-bar" role="group" aria-label="切换标签所在分屏">
                   <For each={paneColumns()}>
@@ -1608,18 +1616,20 @@ export function SessionTabs(props: SessionTabsProps) {
                 <IconPencil size={13} />
                 重命名会话
               </button>
-              <button
-                type="button"
-                class="ctx-item"
-                onClick={() => {
-                  const id = m().root.id;
-                  setCtxMenu(null);
-                  togglePinTab(id);
-                }}
-              >
-                <IconPin size={13} filled={m().pinned} />
-                {m().pinned ? "取消固定标签" : "固定标签"}
-              </button>
+              <Show when={!hostWindowTabs()}>
+                <button
+                  type="button"
+                  class="ctx-item"
+                  onClick={() => {
+                    const id = m().root.id;
+                    setCtxMenu(null);
+                    togglePinTab(id);
+                  }}
+                >
+                  <IconPin size={13} filled={m().pinned} />
+                  {m().pinned ? "取消固定标签" : "固定标签"}
+                </button>
+              </Show>
               <Show when={!m().root.roamingRole}>
                 <button
                   type="button"
@@ -1790,64 +1800,66 @@ export function SessionTabs(props: SessionTabsProps) {
                 </button>
               </Show>
 
-              <div class="tab-ctx-divider" />
+              <Show when={!hostWindowTabs()}>
+                <div class="tab-ctx-divider" />
 
-              <button
-                type="button"
-                class="ctx-item"
-                onClick={() => {
-                  const id = m().root.id;
-                  const ownerId = m().ownerColumnId;
-                  setCtxMenu(null);
-                  void closeTab(id, { force: true, columnId: ownerId });
-                }}
-              >
-                <IconX size={13} />
-                关闭标签
-                <span class="tab-ctx-kbd">Ctrl+W</span>
-              </button>
-              <button
-                type="button"
-                class="ctx-item"
-                disabled={!m().hasOtherUnpinned}
-                onClick={() => {
-                  const id = m().root.id;
-                  const ownerId = m().ownerColumnId;
-                  setCtxMenu(null);
-                  void closeOtherTabs(id, ownerId);
-                }}
-              >
-                <IconX size={13} />
-                关闭其它标签
-              </button>
-              <button
-                type="button"
-                class="ctx-item"
-                disabled={!m().hasRightUnpinned}
-                onClick={() => {
-                  const id = m().root.id;
-                  const ownerId = m().ownerColumnId;
-                  setCtxMenu(null);
-                  void closeTabsToRight(id, ownerId);
-                }}
-              >
-                <IconChevronRight size={13} />
-                关闭右侧标签
-              </button>
-              <Show when={m().hasClosed}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const id = m().root.id;
                     const ownerId = m().ownerColumnId;
                     setCtxMenu(null);
-                    void reopenLastClosedTab(ownerId);
+                    void closeTab(id, { force: true, columnId: ownerId });
                   }}
                 >
-                  <IconUndo size={13} />
-                  恢复最近关闭的标签
-                  <span class="tab-ctx-kbd">Ctrl+Shift+T</span>
+                  <IconX size={13} />
+                  关闭标签
+                  <span class="tab-ctx-kbd">Ctrl+W</span>
                 </button>
+                <button
+                  type="button"
+                  class="ctx-item"
+                  disabled={!m().hasOtherUnpinned}
+                  onClick={() => {
+                    const id = m().root.id;
+                    const ownerId = m().ownerColumnId;
+                    setCtxMenu(null);
+                    void closeOtherTabs(id, ownerId);
+                  }}
+                >
+                  <IconX size={13} />
+                  关闭其它标签
+                </button>
+                <button
+                  type="button"
+                  class="ctx-item"
+                  disabled={!m().hasRightUnpinned}
+                  onClick={() => {
+                    const id = m().root.id;
+                    const ownerId = m().ownerColumnId;
+                    setCtxMenu(null);
+                    void closeTabsToRight(id, ownerId);
+                  }}
+                >
+                  <IconChevronRight size={13} />
+                  关闭右侧标签
+                </button>
+                <Show when={m().hasClosed}>
+                  <button
+                    type="button"
+                    class="ctx-item"
+                    onClick={() => {
+                      const ownerId = m().ownerColumnId;
+                      setCtxMenu(null);
+                      void reopenLastClosedTab(ownerId);
+                    }}
+                  >
+                    <IconUndo size={13} />
+                    恢复最近关闭的标签
+                    <span class="tab-ctx-kbd">Ctrl+Shift+T</span>
+                  </button>
+                </Show>
               </Show>
 
               <div class="tab-ctx-divider" />

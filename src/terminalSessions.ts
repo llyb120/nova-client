@@ -27,6 +27,7 @@ import {
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { isThemePref, type ThemePref } from "./themes";
+import { isHostWindowThread } from "./starlink/windowTabs";
 import { isStarlinkActive, isStarlinkReloading, onStarlinkReconnected } from "./starlink/bridge";
 import type { AgyTurn, TerminalCliKind } from "./types";
 
@@ -140,6 +141,7 @@ export function getTerminalGroup(key: string): TerminalGroup {
   return group;
 }
 export type CreateTerminalTabOptions = {
+  attachOnly?: boolean;
   initCommand?: string;
   fontSize?: number;
   allowResume?: boolean;
@@ -606,6 +608,9 @@ function newTerminalId(): string {
 
 function makeTab(threadId: string | null, cwd: string, name: string, options?: CreateTerminalTabOptions) {
   const id = newTerminalId();
+  // Freeze intent before any asynchronous lookup. A disappearing desktop tab
+  // must never turn a view request into a command to spawn a replacement.
+  const mirror = !!options?.attachOnly || (!!threadId && untrack(() => isHostWindowThread(threadId)));
   // A stable label keeps shell OSC title/progress updates out of the tab bar.
   const title = () => name;
   const [status, setStatus] = createSignal<"starting" | "running" | "exited" | "error">("starting");
@@ -640,10 +645,10 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   let lastUserDataCompGen = 0;
   const normalizedInit = normalizeInitCommand(options?.initCommand);
   const tab = {
-    id, threadId, cwd, terminal, fit, host: document.createElement("div"),
+    id, threadId, cwd, terminal, fit, mirror, host: document.createElement("div"),
     title, status, setStatus, error, setError, cliReady, setCliReady,
     initCommand: normalizedInit,
-    effectiveInitCommand: normalizedInit,
+    effectiveInitCommand: mirror ? "" : normalizedInit,
     allowResume: !!options?.allowResume,
     altScreen: !!options?.altScreen,
     initSent: false,
@@ -866,16 +871,27 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     },
     async startPty(channel: Channel<TerminalEvent>): Promise<void> {
       const { cols, rows } = terminal;
-      const created = await terminalApi.create(
-        tab.id,
-        threadId,
-        cwd,
-        cols,
-        rows,
-        channel,
-        tab.initCommand || null,
-        tab.allowResume,
-      );
+      let created: TerminalCreateInfo | void;
+      if (mirror) {
+        // runtime_snapshot contains only live sessions. Its "running" flag
+        // refers to busy CLI tasks, so an idle shell is also attachable.
+        const sessions = await terminalApi.snapshot();
+        const matches = sessions.filter(item => item.threadId === threadId);
+        if (tab.disposed) return;
+        if (matches.length !== 1 || !matches[0].id || !threadId || !isHostWindowThread(threadId)) {
+          throw new Error("目标机没有可连接的对应终端，请在目标机打开后重连。");
+        }
+        const attached = await terminalApi.attach(matches[0].id, channel);
+        if (tab.disposed) {
+          if (tab.viewerId == null) await terminalApi.detach(attached.sessionId, attached.viewerId).catch(() => {});
+          return;
+        }
+        created = { ...attached, reused: true };
+      } else {
+        created = await terminalApi.create(
+          tab.id, threadId, cwd, cols, rows, channel, tab.initCommand || null, tab.allowResume,
+        );
+      }
       if (tab.disposed || terminal.options.disableStdin) return;
       if (created?.sessionId) {
         tab.adoptSessionIdentity(created.sessionId);
@@ -1348,7 +1364,7 @@ export async function closeTerminalTab(
   if (tab.ready) {
     // Close during spawn must not orphan a process that has not appeared yet.
     try { await tab.ready; } catch { /* create can fail after allocation */ }
-    if (options?.detachOnly) {
+    if (tab.mirror || options?.detachOnly) {
       // 只解绑本视图：对端机器上正在跑的 CLI 必须继续活着。
       if (tab.viewerId != null) await terminalApi.detach(tab.id, tab.viewerId).catch(() => {});
     } else {
@@ -1614,7 +1630,7 @@ export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
   tab.ready = tab.startPty(channel).catch((error) => {
     if (!tab.disposed) {
       tab.setCliReady(false);
-      tab.setError(String(error));
+      tab.setError(tab.mirror && error instanceof Error ? error.message : String(error));
       tab.setStatus("error");
       tab.terminal.options.disableStdin = true;
     }

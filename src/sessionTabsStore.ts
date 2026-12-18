@@ -1,5 +1,8 @@
 import { createEffect, createMemo, createRoot, createSignal, untrack } from "solid-js";
 import { api } from "./ipc";
+import { starlinkStatus } from "./starlink/bridge";
+import { isTauriRuntime } from "./starlink/env";
+import { hostWindowTabs, publishWindowTabs, type WindowTab } from "./starlink/windowTabs";
 import { holdPromptQueue, queuedPrompts } from "./promptQueue";
 import {
   closeThread,
@@ -7,6 +10,7 @@ import {
   lastUsed,
   openNewSession,
   openThread,
+  refreshThreads,
   registerCreatedThreadPaneBridge,
   restoreSettled,
   setState,
@@ -18,6 +22,7 @@ import {
 } from "./store";
 import {
   canAddPaneColumn,
+  createInitialPaneState,
   closeColumnMergePure,
   equalizeColumnsPure,
   moveTabsBatchPure,
@@ -114,6 +119,7 @@ export interface CurrentSessionActions {
 }
 
 function readStringList(key: string): string[] {
+  if (key !== FAVORITE_PROJECTS_KEY && untrack(hostWindowTabs)) return [];
   try {
     const value = JSON.parse(localStorage.getItem(key) ?? "[]");
     if (!Array.isArray(value)) return [];
@@ -150,6 +156,7 @@ function flushPendingStorageWrites(): void {
 }
 
 function scheduleStorageWrite(key: string, serialized: string): void {
+  if (key !== FAVORITE_PROJECTS_KEY && untrack(hostWindowTabs)) return;
   pendingStorageWrites.set(key, serialized);
   if (!storageFlushScheduled) {
     storageFlushScheduled = true;
@@ -341,15 +348,41 @@ export function projectKeyForThread(
 // ===== Signals =====
 const initialLegacyTabs = readStringList(OPEN_TABS_KEY);
 const initialLegacyActive = (() => {
+  if (untrack(hostWindowTabs)) return null;
   try {
     return localStorage.getItem(ACTIVE_TAB_KEY) || null;
   } catch {
     return null;
   }
 })();
-const [paneState, setPaneState] = createSignal<PaneColumnsState>(
-  readPersistedPaneColumns(initialLegacyTabs, initialLegacyActive),
+const [localPanes, setLocalPanes] = createSignal<PaneColumnsState>(
+  untrack(hostWindowTabs) ? createInitialPaneState() : readPersistedPaneColumns(initialLegacyTabs, initialLegacyActive),
 );
+
+// Project the Host's actual root tabs onto one stable reading pane. A phone
+// may inspect history or another stage without adding it to the Host's list.
+const remoteTabs = createRoot(() => createMemo(() => {
+  const source = hostWindowTabs();
+  if (!source) return null;
+  const { rootIdById } = threadGraph();
+  return new Map(source.tabs.filter(t => rootIdById.get(t.rootId) === t.rootId &&
+    rootIdById.get(t.threadId) === t.rootId).map(t => [t.rootId, t]));
+}));
+
+export const hostTabThread = (rootId: string) => remoteTabs()?.get(rootId)?.threadId;
+
+const paneState = createRoot(() => createMemo<PaneColumnsState>(() => {
+  const tabs = remoteTabs();
+  if (!tabs) return localPanes();
+  const current = state.currentId;
+  return { focusedColumnId: "col-1", columns: [{
+    id: "col-1", size: 1, tabIds: [...tabs.keys()],
+    activeThreadId: current, activeTabId: resolveRootId(current),
+  }] };
+}));
+const setPaneState = (next: PaneColumnsState | ((prev: PaneColumnsState) => PaneColumnsState)) => {
+  if (!untrack(hostWindowTabs)) setLocalPanes(next);
+};
 
 export const paneColumns = createRoot(() => createMemo(() => paneState().columns));
 export const focusedColumnId = createRoot(() => createMemo(() => paneState().focusedColumnId));
@@ -389,10 +422,11 @@ export function columnActiveThreadId(columnId?: string | null): string | null {
 }
 
 export function canAddNewColumn(): boolean {
-  return canAddPaneColumn(paneColumns().length, paneHostWidth());
+  return !hostWindowTabs() && canAddPaneColumn(paneColumns().length, paneHostWidth());
 }
 
 export function canSplitTabToNewColumn(rootId: string): { allowed: boolean; reason?: string } {
+  if (hostWindowTabs()) return { allowed: false, reason: "请在目标电脑上调整分屏" };
   const cols = paneColumns();
   if (!canAddPaneColumn(cols.length, paneHostWidth())) {
     return { allowed: false, reason: "窗口宽度不足，无法继续新增分屏" };
@@ -561,7 +595,10 @@ export function reportThreadError(threadId: string, error: string | null): void 
   });
 }
 
-const pinnedTabSet = createRoot(() => createMemo(() => new Set(pinnedTabIds())));
+const pinnedTabSet = createRoot(() => createMemo(() => {
+  const source = hostWindowTabs();
+  return new Set(source ? source.tabs.filter(t => t.pinned).map(t => t.rootId) : pinnedTabIds());
+}));
 const collapsedGroupSet = createRoot(() => createMemo(() => new Set(collapsedTabGroups())));
 
 /** 计算单个分屏列的 Chrome 标签分组布局（固定区 + 项目分组 + 视觉顺序）。 */
@@ -635,7 +672,7 @@ const allColumnsOpenSet = createRoot(() =>
       const root = rootIdById.get(id);
       if (root) set.add(root);
     }
-    if (state.currentId) {
+    if (state.currentId && !hostWindowTabs()) {
       const root = rootIdById.get(state.currentId);
       if (root) set.add(root);
     }
@@ -653,7 +690,7 @@ const columnLayoutsMap = createRoot(() =>
     const allSeen = new Set<string>();
     for (const col of paneColumns()) {
       const ids = [...col.tabIds];
-      if (col.activeThreadId && !isPendingThreadId(col.activeThreadId)) {
+      if (col.activeThreadId && !hostWindowTabs() && !isPendingThreadId(col.activeThreadId)) {
         const root = resolveRootId(col.activeThreadId);
         if (root && !ids.includes(root)) ids.push(root);
       }
@@ -828,6 +865,7 @@ export async function splitColumn(options?: {
   moveTabId?: string | null;
   openThreadId?: string | null;
 }): Promise<boolean> {
+  if (hostWindowTabs()) return false;
   pendingNewSessionColumnId = null;
   const openRootId = options?.openThreadId ? (resolveRootId(options.openThreadId) ?? options.openThreadId) : null;
   const next = splitColumnPure(paneState(), {
@@ -1065,8 +1103,9 @@ export async function activateTab(
   if (!targetMeta) return;
   const root = chainGroupAnchor(visible, targetMeta);
 
-  const resolved = options?.exactThread
-    ? targetMeta
+  const hostThread = !options?.exactThread && threadId === root.id ? hostTabThread(root.id) : undefined;
+  const resolved = options?.exactThread || hostThread
+    ? (hostThread && threadGraph().byId.get(hostThread)) || targetMeta
     : latestFireStage(
         state.threads,
         root,
@@ -1128,6 +1167,10 @@ export async function closeTab(
   rootId: string,
   options?: { force?: boolean; columnId?: string },
 ): Promise<boolean> {
+  if (hostWindowTabs()) {
+    showToast("请在目标电脑上关闭窗口标签");
+    return false;
+  }
   if (!options?.force && isTabPinned(rootId)) {
     showToast("该标签已固定，右键或点击图钉取消固定后再关闭");
     return false;
@@ -1238,6 +1281,7 @@ export async function closeTabsToRight(anchorRootId: string, columnId?: string |
 }
 
 export function togglePinTab(rootId: string): void {
+  if (hostWindowTabs()) return;
   ensureTabOpen(rootId);
   setPinnedTabIds((prev) =>
     prev.includes(rootId) ? prev.filter((id) => id !== rootId) : [...prev, rootId],
@@ -1700,6 +1744,52 @@ registerCreatedThreadPaneBridge({
 
 // ===== Global reactive synchronizers =====
 createRoot(() => {
+  if (isTauriRuntime() && !untrack(hostWindowTabs)) {
+    // Publish only the main window’s visible session/terminal IDs, ordered
+    // exactly as the tab strips (including pinned tabs and project groups).
+    createEffect(() => {
+      const { active, host } = starlinkStatus();
+      if (active || !host.enabled || !host.connected || !restoreSettled() || !threadsLoaded()) return;
+      const tabs: WindowTab[] = [];
+      for (const column of paneColumns()) {
+        for (const rootId of orderedOpenTabIds(column.id)) {
+          const selected = column.activeTabId === rootId ? column.activeThreadId : null;
+          const threadId = selected && resolveRootId(selected) === rootId ? selected : rootId;
+          tabs.push({ rootId, threadId, pinned: isTabPinned(rootId) });
+        }
+      }
+      const current = state.view === "home" && tabs.some(t => t.threadId === state.currentId) ? state.currentId : null;
+      return { tabs, current };
+    }, data => { void publishWindowTabs(data); });
+  } else {
+    let applied: ReturnType<typeof hostWindowTabs> = null;
+    let requested: ReturnType<typeof hostWindowTabs> = null;
+    createEffect(() => {
+      if (!restoreSettled() || !threadsLoaded()) return;
+      const source = hostWindowTabs();
+      if (!source?.revision || applied === source) return;
+      return { source, tabs: remoteTabs()! };
+    }, next => {
+      if (!next) return;
+      const { source, tabs } = next;
+      if (tabs.size < source.tabs.length && requested !== source) {
+        requested = source;
+        void refreshThreads().catch(error => console.warn("无法刷新目标机标签", error));
+      }
+      if (source.current && !tabs.has(resolveRootId(source.current) ?? "")) return;
+      const currentRoot = resolveRootId(state.currentId);
+      const first = !applied || applied.source !== source.source;
+      const removed = currentRoot && applied?.tabs.some(t => t.rootId === currentRoot) && !tabs.has(currentRoot);
+      applied = source;
+      // Enter at the Host's selection. After that a reorder or another person's
+      // click must not interrupt reading, typing or a temporary history view.
+      if ((first && !state.currentId) || removed) {
+        if (source.current) void openThread(source.current).catch(error => showToast(String(error)));
+        else if (removed) closeThread();
+      }
+    });
+  }
+
   // 1. 同步外部直接调用 openThread/createThread/closeThread 导致的 state.currentId 变化，
   //    并严格等待线程列表加载完成后再清理无效/已删除标签，绝不在启动空列表阶段误清空。
   createEffect(
@@ -1712,6 +1802,7 @@ createRoot(() => {
       return { ready, settled, currentId, currentRoot };
     },
     ({ ready, settled, currentId, currentRoot }) => {
+      if (untrack(hostWindowTabs)) return;
       // 乐观创建（pending-...）或刚建好尚未进入 state.threads 的新会话：
       // 立即同步焦点列的 activeThreadId，避免分屏列短暂指向旧会话或空值导致新会话闪退消失。
       if (currentId && (isPendingThreadId(currentId) || !currentRoot)) {
@@ -1900,6 +1991,7 @@ createRoot(() => {
 
   // 3. 持久化分屏列配置及本地标签、分组与收藏项目偏好。
   createEffect(paneState, (ps) => {
+    if (untrack(hostWindowTabs)) return;
     const cleanCols = ps.columns.map((c) => ({
       ...c,
       activeThreadId: c.activeThreadId && !isPendingThreadId(c.activeThreadId) ? c.activeThreadId : null,

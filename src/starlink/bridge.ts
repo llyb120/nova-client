@@ -21,6 +21,7 @@ import {
   WEB_STORAGE_PREFIX,
 } from "./env";
 import { clearWebAssetCache, installWebAssetBridge } from "./webAssets";
+import { clearHostWindowTabs, initHostWindowTabs, refreshHostWindowTabs } from "./windowTabs";
 import { webStarlinkClient } from "./webClient";
 
 export interface HostStatus {
@@ -167,12 +168,14 @@ export async function disconnectStarlink(): Promise<StarlinkStatus> {
     starlinkReloading = true;
     clearWebStarlinkSession();
     clearWebAssetCache();
+    clearHostWindowTabs();
     const status = webStarlinkClient.disconnect();
     setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
     window.location.reload();
     return status;
   }
   const status = await invoke<StarlinkStatus>("starlink_disconnect");
+  clearHostWindowTabs();
   setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
   // 重连回本机：目标机侧的频道已由 drop_client 解绑，本机旧视图交给新页面接管。
   starlinkReloading = true;
@@ -378,6 +381,24 @@ function dispatchChannel(entry: RemoteChannelMessage): void {
 
 let initialized = false;
 
+async function followHostWindow() {
+  // Subscribe first. An event from another paired client may invalidate
+  // the list, but only a reply from the paired Host supplies trusted IDs.
+  await registerRemoteListener("window-tabs:changed", () => void refreshHostWindowTabs());
+  onStarlinkReconnected(() => void refreshHostWindowTabs());
+  await initHostWindowTabs({
+    target: () => {
+      // Reconnect callbacks run before Solid commits the new status signal.
+      // The transports reject offline calls, so guard by identity only.
+      const status = isWebStarlinkMode() ? webStarlinkClient.getStatus() : starlinkStatus();
+      return status.active ? status.targetId : "";
+    },
+    read: () => isWebStarlinkMode()
+      ? webStarlinkClient.invoke("get_host_window_tabs")
+      : invoke("get_host_window_tabs"),
+  });
+}
+
 /**
  * 在 `src/index.tsx` 主窗口分支最顶部 await 一次。
  * 返回 true 表示当前处于 Starlink 激活态（此后 App 调用的一切都会转发到目标机）。
@@ -397,6 +418,7 @@ export async function initStarlinkBridge(): Promise<boolean> {
       const status = await webStarlinkClient.connect(deriveWebStarlinkBaseUrl(location.origin, location.pathname));
       if (status.targetId) isolateLocalStorage(status.targetId);
       mergeStatus(status);
+      await followHostWindow();
       return true;
     } catch (error) {
       setWebAutoConnectError(error instanceof Error ? error.message : String(error));
@@ -428,5 +450,6 @@ export async function initStarlinkBridge(): Promise<boolean> {
     );
   }
   await Promise.all(ready);
+  if (status.active) await followHostWindow();
   return status.active;
 }

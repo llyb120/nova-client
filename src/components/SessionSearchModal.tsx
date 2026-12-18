@@ -3,6 +3,7 @@ import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
+import { hostWindowTabs, hostWindowTabsNotice, refreshHostWindowTabs } from "../starlink/windowTabs";
 import {
   activeTabRootId,
   allSessionsFocusAt,
@@ -15,6 +16,7 @@ import {
   closeTab,
   columnOfTab,
   focusedColumnId,
+  hostTabThread,
   isTabOpen,
   isTabPinned,
   openTabIds,
@@ -456,7 +458,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   // 使用分屏的实际活动线程，避免点回正在查看的子阶段时跳到根会话。
   const mobileOpenRow = (t: ThreadMeta) => {
     const owner = () => columnOfTab(t.id);
-    const target = () => owner()?.activeTabId === t.id ? owner()?.activeThreadId ?? t.id : t.id;
+    const target = () => hostTabThread(t.id) ?? (owner()?.activeTabId === t.id ? owner()?.activeThreadId ?? t.id : t.id);
     const current = () => state.view === "home" && activeTabRootId() === t.id;
     const project = () => projectKeyForThread(visible(), t);
     const status = createMemo(() => threadChainStatus(t.id));
@@ -480,8 +482,10 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           <button type="button" class="mobile-tab-action" aria-label="当前标签操作" aria-haspopup="menu"
             onClick={() => { props.onClose(); setMobileTabMenu(t.id); }}><IconMoreHorizontal size={18} /></button>
         </Show>
-        <button type="button" class="mobile-tab-action mobile-tab-close" aria-label={`关闭标签 ${title()}`}
-          onClick={() => void closeTab(t.id, { force: true })}><IconX size={17} /></button>
+        <Show when={!hostWindowTabs()}>
+          <button type="button" class="mobile-tab-action mobile-tab-close" aria-label={`关闭标签 ${title()}`}
+            onClick={() => void closeTab(t.id, { force: true })}><IconX size={17} /></button>
+        </Show>
       </div>
     );
   };
@@ -497,6 +501,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     const canStar = () => !t.roamingRole && !t.subagent;
     const active = () => activeTabRootId() === t.id;
     const badge = () => threadBadgeInfo(t);
+    const target = () => activeTab() === "open" ? hostTabThread(t.id) ?? t.id : t.id;
 
     return (
       <div
@@ -504,11 +509,11 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
         class={["session-search-recent", "session-manager-row", { active: active(), opened: opened() }]}
         role="button"
         tabindex={0}
-        onClick={() => void open(t.id)}
+        onClick={() => void open(target())}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            void open(t.id);
+            void open(target());
           }
         }}
       >
@@ -518,7 +523,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
 
         <span class="session-search-recent-main">
           <span class="session-manager-title-line">
-            <span class="session-search-title-text">{t.title || "未命名会话"}</span>
+            <span class="session-search-title-text">{threadById().get(target())?.title || t.title || "未命名会话"}</span>
             <Show when={t.worktree?.branch}>
               <span class="session-manager-branch">⎇ {t.worktree!.branch}</span>
             </Show>
@@ -595,15 +600,17 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               <IconStar size={12} filled={starred()} />
             </button>
           </Show>
-          <button
-            type="button"
-            class={["session-manager-act", { active: pinned() }]}
-            title={pinned() ? "取消固定标签" : "固定到标签栏"}
-            onClick={() => togglePinTab(t.id)}
-          >
-            <IconPin size={12} filled={pinned()} />
-          </button>
-          <Show when={opened()}>
+          <Show when={!hostWindowTabs()}>
+            <button
+              type="button"
+              class={["session-manager-act", { active: pinned() }]}
+              title={pinned() ? "取消固定标签" : "固定到标签栏"}
+              onClick={() => togglePinTab(t.id)}
+            >
+              <IconPin size={12} filled={pinned()} />
+            </button>
+          </Show>
+          <Show when={opened() && !hostWindowTabs()}>
             <button
               type="button"
               class="session-manager-act"
@@ -690,7 +697,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               class={["session-manager-tab", { active: activeTab() === "open" }]}
               onClick={() => { setActiveTab("open"); focusSearch(); }}
             >
-              已打开标签 ({openList().length})
+              {hostWindowTabs() ? "目标机标签" : "已打开标签"}<Show when={!hostWindowTabsNotice()}> ({openList().length})</Show>
             </button>
             <button
               type="button"
@@ -807,7 +814,15 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <Show when={activeTab() === "open"}>
               <For
                 each={openList()}
-                fallback={<div class="session-search-empty">当前没有已打开的会话标签</div>}
+                fallback={
+                  <div class="session-search-empty" role="status">
+                    <Show when={hostWindowTabsNotice()} fallback="当前没有已打开的会话标签">
+                      <strong>{hostWindowTabsNotice()}</strong>
+                      <p>可在「全部」中查找会话。</p>
+                      <button type="button" class="btn secondary" style={{ "margin-top": "12px" }} onClick={() => void refreshHostWindowTabs()}>重新读取标签</button>
+                    </Show>
+                  </div>
+                }
               >
                 {(t) => <Show when={isMobileViewport()} fallback={renderSessionRow(t, true)}>{mobileOpenRow(t)}</Show>}
               </For>

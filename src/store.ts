@@ -4,6 +4,7 @@ import { message } from "@tauri-apps/plugin-dialog";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
 import { LruMap } from "./lruMap";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
+import { hostWindowTabs } from "./starlink/windowTabs";
 import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
 import {
   closeTerminalGroup,
@@ -5389,14 +5390,13 @@ export async function initStore() {
 
   // 升级（手动/静默）重启后优先恢复升级前正在查看的会话；
   // 普通重启时也按浏览器标签页习惯恢复上次打开的激活标签会话（若用户关闭前停留在首页则保持首页）。
-  void api
-    .takeRestoreThread()
+  void (hostWindowTabs() ? Promise.resolve(null) : api.takeRestoreThread())
     .then(async (id) => {
       if (id && !state.currentId && state.threads.some((t) => t.id === id)) {
         await openThread(id).catch(() => {});
         return;
       }
-      if (!state.currentId) {
+      if (!hostWindowTabs() && !state.currentId) {
         let savedActive = "";
         let savedTabs: string[] = [];
         try {
