@@ -374,6 +374,8 @@ try {
     await input.fill("保留草稿");
     await input.press("Enter");
     assert.equal(await input.inputValue(), "保留草稿\n");
+    const actions = await page.locator(".ht-user-actions").first().boundingBox();
+    assert.ok(actions && actions.x >= 0 && actions.x + actions.width <= 390);
     await snapshot("chat");
     await page.getByRole("button", { name: "打开工作区", exact: true }).click();
     await page.locator(".global-right-dock .workspace-panel").waitFor();
@@ -384,7 +386,11 @@ try {
     assert.equal(await workspace.locator(".workspace-picker").count(), 0);
     await snapshot("workspace");
     await page.getByText("返回会话", { exact: true }).click();
+    await page.getByRole("button", { name: "打开工作区", exact: true }).click();
+    await workspace.getByRole("heading", { name: "Demo Project" }).waitFor();
+    await page.getByText("返回会话", { exact: true }).click();
     await page.getByRole("button", { name: "打开导航", exact: true }).click();
+    await snapshot("nav");
     await page.locator('.rail-btn[aria-label="设置"]').click();
     await page.locator(".settings-tab").getByText("Starlink", { exact: true }).click();
     await page.locator(".starlink-card.on").waitFor();

@@ -70,7 +70,7 @@ flush(() => setState(s => { Object.assign(s, { currentId:'check', cwd:'D:/demo',
 const [visible, setVisible] = createSignal(true);
 const [fileRequest, setFileRequest] = createSignal(null);
 window.addEventListener('nova:preview-file', event => { setFileRequest(event.detail); setVisible(true); });
-render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button onClick={() => setVisible(true)}>打开面板</button><Markdown text="[下载修复包](/C:/Users/测试/修复包%200.1.4.zip)" /><Markdown text="[会话中的文件](src/main.ts)" markFiles /></main><Show when={visible()}><WorkspacePanel threadId="check" request={fileRequest()} onClose={() => setVisible(false)}/></Show></div>, document.getElementById('root')!);
+render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button onClick={() => setVisible(true)}>打开面板</button><Markdown text="[下载修复包](/C:/Users/测试/修复包%200.1.4.zip)" /><Markdown text="[会话中的文件](src/main.ts)" markFiles /></main><Show when={visible()}><WorkspacePanel threadId="check" request={fileRequest()} onClose={() => { setFileRequest(null); setVisible(false); }}/></Show></div>, document.getElementById('root')!);
 `);
   const port = 14000 + process.pid % 1000;
   // Vite colors the banner even when piped, which splits the literal "Local:".

@@ -838,7 +838,9 @@ export function TerminalComposer(props: {
                 ? "终端草稿 · 核对后点击发送"
                 : props.waitingAsk
                   ? `${cliLabel()} 正在等待上方提问的回答，请在卡片中作答或放大终端响应`
-                  : props.running
+                  : isTouchDevice()
+                    ? props.running ? "输入新消息，点发送加入队列" : `输入内容发送给 ${cliLabel()}，回车换行`
+                    : props.running
                     ? props.swarmParked
                       ? "蜂群成员后台执行中…输入并回车加入队列；输入为空时回车可直接发给协调者"
                       : props.supportsSteer

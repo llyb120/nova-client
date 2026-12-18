@@ -568,6 +568,13 @@ export function HomeView() {
   };
 
   const composerPlaceholder = () => {
+    if (isTouchDevice()) {
+      if (auto()) return "描述任务，自动选择项目与模型";
+      if (!simpleMode() && !cwd() && !roam()) return "先选择一个项目目录…";
+      if (terminalTargetId() !== undefined) return "输入内容，点发送打开终端";
+      const target = roam();
+      return target ? `描述任务，将在 ${target.peer.name} 的机器上执行` : "描述任务，回车换行";
+    }
     if (simpleMode()) return "描述任务，Enter 发送 · Shift+Enter 换行";
     if (auto()) return "描述任务，自动选择项目与模型（Enter 发送 · Ctrl+Enter 临时会话）";
     if (terminalTargetId() !== undefined) return cwd()

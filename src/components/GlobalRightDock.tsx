@@ -145,6 +145,7 @@ export function GlobalRightDock(props: GlobalRightDockProps) {
   });
 
   const closeDock = () => {
+    setFileRequest(null);
     setRightDockShowTimeline(false);
     setWorkspaceLayout({ open: false });
   };

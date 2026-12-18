@@ -830,6 +830,8 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
           placeholder={
             !backendAvailable()
               ? `${providerName()}：迁移未完成，在下方模型选择器选择 Lyra 模型即可改绑并保留历史`
+              : isTouchDevice()
+              ? running() ? "输入新消息，点发送加入队列" : `给 ${providerName()} 下达任务，回车换行`
               : running()
               ? supportsSteer()
                 ? `${providerName()} 正在工作…输入并回车加入队列；输入为空时回车可立即引导`
