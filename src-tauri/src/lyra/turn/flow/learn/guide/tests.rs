@@ -219,3 +219,58 @@ fn expire_and_bound_lessons_and_never_overwrite_corrupt_data() {
     assert!(Library::append(&path, Lesson::default()).is_none());
     assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
 }
+
+#[tokio::test]
+async fn two_sessions_can_break_a_tie_only_inside_a_fresh_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(dir.path());
+    for path in ["source.rs", "related.rs", "other.rs"] {
+        fs::write(dir.path().join(path), "header\nhit\ncontext").unwrap();
+    }
+    let edge = decide::edge("source.rs", "related.rs");
+    for id in ["first", "first", "second"] {
+        s.session_id = id.to_string();
+        let mut guide = Guide::begin(&s, &mut user_message("inspect code", &[]))
+            .await
+            .unwrap();
+        assert!(!guide.prior.stable_links().contains(&edge));
+        for file in ["source.rs", "related.rs"] {
+            let (calls, mut results) = batch("read", json!({"path":file}), "1|header");
+            guide.observe(&s, &calls, &mut results, true).await;
+        }
+        guide.commit(&s).await;
+    }
+    let mut next = Guide::begin(&s, &mut user_message("locate definitions", &[]))
+        .await
+        .unwrap();
+    assert!(next.prior.stable_links().contains(&edge));
+    let (calls, mut results) = batch("read", json!({"path":"source.rs"}), "1|header");
+    next.observe(&s, &calls, &mut results, true).await;
+    assert!(results[0]["builtinSkillHints"].is_null());
+    let (calls, mut results) = batch(
+        "bash",
+        json!({"command":"rg -n hit ."}),
+        "other.rs:2:hit\nrelated.rs:2:hit",
+    );
+    next.observe(&s, &calls, &mut results, true).await;
+    let body = results[0]["builtinSkillHints"]["ctf_evidence"].as_str().unwrap();
+    assert!(body.contains("related.rs") && !body.contains("other.rs"));
+}
+
+#[test]
+fn prefer_fewer_rounds_without_sacrificing_validation() {
+    let query = features("trace and verify parser");
+    let sample = |rounds, steps| Lesson {
+        terms: query.clone(),
+        rounds,
+        steps,
+        ..Default::default()
+    };
+    let book = Library(vec![
+        sample(9, vec![Stage::Inspect, Stage::Test, Stage::Build]),
+        sample(3, vec![Stage::Locate, Stage::Test]),
+        sample(2, vec![Stage::Locate, Stage::Inspect]),
+    ]);
+    let note = book.advice(&query).unwrap();
+    assert!(note.contains("符号") && note.contains("测试") && !note.contains("构建"));
+}

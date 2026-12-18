@@ -118,6 +118,9 @@ fn features(text: &str) -> BTreeSet<String> {
 #[derive(Default, Serialize, Deserialize)]
 struct Lesson {
     at: u64,
+    session: String,
+    rounds: usize,
+    links: BTreeSet<String>,
     terms: BTreeSet<String>,
     steps: Vec<Stage>,
     facts: BTreeSet<(Fact, String)>,
@@ -140,9 +143,14 @@ impl Lesson {
 
     fn relevant(&self, terms: &BTreeSet<String>) -> bool {
         let both = self.terms.intersection(terms).count();
-        let specific = |t: &str| self.terms.contains(&hash(t)) && terms.contains(&hash(t));
-        both >= 2
-            && ((specific("review") && specific("change")) || both * 4 >= self.terms.len() + terms.len())
+        let shared_intents = ["review", "change", "repair", "locate", "verify"]
+            .iter()
+            .filter(|t| {
+                let k = hash(t);
+                self.terms.contains(&k) && terms.contains(&k)
+            })
+            .count();
+        both >= 2 && (shared_intents >= 2 || both * 4 >= self.terms.len() + terms.len())
     }
 }
 
@@ -184,14 +192,36 @@ impl Library {
         book.0.push(entry);
         let remove = book.0.len().saturating_sub(MAX_LESSONS);
         book.0.drain(..remove);
-        let bytes = serde_json::to_vec(&book).ok()?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return None;
+        let mut bytes = serde_json::to_vec(&book).ok()?;
+        while bytes.len() as u64 > MAX_BYTES {
+            if book.0.len() <= 1 {
+                return None;
+            }
+            book.0.remove(0);
+            bytes = serde_json::to_vec(&book).ok()?;
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
         tmp.write_all(&bytes).ok()?;
         tmp.persist(path).ok()?;
         Some(())
+    }
+
+    // Require independent corroboration before a file association can
+    // break a tie. Digests cannot be turned into new read targets.
+    fn stable_links(&self) -> BTreeSet<String> {
+        let mut owners = BTreeMap::new();
+        let mut corroborated = BTreeSet::new();
+        for lesson in &self.0 {
+            for key in &lesson.links {
+                if owners
+                    .insert(key, &lesson.session)
+                    .is_some_and(|owner| owner != &lesson.session)
+                {
+                    corroborated.insert(key.clone());
+                }
+            }
+        }
+        corroborated
     }
 
     fn advice(&self, terms: &BTreeSet<String>) -> Option<String> {
@@ -209,7 +239,18 @@ impl Library {
             .iter()
             .rev()
             .filter(|l| l.steps.len() >= 2 && l.relevant(terms))
-            .max_by_key(|l| (l.terms.intersection(terms).count(), l.steps.len()))
+            .max_by_key(|l| {
+                let validated = l
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, Stage::Test | Stage::Build | Stage::Check));
+                (
+                    l.terms.intersection(terms).count(),
+                    validated,
+                    std::cmp::Reverse(l.rounds),
+                    l.at,
+                )
+            })
         {
             let path = best
                 .steps
@@ -217,7 +258,7 @@ impl Library {
                 .map(|s| s.describe())
                 .collect::<Vec<_>>()
                 .join(" → ");
-            notes.push(format!("相似任务曾用 {path}。"));
+            notes.push(format!("按相似任务归纳的步骤 {path}。"));
         }
         (!notes.is_empty()).then(|| {
             format!(
@@ -239,6 +280,7 @@ pub(in crate::lyra::turn) struct Guide {
     decide: decide::Evidence,
     allow_extra: bool,
     package_hint: bool,
+    last_file: Option<String>,
 }
 
 fn eligible(s: &Session) -> bool {
@@ -323,6 +365,7 @@ impl Guide {
             let before = input["dynamicPromptAfter"].as_str().unwrap_or("");
             input["dynamicPromptAfter"] = json!(format!("{before}\n{hint}"));
         }
+        let decide = decide::Evidence::new(prior.stable_links());
         Some(Box::new(Self {
             cwd: s.cwd.clone(),
             path,
@@ -330,11 +373,13 @@ impl Guide {
             ps,
             prior,
             current: Lesson {
+                session: hash(&s.session_id),
                 terms,
                 ..Default::default()
             },
             obs: Default::default(),
-            decide: Default::default(),
+            last_file: None,
+            decide,
             allow_extra,
             package_hint: false,
         }))
@@ -350,6 +395,7 @@ impl Guide {
         if self.cwd != s.cwd || !eligible(s) || calls.len() != results.len() {
             return;
         }
+        self.current.rounds += 1;
         let mut package = None;
         for ((_, name, args), result) in calls.iter().zip(results.iter()) {
             let ok = tool_succeeded(name, result);
@@ -370,6 +416,11 @@ impl Guide {
                     };
                     self.current.record(Stage::Inspect);
                     self.obs.opened(&mut self.current, &path);
+                    if let Some(previous) = self.last_file.replace(path.clone()) {
+                        if previous != path && self.current.links.len() < 20 {
+                            self.current.links.insert(decide::edge(&previous, &path));
+                        }
+                    }
                     if let Some((dir, _)) = path.rsplit_once('/') {
                         let key = hash(dir);
                         if self.prior.0.iter().any(|sample| sample.packages.contains(&key)) {
@@ -408,12 +459,13 @@ impl Guide {
             && entry.facts.is_empty()
             && entry.cleared.is_empty()
             && entry.packages.is_empty()
+            && entry.links.is_empty()
             && !entry.followed
         {
             return;
         }
         entry.at = now_ms();
-        let mut metric = json!({"mode":if self.ctf {"ctf"} else {"flow"}, "stages":entry.steps.len(),
+        let mut metric = json!({"mode":if self.ctf {"ctf"} else {"flow"}, "stages":entry.steps.len(),"rounds":entry.rounds,"links":entry.links.len(),
             "facts":entry.facts.len(),"cleared":entry.cleared.len(),"packages":entry.packages.len(),"followed":entry.followed});
         metric["saved"] = json!(matches!(
             tokio::task::spawn_blocking(move || Library::append(&self.path, self.current)).await,

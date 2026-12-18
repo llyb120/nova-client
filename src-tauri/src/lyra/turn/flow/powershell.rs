@@ -38,9 +38,11 @@ static REPORT: LazyLock<Regex> = LazyLock::new(|| {
 
 // CTF uses the same process status, never Flow's compound-command framing.
 // Only a literal, terminal status report qualifies. Output can be forged.
-pub(crate) fn preserve_ctf_status(command: &mut String) {
+pub(crate) fn preserve_report_status(command: &mut String) {
     if command.len() <= 16384 && REPORT.is_match(command) {
-        command.push_str("\nif ($LASTEXITCODE) { exit $LASTEXITCODE }");
+        // A missing executable leaves LASTEXITCODE unset in a fresh
+        // process. The report itself must not turn that into success.
+        command.push_str("\nif ($null -eq $LASTEXITCODE) { exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }");
     }
 }
 
@@ -146,7 +148,11 @@ impl Capture {
         if CAPTURE.try_with(|v| *v).ok().flatten().is_none() || command.len() > 16384 {
             return None;
         }
-        if cleanup_tail(command) || REPORT.is_match(command) {
+        if REPORT.is_match(command) {
+            preserve_report_status(command);
+            return None;
+        }
+        if cleanup_tail(command) {
             command
                 .push_str("\nif (-not $?) { exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }");
             return None;
@@ -259,14 +265,27 @@ mod tests {
             r#"tool check; echo "EXIT: $LASTEXITCODE""#.to_owned(),
         ] {
             let raw = cmd.clone();
-            preserve_ctf_status(&mut cmd);
+            preserve_report_status(&mut cmd);
             assert!(cmd.starts_with(&raw) && cmd.ends_with("exit $LASTEXITCODE }"));
         }
         for cmd in [r#"echo "exit=1""#, r#"tool verify; "exit=$LASTEXITCODE"; echo done"#,
             r#"tool check | other cmd; "exit=$LASTEXITCODE""#] {
             let mut actual = cmd.to_string();
-            preserve_ctf_status(&mut actual);
+            preserve_report_status(&mut actual);
             assert_eq!(actual, cmd);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_report_preserves_real_process_failure_on_windows() {
+        let shell = crate::lyra::prompt::detect_shell();
+        if shell.kind != crate::lyra::prompt::ShellKind::PowerShell { return; }
+        for (tool, code) in [("cmd.exe /c exit 7",7),("cmd.exe /c exit 0",0),("nova_nonexistent_binary verify",1)] {
+            let mut command = format!(r#"$env:MODE='0'; {tool} 2>&1 | Select-Object -First 25; "exit=$LASTEXITCODE""#);
+            preserve_report_status(&mut command);
+            let out = std::process::Command::new(&shell.program).args(["-NoProfile","-c",&command]).output().unwrap();
+            assert_eq!(out.status.code(),Some(code),"{tool}");
         }
     }
 

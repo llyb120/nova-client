@@ -2,6 +2,10 @@
 //! locations in this batch's authorized, numbered search, never stored paths.
 use super::*;
 
+pub(super) fn edge(a: &str, b: &str) -> String {
+    hash(&format!("{}\0{}", a.min(b), a.max(b)))
+}
+
 type Hit = (String, usize, String);
 
 #[derive(Default)]
@@ -9,6 +13,8 @@ pub(super) struct Evidence {
     pending: Vec<Hit>,
     seen: BTreeSet<(String, usize)>,
     used: usize,
+    links: BTreeSet<String>,
+    opened: BTreeSet<String>,
 }
 
 fn slice(root: &Path, hit: &Hit) -> Option<(String, usize, usize)> {
@@ -47,6 +53,13 @@ fn slice(root: &Path, hit: &Hit) -> Option<(String, usize, usize)> {
 }
 
 impl Evidence {
+    pub(super) fn new(links: BTreeSet<String>) -> Self {
+        Self {
+            links,
+            ..Default::default()
+        }
+    }
+
     pub(super) async fn observe(
         &mut self,
         s: &Session,
@@ -80,6 +93,9 @@ impl Evidence {
                     let Some(path) = args["path"].as_str().and_then(|p| source::relative(&s.cwd, p)) else {
                         continue;
                     };
+                    if self.opened.len() < 16 {
+                        self.opened.insert(path.clone());
+                    }
                     for line in evidence_text(&result["content"]).lines().take(2048) {
                         let Some((n, body)) = line
                             .split_once('|')
@@ -137,8 +153,15 @@ impl Evidence {
         for (p, _, _) in &hits {
             *frequency.entry(p.clone()).or_insert(0usize) += 1;
         }
+        let linked: BTreeSet<_> = frequency
+            .keys()
+            .filter(|p| {
+                !self.links.is_empty() && self.opened.iter().any(|q| self.links.contains(&edge(p, q)))
+            })
+            .collect();
         let rank = |p: &String| {
             (
+                linked.contains(p),
                 self.seen
                     .range((p.clone(), 0)..=(p.clone(), usize::MAX))
                     .next()
@@ -154,12 +177,15 @@ impl Evidence {
         if hits.len() > limit {
             let next = rank(&hits[limit].0);
             hits.truncate(limit);
-            hits.retain(|(p, _, _)| rank(p).0 || (frequency[p] >= 3 && frequency[p] >= next.1 * 2));
+            hits.retain(|(p, _, _)| {
+                rank(p).0 || rank(p).1 || (frequency[p] >= 3 && frequency[p] >= next.2 * 2)
+            });
         }
         hits.truncate(8 - self.used);
         if hits.is_empty() {
             return confirmed;
         }
+        let structural = hits.iter().any(|(path, _, _)| linked.contains(path));
         let root = s.cwd.clone();
         let slices = tokio::task::spawn_blocking(move || {
             hits.into_iter()
@@ -186,7 +212,7 @@ impl Evidence {
         }
         record_metric(
             "ctf_decide",
-            json!({"action":"search_read","slices":slices.len(),"bytes":note.len(),"learned":promoted}),
+            json!({"action":"search_read","slices":slices.len(),"bytes":note.len(),"learned":promoted,"linked":structural}),
         );
         results.last_mut().unwrap()["builtinSkillHints"]["ctf_evidence"] = json!(note);
         confirmed
