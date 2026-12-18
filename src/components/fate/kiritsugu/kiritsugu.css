@@ -1,0 +1,256 @@
+@font-face {
+  font-family: Kiri-book;
+  font-weight: 100 900;
+  src: url("../../../assets/fate/kiritsugu/book.woff2") format("woff2");
+}
+@font-face {
+  font-family: Kiri-ink;
+  src: url("../../../assets/fate/kiritsugu/ink.woff2") format("woff2");
+}
+@font-face {
+  font-family: Kiri-nar;
+  src: url("../../../assets/fate/kiritsugu/narrow.woff2") format("woff2");
+}
+@font-face {
+  font-family: Kiri-print;
+  src: url("../../../assets/fate/kiritsugu/display.woff2") format("woff2");
+}
+
+.kiri {
+  position: absolute;
+  inset: 55px 2% 6px;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 6px;
+  font:
+    12px Kiri-book,
+    var(--fate-serif);
+  color: var(--text);
+  container: reel / size;
+}
+.kiri-stage {
+  position: relative;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+.kiri-film {
+  display: block;
+  width: min(100cqw, 177.77778cqh);
+  aspect-ratio: 16/9;
+  border: 0;
+  outline: 2px solid currentColor;
+  outline-offset: -1px;
+  padding: 0;
+  background: white;
+  color: inherit;
+  cursor: pointer;
+}
+.kiri-film:disabled {
+  opacity: 1;
+  cursor: default;
+}
+/* Keep the last painted frame until the reader chunk is mounted. */
+.kiri-stage:has(.kiri-page) .kiri-film,
+.kiri-main[hidden] {
+  display: none;
+}
+.kiri-film canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.kiri:not(.kiri-ready) .kiri-stage {
+  visibility: hidden;
+}
+.kiri-ready:not(.kiri-night) canvas,
+.kiri:not(.kiri-night) .kiri-page {
+  filter: grayscale(1);
+}
+.kiri-page {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.kiri-page .ink {
+  font-family: Kiri-ink, Kiri-book, serif;
+}
+.kiri-page .nar {
+  font-family: Kiri-nar;
+}
+.kiri-page .print {
+  font-family: Kiri-print;
+}
+.kiri-page .frame {
+  cursor: zoom-in;
+}
+.kiri-page .zoomed {
+  cursor: pointer;
+}
+.kiri-page .script {
+  pointer-events: none;
+}
+.kiri-clean .script {
+  display: none;
+}
+.kiri-bar,
+.kiri-acts,
+.kiri-tools,
+.kiri-main,
+.kiri-steps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.kiri-bar {
+  justify-content: space-between;
+  gap: 10px;
+}
+.kiri-main {
+  flex: 1;
+  min-width: 0;
+}
+.kiri-clock {
+  font:
+    14px Kiri-nar,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.kiri-bar button {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 28px;
+  min-width: 24px;
+  padding: 0 4px;
+  font: inherit;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.kiri-bar button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.kiri-bar button:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.kiri-bar .kiri-play,
+.kiri-bar .kiri-play:hover:not(:disabled) {
+  background: var(--text);
+  color: var(--bg);
+  min-width: 34px;
+  height: 24px;
+  clip-path: polygon(10% 0, 100% 0, 90% 100%, 0 100%);
+}
+.kiri-bar svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.kiri-bar .kiri-seek {
+  flex: 1;
+  padding: 0;
+  margin: 0 4px;
+  min-width: 40px;
+  height: 20px;
+  cursor: pointer;
+  accent-color: var(--text);
+  appearance: none;
+  background: linear-gradient(currentColor, currentColor) center / 100% 1px no-repeat;
+  border: none;
+}
+.kiri-seek::-webkit-slider-thumb {
+  appearance: none;
+  width: 9px;
+  height: 9px;
+  transform: rotate(45deg);
+  background: currentColor;
+}
+.kiri-acts {
+  gap: 3px;
+}
+.kiri-acts button {
+  font: 15px Kiri-nar;
+  opacity: 0.75;
+}
+.kiri-acts span {
+  font: 12px Kiri-book;
+}
+.kiri-acts button[aria-pressed="true"] {
+  box-shadow: inset 0 -2px currentColor;
+  opacity: 1;
+}
+.kiri-night .kiri-stage {
+  color: #edf3ff;
+  background: #090f20;
+}
+.fate-gallery .kiri {
+  inset: 4px 1%;
+}
+.fate-gallery:has(.kiri) .fate-expand {
+  opacity: 0.65;
+}
+.fate-gallery:has(.kiri) .fate-expand:hover {
+  opacity: 1;
+}
+@container reel (width < 970px) {
+  .kiri-acts button[aria-pressed="false"] span {
+    display: none;
+  }
+}
+@container reel (width < 685px) {
+  .kiri-bar {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0;
+  }
+  .kiri-main {
+    grid-column: 1 / -1;
+  }
+  .kiri-acts {
+    justify-content: space-between;
+    gap: 0;
+  }
+  .kiri-tools,
+  .kiri-steps {
+    gap: 0;
+  }
+}
+@container reel (width < 388px) {
+  .kiri-acts button span {
+    display: none;
+  }
+  .kiri-bar button {
+    padding: 0 2px;
+    min-width: 20px;
+    font-size: 11px;
+  }
+}
+@container painting (max-width: 580px) {
+  .fate-home:not(.fate-gallery) .kiri {
+    top: 88px;
+  }
+}
+@container painting (max-height: 215px) {
+  .kiri-bar {
+    gap: 1px;
+    display: flex;
+  }
+  .kiri-bar .kiri-acts,
+  .kiri-clock {
+    display: none;
+  }
+}

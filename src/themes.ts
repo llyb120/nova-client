@@ -1,6 +1,6 @@
 import { exclusiveNumberForToken } from "./exclusiveIdentity";
 
-const FATE_THEMES = ["fate-saber", "fate-archer", "fate-gilgamesh", "fate-assassin", "fate-lancer"] as const;
+const FATE_THEMES = ["fate-saber", "fate-archer", "fate-gilgamesh", "fate-assassin", "fate-lancer", "fate-kiritsugu"] as const;
 export type FateTheme = (typeof FATE_THEMES)[number];
 
 /** 界面皮肤标识。新增皮肤在此统一注册，供 store / UI / 终端 / 看板复用。 */
@@ -150,6 +150,7 @@ export const THEMES: readonly ThemeMeta[] = [
   { id: "fate-gilgamesh", mode: "dark", title: "Archer · 吉尔伽美什", eyebrow: "GILGAMESH", shortLabel: "Archer" },
   { id: "fate-assassin", mode: "dark", title: "Assassin · 佐佐木小次郎", eyebrow: "SASAKI KOJIRO", shortLabel: "Assassin" },
   { id: "fate-lancer", mode: "dark", title: "Lancer · 库丘林", eyebrow: "GÁE BOLG", shortLabel: "Lancer" },
+  { id: "fate-kiritsugu", mode: "light", title: "Master · 卫宫切嗣", eyebrow: "EMIYA KIRITSUGU", shortLabel: "Master" },
   { id: "shinjuku", mode: "dark", title: "算力回战 · 新宿决战", eyebrow: "SHINJUKU", shortLabel: "算力回战" },
 ];
 
@@ -195,7 +196,7 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
   {
     id: "fate",
     title: "Fate/stay night",
-    note: "Saber · 双 Archer · Assassin · Lancer",
+    note: "Saber · 双 Archer · Assassin · Lancer · Master",
     themeIds: FATE_THEMES,
   },
   {
