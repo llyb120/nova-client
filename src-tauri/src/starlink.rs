@@ -66,6 +66,8 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "starlink_connect",
     "starlink_disconnect",
     "starlink_publish_window_tabs",
+    "starlink_claim_tab_close",
+    "starlink_finish_tab_close",
     "starlink_set_host_enabled",
     "starlink_pairing_code",
     "starlink_subscribe",
@@ -917,6 +919,7 @@ pub struct WindowTab {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowTabs {
+    can_close: bool,
     version: u8,
     window: &'static str,
     source: String,
@@ -928,6 +931,7 @@ pub struct WindowTabs {
 impl WindowTabs {
     fn new() -> Self {
         Self {
+            can_close: true,
             version: 1,
             window: "main",
             source: uuid::Uuid::new_v4().to_string(),
@@ -948,7 +952,109 @@ impl WindowTabs {
     }
 }
 
+/// A remote event is never authority to close a tab. Only dispatch_invoke can
+/// enqueue a request, and only the local main WebView can claim it once.
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TabClose {
+    source: String,
+    window: String,
+    revision: u64,
+    root_id: String,
+    thread_id: String,
+}
+
+impl TabClose {
+    fn validate(&self, current: &WindowTabs) -> Result<(), String> {
+        if self.source != current.source || self.window != current.window
+            || self.revision == 0 || self.revision != current.revision
+        {
+            return Err("目标窗口已变化，请刷新标签后重试".into());
+        }
+        match current.tabs.iter().find(|tab| tab.root_id == self.root_id) {
+            Some(tab) if tab.pinned => Err("请先在目标电脑取消固定".into()),
+            Some(tab) if tab.thread_id == self.thread_id => Ok(()),
+            _ => Err("目标标签已关闭或切换".into()),
+        }
+    }
+}
+
+struct PendingTabClose {
+    id: String,
+    client: String,
+    tab: TabClose,
+    claimed: bool,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
+async fn request_tab_close(
+    host: &StarlinkHost, app: &AppHandle, client: &str, payload: Value,
+) -> Result<(), String> {
+    let tab: TabClose = serde_json::from_value(payload).map_err(|_| "无效的目标标签")?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let (reply, rx) = oneshot::channel();
+    {
+        let mut slot = host.pending_close.lock().unwrap();
+        if slot.is_some() {
+            return Err("目标窗口正在处理关闭请求，请稍后重试".into());
+        }
+        host.check_tab_close(app, client, &tab)?;
+        *slot = Some(PendingTabClose {
+            id: id.clone(), client: client.to_owned(), tab, claimed: false, reply,
+        });
+    }
+    let result = if app.emit_to("main", "window-tabs:close-request", &id).is_ok() {
+        timeout(Duration::from_secs(5), rx).await.ok().and_then(Result::ok)
+    } else {
+        None
+    };
+    let mut slot = host.pending_close.lock().unwrap();
+    if slot.as_ref().is_some_and(|pending| pending.id == id) {
+        *slot = None;
+    }
+    result.unwrap_or_else(|| Err("目标窗口未确认关闭，请检查标签列表".into()))
+}
+
+impl StarlinkHost {
+    fn check_tab_close(&self, app: &AppHandle, client: &str, tab: &TabClose) -> Result<(), String> {
+        let status = self.status(app);
+        if crate::server::is_headless() || app.state::<StarlinkState>().client.is_active()
+            || !status.enabled || !status.connected || !self.clients.lock().unwrap().contains_key(client)
+        {
+            return Err("目标窗口未连接".into());
+        }
+        tab.validate(&self.window_tabs.lock().unwrap())
+    }
+}
+
+#[tauri::command]
+pub fn starlink_claim_tab_close(app: AppHandle, webview: Webview, id: String) -> Result<TabClose, String> {
+    crate::workspace_terminal::require_main(&webview)?;
+    let host = &app.state::<StarlinkState>().host;
+    let mut slot = host.pending_close.lock().unwrap();
+    let pending = slot.as_mut().filter(|p| p.id == id && !p.claimed).ok_or("关闭请求已失效")?;
+    host.check_tab_close(&app, &pending.client, &pending.tab)?;
+    pending.claimed = true;
+    Ok(pending.tab.clone())
+}
+
+#[tauri::command]
+pub fn starlink_finish_tab_close(
+    app: AppHandle, webview: Webview, id: String, error: Option<String>,
+) -> Result<(), String> {
+    crate::workspace_terminal::require_main(&webview)?;
+    let host = &app.state::<StarlinkState>().host;
+    let mut slot = host.pending_close.lock().unwrap();
+    if slot.as_ref().is_some_and(|p| p.id == id && p.claimed) {
+        if let Some(pending) = slot.take() {
+            let _ = pending.reply.send(error.map_or(Ok(()), Err));
+        }
+    }
+    Ok(())
+}
+
 pub struct StarlinkHost {
+    pending_close: Mutex<Option<PendingTabClose>>,
     window_tabs: Mutex<WindowTabs>,
     conn: Mutex<Option<HostConn>>,
     pairing: Mutex<Option<String>>,
@@ -970,6 +1076,7 @@ impl StarlinkHost {
     fn new() -> Self {
         Self {
             window_tabs: Mutex::new(WindowTabs::new()),
+            pending_close: Mutex::new(None),
             conn: Mutex::new(None),
             pairing: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
@@ -1268,6 +1375,12 @@ impl StarlinkHost {
             clients.remove(client_id);
             clients.len()
         };
+        {
+            let mut slot = self.pending_close.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.client == client_id) {
+                *slot = None;
+            }
+        }
         let dropped: Vec<u32> = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -1413,6 +1526,7 @@ impl StarlinkHost {
             result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx) => result,
         };
         *self.conn.lock().unwrap() = None;
+        *self.pending_close.lock().unwrap() = None;
         *self.window_tabs.lock().unwrap() = WindowTabs::new();
         self.relay_binary.store(false, Ordering::Relaxed);
         self.clients.lock().unwrap().clear();
@@ -1766,6 +1880,12 @@ async fn dispatch_invoke(
     let fail_text = |error: String| fail(Value::String(error));
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
+    }
+    if cmd == "close_host_window_tab" {
+        return match request_tab_close(&host, &app, client_id, frame["payload"].clone()).await {
+            Ok(()) => InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": "null"})),
+            Err(error) => fail_text(error),
+        };
     }
     let Some(webview) = app.get_webview("main") else {
         return fail_text("目标机主窗口未就绪".into());
@@ -2818,6 +2938,34 @@ mod tests {
         assert!(serde_json::from_value::<WindowTab>(json!({
             "rootId":"a", "threadId":"a", "pinned":false, "draft":"private"
         })).is_err());
+    }
+
+    #[test]
+    fn close_requires_exact_window_revision_stage_and_unpinned_root() {
+        let mut snapshot = WindowTabs::new();
+        snapshot.update(vec![WindowTab {
+            root_id: "root".into(), thread_id: "stage".into(), pinned: false,
+        }], None);
+        let req = TabClose {
+            source: snapshot.source.clone(), window: "main".into(), revision: snapshot.revision,
+            root_id: "root".into(), thread_id: "stage".into(),
+        };
+        assert!(req.validate(&snapshot).is_ok());
+        for invalid in [
+            TabClose { source: "other".into(), ..req.clone() },
+            TabClose { window: "other".into(), ..req.clone() },
+            TabClose { root_id: "stage".into(), ..req.clone() },
+            TabClose { thread_id: "root".into(), ..req.clone() },
+            TabClose { revision: 0, ..req.clone() },
+        ] {
+            assert!(invalid.validate(&snapshot).is_err());
+        }
+        snapshot.tabs[0].pinned = true;
+        assert!(req.validate(&snapshot).is_err());
+        snapshot.update(vec![], None);
+        assert!(req.validate(&snapshot).is_err());
+        assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_claim_tab_close"));
+        assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_finish_tab_close"));
     }
 
     #[test]

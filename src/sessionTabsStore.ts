@@ -2,7 +2,7 @@ import { createEffect, createMemo, createRoot, createSignal, untrack } from "sol
 import { api } from "./ipc";
 import { starlinkStatus } from "./starlink/bridge";
 import { isTauriRuntime } from "./starlink/env";
-import { hostWindowTabs, publishWindowTabs, type WindowTab } from "./starlink/windowTabs";
+import { hostWindowTabs, listenForTabClose, publishWindowTabs, type WindowTab } from "./starlink/windowTabs";
 import { holdPromptQueue, queuedPrompts } from "./promptQueue";
 import {
   closeThread,
@@ -1742,9 +1742,36 @@ registerCreatedThreadPaneBridge({
   },
 });
 
+function displayedThread(column: ReturnType<typeof paneColumns>[number], rootId: string) {
+  const selected = column.activeTabId === rootId ? column.activeThreadId : null;
+  return selected && resolveRootId(selected) === rootId ? selected : rootId;
+}
+
 // ===== Global reactive synchronizers =====
 createRoot(() => {
   if (isTauriRuntime() && !untrack(hostWindowTabs)) {
+    void listenForTabClose(async ({ rootId, threadId }) => {
+      const { active, host } = starlinkStatus();
+      const owner = columnOfTab(rootId);
+      if (active || !host.enabled || !host.connected || !restoreSettled() || !threadsLoaded() ||
+          !owner || isTabPinned(rootId) || !orderedOpenTabIds(owner.id).includes(rootId) ||
+          displayedThread(owner, rootId) !== threadId) return "目标标签已变化，请重新选择";
+      // A restored terminal may not have been started yet. Desktop close
+      // would implicitly select (and launch) it, which a phone must not do.
+      if (owner.activeTabId === rootId) {
+        const order = orderedOpenTabIds(owner.id);
+        const index = order.indexOf(rootId);
+        const next = order[index + 1] ?? order[index - 1];
+        if (next && threadGraph().byId.get(next)?.terminalThread && !getTerminalGroup(`thread:${next}`).tabs().length) {
+          return "关闭后会启动相邻终端，请先在目标电脑切换标签";
+        }
+      }
+      // Composers persist per-thread drafts on unmount. Inline edits do not.
+      if (owner.activeTabId === rootId && document.querySelector("[data-editing], .workspace-dirty:not(:empty)")) {
+        return "目标电脑有未保存的编辑，请先在电脑上处理";
+      }
+      return await closeTab(rootId, { columnId: owner.id }) ? null : "目标标签已关闭或切换";
+    }).catch(error => console.warn("无法监听目标标签关闭请求", error));
     // Publish only the main window’s visible session/terminal IDs, ordered
     // exactly as the tab strips (including pinned tabs and project groups).
     createEffect(() => {
@@ -1753,8 +1780,7 @@ createRoot(() => {
       const tabs: WindowTab[] = [];
       for (const column of paneColumns()) {
         for (const rootId of orderedOpenTabIds(column.id)) {
-          const selected = column.activeTabId === rootId ? column.activeThreadId : null;
-          const threadId = selected && resolveRootId(selected) === rootId ? selected : rootId;
+          const threadId = displayedThread(column, rootId);
           tabs.push({ rootId, threadId, pinned: isTabPinned(rootId) });
         }
       }

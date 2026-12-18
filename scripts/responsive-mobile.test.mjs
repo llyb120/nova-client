@@ -132,6 +132,16 @@ function handleMockCommand(cmd, payload) {
     case "get_host_window_tabs":
       if (failWindowRead) throw new Error("Host read failed");
       return windowTabs;
+    case "close_host_window_tab": {
+      const tab = windowTabs.tabs.find(t => t.rootId === payload.rootId);
+      if (!tab || tab.pinned || !windowTabs.canClose) throw new Error("protected tab");
+      const { source, window, revision } = windowTabs;
+      assert.deepEqual(payload, { source, window, revision, rootId: tab.rootId, threadId: tab.threadId });
+      const tabs = windowTabs.tabs.filter(t => t !== tab);
+      windowTabs = { ...windowTabs, tabs, revision: revision + 1,
+        current: windowTabs.current === tab.threadId ? tabs[0]?.threadId ?? null : windowTabs.current };
+      return null;
+    }
     case "terminal_runtime_snapshot":
       return liveTerminals;
     case "terminal_attach":
@@ -885,6 +895,51 @@ async function testMobileHistory(page) {
   console.log("PASS real popstate / Back & Forward / no-op / drafts / closed Host tab / reload / root exits");
 }
 
+async function testCloseHostTab(page) {
+  const [a, b, c] = restoredThreads;
+  const before = calls.length;
+  listedThreads = [a, b, c];
+  windowTabs = { ...hostLayout("close-test", 1, [a, b, { ...c, pinned: true }], a), canClose: true };
+  await page.setViewportSize({ width: 320, height: 780 });
+  await page.reload();
+  const input = page.locator(".pane-column.is-focused .chat-foot textarea.composer-input");
+  await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+  await input.fill("保留未发送的内容");
+  const button = name => page.getByRole("button", { name, exact: true });
+  await button("已打开标签").tap();
+  const close = t => button("关闭标签 " + t.title);
+  assert.ok(await close(c).isDisabled());
+  assert.deepEqual(await page.locator(".session-manager-tabs,.mobile-tab-row").evaluateAll(els =>
+    els.filter(e => e.scrollWidth > e.clientWidth).map(e => e.className)), []);
+  await close(b).tap();
+  await button("取消").tap();
+  await close(b).tap();
+  windowTabs = { ...windowTabs, revision: 2, current: c.id, tabs: windowTabs.tabs.toReversed() };
+  invalidateWindowTabs();
+  await page.locator(".mobile-tab-main").first().filter({ hasText: c.title }).waitFor();
+  await button("关闭标签").tap();
+  await page.locator(".web-dialog-text").filter({ hasText: "目标标签已变化" }).waitFor();
+  await page.locator(".web-dialog-modal .primary").tap();
+  assert.ok(!calls.slice(before).some(([cmd]) => cmd === "close_host_window_tab"));
+  for (const t of [b, a]) {
+    await close(t).tap();
+    await button("关闭标签").tap();
+    await close(t).waitFor({ state: "detached" });
+  }
+  await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
+  await page.locator(".session-search-input .icon-btn").tap();
+  await button("搜索会话").tap();
+  await page.locator(".session-manager-row").filter({ hasText: a.title }).locator(".session-search-recent-main").tap();
+  await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+  assert.equal(await input.inputValue(), "保留未发送的内容");
+  await button("已打开标签").tap();
+  await button("结束查看").tap();
+  await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
+  assert.deepEqual(calls.slice(before).filter(([cmd]) => cmd === "close_host_window_tab").map(([,p]) => p.rootId), [b.id, a.id]);
+  assert.ok(!calls.slice(before).some(([cmd]) => ["delete_thread", "terminal_close"].includes(cmd)));
+  console.log("PASS confirmed close of inactive and active target tabs, stale/cancel/pin safeguards, draft and history");
+}
+
 async function testMirroredTerminal(page) {
   const [a] = restoredThreads;
   const shell = { ...a, id: "desktop-shell", title: "桌面 Bash", terminalThread: true, terminalConfig: {} };
@@ -1264,6 +1319,7 @@ try {
       await testHostWindowTabs(page);
       await testMobileProgress(page);
       await testMobileHistory(page);
+      await testCloseHostTab(page);
       await testMirroredTerminal(page);
       await testHttpTerminal(page);
       await testHttpContent(page);

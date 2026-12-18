@@ -3,7 +3,7 @@ import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
-import { hostWindowTabs, hostWindowTabsNotice, refreshHostWindowTabs } from "../starlink/windowTabs";
+import { hostWindowTabs, hostWindowTabsNotice, refreshHostWindowTabs, requestHostTabClose } from "../starlink/windowTabs";
 import {
   activeTabRootId,
   allSessionsFocusAt,
@@ -33,7 +33,7 @@ import {
   type AllSessionsTab,
 } from "../sessionTabsStore";
 import { setSidebarLayout, sidebarLayout } from "../sidebarLayout";
-import { deleteThread, setSearchReveal, setState, state } from "../store";
+import { closeThread, deleteThread, setSearchReveal, setState, state } from "../store";
 import type { ThreadMeta } from "../types";
 import { threadBadgeInfo } from "../utils";
 import {
@@ -455,11 +455,29 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     if (ok) await deleteThread(thread.id);
   };
 
+  const [closing, setClosing] = createSignal(false);
+  const closeMobileTab = async (id: string, title: string) => {
+    const snapshot = hostWindowTabs();
+    if (!snapshot) return closeTab(id, { force: true });
+    if (closing()) return;
+    setClosing(true);
+    try {
+      if (await confirm(`在目标电脑上关闭「${title}」？会话记录会保留，终端进程不会因此停止。`,
+        { title: "关闭目标机标签", okLabel: "关闭标签", cancelLabel: "取消" })) {
+        await requestHostTabClose(snapshot, id);
+      }
+    } catch (error) {
+      void message(String(error), { title: "未确认关闭", kind: "warning" });
+    } finally {
+      setClosing(false);
+    }
+  };
+
   // 使用分屏的实际活动线程，避免点回正在查看的子阶段时跳到根会话。
   const mobileOpenRow = (t: ThreadMeta) => {
     const owner = () => columnOfTab(t.id);
     const target = () => hostTabThread(t.id) ?? (owner()?.activeTabId === t.id ? owner()?.activeThreadId ?? t.id : t.id);
-    const current = () => state.view === "home" && activeTabRootId() === t.id;
+    const current = () => state.view === "home" && (hostWindowTabs() ? state.currentId === target() : activeTabRootId() === t.id);
     const project = () => projectKeyForThread(visible(), t);
     const status = createMemo(() => threadChainStatus(t.id));
     const title = () => threadById().get(target())?.title || t.title || "未命名会话";
@@ -482,9 +500,10 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           <button type="button" class="mobile-tab-action" aria-label="当前标签操作" aria-haspopup="menu"
             onClick={() => { props.onClose(); setMobileTabMenu(t.id); }}><IconMoreHorizontal size={18} /></button>
         </Show>
-        <Show when={!hostWindowTabs()}>
+        <Show when={!hostWindowTabs() || hostWindowTabs()?.canClose === true}>
           <button type="button" class="mobile-tab-action mobile-tab-close" aria-label={`关闭标签 ${title()}`}
-            onClick={() => void closeTab(t.id, { force: true })}><IconX size={17} /></button>
+            disabled={closing() || (!!hostWindowTabs() && isTabPinned(t.id))}
+            onClick={() => void closeMobileTab(t.id, title())}><IconX size={18} /></button>
         </Show>
       </div>
     );
@@ -812,6 +831,20 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             </Show>
 
             <Show when={activeTab() === "open"}>
+              <Show when={isMobileViewport() && hostWindowTabs() && state.currentId &&
+                !hostWindowTabs()?.tabs.some(t => t.threadId === state.currentId)}>
+                <div class="mobile-history-view">
+                  <span>仅查看 · {threadById().get(state.currentId!)?.title || "未命名会话"}</span>
+                  <button type="button" class="btn secondary" onClick={() => {
+                    const current = hostWindowTabs()?.current;
+                    if (current) void open(current);
+                    else { props.onClose(); closeThread(); }
+                  }}>结束查看</button>
+                </div>
+              </Show>
+              <Show when={isMobileViewport() && hostWindowTabs()?.revision && !hostWindowTabs()?.canClose}>
+                <div class="mobile-tab-note">当前版本仅支持在目标电脑上关闭标签</div>
+              </Show>
               <For
                 each={openList()}
                 fallback={

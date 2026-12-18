@@ -6315,6 +6315,8 @@ pub fn run() {
             regenerate_automation_mcp_token,
             starlink::starlink_status,
             starlink::starlink_publish_window_tabs,
+            starlink::starlink_claim_tab_close,
+            starlink::starlink_finish_tab_close,
             starlink::get_host_window_tabs,
             starlink::starlink_connect,
             starlink::starlink_disconnect,

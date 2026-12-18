@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 
 export interface WindowTab {
@@ -9,6 +10,7 @@ export interface WindowTab {
 
 interface WindowTabs {
   version: 1;
+  canClose?: boolean;
   window: "main";
   source: string;
   revision: number;
@@ -54,9 +56,11 @@ export function isHostWindowThread(threadId: string): boolean {
 interface WindowReader {
   target: () => string;
   read: () => Promise<WindowTabs | null>;
+  close: (tab: CloseRequest) => Promise<void>;
 }
 let reader: WindowReader | undefined;
 let readGeneration = 0;
+let snapshotTarget = "";
 
 export function clearHostWindowTabs() {
   reader = undefined;
@@ -91,8 +95,38 @@ export async function refreshHostWindowTabs() {
     setHostWindowTabs(snapshot === null ? unsupported : unavailable);
     return;
   }
+  snapshotTarget = target;
   setHostWindowTabs(previous =>
     previous && previous.source === snapshot.source && previous.revision >= snapshot.revision ? previous : snapshot);
+}
+
+type CloseRequest = Pick<WindowTabs, "window" | "source" | "revision"> & Pick<WindowTab, "rootId" | "threadId">;
+
+export async function requestHostTabClose(snapshot: WindowTabs, rootId: string) {
+  const tab = snapshot.tabs.find(t => t.rootId === rootId);
+  const connection = reader;
+  if (!connection || !snapshotTarget || connection.target() !== snapshotTarget ||
+      snapshot !== hostWindowTabs() || snapshot.canClose !== true || !tab || tab.pinned) {
+    throw new Error("目标标签已变化，请重新选择");
+  }
+  const { window, source, revision } = snapshot;
+  try {
+    await connection.close({ window, source, revision, rootId, threadId: tab.threadId });
+  } finally {
+    // Never optimistically remove a row. Re-read even if an acknowledgement was lost.
+    if (reader === connection) await refreshHostWindowTabs();
+  }
+}
+
+// A forwarded event alone cannot authorize a close. Fetch the one-shot
+// request from the local main WebView's command, never from the event.
+export function listenForTabClose(close: (tab: CloseRequest) => Promise<string | null>) {
+  return listen<string>("window-tabs:close-request", async ({ payload: id }) => {
+    const tab = await invoke<CloseRequest>("starlink_claim_tab_close", { id }).catch(() => null);
+    if (!tab) return;
+    const error = await close(tab).catch(() => "无法关闭目标标签，请在目标电脑检查");
+    await invoke("starlink_finish_tab_close", { id, error }).catch(() => {});
+  });
 }
 
 // Serialise local IPC writes. A slow publish must never win over a newer

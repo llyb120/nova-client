@@ -323,8 +323,22 @@
 }
 :root[data-mobile] .dock-header-controls { flex: none; }
 :root[data-mobile] .session-search-modal { padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom); }
-:root[data-mobile] .session-manager-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
-:root[data-mobile] .session-manager-tab { min-height: 40px; }
+:root[data-mobile] .session-manager-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 4px 8px;
+}
+:root[data-mobile] .session-manager-tab { min-height: 40px; height: auto; padding: 4px; white-space: normal; overflow-wrap: anywhere; }
+:root[data-mobile] .session-manager-collapse-all { grid-column: 1 / -1; height: 36px; }
+:root[data-mobile] .session-search-input input { min-width: 0; }
+.mobile-history-view { display: flex; align-items: center; gap: 8px; padding: 4px 8px; font-size: 13px; }
+.mobile-history-view span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mobile-history-view button { min-height: 42px; }
+.mobile-tab-note { color: var(--text-muted); padding: 8px; font-size: 12px; }
+.mobile-tab-row .mobile-tab-action:disabled { opacity: .35; }
+.mobile-tab-main > span { min-width: 0; }
+.mobile-tab-main strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 :root[data-mobile] .session-search-input .icon-btn { width: 44px; height: 44px; }
 :root[data-mobile] .session-search-results { overscroll-behavior: contain; }
 :root[data-mobile] .modal-backdrop { top: var(--app-top, 0px); height: var(--app-height, 100dvh); }
@@ -354,7 +368,7 @@
 .mobile-tab-main { flex: 1; min-width: 0; padding: 10px; gap: 12px; }
 .mobile-tab-main > svg { flex: none; }
 .mobile-tab-main strong { font-size: 14px; font-weight: 550; line-height: 1.5; overflow-wrap: anywhere; }
-.mobile-tab-main small { display: block; color: var(--text-muted); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+.mobile-tab-main small { display: block; color: var(--text-muted); font-size: 12px; margin-top: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mobile-tab-main[aria-current] small { color: var(--accent); }
 .mobile-tab-row .mobile-tab-action { flex: none; width: 44px; height: 44px; justify-content: center; color: var(--text-muted); }
 :root[data-mobile] :is(.session-manager-tab,.settings-tab) { flex: none; width: auto; }

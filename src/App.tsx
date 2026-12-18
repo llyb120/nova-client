@@ -435,7 +435,7 @@ export default function App() {
       <Show when={effectsReady()}><SkyBackdrop atlas={state.view === "home" && !state.currentId} /></Show>
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
 
-      <Show when={isWebStarlinkMode()}><WebDialogHost /></Show>
+      <Show when={isWebStarlinkMode()}><Portal><WebDialogHost /></Portal></Show>
       <Show when={isMobileViewport() && !rightDockDocked()}><MobileBar /></Show>
       <div class="app-workbench">
         {/* 左侧 52px 贯通窄轨：顶部 44px 承接 Nova 图标 + 下方 Sidebar */}
