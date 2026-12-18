@@ -4,6 +4,7 @@ import { message } from "@tauri-apps/plugin-dialog";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
 import { LruMap } from "./lruMap";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
+import { hostWindowTabs } from "./starlink/windowTabs";
 import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
 import {
   closeTerminalGroup,
@@ -5396,7 +5397,7 @@ export async function initStore() {
         await openThread(id).catch(() => {});
         return;
       }
-      if (!state.currentId) {
+      if (!hostWindowTabs() && !state.currentId) {
         let savedActive = "";
         let savedTabs: string[] = [];
         try {

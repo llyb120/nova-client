@@ -109,6 +109,8 @@ const restoredThreads = [
   { ...demoThreadMeta, id: "thread-mobile-3", title: "第三个会话" },
 ];
 let listedThreads = [demoThreadMeta];
+let windowTabs = null;
+let invalidateWindowTabs;
 const longHistory = Array.from({ length: 12 }, (_, i) => [
   { id: 3 * i + 1, type: "user", text: `第 ${i + 1} 轮检查` },
   { id: 3 * i + 2, type: "assistant", text: "请保留切换前正在阅读的轮次和段落。".repeat(7) },
@@ -118,6 +120,8 @@ const threadItems = id => id === restoredThreads[1].id ? longHistory : demoThrea
 let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ title, tag: "tab-" + (i + 1) }));
 function handleMockCommand(cmd, payload) {
   switch (cmd) {
+    case "get_host_window_tabs":
+      return windowTabs;
     case "get_settings":
       return mockSettings;
     case "get_status":
@@ -313,6 +317,13 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
         if (frame.op === "invoke") {
           try {
             calls.push([frame.cmd, frame.payload]);
+            if (frame.cmd === "get_host_window_tabs" && device === "A") {
+              invalidateWindowTabs = () => ws.send({
+                op: "event", event: "window-tabs:changed", clientId: frame.clientId, id: 1,
+                // Untrusted event data must never replace the Host's reply.
+                payload: { ...windowTabs, revision: 999, tabs: [], current: null },
+              });
+            }
             const result = device === "B" && frame.cmd === "get_settings"
               ? { ...mockSettings, theme: "ink-light" }
               : device === "B" && frame.cmd === "list_threads"
@@ -575,6 +586,60 @@ async function testRestoredTabs(page, snapshot) {
   console.log("PASS restored split tabs / drafts / scroll / file edits / Back / browser target / prompt target");
 }
 
+// A real window is authoritative even when the same phone previously used
+// this target in headless mode. History remains accessible outside the strip.
+async function testHostWindowTabs(page) {
+  const [a, b, c] = restoredThreads;
+  const make = (revision, open, active) => ({
+    version: 1, source: "main-1", window: "main", revision, current: active?.id ?? null,
+    tabs: open.map(t => ({ rootId: t.id, threadId: t.id, pinned: t.id === b.id })),
+  });
+  const update = (revision, open, active) => {
+    windowTabs = make(revision, open, active);
+    invalidateWindowTabs();
+  };
+  const rows = page.locator(".mobile-tab-main strong");
+  const show = () => page.getByRole("button", { name: "已打开标签", exact: true }).tap();
+  const current = t => page.locator(`.pane-column.is-focused [data-pane-thread-id="${t.id}"]`).waitFor();
+  const expectList = async (...threads) => {
+    await page.waitForFunction(titles =>
+      JSON.stringify([...document.querySelectorAll(".mobile-tab-main strong")].map(el => el.innerText)) === JSON.stringify(titles),
+      threads.map(t => t.title));
+    assert.equal(await page.locator(".mobile-tab-close").count(), 0);
+  };
+  const before = calls.length;
+  windowTabs = make(1, [b, a], a);
+  await page.reload();
+  await current(a);
+  await show();
+  await expectList(b, a);
+  await rows.first().tap();
+  await current(b);
+  const input = page.locator(".pane-column.is-focused .chat-foot textarea.composer-input");
+  await input.fill("只在手机");
+  await show();
+  update(3, [b, c, a], c);
+  await expectList(b, c, a);
+  update(2, [a], a);
+  await page.waitForTimeout(180);
+  await expectList(b, c, a);
+  assert.equal(await input.inputValue(), "只在手机");
+  update(4, [a, c], c);
+  await expectList(a, c);
+  await current(c);
+  await rows.first().tap();
+  await current(a);
+  update(5, [], null);
+  await page.locator(".home-composer").waitFor();
+  await show();
+  await page.getByText("当前没有已打开的会话标签", { exact: true }).waitFor();
+  assert.equal(await page.locator(".mobile-tab-main").count(), 0);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fd:sessionTabs"))), [c.id]);
+  assert.equal(calls.slice(before).some(([cmd]) => ["starlink_publish_window_tabs", "delete_thread"].includes(cmd)), false);
+  windowTabs = null;
+  console.log("PASS desktop tabs override phone storage, preserve independent selection, ignore stale revisions and follow close");
+}
+
 async function testHttpTerminal(page) {
   // http://localhost 和回环 IP 都是可信来源，无法复现局域网 HTTP 的 Web Crypto 环境。
   const cli = { ...demoThreadMeta, id: "test-agy", title: "反重力 CLI", terminalThread: true, terminalConfig: { mode: "antigravity" } };
@@ -750,6 +815,7 @@ try {
     await snapshot("wide");
     if (relayServer) {
       await testRestoredTabs(page, snapshot);
+      await testHostWindowTabs(page);
       await testHttpTerminal(page);
     }
     if (!relayServer) {

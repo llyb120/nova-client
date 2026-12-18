@@ -21,6 +21,7 @@ import {
   WEB_STORAGE_PREFIX,
 } from "./env";
 import { clearWebAssetCache, installWebAssetBridge } from "./webAssets";
+import { clearHostWindowTabs, initHostWindowTabs, refreshHostWindowTabs } from "./windowTabs";
 import { webStarlinkClient } from "./webClient";
 
 export interface HostStatus {
@@ -167,6 +168,7 @@ export async function disconnectStarlink(): Promise<StarlinkStatus> {
     starlinkReloading = true;
     clearWebStarlinkSession();
     clearWebAssetCache();
+    clearHostWindowTabs();
     const status = webStarlinkClient.disconnect();
     setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
     window.location.reload();
@@ -397,6 +399,11 @@ export async function initStarlinkBridge(): Promise<boolean> {
       const status = await webStarlinkClient.connect(deriveWebStarlinkBaseUrl(location.origin, location.pathname));
       if (status.targetId) isolateLocalStorage(status.targetId);
       mergeStatus(status);
+      // Subscribe first. Events only invalidate the snapshot, including if
+      // another paired client emits a lookalike event with its own payload.
+      await registerRemoteListener("window-tabs:changed", () => void refreshHostWindowTabs());
+      onStarlinkReconnected(() => void refreshHostWindowTabs());
+      await initHostWindowTabs();
       return true;
     } catch (error) {
       setWebAutoConnectError(error instanceof Error ? error.message : String(error));

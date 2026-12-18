@@ -35,6 +35,7 @@ import {
   type ToastPayload,
 } from "./store";
 import { canAccessTheme } from "./themes";
+import { hostWindowTabs } from "./starlink/windowTabs";
 import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
 import {
   claimAltAltTrigger,
@@ -219,6 +220,7 @@ function FullScreenStageView(props: {
 }
 
 function MobileBar() {
+  const showOpenTabs = () => !!hostWindowTabs() || openTabIds().length > 0;
   const current = createMemo(() => state.threads.find(t => t.id === state.currentId));
   const canOpenWorkspace = () => state.view === "home" && !!state.currentId && !isPendingThreadId(state.currentId)
     && !isSubagentThread(state.currentId) && current()?.roamingRole !== "guest";
@@ -235,10 +237,10 @@ function MobileBar() {
     <header class="mobile-bar">
       <button type="button" aria-label="打开导航" aria-expanded={mobileNavOpen() ? "true" : "false"}
         onClick={() => setMobileNavOpen(true)}><IconMenu size={19} /></button>
-      <button type="button" class="mobile-current" aria-label={openTabIds().length ? "已打开标签" : "全部会话"}
-        aria-describedby="mobile-tab-title" aria-haspopup="dialog" onClick={() => openAllSessionsModal(openTabIds().length ? "open" : "all")}>
+      <button type="button" class="mobile-current" aria-label={showOpenTabs() ? "已打开标签" : "全部会话"}
+        aria-describedby="mobile-tab-title" aria-haspopup="dialog" onClick={() => openAllSessionsModal(showOpenTabs() ? "open" : "all")}>
         <span class="mobile-title"><strong id="mobile-tab-title">{title()}</strong><IconChevron size={15} open /></span>
-        <small role="status"><i class={`starlink-dot ${starlinkStatus().state}`} /><Show when={openTabIds().length}>{openTabIds().length} 个标签 · </Show>{connection()}</small>
+        <small role="status"><i class={`starlink-dot ${starlinkStatus().state}`} /><Show when={showOpenTabs()}>{openTabIds().length} 个标签 · </Show>{connection()}</small>
       </button>
       <button type="button" aria-label="搜索会话" onClick={() => openAllSessionsModal("all")}><IconSearch size={18} /></button>
       <Show when={canOpenWorkspace()}>
