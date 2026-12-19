@@ -203,7 +203,7 @@ test("dirBasename handles Windows, POSIX, trailing slashes, and empty paths", ()
 });
 
 test("store.ts wires clickable schedule toasts and resets view on acp:notify-open", () => {
-  assert.match(storeSource, /listen<\{ threadId: string \}>\("acp:notify-open"[\s\S]*?setView\("home"\);[\s\S]*?openThread\(e\.payload\.threadId\)/);
+  assert.match(storeSource, /listen<\{ threadId: string \}>\("acp:notify-open"[\s\S]*?setView\("home"\);[\s\S]*?openThread\(e\.payload\.threadId, \{ viewOnly: true \}\)/);
   assert.match(storeSource, /onScheduleRunUpdated\(\(run\) => \{[\s\S]*?label:\s*"查看会话 →"[\s\S]*?setView\("home"\);[\s\S]*?openThread\(run\.threadId!\)/);
 });
 
