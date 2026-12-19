@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
-import { ask, clearViewer, detail, drafts, entries, refresh, remoteSession } from "./viewer";
+import { ask, detail, drafts, entries, pauseViewer, refresh, remoteSession } from "./viewer";
 import { expire, prepareBook } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
@@ -112,6 +112,7 @@ export function select(id: string) {
   setBotId(resolved);
   setCollapsed(false);
   if (!resolved) {
+    if (!localBots()) setOpenBotIds([]);
     setCreatingPane(true);
     return;
   }
@@ -1072,6 +1073,8 @@ export async function sync(id = botId()) {
   if (next !== undefined && panel() && remoteSession() && id === botId()) {
     setBotId(next);
     setOpenBotIds(next ? [next] : []);
+    if (next && !id) setCreatingPane(false);
+    else if (!next) setCreatingPane(true);
   }
 }
 
@@ -1152,7 +1155,7 @@ export function watchRemote() {
     if (!disposed) timer = window.setTimeout(poll, document.hidden ? 8000 : 1800);
   };
   void poll();
-  return () => { disposed = true; clearTimeout(timer); clearViewer(); };
+  return () => { disposed = true; clearTimeout(timer); pauseViewer(); };
 }
 
 const manualNotice = "命令终端已创建。请打开工作会话检查草稿后手动发送，终端不提供结构化结果。";
