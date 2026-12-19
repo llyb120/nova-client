@@ -6,7 +6,7 @@ import type { Task, WorkStatus } from "./conversation";
 // prompt keep an unrelated manual turn from completing the Bot's request.
 export function projectTerminal(
   receipt: WorkStatus, turns: AgyTurn[], live: TerminalCliRuntimeState | null,
-  tab: string | undefined, task: Task, expected?: string,
+  tab: string | undefined, task: Pick<Task, "after" | "phase">, expected?: string,
 ): WorkStatus {
   const result = { ...receipt, cursor: turns.length };
   result.report = null;

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, decide, forget, line, newBot, parseAskForm, publicText, remember, workInput,
+  appendInput, applyReport, decide, forget, line, newBot, publicText, remember, workInput, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
 
 const settings = { name: "test", model: "local/light", worker: { agentKind: "lyra", model: "local/work/variant/high" }, cwd: "", remember: true };
@@ -23,84 +23,6 @@ test("a structured decision can authorize one goal, continue it or decline to ac
   for (const malformed of ["start", '[{"action":"start"}]', '{"action":"start"}', '{"action":"tool"}', ""]) {
     assert.equal(decide(malformed, "实施导出").action, "chat");
   }
-});
-
-test("chancellor actions support inspect, direct, targeted continue, task chains and clarification forms", () => {
-  // Read-only inspect is allowed even on question inputs.
-  const insp = decide(JSON.stringify({ action: "inspect", threadId: "t-vega" }), "vega 会话进行到哪一步了？");
-  assert.equal(insp.action, "inspect");
-  assert.equal(insp.threadId, "t-vega");
-
-  // Direct lightweight action requires cwd + command.
-  const dir = decide(JSON.stringify({ action: "direct", cwd: "/repo/vega", command: "git pull", title: "拉取 vega 代码" }), "拉取最新 vega 代码");
-  assert.equal(dir.action, "direct");
-  assert.equal(dir.cwd, "/repo/vega");
-  assert.equal(dir.command, "git pull");
-  assert.equal(decide(JSON.stringify({ action: "direct", command: "git pull" }), "拉取最新代码").action, "chat");
-
-  // Continue can target an explicit threadId or a replyTo task even when no task is currently selected.
-  const contThread = decide(JSON.stringify({ action: "continue", threadId: "t-vega", title: "续聊 vega" }), "在 vega 会话里继续修登录 bug");
-  assert.equal(contThread.action, "continue");
-  assert.equal(contThread.threadId, "t-vega");
-  const contReply = decide(JSON.stringify({ action: "continue", title: "补充测试" }), "顺便补个单测", undefined, { kind: "task", id: "t-99", title: "登录修复" });
-  assert.equal(contReply.action, "continue");
-  assert.equal(contReply.threadId, "t-99");
-
-  // Task chain with multiple steps.
-  const chain = decide(JSON.stringify({
-    action: "chain",
-    title: "拉取并修复测试",
-    steps: [
-      { action: "direct", cwd: "/repo/vega", command: "git pull", title: "拉取代码" },
-      { action: "start", cwd: "/repo/vega", title: "排查登录 bug", prompt: "排查并修复登录 bug" },
-      { action: "continue", title: "运行测试", prompt: "运行全部测试并汇报" },
-    ],
-  }), "先拉取 vega 代码，然后开会话修登录 bug，最后跑测试");
-  assert.equal(chain.action, "chain");
-  assert.equal(chain.steps.length, 3);
-  assert.equal(chain.steps[0].action, "direct");
-  assert.equal(chain.steps[1].action, "start");
-  assert.equal(chain.steps[2].action, "continue");
-
-  // Structured clarification form on chat action.
-  const askWithForm = decide(JSON.stringify({
-    action: "chat",
-    reply: "需要确认目录和执行方式：",
-    title: "",
-    form: {
-      title: "确认 vega 仓库配置",
-      submitLabel: "开始执行",
-      fields: [
-        { id: "cwd", label: "项目目录", kind: "select", required: true, options: [{ label: "vega", value: "/work/vega" }] },
-        { id: "mode", label: "操作方式", kind: "radio", options: ["git pull", "git fetch"] },
-      ],
-    },
-  }), "拉取最新 vega 代码");
-  assert.equal(askWithForm.action, "chat");
-  assert.equal(askWithForm.form?.title, "确认 vega 仓库配置");
-  assert.equal(askWithForm.form?.fields.length, 2);
-  assert.equal(askWithForm.form?.fields[1].options?.[0].value, "git pull");
-  assert.equal(parseAskForm({ fields: [] }), undefined);
-});
-
-test("appendInput records replyTo and workspace context without disturbing prefix caching", () => {
-  const b = newBot(settings);
-  appendInput(b, "第一句");
-  const prefix = structuredClone(b.context);
-  appendInput(b, "针对这句补充", undefined, {
-    replyTo: { kind: "message", id: b.lines[0].id, role: "user", snippet: "第一句" },
-    workspace: {
-      projects: [{ name: "vega", path: "/work/vega" }],
-      sessions: [{ id: "s1", title: "vega 修复", cwd: "/work/vega", agentKind: "lyra", model: "local/work", running: false }],
-    },
-  });
-  assert.deepEqual(b.context.slice(0, -1), prefix);
-  assert.equal(b.lines.at(-1).replyTo?.kind, "message");
-  assert.equal(packet(b).projects[0].name, "vega");
-  assert.equal(packet(b).sessions[0].id, "s1");
-  const workerText = workInput("补充测试", { kind: "task", id: "t1", title: "登录修复" }, { name: "上线链", step: 2, total: 3, prevResult: "结果：已拉取" });
-  assert.match(workerText, /任务「登录修复」/);
-  assert.match(workerText, /任务链「上线链」第 2\/3 步/);
 });
 
 test("remember only narrow user preferences, preserve source and apply corrections at the tail", () => {
@@ -175,7 +97,7 @@ test("reports, mentions and imperatives are bounded data for their own task, nev
   assert.doesNotMatch(bot.lines[0].text, /private|long log/);
   appendInput(bot, "说明结果");
   assert.equal(packet(bot).input, "说明结果");
-  assert.equal(packet(bot).results.length, 1);
+  assert.equal(packet(bot).results, undefined);
   for (const [reason, answer, phase] of [
     ["needs_confirmation", "", "waiting"], ["end_turn", "待补充：要哪种格式？", "waiting"],
     ["error", "结果：不应声称交付", "failed"], ["end_turn", "失败：测试失败\n验证：失败", "failed"],
@@ -198,4 +120,71 @@ test("an unexpected executor effort is a visible failure, never a successful han
   assert.equal(work.phase, "failed");
   assert.match(bot.lines.at(-1).text, /推理档与请求不符/);
   assert.equal(bot.tasks.length, 1);
+});
+
+const target = (id, title) => ({ ...task(), id, title });
+
+test("the concierge routes by user reference, never by a proposed thread or plan", () => {
+  const a = target("task-a", "原工作 A"), b = target("task-b", "原工作 B");
+  const reply = { kind: "task", id: a.id, title: a.title };
+  const proposed = JSON.stringify({ action: "continue", title: "继续 B", threadId: b.id, prompt: "not user input" });
+  assert.equal(decide(proposed, "补充测试", b, reply).threadId, a.id);
+  assert.equal(decide(proposed, "验证已有会话", b, { kind: "session", id: "ordinary", title: "普通会话" }).threadId, "ordinary");
+  assert.equal(decide(proposed, "在某其他会话里继续验证", b).action, "chat");
+  assert.equal(decide(proposed, "另外补测一下").action, "chat");
+  assert.equal(decide(proposed, "另开一个会话验证", b, reply).action, "start");
+  assert.equal(decide(proposed, "先只讨论，不要执行", b, reply).action, "chat");
+  assert.equal(decide(proposed, "为什么要测试？", b, reply).action, "chat");
+  assert.equal(decide(proposed, "请帮我取消当前任务", b, reply).action, "chat");
+  for (const action of ["direct", "inspect", "chain"]) {
+    const output = JSON.stringify({ action, title:"不可信动作", steps: [1,2], cwd: "/fixture" });
+    assert.equal(decide(output, "请运行检查", b).action, "chat");
+  }
+  assert.doesNotMatch(workInput("执行验证"), /not user input|task-b/);
+});
+
+test("explicitly related distinct sessions share one matter, and supplement reuses its item", () => {
+  const a = target("a", "派单事项"), b = target("b", "另开的复核会话");
+  b.matter = taskMatter(a);
+  const other = target("c", "独立事项");
+  const matter = workMatters([a,b,other]);
+  assert.deepEqual(matter.map(m => m.tasks.map(t => t.id)), [["c"],["a","b"]]);
+  a.phase = "waiting";
+  assert.equal(workMatters([a,b,other])[1].tasks[0].phase, "waiting");
+});
+
+test("legacy plans stay visible and are paused once; old private packets cannot reenter provider context", () => {
+  const a = newBot(settings);
+  delete a.conciergeContextStart;
+  a.context.push({ role:"user", content: JSON.stringify({sessions:[{lastUser:"UNRELATED_PRIVATE"}]}) });
+  line(a,"assistant","UNRELATED_PRIVATE","history-task");
+  remember(a,"语言","中文","manual");
+  const old = target("old", "旧工作");
+  old.phase = "done";
+  old.chain = { id:"old-plan", name:"旧计划", step:1, total:2, next:[{action:"start",title:"旧后继"}] };
+  const abandoned = target("stranded", "已清后继");
+  abandoned.phase = "done";
+  abandoned.chain = { id:"stranded-plan", name:"旧断链", step:1, total:2, next:[] };
+  a.tasks.push(old, abandoned);
+  assert.equal(retireLegacyCoordination(a), true);
+  assert.equal(retireLegacyCoordination(a), false);
+  assert.equal(old.phase, "done");
+  assert.equal(old.chain.retired, true);
+  assert.equal(old.chain.next.length, 1);
+  assert.equal(a.lines.filter(l=>l.text.includes("不会自动派发")).length, 1);
+  assert.equal(a.lines.filter(l=>l.text.includes("仅确认到工作会话的第 1/2 步")).length, 1);
+  for(let i=0;i<130;i++) appendInput(a,"用什么语言？ "+i);
+  assert.doesNotMatch(JSON.stringify(a.context), /UNRELATED_PRIVATE|旧后继|"sessions"|"projects"/);
+  assert.equal(a.lines[0].text,"UNRELATED_PRIVATE");
+  assert.equal(a.memory[0].value,"中文");
+});
+
+test("only the current Bot metadata and user-selected reference are sent, not inventories", () => {
+  const a = newBot(settings);
+  appendInput(a,"你好");
+  const prefix = structuredClone(a.context);
+  appendInput(a,"确认什么进度？",undefined,{ replyTo:{kind:"session", id:"work-private-id", title:"本轮指定会话"} });
+  assert.deepEqual(a.context.slice(0,-1), prefix);
+  assert.deepEqual(packet(a).reference,{kind:"session",title:"本轮指定会话"});
+  assert.doesNotMatch(JSON.stringify(a.context), /work-private-id|sessions|projects|directResult/);
 });

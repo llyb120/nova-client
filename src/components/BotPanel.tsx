@@ -8,16 +8,15 @@ import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
-  available, botId, bots, cancel, change, closeBotPane, collapsed, createBot, creatingPane, directory, getBotView,
+  available, botId, bots, change, closeBotPane, collapsed, continuableSessions, createBot, creatingPane, directory, getBotView,
   localBots, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
   clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed,
   setCreatingPane, setPanel, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
 import { ask, clearViewer, detail, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, remoteSession, unreadLines, waiting } from "../bots/viewer";
 import { matching, type memoryPage, type View } from "../bots/exchange";
-import { active, phases, selectedTask, sensitive, type AskForm, type ReplyTarget, type Task } from "../bots/conversation";
+import { active, phases, selectedTask, sensitive, workMatters, type AskForm, type ReplyTarget, type Task } from "../bots/conversation";
 import { IconChat, IconPlus, IconSend, IconX } from "./icons";
-import { PermissionCard } from "./PermissionCard";
 import "./BotPanel.css";
 
 function botNeedsAttention(id: string) {
@@ -388,6 +387,10 @@ function AskFormCard(props: {
 
 const requestedModel = (t: Task) => [t.sessionName, t.target.model || (t.terminal ? "终端默认" : ""), t.target.reasoningEffort].filter(Boolean).join(" · ");
 const scrollPositions = new Map<string, number>();
+const replyLabel = (target: ReplyTarget, botName: string) => target.kind === "message"
+  ? `回复${target.role === "user" ? "我" : botName} · ${target.snippet}`
+  : target.kind === "session" ? `追加到会话 · ${target.title}` : `回复任务 · ${target.title}`;
+
 function Conversation(props: { bot: View }) {
   const id = props.bot.id;
   const draftKey = "nova.bot.draft." + id;
@@ -407,6 +410,7 @@ function Conversation(props: { bot: View }) {
   const [override, setOverride] = createSignal<SessionProfile>();
   const [attachments, setAttachments] = createSignal<SessionInput["images"]>([]);
   const [replyTo, setReplyTo] = createSignal<ReplyTarget | undefined>(undefined);
+  const [sessionPicker, setSessionPicker] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
   const [sendError, setSendError] = createSignal("");
   let composerInput: HTMLTextAreaElement | undefined;
@@ -431,6 +435,7 @@ function Conversation(props: { bot: View }) {
   };
   const pickReply = (target: ReplyTarget) => {
     setReplyTo(target);
+    setSessionPicker(false);
     composerInput?.focus();
   };
   const submit = async () => {
@@ -472,24 +477,44 @@ function Conversation(props: { bot: View }) {
     setVisible(n => n + 80);
     requestAnimationFrame(() => { history.scrollTop += history.scrollHeight - before; });
   };
+  const matters = createMemo(() => workMatters(props.bot.tasks));
+  const receipts = createMemo(() => {
+    const byTask = new Map<string, string[]>();
+    for (const message of props.bot.lines) {
+      if (!message.task || !message.workUpdate) continue;
+      const updates = byTask.get(message.task) ?? [];
+      const summary = message.text.replace(/^[^\n]+ · [^\n]+\n/, "").split("\n")[0].slice(0, 140);
+      if (summary && updates.at(-1) !== summary) updates.push(summary);
+      byTask.set(message.task, updates.slice(-3));
+    }
+    return byTask;
+  });
   const requests = () => state.permissions.filter(p => props.bot.tasks.some(t => t.id === p.threadId && active(t)));
   return <>
     <Show when={props.bot.tasks.length > 0}>
       <details class="bot-tasks" open>
-        <summary>工作 · {props.bot.tasks.length}</summary>
-        <For each={[...props.bot.tasks].reverse()}>{task =>
-          <div class={["bot-row", { "bot-selected": task.id === props.bot.selected }]}>
-            <button class="bot-work" title={task.title + "\n请求 · " + requestedModel(task) + "\n执行器确认 · " + (task.confirmed || "尚未确认")} onClick={() => void choose(task).catch(notifyError)}>
-              <Show when={task.chain}><span class="bot-chain-badge">链 {task.chain!.step}/{task.chain!.total}</span></Show>
-              {task.title}
-            </button>
-            <small>{waiting().includes(task.id) || requests().some(p => p.threadId === task.id) ? "待确认" : task.attention || phases[task.phase]}</small>
-            <button class="bot-inline-action" title="针对此任务回复" onClick={() => pickReply({ kind: "task", id: task.id, title: task.title, phase: task.phase })}>回复</button>
-            <Show when={task.phase === "running" || task.phase === "waiting"}>
-              <button onClick={() => void cancel(id, task.id).catch(notifyError)}>取消</button>
-            </Show>
-          </div>
-        }</For>
+        <summary>事项 · {matters().length}</summary>
+        <For each={matters()}>{matter => (
+          <section class="bot-matter" aria-label={matter.title}>
+            <Show when={matter.tasks.length > 1 || matter.title !== matter.tasks[0]?.title}><h4>{matter.title}</h4></Show>
+            <For each={[...matter.tasks].reverse()}>{task =>
+              <div class={["bot-row", "bot-matter-step", { "bot-selected": task.id === props.bot.selected }]}>
+                <button class="bot-work" title={task.title + "\n请求 · " + requestedModel(task) + "\n执行器确认 · " + (task.confirmed || "尚未确认")} onClick={() => void choose(task).catch(notifyError)}>
+                  <Show when={task.chain}><span class="bot-chain-badge">旧步骤 {task.chain!.step}/{task.chain!.total}</span></Show>
+                  {task.title}
+                </button>
+                <small>{waiting().includes(task.id) || requests().some(p => p.threadId === task.id) ? "待确认" : task.attention || phases[task.phase]}</small>
+                <button class="bot-inline-action" title="针对此任务回复" onClick={() => pickReply({ kind: "task", id: task.id, title: task.title, phase: task.phase })}>回复</button>
+                <Show when={receipts().get(task.id)?.length}>
+                  <details class="bot-milestones">
+                    <summary>进度记录</summary>
+                    <ol><For each={receipts().get(task.id)}>{summary => <li>{summary}</li>}</For></ol>
+                  </details>
+                </Show>
+              </div>
+            }</For>
+          </section>
+        )}</For>
         <Show when={olderTasks()}><button onClick={() => void loadOlder("tasks").catch(notifyError)}>更早的工作</button></Show>
       </details>
     </Show>
@@ -497,16 +522,14 @@ function Conversation(props: { bot: View }) {
       if (history.clientHeight) stick = history.scrollHeight - history.scrollTop - history.clientHeight < 36;
     }}>
       <Show when={!props.bot.lines.length}>
-        <div class="bot-empty"><IconChat size={24} /><h3>和 {props.bot.name} 聊聊</h3><p>我可以查阅全部 Nova 会话、直接完成简单命令、自动续聊或开启工作会话，也可以编排多步任务链。</p></div>
+        <div class="bot-empty"><IconChat size={24} /><h3>和 {props.bot.name} 聊聊</h3><p>可以直接聊天，也可以让我另开 Nova 会话交付，或把补充发到原会话。这里记录每个事项的进度，执行和审批留在工作会话。</p></div>
       </Show>
       <Show when={props.bot.lines.length > visible() || unreadLines()}><button onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
       <For each={props.bot.lines.slice(-visible())}>{l =>
         <article class={"bot-" + l.role} title={l.chatModel ? "该轮轻量化模型 · " + l.chatModel : undefined}>
           <Show when={l.replyTo}>{ref =>
             <div class="bot-quote-ref">
-              {ref().kind === "task"
-                ? `回复任务 · ${(ref() as Extract<ReplyTarget, { kind: "task" }>).title}`
-                : `回复${(ref() as Extract<ReplyTarget, { kind: "message" }>).role === "user" ? "我" : props.bot.name} · ${(ref() as Extract<ReplyTarget, { kind: "message" }>).snippet}`}
+              {replyLabel(ref(), props.bot.name)}
             </div>
           }</Show>
           <div class="bot-msg-body">{l.text}</div>
@@ -516,13 +539,13 @@ function Conversation(props: { bot: View }) {
               disabled={!!props.bot.pending}
               alreadySubmitted={props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
               onSubmit={async text => {
-                await send(id, text, undefined, uuid(), [], {
+                if (!await send(id, text, undefined, uuid(), [], {
                   kind: "message",
                   id: l.id,
                   role: l.role,
                   snippet: l.text.slice(0, 100),
                   task: l.task,
-                });
+                })) throw Error("上一条还在处理中，请稍后再提交。");
               }}
             />
           }</Show>
@@ -545,20 +568,14 @@ function Conversation(props: { bot: View }) {
         <button onClick={() => void choose(t).catch(notifyError)}>去工作会话审批 ↗</button>
       }</For>
       <For each={requests()}>{p =>
-        <Show when={p.questions?.length} fallback={<button disabled={!props.bot.tasks.find(t => t.id === p.threadId)?.linked} onClick={() => void choose(props.bot.tasks.find(t => t.id === p.threadId)!).catch(notifyError)}>去工作会话审批 ↗</button>}>
-          <PermissionCard req={p} />
-        </Show>
+        <button disabled={!props.bot.tasks.find(t => t.id === p.threadId)?.linked} onClick={() => void choose(props.bot.tasks.find(t => t.id === p.threadId)!).catch(notifyError)}>去工作会话审批 ↗</button>
       }</For>
     </div>
     <div class="bot-composer">
       <Show when={sendError()}><small class="bot-model" role="alert">{sendError()}</small></Show>
       <Show when={replyTo()}>{target =>
         <div class="bot-reply-banner">
-          <span>
-            {target().kind === "task"
-              ? `回复任务 · ${(target() as Extract<ReplyTarget, { kind: "task" }>).title}`
-              : `回复${(target() as Extract<ReplyTarget, { kind: "message" }>).role === "user" ? "我" : props.bot.name} · ${(target() as Extract<ReplyTarget, { kind: "message" }>).snippet}`}
-          </span>
+          <span>{replyLabel(target(), props.bot.name)}</span>
           <button aria-label="取消回复引用" onClick={() => setReplyTo(undefined)}><IconX size={12} /></button>
         </div>
       }</Show>
@@ -569,6 +586,17 @@ function Conversation(props: { bot: View }) {
       <Show when={selectedTask(props.bot)}>{t =>
         <small class="bot-model">请求 · {requestedModel(t())}　执行器确认 · {t().confirmed || "尚未确认"}</small>
       }</Show>
+      <Show when={sessionPicker()}>
+        <select aria-label="选择要追加的 Nova 会话" value="" onChange={e => {
+          const existing = continuableSessions().find(t => t.id === e.currentTarget.value);
+          if (existing) pickReply({kind: "session", id: existing.id, title: existing.title || "无标题会话"});
+        }}>
+          <option value="">选择已有 Nova 会话</option>
+          <For each={continuableSessions()}>{t =>
+            <option value={t.id}>{t.title || "无标题会话"}{t.cwd ? " · " + t.cwd : ""}</option>
+          }</For>
+        </select>
+      </Show>
       <textarea ref={composerInput} aria-label="Bot 消息" value={draft()} rows={3} maxlength={12000} placeholder="给 Bot 发消息…"
         onInput={e => update(e.currentTarget.value)}
         onKeyDown={e => {
@@ -581,6 +609,11 @@ function Conversation(props: { bot: View }) {
         <SessionChoice label="本次新建会话" profile={override() ?? sessionProfile(props.bot)}
           input={{ text: workDraft(), images: attachments() }}
           change={(p, input) => { setOverride(p); update(input.text); setAttachments(input.images); }} />
+        <button type="button" onClick={() => {
+          const open = !sessionPicker();
+          setSessionPicker(open);
+          if (open) void refreshThreads().catch(notifyError);
+        }}>选择已有会话</button>
         <Show when={override()}><button aria-label="恢复默认会话配置" onClick={() => { setOverride(undefined); setAttachments([]); }}>重置</button></Show>
         <button class="bot-primary" aria-label="发送给 Bot" disabled={!draft().trim() || submitting() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
       </div>

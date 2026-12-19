@@ -63,6 +63,11 @@ export function page<T>(items: T[], before: number) {
   return items.slice(Math.max(0, before - 32), before);
 }
 
+function taskView(task: Task): Task {
+  const { dispatchedText, chain, ...visible } = task;
+  return chain ? { ...visible, chain: { ...chain, next: [] } } : visible;
+}
+
 export function snapshot(bots: Bot[], id: string, revision?: number) {
   const index = bots.map(({id, name}) => ({id, name}));
   const b = bots.find(b => b.id === id) ?? bots[0];
@@ -73,7 +78,7 @@ export function snapshot(bots: Bot[], id: string, revision?: number) {
   const visible = tasks.filter((t, i) => i >= tasks.length - 32 || t.id === selected || links.has(t.id) ||
     ["running","waiting","starting","cancelling"].includes(t.phase));
   const bot: View = { id: b.id, revision: b.revision, name, profile, worker, cwd, remember,
-    selected, pending, lines: recent, tasks: visible };
+    selected, pending, lines: recent, tasks: visible.map(taskView) };
   return { index, bot, lineCount: lines.length, taskCursor: Math.max(0, tasks.length - 32) };
 }
 
@@ -81,5 +86,5 @@ export function earlier(b: Bot, kind: "tasks" | "history", before: number) {
   const lines = kind === "history" ? page(b.lines, before) : [];
   const links = new Set(lines.map(l => l.task));
   const tasks: Task[] = kind === "tasks" ? page(b.tasks, before) : b.tasks.filter(t => links.has(t.id));
-  return { lines, tasks };
+  return { lines, tasks: tasks.map(taskView) };
 }

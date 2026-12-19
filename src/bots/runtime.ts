@@ -8,19 +8,18 @@ import { expire, prepareBook } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { enabledAgentKinds, lastUsed, modelChoices, showToast, state, setState, sendPromptTo } from "../store";
+import { showToast, state, setState, sendPromptTo } from "../store";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { startNewSession, terminalMenu, type SessionProfile } from "../newSession";
-import { enqueuePrompt, failedQueueIds, queuedPrompts, removeQueuedPrompt, releasePromptQueue } from "../promptQueue";
-import { enqueueTerminalPrompt, terminalQueueFailedIds, terminalQueuedPrompts, removeTerminalQueuedPrompt, holdTerminalPromptQueue } from "../terminalPromptQueue";
-import { getTerminalGroup, sendTerminalCancel } from "../terminalSessions";
+import { enqueuePrompt, failedQueueIds, queuedPrompts, releasePromptQueue } from "../promptQueue";
+import { enqueueTerminalPrompt, terminalQueueFailedIds, terminalQueuedPrompts } from "../terminalPromptQueue";
+import { getTerminalGroup } from "../terminalSessions";
 import type { AgentKind, PromptImage, PermissionRequest } from "../types";
 import { projectTerminal } from "./terminalStatus";
 import {
   active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText, selectedTask,
-  sensitive, workInput,
-  type AskForm, type Bot, type BotSettings, type Decision, type Packet, type ReplyTarget,
-  type Task, type TaskChain, type WorkspaceContext, type WorkspaceSessionSummary, type WorkStatus,
+  sensitive, workInput, workUpdate, retireLegacyCoordination, taskMatter,
+  type Bot, type BotSettings, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
@@ -218,190 +217,35 @@ export function sessionProfile(bot: BotSettings): SessionProfile {
   };
 }
 
-async function gatherWorkspaceContext(bot: Bot): Promise<WorkspaceContext> {
-  let sessions: WorkspaceSessionSummary[] = [];
-  let projects: Array<{ path: string; name: string }> = [];
-  try {
-    const listed = await invoke<{ sessions?: WorkspaceSessionSummary[]; projects?: Array<{ path: string; name: string }> } | null>(
-      "bot_list_sessions",
-      { limit: 30 },
-    );
-    if (listed && Array.isArray(listed.sessions)) sessions = listed.sessions;
-    if (listed && Array.isArray(listed.projects)) projects = listed.projects;
-  } catch {
-    // Fallback to renderer store state when command is unavailable (e.g. test fixtures).
-  }
-  if (!sessions.length && state.threads.length) {
-    sessions = state.threads
-      .filter(t => !t.subagent && !t.experienceThread)
-      .slice(0, 30)
-      .map(t => ({
-        id: t.id,
-        title: t.title,
-        cwd: t.cwd,
-        agentKind: t.agentKind,
-        model: t.terminalConfig?.model || t.model || "",
-        terminal: t.terminalConfig?.mode ?? null,
-        running: t.running,
-        updatedAt: t.updatedAt,
-      }));
-  }
-  if (!projects.length && state.projects.length) {
-    projects = state.projects.slice(0, 50).map(p => {
-      const parts = p.path.split(/[\\/]/).filter(Boolean);
-      return { path: p.path, name: parts.at(-1) || p.path };
-    });
-  }
-  const availableModels: Array<{ agentKind: string; model: string; name?: string }> = [];
-  for (const kind of enabledAgentKinds()) {
-    for (const choice of modelChoices(kind)) {
-      if (choice._meta?.["nova.ai/botUnavailable"]) continue;
-      if (availableModels.length >= 24) break;
-      availableModels.push({ agentKind: kind, model: choice.value, name: choice.name });
-    }
-  }
-  const terminalMenus = (state.settings?.terminalMenuItems ?? [])
-    .filter(m => m.name?.trim())
-    .slice(0, 12)
-    .map(m => ({ id: m.id, name: m.name, mode: m.mode, model: m.model || undefined }));
-  const def = sessionProfile(bot);
-  const defaultProfile = hasWorkTarget(bot)
-    ? {
-        cwd: def.cwd || undefined,
-        agentKind: def.agentKind,
-        model: def.model || undefined,
-        terminalMenuId: def.terminalMenuId,
-      }
-    : undefined;
-  return {
-    sessions: sessions.length ? sessions : undefined,
-    projects: projects.length ? projects : undefined,
-    availableModels: availableModels.length ? availableModels : undefined,
-    terminalMenus: terminalMenus.length ? terminalMenus : undefined,
-    defaultProfile,
-  };
+export function continuableSessions() {
+  return state.threads.filter(t => !t.subagent && !t.experienceThread && !t.employeeThread);
 }
 
-function resolveAutonomousProfile(
-  bot: Bot,
-  hint: { cwd?: string; model?: string; agentKind?: string; terminalMenuId?: string },
-  override?: SessionProfile,
-): SessionProfile | null {
-  if (override && hasWorkTarget({ profile: override })) return override;
-  const base = sessionProfile(bot);
-  const simple = !!state.settings?.simpleMode;
-  if (simple) {
-    const managed = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
-    if (!managed.model) return null;
-    return {
-      ...base,
-      cwd: hint.cwd || base.cwd || "",
-      freshScratch: !(hint.cwd || base.cwd),
-      roam: null,
-      terminalMenuId: undefined,
-      agentKind: managed.agentKind,
-      model: managed.model,
-      simple: true,
-    };
+function userReference(bot: Bot, reply?: ReplyTarget): ReplyTarget | undefined {
+  if (!reply) return;
+  if (typeof reply.id !== "string") throw Error(stale);
+  if (reply.kind === "session") {
+    const target = continuableSessions().find(t => t.id === reply.id);
+    if (!target) throw Error("原会话不可用，未派发。请选择当前存在的 Nova 会话。");
+    return {kind: "session", id: target.id, title: publicText(target.title).slice(0, 100)};
   }
-  // If user configured a default profile on the Bot, honor it while letting Bot-inferred cwd fill in scratch.
-  if (hasWorkTarget(bot)) {
-    const cwd = hint.cwd || base.cwd;
-    return { ...base, cwd, freshScratch: !cwd };
+  if (reply.kind === "task") {
+    const task = bot.tasks.find(t => t.id === reply.id);
+    if (!task) throw Error(stale);
+    return {kind: "task", id: task.id, title: publicText(task.title).slice(0, 100), phase: task.phase};
   }
-  // Autonomous resolution from Bot hint -> lastUsed -> first available model.
-  if (hint.terminalMenuId) {
-    const preset = state.settings?.terminalMenuItems?.find(m => m.id === hint.terminalMenuId && m.name?.trim());
-    if (preset) {
-      const cwd = hint.cwd || base.cwd || state.projects[0]?.path || "";
-      return {
-        ...base,
-        cwd,
-        freshScratch: !cwd,
-        terminalMenuId: preset.id,
-        model: preset.model || "",
-      };
-    }
-  }
-  const kinds = enabledAgentKinds();
-  const preferredKind: AgentKind =
-    hint.agentKind && kinds.includes(hint.agentKind as AgentKind)
-      ? (hint.agentKind as AgentKind)
-      : kinds.includes("lyra")
-        ? "lyra"
-        : kinds[0] ?? "lyra";
-  const choices = modelChoices(preferredKind).filter(c => !c._meta?.["nova.ai/botUnavailable"]);
-  let resolvedKind: AgentKind = preferredKind;
-  let model = "";
-  if (hint.model) {
-    if (!choices.length || choices.some(c => c.value === hint.model)) {
-      model = hint.model;
-    } else {
-      for (const k of kinds) {
-        const kChoices = modelChoices(k).filter(c => !c._meta?.["nova.ai/botUnavailable"]);
-        if (kChoices.some(c => c.value === hint.model)) {
-          resolvedKind = k;
-          model = hint.model;
-          break;
-        }
-      }
-    }
-  }
-  if (!model) {
-    const recentModel = lastUsed.model(resolvedKind);
-    if (recentModel && (!choices.length || choices.some(c => c.value === recentModel))) {
-      model = recentModel;
-    } else if (choices.length) {
-      model = choices[0].value;
-    }
-  }
-  if (!model) return null;
-  let lastProject = "";
-  try { lastProject = localStorage.getItem("fd:lastNewThreadProject") || ""; } catch {}
-  const cwd = hint.cwd || base.cwd || lastProject || state.projects[0]?.path || "";
-  return {
-    ...base,
-    cwd,
-    freshScratch: !cwd,
-    agentKind: resolvedKind,
-    model,
-    terminalMenuId: undefined,
-  };
+  const line = reply.kind === "message" && bot.lines.find(l => l.id === reply.id);
+  if (!line) throw Error(stale);
+  return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task};
 }
 
-function buildMissingConfigForm(ws: WorkspaceContext): AskForm {
-  const fields: AskForm["fields"] = [];
-  if (ws.projects?.length) {
-    fields.push({
-      id: "cwd",
-      label: "目标项目目录",
-      kind: "select",
-      required: true,
-      options: ws.projects.slice(0, 12).map(p => ({ label: `${p.name} (${p.path})`, value: p.path })),
-    });
-  } else {
-    fields.push({
-      id: "cwd",
-      label: "目标项目目录",
-      kind: "text",
-      required: true,
-      placeholder: "输入项目绝对路径（例如 /path/to/repo）",
-    });
-  }
-  if (ws.availableModels?.length) {
-    fields.push({
-      id: "model",
-      label: "执行模型",
-      kind: "select",
-      required: true,
-      options: ws.availableModels.slice(0, 12).map(m => ({ label: m.name || m.model, value: m.model })),
-    });
-  }
-  return {
-    title: "补充任务执行配置",
-    submitLabel: "确认并执行",
-    fields,
-  };
+function startProfile(bot: Bot, override?: SessionProfile): SessionProfile | undefined {
+  if (override) return hasWorkTarget({profile: override}) ? override : undefined;
+  if (hasWorkTarget(bot)) return sessionProfile(bot);
+  if (!state.settings?.simpleMode) return;
+  const managed = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
+  if (!managed.model) return;
+  return { ...sessionProfile(bot), ...managed, cwd: "", freshScratch: true, simple: true };
 }
 
 async function status(botId: string, threadId: string, after: number) {
@@ -428,70 +272,47 @@ async function status(botId: string, threadId: string, after: number) {
 
 const busy = new Set<string>();
 const recent = new Map<string, { input: string; at: number }>();
-const chainAdvancing = new Set<string>();
-
-type QuickExecResult = { ok: boolean; exitCode: number; cwd: string; command: string; stdout: string; stderr: string };
-
-async function runQuickExec(cwd: string, command: string): Promise<QuickExecResult> {
-  return invoke<QuickExecResult>("bot_quick_exec", { cwd, command });
-}
-
-function formatQuickExecFallback(title: string, res: QuickExecResult): string {
-  const head = `${title} · ${res.ok ? "完成" : `失败 (exit ${res.exitCode})`}`;
-  const body = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-  return body ? `${head}\n${body.slice(0, 1200)}` : head;
-}
-
 async function dispatchSingleTask(
   id: string,
   request: string,
   input: string,
   model: string,
   decision: Extract<Decision, { action: "start" | "continue" }>,
-  ws: WorkspaceContext,
   override?: SessionProfile,
   images: PromptImage[] = [],
   replyTo?: ReplyTarget,
-  chain?: TaskChain,
-  prevResult?: string,
 ) {
   const snapshot = bots().find(b => b.id === id);
   if (!snapshot) return false;
   const existingBotTask = decision.action === "continue"
     ? snapshot.tasks.find(t => t.id === decision.threadId)
     : undefined;
-  const adoptingThread = decision.action === "continue" && !existingBotTask
-    ? state.threads.find(t => t.id === decision.threadId && !t.subagent)
+  const adoptingThread = decision.action === "continue" && !existingBotTask && replyTo?.kind === "session" && replyTo.id === decision.threadId
+    ? continuableSessions().find(t => t.id === decision.threadId)
     : undefined;
-  const continuing = decision.action === "continue" && (existingBotTask || adoptingThread);
-  const before = existingBotTask
+  let before = existingBotTask
     ? await status(id, existingBotTask.id, existingBotTask.after)
-    : null;
-  const adoptedCursor = adoptingThread
-    ? await invoke<{ cursor?: number }>("bot_inspect_session", { threadId: adoptingThread.id, maxItems: 1 })
-        .then(r => (typeof r?.cursor === "number" ? r.cursor : 0))
-        .catch(() => 0)
-    : 0;
-  const resolvedProfile = decision.action === "start"
-    ? resolveAutonomousProfile(snapshot, decision, override)
-    : override ?? sessionProfile(snapshot);
+    : adoptingThread
+      ? await invoke<WorkStatus>("bot_inspect_session", { threadId: adoptingThread.id }).catch(() => null)
+      : null;
+  if (adoptingThread && before?.terminal && before.terminal !== "command") {
+    const [turns, live] = await Promise.all([api.getAgyTerminalTurns(adoptingThread.id), api.getTerminalCliState(adoptingThread.id)]);
+    const tab = getTerminalGroup("thread:" + adoptingThread.id).tabs()[0];
+    before = projectTerminal(before, turns, live, tab?.status(), { after: turns.length, phase: "starting" });
+  }
+  const continuing = !!(existingBotTask || adoptingThread);
+  const resolvedProfile = decision.action === "start" ? startProfile(snapshot, override) : undefined;
   const preset = decision.action === "start" && resolvedProfile ? terminalMenu(resolvedProfile.terminalMenuId) : undefined;
-  const promptForWorker = decision.prompt?.trim() || input;
-  const workText = workInput(
-    promptForWorker,
-    replyTo,
-    chain ? { name: chain.name, step: chain.step, total: chain.total, prevResult } : undefined,
-  );
+  const workText = workInput(input);
 
   const saved = await edit(id, bot => {
-    if (bot.pending && bot.pending !== request) return false;
+    if (bot.pending !== request) return false;
     delete bot.pending;
-    const respond = (answer: string, configureWork = false, askForm?: AskForm) => {
+    const respond = (answer: string, configureWork = false) => {
       line(bot, "assistant", answer);
       const last = bot.lines[bot.lines.length - 1];
       last.chatModel = model;
       if (configureWork) last.configureWork = true;
-      if (askForm) last.askForm = askForm;
       bot.context.push({ role: "assistant", content: answer });
     };
     let task: Task;
@@ -515,7 +336,10 @@ async function dispatchSingleTask(
         task.after = before.cursor;
         task.target = { ...before.target, reasoningEffort: before.reasoningEffort };
         delete task.confirmed;
-      } else if (adoptingThread) {
+      } else if (adoptingThread && before) {
+        if (override) return respond("已有会话沿用原配置。请先重置「本次新建会话」，再向这条会话补充。");
+        if (before.terminal === "command") return respond("这是命令终端。请打开原工作会话，由你确认并发送输入。");
+        if (before.attention) return respond("请先在原工作会话处理终端输入或审批。");
         if (state.permissions.some(p => p.threadId === adoptingThread.id)) {
           return respond("该会话正等待审批，请先在工作会话处理审批。");
         }
@@ -525,10 +349,7 @@ async function dispatchSingleTask(
         task = {
           id: adoptingThread.id,
           title: decision.title || adoptingThread.title || "续聊会话",
-          target: {
-            agentKind: adoptingThread.agentKind,
-            model: adoptingThread.terminalConfig?.model || adoptingThread.model || "",
-          },
+          target: { ...before.target, reasoningEffort: before.reasoningEffort },
           terminal: adoptingThread.terminalConfig?.mode,
           menuId: adoptingThread.terminalConfig?.menuItemId,
           sessionName: menuName,
@@ -537,7 +358,7 @@ async function dispatchSingleTask(
           linked: true,
           adopted: true,
           started: Date.now(),
-          after: adoptedCursor,
+          after: before.cursor,
         };
         bot.tasks.push(task);
       } else {
@@ -546,9 +367,8 @@ async function dispatchSingleTask(
     } else {
       if (!resolvedProfile || !hasWorkTarget({ profile: resolvedProfile })) {
         return respond(
-          "当前还没有可用的工作模型，请选择或补充执行配置后我立即为你启动会话：",
+          "还没派发。点「本次新建会话」选目录、模型或终端，再发送原请求；也可以在管理里设置默认会话。",
           true,
-          buildMissingConfigForm(ws),
         );
       }
       task = {
@@ -568,9 +388,11 @@ async function dispatchSingleTask(
         started: Date.now(),
         after: 0,
       };
+      const relatedId = replyTo?.kind === "message" ? replyTo.task : replyTo?.id;
+      const related = relatedId && bot.tasks.find(t => t.id === relatedId);
+      task.matter = related ? taskMatter(related) : { id: task.id, title: task.title };
       bot.tasks.push(task);
     }
-    if (chain) task.chain = chain;
     bot.selected = task.id;
     task.request = request;
     task.dispatchedText = workText;
@@ -578,7 +400,7 @@ async function dispatchSingleTask(
     task.started = Date.now();
     bot.context.push({
       role: "assistant",
-      content: JSON.stringify({ action: decision.action, title: task.title, threadId: task.id }),
+      content: JSON.stringify({ action: decision.action, title: task.title }),
     });
   });
 
@@ -610,157 +432,34 @@ async function dispatchSingleTask(
     }
 
     const receipt = localBots() ? await status(id, task.id, task.after).catch(() => null) : null;
-    let completedForChain: Task | undefined;
     await edit(id, bot => {
       const work = bot.tasks.find(t => t.request === request);
       if (!work || work.phase !== "starting") return false;
       work.linked = true;
       work.confirmed = receipt?.confirmed;
       work.attention = receipt?.attention;
-      if (work.terminal === "command") finish(bot, work, "waiting", manualNotice);
-      else if (receipt?.report) {
-        applyReport(bot, work, receipt.report);
-        const nextPhase = work.phase as Task["phase"];
-        if (work.chain?.next?.length) {
-          if (nextPhase === "done") completedForChain = structuredClone(work);
-          else if (nextPhase === "failed" || nextPhase === "cancelled" || nextPhase === "interrupted") {
-            handleChainHalt(bot, work);
-          }
-        }
-      } else if (receipt?.running) work.phase = "running";
+      workUpdate(bot, work, "dispatch", continuing
+        ? `已把补充交给原会话「${work.title}」。`
+        : work.terminal === "command" ? `已创建「${work.title}」。${manualNotice}`
+          : `已开 Nova 会话「${work.title}」处理。`);
+      if (work.terminal === "command") { work.phase = "waiting"; }
+      else if (receipt?.report) applyReport(bot, work, receipt.report);
+      else if (receipt?.running) work.phase = "running";
     });
-    if (completedForChain) void advanceChain(id, completedForChain);
     return true;
   } catch (error) {
     const message = publicText(String(error)).slice(0, 180);
     const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
     const observed = work && localBots() ? await status(id, work.id, work.after).catch(() => undefined) : undefined;
-    let completedForChain: Task | undefined;
     await edit(id, bot => {
       const t = bot.tasks.find(x => x.request === request);
-      if (!t) return false;
+      if (!t || t.phase !== "starting") return false;
       if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
-      if (observed?.report) {
-        applyReport(bot, t, observed.report);
-        const nextPhase = t.phase as Task["phase"];
-        if (t.chain?.next?.length) {
-          if (nextPhase === "done") completedForChain = structuredClone(t);
-          else if (nextPhase === "failed" || nextPhase === "cancelled" || nextPhase === "interrupted") {
-            handleChainHalt(bot, t);
-          }
-        }
-      } else if (observed?.running) {
-        t.phase = "running";
-      } else {
-        finish(bot, t, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
-        if (t.chain?.next?.length) handleChainHalt(bot, t);
-      }
+      if (observed?.report) applyReport(bot, t, observed.report);
+      else if (observed?.running) t.phase = "running";
+      else finish(bot, t, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
     });
-    if (completedForChain) void advanceChain(id, completedForChain);
     return true;
-  }
-}
-
-function handleChainHalt(bot: Bot, task: Task) {
-  if (!task.chain?.next?.length) return;
-  const remaining = task.chain.next.length;
-  const { name, step, total } = task.chain;
-  task.chain.next = [];
-  line(bot, "assistant", `任务链「${name}」在第 ${step}/${total} 步停止，后续 ${remaining} 步未继续执行。`, task.id);
-}
-
-async function advanceChain(botId: string, completedTask: Task) {
-  const chain = completedTask.chain;
-  if (!chain || !chain.next.length || !localBots()) return;
-  const lockKey = `${botId}:${chain.id}:${chain.step}`;
-  if (chainAdvancing.has(lockKey)) return;
-  chainAdvancing.add(lockKey);
-  try {
-    const bot = bots().find(b => b.id === botId);
-    if (!bot) return;
-    const prevLine = [...bot.lines].reverse().find(l => l.task === completedTask.id && l.role === "assistant");
-    const prevResult = prevLine?.text ?? "";
-    const steps = [...chain.next];
-    let stepNum = chain.step;
-    // Clear next on the completed task so reconcile never re-triggers it.
-    await edit(botId, b => {
-      const t = b.tasks.find(x => x.id === completedTask.id);
-      if (t?.chain) t.chain.next = [];
-    });
-    const model = await invoke<string>("personal_bot_lightweight").catch(() => "");
-    const ws = await gatherWorkspaceContext(bot);
-    let lastSummary = prevResult;
-    while (steps.length > 0 && localBots()) {
-      const step = steps.shift()!;
-      stepNum += 1;
-      const nextChain: TaskChain = { id: chain.id, name: chain.name, step: stepNum, total: chain.total, next: [...steps] };
-      if (step.action === "direct") {
-        try {
-          const res = await runQuickExec(step.cwd!, step.command!);
-          const summary = formatQuickExecFallback(`任务链「${chain.name}」第 ${stepNum}/${chain.total} 步 · ${step.title}`, res);
-          lastSummary = summary;
-          await edit(botId, b => {
-            line(b, "assistant", summary);
-            b.context.push({ role: "assistant", content: summary });
-          });
-          if (!res.ok) {
-            if (steps.length) {
-              await edit(botId, b => {
-                line(b, "assistant", `任务链「${chain.name}」在第 ${stepNum}/${chain.total} 步失败，后续 ${steps.length} 步已停止。`);
-              });
-            }
-            return;
-          }
-          continue;
-        } catch (err) {
-          await edit(botId, b => {
-            line(b, "assistant", `任务链「${chain.name}」第 ${stepNum}/${chain.total} 步执行失败：${publicText(String(err)).slice(0, 180)}`);
-          });
-          return;
-        }
-      }
-      const nextReq = uuid();
-      const nextDecision: Extract<Decision, { action: "start" | "continue" }> = step.action === "continue"
-        ? {
-            action: "continue",
-            reply: "",
-            title: step.title,
-            threadId: step.threadId || completedTask.id,
-            prompt: step.prompt || step.title,
-          }
-        : {
-            action: "start",
-            reply: "",
-            title: step.title,
-            cwd: step.cwd,
-            model: step.model,
-            agentKind: step.agentKind,
-            terminalMenuId: step.terminalMenuId,
-            prompt: step.prompt || step.title,
-          };
-      try {
-        await dispatchSingleTask(
-          botId,
-          nextReq,
-          step.prompt || step.title,
-          model,
-          nextDecision,
-          ws,
-          undefined,
-          [],
-          undefined,
-          nextChain,
-          lastSummary,
-        );
-      } catch (err) {
-        await edit(botId, b => {
-          line(b, "assistant", `任务链「${chain.name}」第 ${stepNum}/${chain.total} 步派发失败：${publicText(String(err)).slice(0, 180)}`);
-        });
-      }
-      return;
-    }
-  } finally {
-    chainAdvancing.delete(lockKey);
   }
 }
 
@@ -791,14 +490,11 @@ async function sendLocal(
     // usable lightweight scene. Native chat checks the selection again.
     const model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
     if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
-    const existingBot = bots().find(b => b.id === id);
-    const ws = existingBot ? await gatherWorkspaceContext(existingBot) : {};
     const snapshot = await edit(id, bot => {
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
       if (bot.pending) return false;
-      const hasWs = !!(ws.sessions?.length || ws.projects?.length || ws.availableModels?.length || ws.terminalMenus?.length || ws.defaultProfile);
-      request = appendInput(bot, input, requestId, replyTo || hasWs ? { replyTo, workspace: hasWs ? ws : undefined } : undefined);
+      request = appendInput(bot, input, requestId, { replyTo: userReference(bot, replyTo) });
     });
     if (!snapshot) return false;
     // The request ID is durable now. A lost viewer ACK never restarts the model.
@@ -808,66 +504,11 @@ async function sendLocal(
     if (!localBots()) throw Error("请返回本机");
 
     const previous = selectedTask(snapshot);
-    let messages: Packet[] = [...snapshot.context];
-    let decision: Decision = snapshot.lines.at(-1)?.preference
+    const userLine = snapshot.lines.find(l => l.id === request);
+    const reference = userLine?.replyTo;
+    const decision: Decision = userLine?.preference
       ? { action: "chat", reply: "已更新私人记忆。", title: "" }
-      : { action: "chat", reply: "", title: "" };
-
-    if (!snapshot.lines.at(-1)?.preference) {
-      for (let hop = 0; hop < 3; hop++) {
-        if (!localBots()) throw Error("请返回本机");
-        const raw = await invoke<string>("personal_bot_chat", { botId: id, model, messages });
-        decision = decide(raw, input, previous, replyTo);
-        if (decision.action === "inspect") {
-          const inspectReq = decision;
-          let inspected: unknown = null;
-          if (inspectReq.threadId) {
-            const targetId = inspectReq.threadId;
-            inspected = await invoke("bot_inspect_session", { threadId: targetId, maxItems: 14 })
-              .catch(() => {
-                const t = state.threads.find(x => x.id === targetId);
-                return t ? { id: t.id, title: t.title, cwd: t.cwd, model: t.model, running: t.running } : { error: "找不到指定会话" };
-              });
-          } else {
-            inspected = await invoke("bot_list_sessions", { query: inspectReq.query, limit: 20 })
-              .catch(() => ({ sessions: ws.sessions ?? [], projects: ws.projects ?? [] }));
-          }
-          messages = [
-            ...messages,
-            { role: "assistant", content: JSON.stringify(inspectReq) },
-            { role: "user", content: JSON.stringify({ inspected, input }) },
-          ];
-          continue;
-        }
-        if (decision.action === "direct") {
-          let directResult: QuickExecResult;
-          try {
-            directResult = await runQuickExec(decision.cwd, decision.command);
-          } catch (err) {
-            const msg = publicText(String(err)).slice(0, 240);
-            decision = { action: "chat", reply: `${decision.title} 未完成：${msg}`, title: "" };
-            break;
-          }
-          const summaryMessages: Packet[] = [
-            ...messages,
-            { role: "assistant", content: JSON.stringify(decision) },
-            { role: "user", content: JSON.stringify({ directResult, input }) },
-          ];
-          const followRaw = await invoke<string>("personal_bot_chat", { botId: id, model, messages: summaryMessages }).catch(() => "");
-          const follow = followRaw ? decide(followRaw, input, previous, replyTo) : null;
-          if (follow && follow.action === "chat" && follow.reply) {
-            decision = follow;
-          } else {
-            decision = { action: "chat", reply: formatQuickExecFallback(decision.title, directResult), title: "" };
-          }
-          break;
-        }
-        break;
-      }
-      if (decision.action === "inspect") {
-        decision = { action: "chat", reply: "已查阅相关会话，请告诉我接下来希望如何处理。", title: "" };
-      }
-    }
+      : decide(await invoke<string>("personal_bot_chat", { botId: id, model, messages: snapshot.context }), input, previous, reference);
 
     if (decision.action === "chat") {
       await edit(id, bot => {
@@ -882,70 +523,7 @@ async function sendLocal(
       return true;
     }
 
-    if (decision.action === "chain") {
-      const chainId = uuid();
-      const total = decision.steps.length;
-      const remaining = [...decision.steps];
-      let stepNum = 0;
-      let prevResult = "";
-      while (remaining.length > 0 && localBots()) {
-        const step = remaining.shift()!;
-        stepNum += 1;
-        if (step.action === "direct") {
-          try {
-            const res = await runQuickExec(step.cwd!, step.command!);
-            const summary = formatQuickExecFallback(`任务链「${decision.title}」第 ${stepNum}/${total} 步 · ${step.title}`, res);
-            prevResult = summary;
-            await edit(id, bot => {
-              if (bot.pending === request) delete bot.pending;
-              line(bot, "assistant", summary);
-              const lastLine = bot.lines[bot.lines.length - 1];
-              lastLine.chatModel = model;
-              bot.context.push({ role: "assistant", content: summary });
-            });
-            if (!res.ok) {
-              if (remaining.length) {
-                await edit(id, bot => {
-                  line(bot, "assistant", `任务链「${decision.title}」在第 ${stepNum}/${total} 步失败，后续 ${remaining.length} 步已停止。`);
-                });
-              }
-              return true;
-            }
-            continue;
-          } catch (err) {
-            await edit(id, bot => {
-              if (bot.pending === request) delete bot.pending;
-              line(bot, "assistant", `任务链「${decision.title}」第 ${stepNum}/${total} 步执行失败：${publicText(String(err)).slice(0, 180)}`);
-            });
-            return true;
-          }
-        }
-        const chain: TaskChain = { id: chainId, name: decision.title, step: stepNum, total, next: remaining };
-        const stepReq = stepNum === 1 ? request : uuid();
-        const stepDecision: Extract<Decision, { action: "start" | "continue" }> = step.action === "continue"
-          ? {
-              action: "continue",
-              reply: "",
-              title: step.title,
-              threadId: step.threadId || previous?.id || "",
-              prompt: step.prompt || step.title,
-            }
-          : {
-              action: "start",
-              reply: "",
-              title: step.title,
-              cwd: step.cwd,
-              model: step.model,
-              agentKind: step.agentKind,
-              terminalMenuId: step.terminalMenuId,
-              prompt: step.prompt || step.title,
-            };
-        return dispatchSingleTask(id, stepReq, step.prompt || input, model, stepDecision, ws, override, images, replyTo, chain, prevResult);
-      }
-      return true;
-    }
-
-    return dispatchSingleTask(id, request, input, model, decision, ws, override, images, replyTo);
+    return await dispatchSingleTask(id, request, input, model, decision, override, images, reference);
   } catch (error) {
     if (!request) throw error;
     const message = publicText(String(error)).slice(0, 180);
@@ -965,46 +543,6 @@ async function sendLocal(
     });
     return true;
   } finally { busy.delete(id); }
-}
-
-async function cancelLocal(id: string, taskId: string, revision?: number) {
-  const original = bots().find(b => b.id === id)?.tasks.find(t => t.id === taskId);
-  if (!original || !["running", "waiting"].includes(original.phase)) return;
-  const found = await status(id, taskId, original.after);
-  if (!found) throw Error("无法确认原工作会话，未取消。");
-  const saved = await edit(id, b => {
-    if (revision !== undefined) checkRevision(b, revision);
-    const t = b.tasks.find(t => t.id === taskId);
-    if (!t || !localBots() || t.request !== original.request || t.after !== original.after || t.phase !== original.phase) return false;
-    if (t.chain?.next?.length) t.chain.next = [];
-    if (found.report) return applyReport(b, t, found.report);
-    if (t.phase === "waiting") finish(b, t, "cancelled", "已停止等待，未继续执行。");
-    else { t.phase = "cancelling"; t.started = Date.now(); }
-  });
-  if (saved?.tasks.find(t => t.id === taskId)?.phase === "cancelling" && localBots()) {
-    try {
-      if (found.attention === "已排队" || found.attention === "队列发送失败") {
-        if (!(original.terminal ? removeTerminalQueuedPrompt(original.request) : removeQueuedPrompt(original.request))) {
-          throw Error("队列已变化，请在工作会话中核对。");
-        }
-        await edit(id, b => {
-          const task = b.tasks.find(t => t.request === original.request);
-          if (task?.phase === "cancelling") finish(b, task, "cancelled", "已从会话队列移除。");
-        });
-      } else if (found.terminal) {
-        const tab = getTerminalGroup("thread:" + taskId).tabs()[0];
-        if (!tab || !sendTerminalCancel(tab)) throw Error("终端未就绪，请打开原会话核对。");
-        holdTerminalPromptQueue(taskId);
-      } else await api.cancelTurn(taskId);
-    }
-    catch (e) {
-      await edit(id, b => {
-        const t = b.tasks.find(t => t.id === taskId);
-        if (t?.phase === "cancelling") t.phase = "running";
-      });
-      throw e;
-    }
-  }
 }
 
 // Called only after the native one-shot claim, never from event contents.
@@ -1035,7 +573,7 @@ async function serve(a: Action) {
     case "history": case "tasks": return earlier(b, a.kind, a.before);
     case "memory": return memoryPage(b, a.search, a.offset);
     case "remove": return removeLocal(a.id, a.revision);
-    case "cancel": return cancelLocal(a.id, a.task, a.revision);
+    case "cancel": throw Error("请打开原工作会话停止工作。");
     case "send": {
       if (typeof a.request !== "string" || !requestPattern.test(a.request) ||
         typeof a.text !== "string" || a.text.length > 12000 || !Array.isArray(a.images) ||
@@ -1121,10 +659,6 @@ export function send(
     : remote<boolean>({kind: "send", id, revision: revisionOf(id), text, override, request, images, replyTo});
 }
 
-export function cancel(id: string, task: string) {
-  return localBots() ? cancelLocal(id, task) : remote({kind: "cancel", id, revision: revisionOf(id), task});
-}
-
 // Only rehydrate a missed event when the user opens that specific work
 // session. The normal permission card and native single-use resolver own it.
 const restoredKeys = new Set<string>();
@@ -1167,28 +701,17 @@ async function reconcile(id: string, snapshot: Task) {
   const grace = Date.now() - snapshot.started < (found?.worktree || found?.roaming || found?.terminal ? 90000 : 12000);
   const changed = found?.running && (snapshot.phase === "starting" || snapshot.phase === "waiting" || found.confirmed !== snapshot.confirmed || snapshot.attention !== found.attention);
   if (found?.terminal !== "command" && !found?.report && !changed && (found?.running || grace || (found && snapshot.phase === "waiting"))) return;
-  let completedForChain: Task | undefined;
   await edit(id, bot => {
     const task = bot.tasks.find(t => t.id === snapshot.id);
     if (!task || task.request !== snapshot.request || task.after !== snapshot.after || !watched(task)) return false;
     if (found) { task.linked = true; task.confirmed = found.confirmed; task.attention = found.attention; }
     if (found?.terminal === "command") finish(bot, task, "waiting", manualNotice);
-    else if (found?.report) {
-      applyReport(bot, task, found.report);
-      const nextPhase = task.phase as Task["phase"];
-      if (task.chain?.next?.length) {
-        if (nextPhase === "done") completedForChain = structuredClone(task);
-        else if (nextPhase === "failed" || nextPhase === "cancelled" || nextPhase === "interrupted") {
-          handleChainHalt(bot, task);
-        }
-      }
-    } else if (found?.running) { if (task.phase !== "cancelling") task.phase = "running"; }
+    else if (found?.report) applyReport(bot, task, found.report);
+    else if (found?.running) { if (task.phase !== "cancelling") task.phase = "running"; }
     else if (!grace) {
       finish(bot, task, "interrupted", "未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。");
-      if (task.chain?.next?.length) handleChainHalt(bot, task);
     } else return false;
   });
-  if (completedForChain) void advanceChain(id, completedForChain);
 }
 
 // Observe even when the panel is closed. The native turn ledger survives lost
@@ -1222,6 +745,7 @@ export function watchBots() {
         if (first && !openBotIds().length) setOpenBotIds([first]);
       }
       for (const bot of bots()) {
+        await edit(bot.id, b => retireLegacyCoordination(b) ? undefined : false).catch(notifyError);
         if (bot.memory.some(m => m.expiresAt && m.expiresAt <= Date.now())) {
           await edit(bot.id, b => { expire(b); }).catch(notifyError);
         }

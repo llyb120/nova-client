@@ -12,7 +12,8 @@ export type Packet = { role: Role; content: string };
 
 export type ReplyTarget =
   | { kind: "message"; id: string; role: Role; snippet: string; task?: string }
-  | { kind: "task"; id: string; title: string; phase?: keyof typeof phases };
+  | { kind: "task"; id: string; title: string; phase?: keyof typeof phases }
+  | { kind: "session"; id: string; title: string };
 
 export type AskFormOption = { label: string; value: string };
 export type AskFormField = {
@@ -49,28 +50,8 @@ export type TaskChain = {
   step: number;
   total: number;
   next: ChainStep[];
-};
-
-export type WorkspaceSessionSummary = {
-  id: string;
-  title: string;
-  cwd: string;
-  agentKind: string;
-  model: string;
-  terminal?: string | null;
-  running: boolean;
-  updatedAt?: number;
-  botOwned?: boolean;
-  lastUser?: string;
-  lastAssistant?: string;
-};
-
-export type WorkspaceContext = {
-  sessions?: WorkspaceSessionSummary[];
-  projects?: Array<{ path: string; name: string }>;
-  availableModels?: Array<{ agentKind: string; model: string; name?: string }>;
-  terminalMenus?: Array<{ id: string; name: string; mode?: string; model?: string }>;
-  defaultProfile?: { cwd?: string; agentKind?: string; model?: string; terminalMenuId?: string };
+  /** Old automatic plans are history, never an execution queue. */
+  retired?: boolean;
 };
 
 export type ChatLine = {
@@ -84,6 +65,7 @@ export type ChatLine = {
   configureWork?: boolean;
   preference?: boolean;
   privateContext?: boolean;
+  workUpdate?: WorkUpdate;
 };
 
 export const phases = {
@@ -95,6 +77,7 @@ export type Task = {
   terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; attention?: string;
   request: string; after: number; started: number; linked: boolean; approval?: boolean;
   adopted?: boolean; chain?: TaskChain; dispatchedText?: string;
+  matter?: { id: string; title: string };
 };
 export type BotSettings = {
   profile?: SessionProfile;
@@ -107,6 +90,7 @@ export type BotSettings = {
 export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
   selected?: string; pending?: string; context: Packet[];
+  conciergeContextStart?: number;
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
@@ -115,7 +99,7 @@ export type WorkStatus = {
 };
 
 export function newBot(settings: BotSettings, id = uuid()): Bot {
-  return { ...settings, id, revision: 0, lines: [], memory: [], memoryVersion: 0, removed: {}, tasks: [], context: [], changes: [] };
+  return { ...settings, id, revision: 0, lines: [], memory: [], memoryVersion: 0, removed: {}, tasks: [], context: [], changes: [], conciergeContextStart: 0 };
 }
 
 export function hasWorkTarget(bot: Pick<BotSettings, "profile" | "worker">) {
@@ -131,15 +115,62 @@ export function line(bot: Bot, role: Role, text: string, task?: string, id = uui
 export const selectedTask = (bot: Pick<Bot, "tasks" | "selected">) => bot.tasks.find(t => t.id === bot.selected);
 export const active = (task: Task) => ["starting", "running", "cancelling"].includes(task.phase);
 
+// Keep the transcript and remembered preferences. Do not resend old provider
+// context: the retired coordinator could have included unrelated work excerpts.
+export function retireLegacyCoordination(bot: Bot) {
+  let changed = false;
+  if (bot.conciergeContextStart === undefined) {
+    bot.context = [];
+    bot.conciergeContextStart = bot.lines.length;
+    changed = true;
+  }
+  const outstanding = new Map<string, Task>();
+  for (const task of bot.tasks) {
+    const chain = task.chain;
+    if (!chain || chain.retired) continue;
+    chain.retired = true;
+    changed = true;
+    const previous = outstanding.get(chain.id);
+    if (!previous || previous.chain!.step < chain.step) outstanding.set(chain.id, task);
+  }
+  for (const task of outstanding.values()) {
+    const chain = task.chain!;
+    if (chain.step >= chain.total) continue;
+    if (!chain.next.length && !["starting", "running", "waiting", "done"].includes(task.phase)) continue;
+    line(bot, "assistant", chain.next.length
+      ? "旧任务链「" + chain.name + "」余下 " + chain.next.length + " 步不会自动派发。原工作会话保留，请核对结果后明确指定继续或另开会话。"
+      : "旧任务链「" + chain.name + "」仅确认到工作会话的第 " + chain.step + "/" + chain.total + " 步；余下步骤请在原记录核对，不会自动继续。", task.id);
+  }
+  return changed;
+}
+
+export function taskMatter(task: Task) {
+  return task.matter ?? (task.chain
+    ? { id: task.chain.id, title: task.chain.name }
+    : { id: task.id, title: task.title });
+}
+
+export function workMatters(tasks: Task[]) {
+  const groups = new Map<string, { id: string; title: string; tasks: Task[] }>();
+  for (const task of tasks) {
+    const matter = taskMatter(task);
+    const group = groups.get(matter.id);
+    if (group) group.tasks.push(task);
+    else groups.set(matter.id, { ...matter, tasks: [task] });
+  }
+  return [...groups.values()].reverse();
+}
+
 // Persist the exact user packet before the HTTP call. A correction is a new
 // tail delta. A compaction starts a new context, leaving the transcript intact.
 export function appendInput(
   bot: Bot,
   input: string,
   requestId = uuid(),
-  options?: { replyTo?: ReplyTarget; workspace?: WorkspaceContext },
+  options?: { replyTo?: ReplyTarget },
 ) {
   if (bot.lines.some(l => l.id === requestId)) throw Error("此消息已处理");
+  retireLegacyCoordination(bot);
   expire(bot);
   const replyTo = options?.replyTo;
   const source = line(bot, "user", input, undefined, requestId, replyTo);
@@ -157,7 +188,7 @@ export function appendInput(
   if (size + input.length > 48000 || bot.context.length >= 128 || bot.changes.length > 8) {
     // Omit superseded preferences and their echoed acknowledgements. Current
     // values are supplied afresh, and the full local transcript stays intact.
-    const recent = bot.lines.slice(-25, -1);
+    const recent = bot.lines.slice(Math.max(bot.conciergeContextStart ?? 0, bot.lines.length - 25), -1);
     recap = recent.filter((l, i) => !l.task && !l.preference &&
       !(l.role === "assistant" && (!i || recent[i - 1]?.preference || recent[i - 1]?.privateContext)))
       .map(l => l.role + " " + l.text.slice(0, 160));
@@ -166,50 +197,27 @@ export function appendInput(
   const memory = recall(bot, input, selected?.title);
   const corrections = takeChanges(bot, memory);
   if (memory.length || corrections.length) bot.lines[bot.lines.length - 1].privateContext = true;
-  const results: string[] = [];
-  for (let i = bot.lines.length - 2; i >= 0 && results.length < 6; i--) {
-    const update = bot.lines[i];
-    if (update.role === "user") break;
-    if (update.task) results.unshift(update.text);
-  }
   const payload: Record<string, unknown> = {
     recap,
-    selected: selected && { id: selected.id, title: selected.title, status: phases[selected.phase] },
+    selected: selected && { title: selected.title, status: phases[selected.phase] },
     memory,
     corrections,
-    results,
     input,
   };
-  if (replyTo) payload.replyTo = replyTo;
-  const ws = options?.workspace;
-  if (ws) {
-    if (ws.sessions?.length) payload.sessions = ws.sessions;
-    if (ws.projects?.length) payload.projects = ws.projects;
-    if (ws.availableModels?.length) payload.availableModels = ws.availableModels;
-    if (ws.terminalMenus?.length) payload.terminalMenus = ws.terminalMenus;
-    if (ws.defaultProfile) payload.defaultProfile = ws.defaultProfile;
-  }
+  // The host canonicalizes references; session identifiers and prior work
+  // contents are not needed by the conversational model.
+  if (replyTo) payload.reference = replyTo.kind === "message"
+    ? { kind: replyTo.kind, role: replyTo.role, snippet: replyTo.snippet }
+    : { kind: replyTo.kind, title: replyTo.title };
   bot.context.push({ role: "user", content: JSON.stringify(payload) });
   bot.pending = source;
   return source;
 }
 
 export type Decision =
-  | { action: "chat"; reply: string; title: string; form?: AskForm }
-  | { action: "inspect"; reply: ""; title: ""; threadId?: string; query?: string }
-  | { action: "direct"; reply: ""; title: string; cwd: string; command: string }
-  | { action: "continue"; reply: ""; title: string; threadId: string; prompt?: string }
-  | {
-      action: "start";
-      reply: "";
-      title: string;
-      cwd?: string;
-      model?: string;
-      agentKind?: string;
-      terminalMenuId?: string;
-      prompt?: string;
-    }
-  | { action: "chain"; reply: ""; title: string; steps: ChainStep[] };
+  | { action: "chat"; reply: string; title: ""; form?: AskForm }
+  | { action: "continue"; title: string; threadId: string }
+  | { action: "start"; title: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
   if (typeof v !== "string") return undefined;
@@ -272,28 +280,16 @@ export function parseAskForm(raw: unknown): AskForm | undefined {
   };
 }
 
-function parseChainStep(raw: unknown): ChainStep | null {
-  if (!raw || typeof raw !== "object") return null;
-  const s = raw as Record<string, unknown>;
-  const action = s.action === "direct" || s.action === "continue" || s.action === "start" ? s.action : null;
-  if (!action) return null;
-  const command = cleanStr(s.command, 600);
-  const cwd = cleanStr(s.cwd, 500);
-  const title = cleanStr(s.title, 56) || (action === "direct" && command ? command.slice(0, 40) : "");
-  if (!title) return null;
-  if (action === "direct" && (!cwd || !command)) return null;
-  return {
-    action,
-    title,
-    prompt: cleanStr(s.prompt, 2000),
-    threadId: cleanStr(s.threadId, 128),
-    cwd,
-    model: cleanStr(s.model, 200),
-    agentKind: cleanStr(s.agentKind, 32),
-    terminalMenuId: cleanStr(s.terminalMenuId, 128),
-    command,
-  };
-}
+const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
+const supplement = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:补充|更正|纠正|改为|继续|接着|顺便|改成|追加|再把|同一个|follow[- ]?up|continue\b)/i;
+const workWords = /(?:实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|跑|写|做|改|处理|派|开|移除|删除|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上)|\b(?:run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy)\b/i;
+const discussionOnly = (input: string) => {
+  const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
+    !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
+  return discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
+    /(?:[吗呢么]|如何|怎么样|可行|合适)[？?。 ]*$/.test(input) ||
+    /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )|先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only/i.test(input);
+};
 
 export function decide(raw: string, input: string, selected?: Task, replyTo?: ReplyTarget): Decision {
   const chat = (reply: string, form?: AskForm): Decision => (form ? { action: "chat", reply, title: "", form } : { action: "chat", reply, title: "" });
@@ -309,122 +305,55 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
   const reply = typeof output.reply === "string" ? publicText(output.reply) : "";
   const form = parseAskForm(output.form);
   const action = output.action;
-
-  // Read-only session inspection is always safe, even on question prompts.
-  if (action === "inspect") {
-    const threadId = cleanStr(output.threadId, 128);
-    const query = cleanStr(output.query, 160);
-    if (!threadId && !query) return chat(reply || "请说明要查询的会话或关键词。", form);
-    return { action: "inspect", reply: "", title: "", threadId, query };
+  if (/^(?:(?:请|帮我|给我)\s*)*(?:取消(?:这个|当前|此|该)?(?:任务|会话|工作)|停止(?:这个|当前|此|该)?(?:任务|会话|工作)|(?:cancel|stop)\s+(?:this|the|my)\s+(?:task|session|work)\b)/i.test(input)) {
+    return chat("请打开原工作会话停止任务；我不会替你中止运行。");
+  }
+  if (action === "chat") return chat(reply || (form ? "请补充以下信息：" : "请说明想讨论或交付的内容。"), form);
+  if (discussionOnly(input)) return chat("先只讨论，没有派发工作。");
+  if (action !== "start" && action !== "continue") {
+    return chat("没有派发工作。可以让我把这项工作交给一个 Nova 会话，或明确指定要追加的会话。");
   }
 
-  if (typeof action !== "string" || !["continue", "start", "direct", "chain"].includes(action)) {
-    return chat(reply || (form ? "请确认以下信息：" : "请说明想讨论或交付的内容。"), form);
-  }
+  const title = cleanStr(output.title, 56);
+  const reference = replyTo?.kind === "message" ? replyTo.task : replyTo?.id;
+  if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56) };
+  const followUp = supplement.test(input);
+  const answersSelected = action === "continue" && selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input);
+  if (!followUp && !answersSelected && !workWords.test(input) && !reference) return chat("这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
 
-  const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
-    !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
-  if (discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
-    /(?:[吗呢么]|如何|怎么样|可行|合适)[？?。 ]*$/.test(input) ||
-    /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )|先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only/i.test(input)) {
-    return chat("先只讨论，没有派发工作。");
-  }
-
-  const title = cleanStr(output.title, 56) ?? "";
-  const prompt = cleanStr(output.prompt, 2000);
-  const cwd = cleanStr(output.cwd, 500);
-  const model = cleanStr(output.model, 200);
-  const agentKind = cleanStr(output.agentKind, 32);
-  const terminalMenuId = cleanStr(output.terminalMenuId, 128);
-  const explicitThreadId = cleanStr(output.threadId, 128);
-  const replyTaskId = replyTo?.kind === "task" ? replyTo.id : replyTo?.task;
-
-  if (action === "direct") {
-    const command = cleanStr(output.command, 600);
-    if (!cwd || !command) {
-      return chat(reply || "缺少目标目录或执行命令，请确认项目路径后再试。", form);
+  // Never use a model's thread ID. An explicit reply/selection is authority,
+  // and a new conversation is a separate receipt, not an accidental follow-up.
+  if (reference || followUp || action === "continue") {
+    const threadId = reference ?? selected?.id;
+    if (!threadId) return chat("请选中要继续的工作，或指定已有 Nova 会话。");
+    if (!reference && (/(?:在|向|给|到)[^，。\n]{1,80}(?:会话|任务)(?:里|中)|(?:会话|任务)\s*[「“《]/.test(input) || (selected && output.threadId && output.threadId !== selected.id))) {
+      return chat("要追加的会话不明确，请点该工作的「回复」或选择已有会话。");
     }
-    return { action: "direct", reply: "", title: title || command.slice(0, 40), cwd, command };
+    const name = replyTo && replyTo.kind !== "message" ? replyTo.title : selected?.title;
+    return { action: "continue", title: name || title || "补充工作", threadId };
   }
-
-  if (action === "chain") {
-    const rawSteps = Array.isArray(output.steps) ? output.steps : [];
-    const steps = rawSteps.map(parseChainStep).filter((s): s is ChainStep => !!s).slice(0, 6);
-    if (!steps.length) return chat(reply || "请明确任务链的执行步骤。", form);
-    if (steps.length === 1) {
-      const only = steps[0];
-      if (only.action === "direct") {
-        return { action: "direct", reply: "", title: only.title, cwd: only.cwd!, command: only.command! };
-      }
-      if (only.action === "continue") {
-        const tid = only.threadId || replyTaskId || selected?.id;
-        if (!tid) return chat("请先选中或指定要继续的工作。");
-        return { action: "continue", reply: "", title: only.title, threadId: tid, prompt: only.prompt };
-      }
-      return {
-        action: "start",
-        reply: "",
-        title: only.title,
-        cwd: only.cwd,
-        model: only.model,
-        agentKind: only.agentKind,
-        terminalMenuId: only.terminalMenuId,
-        prompt: only.prompt,
-      };
-    }
-    return { action: "chain", reply: "", title: title || steps[0].title, steps };
-  }
-
-  const followUp = /^(?:请)?(?:补充|更正|纠正|改为|继续|接着|顺便|改成|追加|再把|刚才|上一(?:个|条)|还要|另外还要|也要|再加|上面|同一个|follow[- ]?up|continue\b)/i.test(input);
-  if (action === "continue" || (!cwd && !model && !terminalMenuId && (followUp || (selected && title === selected.title)))) {
-    const targetThreadId = explicitThreadId || replyTaskId || selected?.id;
-    if (!targetThreadId) return chat("请先选中要继续的工作。");
-    return {
-      action: "continue",
-      reply: "",
-      title: title || (targetThreadId === selected?.id ? selected.title : "续聊会话"),
-      threadId: targetThreadId,
-      prompt,
-    };
-  }
-  if (!title) return chat("请说明要交付的目标。", form);
-  return { action: "start", reply: "", title, cwd, model, agentKind, terminalMenuId, prompt };
+  if (!title) return chat("请说明要交付的目标。");
+  return { action: "start", title };
 }
 
-// Never forward a model-generated brief, private preferences, conversation or
-// slash command. Only this explicit user request goes to the selected workspace.
-export function workInput(
-  input: string,
-  replyTo?: ReplyTarget,
-  chainContext?: { name: string; step: number; total: number; prevResult?: string },
-) {
+// Do not forward model-generated plans, extra permissions, or private memory.
+export function workInput(input: string) {
   if (sensitive(input) || publicText(input) !== input.trim()) throw Error("请移除密钥和私有推理后再发送");
-  const prefixParts: string[] = [];
-  if (replyTo) {
-    const refText = replyTo.kind === "task"
-      ? `任务「${replyTo.title}」`
-      : `${replyTo.role === "user" ? "用户消息" : "助手消息"}「${replyTo.snippet.slice(0, 100)}」`;
-    if (!sensitive(refText)) {
-      prefixParts.push(`针对引用：${publicText(refText)}`);
-    }
-  }
-  if (chainContext) {
-    let lineText = `任务链「${publicText(chainContext.name)}」第 ${chainContext.step}/${chainContext.total} 步`;
-    if (chainContext.prevResult) {
-      const safePrev = publicText(chainContext.prevResult).slice(0, 320);
-      if (safePrev && !sensitive(safePrev)) lineText += `\n上一步结果：${safePrev}`;
-    }
-    prefixParts.push(lineText);
-  }
-  const header = prefixParts.length ? prefixParts.join("\n") + "\n\n" : "";
-  return header + "用户本次任务（仅按原授权执行，保留所有审批）：\n" + input +
+  return "用户本次任务（仅按原授权执行，保留所有审批）：\n" + input +
     "\n\n请将日志留在此工作会话。需要用户补充时请仅回复「待补充：具体问题」。结束时用两行简述「结果：…」或「失败：…」和「验证：实际检查或未验证」，不含密钥或推理。";
+}
+
+export type WorkUpdate = "dispatch" | keyof typeof phases;
+
+export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string) {
+  line(bot, "assistant", text, task.id);
+  bot.lines[bot.lines.length - 1].workUpdate = stage;
 }
 
 export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string) {
   delete task.attention;
   task.phase = phase;
-  line(bot, "assistant", task.title + " · " + phases[phase] + "\n" + text, task.id);
+  workUpdate(bot, task, phase, task.title + " · " + phases[phase] + "\n" + text);
 }
 
 export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus["report"]>) {
