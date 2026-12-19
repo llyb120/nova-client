@@ -1237,6 +1237,7 @@ impl RelayManager {
         worktree: bool,
         worktree_branch: Option<String>,
         worktree_base: Option<String>,
+        bot_link: Option<crate::personal_bot::SessionLink>,
     ) -> Result<Thread, String> {
         if self.cfg().is_none() {
             return Err("未配置中转站 token".into());
@@ -1269,12 +1270,12 @@ impl RelayManager {
             format!("⏳ 已向 {peer_name} 发起漫游请求，等待对方确认后即可开始…"),
             "info",
         );
+        if let Some(link) = &bot_link { link.identify(&mut thread)?; }
         let thread_id = thread.id.clone();
         {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
-            store.threads.push(thread.clone());
-            store.save();
+            crate::personal_bot::insert_session(&mut store, &mut thread, bot_link.as_ref())?;
         }
         let _ = self.app.emit(EV_THREADS, json!({}));
 

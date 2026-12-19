@@ -33,7 +33,8 @@ test('one server selection for all scenes including effort, never selects a loca
 });
 test('simple submits the server target in scratch without opting into automatic routing', () => {
   const home = readFileSync(new URL('../src/components/HomeView.tsx', import.meta.url), 'utf8');
-  const branch = home.split('} else if (simple) {')[1].split('} else if')[0];
+  assert.match(home, /await startNewSession\(profile/);
+  const branch = readFileSync(new URL('../src/newSession.ts', import.meta.url), 'utf8');
   assert.match(branch, /resolveSimpleModeTarget\(state\.modelOptions\.lyra\?\.serverSceneModels\)/);
   assert.match(branch, /api\.scratchDir\(\)/);
   assert.doesNotMatch(branch, /"lightweight"|sceneModel\(/);

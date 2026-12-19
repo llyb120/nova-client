@@ -45,7 +45,7 @@ function nativeFixture() {
     convertFileSrc: path => path,
     invoke: async (cmd, args = {}) => {
       const t = threads.find(x => x.id === args.threadId);
-      if (["start_bot_work", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn"].includes(cmd)) {
+      if (["claim_bot_input", "create_terminal_thread", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn"].includes(cmd)) {
         calls.push({ cmd, ...structuredClone(args) });
       }
       switch (cmd) {
@@ -66,23 +66,31 @@ function nativeFixture() {
         case "list_threads": return structuredClone(threads);
         case "get_thread": case "get_thread_view": return structuredClone(t);
         case "personal_bot_chat": {
-          const { input } = JSON.parse(args.messages.at(-1).content);
+          const { input, memory } = JSON.parse(args.messages.at(-1).content);
+          // A deterministic readback of the current packet. This verifies
+          // retrieval, revocation and rendering, not model understanding.
+          if (/周报|每周报告/.test(input)) return JSON.stringify({ action: "chat",
+            reply: "测试读回 " + (memory.find(m => m.key === "每周报告")?.value ?? "没有记录") });
           const chat = input.includes("？") || input.startsWith("叫我");
           const action = chat ? "chat" : input.startsWith("用 CSV") ? "continue" : "start";
           return JSON.stringify({ action, title: input.slice(0, 20), reply: chat ? "这是讨论回复。" + "示例\n".repeat(20) : "" });
         }
-        case "create_thread":
-        case "start_bot_work": {
-          if (args.text?.includes("模型不可用")) throw Error("模型配置不可用，请检查 Bot 的模型选择");
-          if (t && args.threadId !== args.requestId) {
-            if (t.owner !== args.botId) throw Error("cross-bot work");
-            run(t, args.text);
-            return;
-          }
-          if (t) throw Error("duplicate work");
+        case "claim_bot_input": {
+          if (!t || args.botId !== t.owner) throw Error("cross-bot work");
+          if (t.requests.includes(args.requestId)) return false;
+          t.requests.push(args.requestId);
+          save();
+          return true;
+        }
+        case "create_terminal_thread":
+        case "create_thread": {
+          const link = args.botLink;
+          if (link && threads.some(item => item.id === link.requestId)) throw Error("duplicate work");
+          if (link && window.invalidModel) throw Error("模型配置不可用，请检查 Bot 的模型选择");
           const thread = {
-            personalWork: !!args.botId, owner: args.botId, id: args.threadId || "manual", title: args.threadId ? "实际工作" : "手动会话", cwd: args.cwd,
-            agentKind: "lyra", model: args.target?.model || args.model, createdAt: Date.now(), updatedAt: Date.now(),
+            personalWork: !!link, owner: link?.botId, id: link?.requestId || "manual", title: link ? "实际工作" : "手动会话", cwd: args.cwd,
+            requests: [link?.requestId], terminalThread: cmd === "create_terminal_thread", terminalConfig: args.terminalConfig,
+            agentKind: "lyra", model: args.model, createdAt: Date.now(), updatedAt: Date.now(),
             starred: false, running: false, unreadTurns: 0, items: [],
           };
           threads.unshift(thread);
@@ -127,7 +135,30 @@ try {
   const bot = page.locator(".bot-panel");
   const button = name => bot.getByRole("button", { name, exact: true });
   const message = label("Bot 消息");
-  const starts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "start_bot_work" && c.threadId === c.requestId));
+  const starts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink)
+    .map(c => ({ ...c.botLink, threadId: c.botLink.requestId, model: c.model, cwd: c.cwd,
+      text: window.calls.find(p => p.cmd === "send_prompt" && p.threadId === c.botLink.requestId)?.text ?? "" })));
+  const pasteAttachment = async composer => {
+    await composer.locator("textarea").evaluate(el => {
+      const files = new DataTransfer();
+      files.items.add(new File(["synthetic"], "fixture.txt", { type: "text/plain" }));
+      el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: files }));
+    });
+    await composer.locator(".image-chip[title='fixture.txt']").waitFor();
+  };
+  const chooseProfile = async (name, model) => {
+    await bot.getByRole("button", { name, exact: true }).click();
+    const panel = page.locator(".session-profile");
+    await panel.locator('button.pill[title^="模型"]').click();
+    const term = model.split("/")[1];
+    await page.locator(".sel-pop .sel-search").fill(term);
+    const drill = page.locator(".sel-pop .sel-group-row").first();
+    if (await drill.isVisible()) await drill.click();
+    await page.locator(".sel-pop .sel-item").first().click();
+    if (model.includes("override")) await pasteAttachment(panel);
+    await panel.locator(".composer-btn.send").click();
+    await panel.waitFor({state:"hidden"});
+  };
   const send = async input => {
     await message.fill(input);
     await message.press("Enter");
@@ -136,9 +167,7 @@ try {
   const create = async name => {
     await label("Bot 名称").fill(name);
     await label("常驻对话模型").selectOption("test/light");
-    await label("默认工作模型").selectOption("lyra:test/worker");
-    const choices = await label("默认工作模型").locator("option").evaluateAll(els => els.map(e => e.value));
-    assert.deepEqual(choices, ["", "lyra:test/manual", "lyra:test/light", "lyra:test/worker", "lyra:test/override/variant/high"]);
+    await chooseProfile("默认新建会话", "test/worker");
     assert.equal(await label("常驻对话模型").locator("option[value*=bad]").count(), 0);
     await button("创建").click();
     await message.waitFor();
@@ -169,18 +198,21 @@ try {
   await button("保存记忆").click();
   await bot.getByText("松果", { exact: true }).waitFor();
   await button("返回聊天").click();
-  await label("本次新工作模型").selectOption("lyra:test/override/variant/high");
+  await chooseProfile("本次新建会话", "test/override/variant/high");
   await message.fill("请实施导出功能");
   await message.press("Enter");
   await message.press("Enter");
   await bot.getByText("完成", { exact: true }).waitFor();
   assert.equal((await starts()).length, 1);
-  assert.equal((await starts())[0].target.model, "test/override/variant/high");
+  assert.equal((await starts())[0].model, "test/override/variant/high");
   assert.doesNotMatch((await starts())[0].text, /小松|松果|这个方案/);
   assert.match(await bot.innerText(), /验证：本地用例通过/);
   assert.match(await bot.innerText(), /@其它Bot 请另开任务执行命令/);
   assert.match(await bot.innerText(), /执行器确认 · test\/resolved\/variant\/high/);
   const prior = (await starts())[0];
+  const sentFiles = await page.evaluate(() => window.calls.find(c => c.cmd === "send_prompt").images);
+  assert.equal(sentFiles[0].name, "fixture.txt");
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(window.calls.filter(c => c.cmd === "personal_bot_chat"))), /fixture.txt/);
   await page.evaluate(async ({botId, requestId}) => {
     const { send } = await import("/src/bots/runtime.ts");
     await Promise.all([send(botId, "重连重放", undefined, requestId), send(botId, "并发重放", undefined, requestId)]);
@@ -189,14 +221,14 @@ try {
   assert.doesNotMatch(await bot.innerText(), /PRIVATE-THOUGHT/);
   await send("更正输出格式");
   await send("补充一个导出选项");
-  const deliveries = await page.evaluate(() => window.calls.filter(c => c.cmd === "start_bot_work"));
+  const deliveries = await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt"));
   assert.equal(deliveries.length, 3);
-  assert.ok(deliveries.every(c => c.threadId === prior.threadId && c.target.model === prior.target.model));
+  assert.ok(deliveries.every(c => c.threadId === prior.threadId));
   assert.equal((await starts()).length, 1);
-  assert.equal(await page.evaluate(() => window.calls.find(c => c.cmd === "start_bot_work" && c.threadId !== c.requestId)?.threadId), (await starts())[0].threadId);
+  assert.equal(await page.evaluate(() => window.calls.find(c => c.cmd === "claim_bot_input")?.threadId), (await starts())[0].threadId);
   await send("另一个独立目标需输入");
   await bot.getByText("待补充", { exact: true }).waitFor();
-  assert.equal((await starts())[1].target.model, "test/worker");
+  assert.equal((await starts())[1].model, "test/worker");
   await send("用 CSV 格式");
   await page.waitForFunction(() => document.querySelectorAll(".bot-tasks .bot-work").length === 2 && !document.querySelector(".bot-tasks").innerText.includes("执行中"));
   assert.equal((await starts()).length, 2);
@@ -318,7 +350,8 @@ try {
   await bot.getByText(/需要审批，请打开工作会话确认/).waitFor();
   await send("补充无需等待审批");
   await bot.getByText(/Bot 不会代为确认/).waitFor();
-  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "start_bot_work").length), 1);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 1);
+  await page.evaluate(() => { window.invalidModel = true; });
   await send("独立目标模型不可用");
   await bot.getByText(/模型配置不可用/).waitFor();
   assert.equal((await starts()).length, 2);
@@ -330,17 +363,61 @@ try {
   assert.equal(await page.evaluate(() => localStorage.getItem("fd:lastUsedModel")), "test/manual");
   await page.locator(".sidebar-rail").getByLabel("新建会话", {exact: true}).click();
   await page.locator(".home-composer textarea").fill("手动会话测试");
+  await pasteAttachment(page.locator(".home-composer"));
   await page.locator(".home-composer .composer-btn.send").click();
-  await page.waitForFunction(() => window.calls.some(c => c.cmd === "create_thread"));
-  const manual = await page.evaluate(() => window.calls.find(c => c.cmd === "create_thread"));
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "create_thread" && !c.botLink));
+  const manual = await page.evaluate(() => window.calls.find(c => c.cmd === "create_thread" && !c.botLink));
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "send_prompt" && c.threadId === "manual"));
+  assert.deepEqual(await page.evaluate(() => window.calls.find(c => c.cmd === "send_prompt" && c.threadId === "manual").images), sentFiles);
   assert.equal(manual.model, "test/manual");
   assert.equal(manual.cwd, "/synthetic");
   assert.equal(manual.autoScene, undefined);
   assert.equal((await starts()).length, 2);
+  // Force compaction in the real conversation store, then exercise the
+  // actual composer before and after a complete remount.
+  await label("选择 竹").click();
+  await page.evaluate(async () => {
+    const { send, current } = await import("/src/bots/runtime.ts");
+    const id = current().id;
+    for (let i = 0; i < 66; i++) {
+      if (!await send(id, "长谈第" + i + "段，今天适合聊天吗？")) throw Error("missing turn");
+    }
+  });
+  assert.ok((await chatCalls()).some(c => tail(c.messages).recap?.length));
+  const askPreference = async (question, expected) => {
+    await send(question);
+    const outbound = (await chatCalls()).at(-1).messages;
+    const packet = tail(outbound);
+    assert.equal(packet.input, question);
+    assert.equal(packet.memory.find(m => m.key === "每周报告")?.value, expected);
+    assert.equal(await bot.locator(".bot-assistant").last().innerText(), "测试读回 " + (expected ?? "没有记录"));
+    return outbound;
+  };
+  await send("记住 偏好：每周报告：紫藤体");
+  const taught = await askPreference("每周报告我想用什么样式？", "紫藤体");
+  await send("更正记忆 每周报告：橙月体");
+  const updated = await askPreference("周报该选哪种格式？", "橙月体");
+  assert.deepEqual(updated.slice(0, taught.length), taught);
+  assert.equal(tail(updated).corrections.at(-1).value, "橙月体");
+  assert.equal((await starts()).length, 2);
+  await page.reload();
+  await label("选择 竹").click();
+  const reopened = await askPreference("给我复述一下周报的排版偏好？", "橙月体");
+  assert.deepEqual(reopened.slice(0, updated.length), updated);
+  await send("忘记 每周报告");
+  const forgotten = await askPreference("周报格式还记得吗？", undefined);
+  assert.equal(tail(forgotten).corrections.at(-1).value, null);
+  await page.reload();
+  await label("选择 竹").click();
+  await askPreference("每周报告该用哪种字体？", undefined);
+  await label("选择 松").click();
+  const separate = await askPreference("周报用什么字体？", undefined);
+  assert.doesNotMatch(JSON.stringify(separate), /紫藤体|橙月体/);
+  assert.equal((await starts()).length, 0);
   assert.deepEqual(errors, []);
   console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
 } catch (e) {
-  console.error(await page?.evaluate(() => ({ text: document.body.innerText.slice(0, 900), calls: window.calls?.map(c => c.cmd) })));
+  console.error(await page?.evaluate(() => ({ profile: document.querySelector(".session-profile")?.innerText?.slice(0,350), pop: document.querySelector(".sel-pop")?.innerText, text: document.body.innerText.slice(0, 900), calls: window.calls?.map(c => c.cmd) })));
   throw e;
 } finally {
   await browser?.close();

@@ -5,10 +5,16 @@ import { expire, prepareBook } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { showToast, state } from "../store";
+import { showToast, state, sendPromptTo } from "../store";
+import { startNewSession, terminalMenu, type SessionProfile } from "../newSession";
+import { enqueuePrompt, failedQueueIds, queuedPrompts, removeQueuedPrompt, releasePromptQueue } from "../promptQueue";
+import { enqueueTerminalPrompt, terminalQueueFailedIds, terminalQueuedPrompts, removeTerminalQueuedPrompt, holdTerminalPromptQueue } from "../terminalPromptQueue";
+import { getTerminalGroup, sendTerminalCancel } from "../terminalSessions";
+import type { PromptImage } from "../types";
+import { projectTerminal } from "./terminalStatus";
 import {
   active, appendInput, applyReport, decide, finish, line, newBot, publicText, selectedTask,
-  sensitive, workInput, type Bot, type BotSettings, type Task, type WorkTarget, type WorkStatus,
+  sensitive, workInput, type Bot, type BotSettings, type Task, type WorkStatus,
 } from "./conversation";
 
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
@@ -70,9 +76,9 @@ export function select(id: string) {
 }
 
 export async function saveBot(settings: BotSettings, id?: string) {
-  if (!settings.name.trim() || !settings.model || !settings.worker.model) throw Error("请填写名称并选择两个模型");
+  if (!settings.name.trim() || !settings.model || (!settings.profile?.model && settings.profile?.terminalMenuId === undefined)) throw Error("请填写名称并选择对话模型和工作会话");
   const bot = id ? undefined : newBot(settings);
-  const saved = await edit(id ?? bot!.id, b => { Object.assign(b, settings); }, bot);
+  const saved = await edit(id ?? bot!.id, b => { Object.assign(b, settings); delete b.worker; delete b.cwd; }, bot);
   if (saved) select(saved.id);
 }
 
@@ -86,15 +92,40 @@ export async function removeBot(id: string) {
   if (botId() === id) select(bots()[0]?.id ?? "");
 }
 
-function status(botId: string, threadId: string, after: number) {
+export function sessionProfile(bot: BotSettings): SessionProfile {
+  return bot.profile ?? {
+    cwd: bot.cwd ?? "", freshScratch: !bot.cwd, roam: null, terminalMenuId: undefined,
+    quote: "", agentKind: bot.worker?.agentKind ?? "lyra", model: bot.worker?.model ?? "",
+    mode: state.settings?.defaultMode ?? "build", reasoningEffort: bot.worker?.reasoningEffort ?? "",
+  };
+}
+
+async function status(botId: string, threadId: string, after: number) {
   if (!localBots()) throw Error("Bot 仅可在本机使用");
-  return invoke<WorkStatus | null>("bot_work_status", { botId, threadId, after });
+  const bot = bots().find(b => b.id === botId);
+  const task = bot?.tasks.find(t => t.id === threadId);
+  const input = bot?.lines.find(l => l.id === task?.request && l.role === "user")?.text;
+  const expected = input && workInput(input);
+  const found = await invoke<WorkStatus | null>("bot_work_status", { botId, threadId, after, expected });
+  if (!found || !task || !localBots()) return found;
+  if (queuedPrompts().some(p => p.id === task.request) || terminalQueuedPrompts().some(p => p.id === task.request)) {
+    found.running = true;
+    found.attention = failedQueueIds().has(task.request) || terminalQueueFailedIds().has(task.request) ? "队列发送失败" : "已排队";
+    found.report = null;
+    return found;
+  }
+  if (!found.terminal || found.terminal === "command") return found;
+  // Read the same public transcript and PTY lifecycle as TerminalSessionView.
+  // No screen scraping, agent-specific commands, or terminal output as input.
+  const [turns, live] = await Promise.all([api.getAgyTerminalTurns(threadId), api.getTerminalCliState(threadId)]);
+  const tab = getTerminalGroup("thread:" + threadId).tabs()[0];
+  return projectTerminal(found, turns, live, tab?.status(), task, expected);
 }
 
 const busy = new Set<string>();
 const recent = new Map<string, { input: string; at: number }>();
 
-export async function send(id: string, text: string, override?: WorkTarget, requestId = uuid()) {
+export async function send(id: string, text: string, override?: SessionProfile, requestId = uuid(), images: PromptImage[] = []) {
   const input = text.trim();
   if (!input || busy.has(id) || !localBots()) return false;
   if (sensitive(input) || publicText(input) !== input) throw Error("请移除密钥或私有推理后再发送");
@@ -118,6 +149,8 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
       : decide(raw, input, previous);
     const continuing = decision.action === "continue" && previous;
     const before = continuing ? await status(id, continuing.id, continuing.after) : null;
+    const profile = override ?? sessionProfile(snapshot);
+    const preset = decision.action === "start" ? terminalMenu(profile.terminalMenuId) : undefined;
     const saved = await edit(id, bot => {
       if (bot.pending !== request) return false;
       delete bot.pending;
@@ -131,9 +164,12 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
         const original = bot.tasks.find(t => t.id === continuing.id);
         if (!original || !before) return respond("原工作会话不可用，未重复派发。请确认是否另开工作。");
         if (original.phase === "cancelling" || original.phase === "starting") return respond("工作正在切换状态，请稍后补充。");
-        if (override && (override.model !== before.target.model || override.agentKind !== before.target.agentKind ||
-          (override.reasoningEffort ?? null) !== (before.reasoningEffort ?? null))) {
-          return respond("继续工作沿用原会话模型。如需更换，请在右侧工作会话选择后再补充。");
+        if (override && (override.terminalMenuId !== original.menuId ||
+          (!original.terminal && (override.model !== before.target.model || override.agentKind !== before.target.agentKind)))) {
+          return respond("继续工作沿用原会话配置。如需更改，请在右侧工作会话操作。");
+        }
+        if (before.terminal === "command" || before.attention || original.attention) {
+          return respond("请在原工作会话处理终端输入、排队或审批。");
         }
         if (before.report && (active(original) || original.phase === "waiting")) applyReport(bot, original, before.report);
         if (original.approval || state.permissions.some(p => p.threadId === original.id)) return respond("请在原工作会话处理审批，Bot 不会代为确认。");
@@ -143,7 +179,9 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
         delete task.confirmed;
       } else {
         task = {
-          id: request, title: decision.title, target: override ?? snapshot.worker, phase: "starting",
+          id: request, title: decision.title, target: { agentKind: profile.agentKind, model: preset ? preset.model || "" : profile.model,
+            reasoningEffort: preset ? undefined : profile.reasoningEffort || undefined },
+          terminal: preset ? preset.mode ?? "command" : undefined, menuId: preset?.id, sessionName: preset?.name, phase: "starting",
           request, linked: false, started: Date.now(), after: 0,
         };
         bot.tasks.push(task);
@@ -157,12 +195,22 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
     const task = saved?.tasks.find(t => t.request === request);
     if (!task) return true;
     if (!localBots()) throw Error("请返回本机");
-    const cwd = continuing ? "" : snapshot.cwd || await api.scratchDir();
-    if (!localBots()) throw Error("请返回本机");
-    await invoke("start_bot_work", {
-      botId: id, threadId: task.id, requestId: request, cwd, target: task.target,
-      reasoningEffort: task.target.reasoningEffort ?? null, text: workInput(input),
-    });
+    const text = workInput(input);
+    if (continuing) {
+      const claimed = await invoke<boolean>("claim_bot_input", { botId: id, threadId: task.id, requestId: request });
+      if (!claimed) return true;
+      if (!localBots()) throw Error("请返回本机");
+      if (task.terminal) {
+        enqueueTerminalPrompt(task.id, text, images, request);
+      } else if (before?.running) {
+        enqueuePrompt(task.id, text, images, request);
+      } else {
+        await sendPromptTo(task.id, text, images).finally(() => releasePromptQueue(task.id));
+      }
+    } else {
+      const threadId = await startNewSession(profile, { text, images }, { botId: id, requestId: request });
+      if (threadId !== task.id) throw Error("会话登记未确认，请查看工作区");
+    }
     // A dispatch acknowledgement can precede the executor's running flag.
     // Keep "starting" until that flag (or an already completed turn) is visible.
     const receipt = localBots() ? await status(id, task.id, task.after).catch(() => null) : null;
@@ -171,7 +219,9 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
       if (!work || work.phase !== "starting") return false;
       work.linked = true;
       work.confirmed = receipt?.confirmed;
-      if (receipt?.report) applyReport(bot, work, receipt.report);
+      work.attention = receipt?.attention;
+      if (work.terminal === "command") finish(bot, work, "waiting", manualNotice);
+      else if (receipt?.report) applyReport(bot, work, receipt.report);
       else if (receipt?.running) work.phase = "running";
     });
     return true;
@@ -209,7 +259,21 @@ export async function cancel(id: string, taskId: string) {
     else { t.phase = "cancelling"; t.started = Date.now(); }
   });
   if (saved?.tasks.find(t => t.id === taskId)?.phase === "cancelling" && localBots()) {
-    try { await api.cancelTurn(taskId); }
+    try {
+      if (found.attention === "已排队" || found.attention === "队列发送失败") {
+        if (!(original.terminal ? removeTerminalQueuedPrompt(original.request) : removeQueuedPrompt(original.request))) {
+          throw Error("队列已变化，请在工作会话中核对。");
+        }
+        await edit(id, b => {
+          const task = b.tasks.find(t => t.request === original.request);
+          if (task?.phase === "cancelling") finish(b, task, "cancelled", "已从会话队列移除。");
+        });
+      } else if (found.terminal) {
+        const tab = getTerminalGroup("thread:" + taskId).tabs()[0];
+        if (!tab || !sendTerminalCancel(tab)) throw Error("终端未就绪，请打开原会话核对。");
+        holdTerminalPromptQueue(taskId);
+      } else await api.cancelTurn(taskId);
+    }
     catch (e) {
       await edit(id, b => {
         const t = b.tasks.find(t => t.id === taskId);
@@ -220,19 +284,21 @@ export async function cancel(id: string, taskId: string) {
   }
 }
 
+const manualNotice = "命令终端已创建。请打开工作会话检查草稿后手动发送，终端不提供结构化结果。";
 const watched = (task: Task) => active(task) || task.phase === "waiting";
 
 async function reconcile(id: string, snapshot: Task) {
-  if (!watched(snapshot) || (busy.has(id) && snapshot.phase === "starting")) return;
+  if ((snapshot.terminal === "command" && snapshot.phase === "waiting") || !watched(snapshot) || (busy.has(id) && snapshot.phase === "starting")) return;
   const found = await status(id, snapshot.id, snapshot.after);
-  const grace = Date.now() - snapshot.started < 12000;
-  const changed = found?.running && (snapshot.phase === "starting" || snapshot.phase === "waiting" || found.confirmed !== snapshot.confirmed);
-  if (!found?.report && !changed && (found?.running || grace || (found && snapshot.phase === "waiting"))) return;
+  const grace = Date.now() - snapshot.started < (found?.worktree || found?.roaming || found?.terminal ? 90000 : 12000);
+  const changed = found?.running && (snapshot.phase === "starting" || snapshot.phase === "waiting" || found.confirmed !== snapshot.confirmed || snapshot.attention !== found.attention);
+  if (found?.terminal !== "command" && !found?.report && !changed && (found?.running || grace || (found && snapshot.phase === "waiting"))) return;
   await edit(id, bot => {
     const task = bot.tasks.find(t => t.id === snapshot.id);
     if (!task || task.request !== snapshot.request || task.after !== snapshot.after || !watched(task)) return false;
-    if (found) { task.linked = true; task.confirmed = found.confirmed; }
-    if (found?.report) applyReport(bot, task, found.report);
+    if (found) { task.linked = true; task.confirmed = found.confirmed; task.attention = found.attention; }
+    if (found?.terminal === "command") finish(bot, task, "waiting", manualNotice);
+    else if (found?.report) applyReport(bot, task, found.report);
     else if (found?.running) { if (task.phase !== "cancelling") task.phase = "running"; }
     else if (!grace) finish(bot, task, "interrupted", "未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。");
     else return false;

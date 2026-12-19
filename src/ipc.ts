@@ -1,3 +1,4 @@
+import type { SessionLink } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import type { AgyAskSubmissionItem } from "./agyTerminalPrompt";
 import type { ExclusiveChatIdentity } from "./components/ExclusiveChatMark";
@@ -264,6 +265,7 @@ export const api = {
     worktreeBranch: string | null = null,
     worktreeBase: string | null = null,
     parentThreadId: string | null = null,
+    botLink?: SessionLink,
   ) =>
     invoke<Thread>("create_thread", {
       cwd,
@@ -276,6 +278,7 @@ export const api = {
       worktreeBranch,
       worktreeBase,
       parentThreadId,
+      ...(botLink ? { botLink } : {}),
     }),
   createStageThread: (sourceThreadId: string, inheritSourceModel = false) =>
     invoke<Thread>("create_stage_thread", { sourceThreadId, inheritSourceModel }),
@@ -283,11 +286,13 @@ export const api = {
     cwd: string,
     title?: string | null,
     terminalConfig?: TerminalSessionConfig | null,
+    botLink?: SessionLink,
   ) =>
     invoke<Thread>("create_terminal_thread", {
       cwd,
       title: title ?? null,
       terminalConfig: terminalConfig ?? null,
+      ...(botLink ? { botLink } : {}),
     }),
   getAgyTerminalPrompts: (threadId: string) =>
     invoke<AgyUserPrompt[]>("get_agy_terminal_prompts", { threadId }),
@@ -512,6 +517,7 @@ export const api = {
     worktree = false,
     worktreeBranch: string | null = null,
     worktreeBase: string | null = null,
+    botLink?: SessionLink,
   ) =>
     invoke<Thread>("create_roaming_thread", {
       peerToken,
@@ -524,6 +530,7 @@ export const api = {
       worktree,
       worktreeBranch,
       worktreeBase,
+      ...(botLink ? { botLink } : {}),
     }),
   respondRoamRequest: (
     reqId: string,

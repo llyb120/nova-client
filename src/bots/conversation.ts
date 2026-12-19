@@ -1,5 +1,6 @@
 import { newBrowserUuid as uuid } from "../browserUuid.ts";
-import type { ModelTarget } from "../types";
+import type { SessionProfile } from "../newSession";
+import type { TerminalMenuMode, ModelTarget } from "../types";
 import { capture, expire, recall, takeChanges, type MemoryBook } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
 export { sensitive, publicText } from "./privacy.ts";
@@ -16,10 +17,14 @@ export const phases = {
 };
 export type Task = {
   id: string; title: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
+  terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; attention?: string;
   request: string; after: number; started: number; linked: boolean; approval?: boolean;
 };
 export type BotSettings = {
-  name: string; model: string; worker: WorkTarget; cwd: string; remember: boolean;
+  profile?: SessionProfile;
+  name: string; model: string; remember: boolean;
+  /** Read legacy Bot settings on upgrade. New profiles use the Home composer. */
+  worker?: WorkTarget; cwd?: string;
 };
 export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
@@ -27,6 +32,7 @@ export type Bot = BotSettings & MemoryBook & {
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
+  terminal?: TerminalMenuMode; attention?: string; roaming?: boolean; worktree?: boolean;
   report: { id: number; reason: string; answer: string } | null;
 };
 
@@ -120,6 +126,7 @@ export function workInput(input: string) {
 }
 
 export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string) {
+  delete task.attention;
   task.phase = phase;
   line(bot, "assistant", task.title + " · " + phases[phase] + "\n" + text, task.id);
 }
@@ -128,9 +135,13 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
   if (report.id <= task.after) return;
   task.after = report.id;
   const text = publicText(report.answer);
-  const requested = task.target.model.match(/\/variant\/(minimal|low|medium|high|xhigh|max|ultra)$/)?.[1];
+  const requested = !task.terminal && task.target.model.match(/\/variant\/(minimal|low|medium|high|xhigh|max|ultra)$/)?.[1];
   if (requested && task.confirmed && !task.confirmed.endsWith("/variant/" + requested)) {
     finish(bot, task, "failed", "执行器确认的推理档与请求不符，请核对工作会话。未自动重试。");
+    return;
+  }
+  if (task.terminal && task.target.model && task.confirmed && task.confirmed !== task.target.model && report.reason === "end_turn") {
+    finish(bot, task, "failed", "终端回报的模型名与请求不一致，请打开工作会话核对型号或别名。未自动重试。");
     return;
   }
   const question = text.match(/^待补充[：:]\s*(.+)/s);

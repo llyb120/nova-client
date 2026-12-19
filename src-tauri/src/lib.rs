@@ -1918,6 +1918,7 @@ async fn create_thread(
     worktree_base: Option<String>,
     parent_thread_id: Option<String>,
     auto_scene: Option<String>,
+    bot_link: Option<personal_bot::SessionLink>,
 ) -> Result<Thread, String> {
     let dir = std::path::Path::new(&cwd);
     if !dir.is_dir() {
@@ -1953,6 +1954,10 @@ async fn create_thread(
             }
             thread.auto_scene = Some("computer".into());
         }
+    }
+    if let Some(link) = &bot_link {
+        link.identify(&mut thread)?;
+        personal_bot::validate_chat(&state, &thread)?;
     }
     let branch = worktree_branch.as_deref().unwrap_or("").trim();
     let base = worktree_base.as_deref().unwrap_or("").trim();
@@ -1992,8 +1997,7 @@ async fn create_thread(
             );
             {
                 let mut store = state.store.lock().unwrap();
-                store.threads.push(thread.clone());
-                store.save();
+                personal_bot::insert_session(&mut store, &mut thread, bot_link.as_ref())?;
             }
             if !repo.contains(SCRATCH_MARK) {
                 state.projects.lock().unwrap().touch(&repo);
@@ -2030,8 +2034,7 @@ async fn create_thread(
         let thread_id = thread.id.clone();
         {
             let mut store = state.store.lock().unwrap();
-            store.threads.push(thread.clone());
-            store.save();
+            personal_bot::insert_session(&mut store, &mut thread, bot_link.as_ref())?;
         }
         if !repo.contains(SCRATCH_MARK) {
             state.projects.lock().unwrap().touch(&repo);
@@ -2107,8 +2110,7 @@ async fn create_thread(
     let project_dir = thread.cwd.clone();
     {
         let mut store = state.store.lock().unwrap();
-        store.threads.push(thread.clone());
-        store.save();
+        personal_bot::insert_session(&mut store, &mut thread, bot_link.as_ref())?;
     }
     state.relay.publish_roaming_stage(&thread);
     // 临时会话目录不进入最近项目列表
@@ -2128,12 +2130,17 @@ async fn create_terminal_thread(
     cwd: String,
     title: Option<String>,
     terminal_config: Option<threads::TerminalSessionConfig>,
+    bot_link: Option<personal_bot::SessionLink>,
 ) -> Result<Thread, String> {
     let dir = std::path::Path::new(&cwd);
     if !dir.is_dir() {
         return Err(format!("目录不存在：{cwd}"));
     }
     let mut thread = Thread::new(cwd, AgentKind::Lyra, None, None, None, false);
+    if let Some(link) = &bot_link {
+        link.identify(&mut thread)?;
+        personal_bot::validate_preset(&state.settings.lock().unwrap(), terminal_config.as_ref())?;
+    }
     thread.terminal_thread = true;
     thread.terminal_config = terminal_config.map(|cfg| {
         let menu_item_id = cfg
@@ -2273,8 +2280,7 @@ async fn create_terminal_thread(
         .unwrap_or_else(|| thread.cwd.clone());
     {
         let mut store = state.store.lock().unwrap();
-        store.threads.push(thread.clone());
-        store.save();
+        personal_bot::insert_session(&mut store, &mut thread, bot_link.as_ref())?;
     }
     if !project_dir.contains(SCRATCH_MARK) {
         state.projects.lock().unwrap().touch(&project_dir);
@@ -5322,6 +5328,7 @@ async fn create_roaming_thread(
     worktree: Option<bool>,
     worktree_branch: Option<String>,
     worktree_base: Option<String>,
+    bot_link: Option<personal_bot::SessionLink>,
 ) -> Result<Thread, String> {
     let relay = state.relay.clone();
     let default_mode = {
@@ -5343,6 +5350,7 @@ async fn create_roaming_thread(
             worktree.unwrap_or(false),
             worktree_branch.filter(|s| !s.trim().is_empty()),
             worktree_base.filter(|s| !s.trim().is_empty()),
+            bot_link,
         )
         .await
 }
@@ -6074,7 +6082,7 @@ pub fn run() {
             import_codex_accounts,
             create_thread,
             personal_bot::personal_bot_chat,
-            personal_bot::start_bot_work,
+            personal_bot::claim_bot_input,
             personal_bot::bot_work_status,
             create_terminal_thread,
             create_stage_thread,

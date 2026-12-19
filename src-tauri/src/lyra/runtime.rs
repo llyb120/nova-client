@@ -196,9 +196,15 @@ impl LyraRuntime {
             let session_id = thread.acp_session_id.clone();
             let item = show_user.then(|| thread.push_user(text.clone(), images.clone()));
             if show_user && thread.title == "新会话" {
-                let fallback = derive_title(&text, !images.is_empty());
-                thread.title = fallback.clone();
-                title_job = Some((text.clone(), fallback));
+                if thread.bot_work.is_some() {
+                    // Keep delegated input out of the optional title provider.
+                    let goal = text.lines().nth(1).unwrap_or(&text);
+                    thread.title = format!("Bot · {}", derive_title(goal, !images.is_empty()));
+                } else {
+                    let fallback = derive_title(&text, !images.is_empty());
+                    thread.title = fallback.clone();
+                    title_job = Some((text.clone(), fallback));
+                }
                 let _ = self.app.emit(EV_THREADS, json!({}));
             }
             if let Some(item) = &item {

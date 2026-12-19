@@ -285,7 +285,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
     if (!next) return;
     setPicked(true);
     void pickThreadModel(kind, next);
-  }, () => isFocused() && !running() && !simpleMode()));
+  }, () => isFocused() && !running() && !simpleMode() && !document.querySelector(".session-profile-overlay")));
   // createMemo 会立即求值，必须在本地/漫游模型依赖初始化后创建。
   const contextUsage = createMemo(() => {
     const latestTurn = view.items().findLast(item => item.type === "turn" && item.contextTokens != null);

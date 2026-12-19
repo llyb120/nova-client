@@ -1,3 +1,4 @@
+import type { SessionLink } from "./types";
 import { newBrowserUuid } from "./browserUuid";
 import { nextRunningThread } from "./nextRunningThread";
 import { listen } from "@tauri-apps/api/event";
@@ -1680,6 +1681,7 @@ export async function createRoamingThread(
   worktreeBranch = "",
   worktreeBase = "",
   targetColumnId?: string | null,
+  botLink?: SessionLink,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
@@ -1696,6 +1698,7 @@ export async function createRoamingThread(
     worktree,
     worktreeBranch.trim() || null,
     worktreeBase.trim() || null,
+    botLink,
   );
   rememberThreadSnapshot(t);
   if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
@@ -2293,6 +2296,7 @@ export async function createThread(
   worktreePrompt?: PromptDraft,
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
+  botLink?: SessionLink,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
@@ -2310,24 +2314,27 @@ export async function createThread(
       worktree,
       worktreeBranch.trim() || null,
       worktreeBase.trim() || null,
+      null,
+      botLink,
     );
   } catch (err) {
-    if (delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    if (!botLink && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
     throw err;
   }
   rememberThreadSnapshot(t);
   if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
-  void applyPendingPreset(t.id);
+  if (!botLink) void applyPendingPreset(t.id);
   if (delegateDraft?.enabled && delegateDraft.targets.length > 0) {
     try {
       await applyDelegateDraftToThread(t.id, delegateDraft);
     } catch (err) {
+      if (botLink) throw err;
       showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
   const storedAgentKind = t.agentKind;
-  lastUsed.setMode(storedAgentKind, t.mode ?? "");
-  lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
+  if (!botLink) lastUsed.setMode(storedAgentKind, t.mode ?? "");
+  if (!botLink) lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
   const meta = threadMetaFromThread(t, false);
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
@@ -2393,6 +2400,7 @@ export async function createTerminalThread(
   draft?: PromptDraft,
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
+  botLink?: SessionLink,
 ): Promise<string> {
   const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
   const initialCurrentId = state.currentId;
@@ -2439,20 +2447,21 @@ export async function createTerminalThread(
   };
   let t: Thread;
   try {
-    t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig);
+    t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig, botLink);
   } catch (err) {
-    if (supportsDelegate && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    if (!botLink && supportsDelegate && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
     throw err;
   }
-  if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
   rememberThreadSnapshot(t);
   if (supportsDelegate && delegateDraft?.enabled && delegateDraft.targets.length > 0) {
     try {
       await applyDelegateDraftToThread(t.id, delegateDraft);
     } catch (err) {
+      if (botLink) throw err;
       showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
   const meta: ThreadMeta = {
     ...threadMetaFromThread(t, false),
     terminalThread: true,

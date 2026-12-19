@@ -1,4 +1,3 @@
-import { BotPanel } from "./components/BotPanel";
 import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { listen } from "@tauri-apps/api/event";
@@ -19,6 +18,7 @@ import { SessionSearchModal } from "./components/SessionSearchModal";
 import { PaneColumnsHost } from "./components/PaneColumnsHost";
 import { GlobalRightDock, rightDockDocked } from "./components/GlobalRightDock";
 import { HomeView } from "./components/HomeView";
+import { BotPanel } from "./components/BotPanel";
 import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";

@@ -93,3 +93,49 @@
 }
 
 .bot-panel .bot-model { display: block; white-space: normal; overflow-wrap: anywhere; padding: 0 4px; }
+.bot-panel .bot-session-choice {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.bot-form > .bot-session-choice { flex: none; }
+.session-profile-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 180;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  background: rgb(0 0 0 / 34%);
+}
+.home.session-profile {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 20px;
+  border-radius: 18px;
+  width: min(760px, 96vw);
+  height: auto;
+  max-height: 94vh;
+  background: var(--bg-panel);
+  color: var(--text);
+  overflow-y: auto;
+}
+.session-profile .home-center { width: 100%; padding: 0; margin: 0; }
+.session-profile .home-center > :not(.home-composer-shell) { display: none; }
+.session-profile .home-intro, .session-profile .recent { display: none; }
+.session-profile .bot-row { display: flex; align-items: center; justify-content: space-between; }
+.session-profile h3, .session-profile p { margin: 0; }
+.session-profile p { font-size: 12px; color: var(--text-muted); }
+.session-profile .composer-btn.send { width: auto; padding: 6px 12px; white-space: nowrap; }
+.session-profile textarea[hidden] { display: none; }
+.session-profile > button, .session-profile .bot-row button {
+  padding: 6px 12px; background: var(--bg-input); color: var(--text); border-radius: 8px;
+}

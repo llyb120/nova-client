@@ -5,6 +5,7 @@ import { isWebStarlinkMode } from "../starlink/env";
 import { message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, deep, For, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
 
+import { menuRevision, startNewSession, type SessionProfile, type SessionInput, type StartOptions } from "../newSession";
 import { api } from "../ipc";
 import { latestFireStage } from "../threadDisplay";
 import { rememberPromptDraft, takePromptDraft, saveSessionDraft, takeSessionDraft } from "../promptDraft";
@@ -14,10 +15,6 @@ import {
   type PromptHistoryItem,
 } from "../promptHistory";
 import {
-  createRoamingThread,
-  createTerminalThread,
-  createThread,
-  createThreadOptimistic,
   enabledAgentKinds,
   ensureModelOptions,
   ensurePeerBranches,
@@ -29,18 +26,16 @@ import {
   refreshSlashCommands,
   resolveAvailableModel,
   roamingPeers,
-  sendPromptTo,
   setHeadlessBrowserEnabled,
   state,
   takePendingNewSessionSeed,
-  assertBuiltinPrompt,
 } from "../store";
 import { takeNewSessionDelegateDraft, ensureDelegateSnapshot } from "../orchestrator";
 import { mountSessionShortcuts } from "../sessionShortcuts";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
 import { resolveSimpleModeTarget } from "../simpleMode";
-import { agentLabel, isScratch, threadBadgeInfo } from "../utils";
+import { agentLabel, isScratch, threadBadgeInfo, setFileDropBlocked } from "../utils";
 import { SteinsArt, SteinsIntro } from "./SteinsHome";
 import { HomeThemePicker } from "./ThemePicker";
 import { StarAtlasIntro, StarAtlasView } from "./StarAtlas";
@@ -94,15 +89,32 @@ function BrowserSwitchGlyph() {
 }
 
 /** codex 风格草稿首页：输入任务 + 选择项目/模型/模式，回车即开干 */
-export function HomeView() {
-  const sessionSeed = untrack(takePendingNewSessionSeed);
-  const initialDraft = takeSessionDraft(null);
+export interface ProfileEditor {
+  profile: SessionProfile;
+  input?: SessionInput;
+  save: (profile: SessionProfile, input: SessionInput) => void;
+  close: () => void;
+}
+
+export function HomeView(props: { editor?: ProfileEditor } = {}) {
+  const editor = props.editor;
+  const sessionSeed = editor?.profile ?? untrack(takePendingNewSessionSeed);
+  const initialDraft = editor ? editor.input : takeSessionDraft(null);
+  const [delegate, setDelegate] = createSignal(editor?.profile.delegate ?? null);
+  const [ephemeral, setEphemeral] = createSignal(!!editor?.profile.ephemeral);
+  const [worktree, setWorktree] = createSignal(!!editor?.profile.worktree);
   const [text, setText] = createSignal(initialDraft?.text ?? "");
   const [quote, setQuote] = createSignal(sessionSeed?.quote ?? "");
   const [cursor, setCursor] = createSignal(0);
   const [slashStart, setSlashStart] = createSignal<number | null>(null);
   const [activeSlashIndex, setActiveSlashIndex] = createSignal(0);
-  const attach = createImageAttachments({ enableFileDrop: true });
+  // The underlying home/session composer stays mounted while editing a profile.
+  // Route native file drops exclusively to the one-off draft.
+  if (editor) onSettled(() => {
+    setFileDropBlocked(true);
+    return () => setFileDropBlocked(false);
+  });
+  const attach = createImageAttachments({ enableFileDrop: !editor || !!editor.input, dropIgnoresBlock: !!editor?.input });
   onSettled(() => { attach.set(initialDraft?.images ?? []); });
   const noteFlow = createNoteFlow();
   const [cwd, setCwd] = createSignal(
@@ -113,7 +125,7 @@ export function HomeView() {
   );
   // 默认沿用上一次使用的模型；模式固定 Build（Plan 仅由 /plan 启动）。
   const [model, setModel] = createSignal(sessionSeed?.model ?? lastUsed.model(untrack(agentKind)));
-  const [mode, setMode] = createSignal("build");
+  const [mode, setMode] = createSignal(editor?.profile.mode || "build");
   const [busy, setBusy] = createSignal(false);
   const [terminalMenuId, setTerminalMenuId] = createSignal<string | undefined>(
     sessionSeed && !sessionSeed.roam ? sessionSeed.terminalMenuId : undefined,
@@ -133,12 +145,12 @@ export function HomeView() {
   // 通过 Alt+Enter 或工具条按钮弹窗填分支名后创建（不占用输入行空间）。
   const [cwdIsRepo, setCwdIsRepo] = createSignal(false);
   const [showWorktreeDialog, setShowWorktreeDialog] = createSignal(false);
-  const [wtBranchDraft, setWtBranchDraft] = createSignal("");
+  const [wtBranchDraft, setWtBranchDraft] = createSignal(editor?.profile.branch ?? "");
   // 「基于分支」可搜索下拉：branchQuery 既是搜索词也是最终 base 值（空=对应仓库当前 HEAD）
   const [branchList, setBranchList] = createSignal<{ current: string; branches: string[] } | null>(
     null,
   );
-  const [branchQuery, setBranchQuery] = createSignal("");
+  const [branchQuery, setBranchQuery] = createSignal(editor?.profile.base ?? "");
   const [branchOpen, setBranchOpen] = createSignal(false);
   // 仅当用户真正键入时才按关键字过滤；预填/选中的分支名不应把列表过滤到只剩自己
   const [branchFiltering, setBranchFiltering] = createSignal(false);
@@ -261,7 +273,7 @@ export function HomeView() {
 
   const pickModel = (v: string) => {
     setModel(v);
-    lastUsed.setModel(agentKind(), v);
+    if (!editor) lastUsed.setModel(agentKind(), v);
   };
   const pickModelAgent = (next: AgentKind) => {
     if (next === agentKind()) return;
@@ -315,12 +327,12 @@ export function HomeView() {
     if (simpleMode() || terminalTargetId() !== undefined) return;
     const source = usesPeerModels() ? peerModelSource(agentKind()) : undefined;
     const current = model() || resolveAvailableModel(agentKind(), "", source);
-    const next = stepModelEffort(agentKind(), current, delta, source);
+    const next = stepModelEffort(agentKind(), current, delta, source, !!editor);
     if (next) pickModel(next);
-  }));
+  }, () => !!editor || !document.querySelector(".session-profile-overlay")));
   // 空值才落到可用项；已有选择即使模型列表尚未就绪也保留。
   createEffect(() => {
-    if (usesPeerModels()) return;
+    if (usesPeerModels() || (editor && model())) return;
     const choices = modelChoices(agentKind());
     if (choices.length === 0) return;
     const current = model();
@@ -341,6 +353,7 @@ export function HomeView() {
     }
     ensurePeerModels(t);
     if (!pm || !isSupportedAgentKind(kind)) return;
+    if (editor && t === editor.profile.roam?.peerToken && selected) return;
     const backends = pm.backends.filter(isSupportedAgentKind);
     const backend = backends.find((candidate) => candidate === kind) ?? backends[0];
     if (!backend) return;
@@ -396,6 +409,7 @@ export function HomeView() {
   const selectProject = (p: string) => {
     setRoam(null); // 选了本地项目就退出漫游
     setCwd(p);
+    if (editor) return;
     if (isScratch(p)) localStorage.removeItem(LAST_NEW_THREAD_PROJECT_KEY);
     else localStorage.setItem(LAST_NEW_THREAD_PROJECT_KEY, p);
   };
@@ -421,7 +435,7 @@ export function HomeView() {
     return true;
   };
 
-  mountSessionShortcuts({
+  if (!editor) mountSessionShortcuts({
     allowedActions: ["selectProject", "selectModel", "insertText"],
     onInsertText: insertShortcutText,
     onSelectProject: (path, roam) => {
@@ -501,6 +515,7 @@ export function HomeView() {
         ensurePeerModels(peer.token, true);
         return;
       }
+      if (editor) { void message("当前漫游目标不可用，请重新选择"); return; }
       void restoreLastProject();
       return;
     }
@@ -514,7 +529,7 @@ export function HomeView() {
   });
   // 快捷键/侧栏「新会话」后聚焦首页输入框（含已在首页、组件未重挂载的情况）。
   createEffect(() => state.homeComposerFocusAt, at => {
-    if (at <= 0) return;
+    if (editor || at <= 0) return;
     const seed = untrack(takePendingNewSessionSeed);
     if (seed && !seed.roam && seed.cwd) {
       setRoam(null);
@@ -529,7 +544,7 @@ export function HomeView() {
   });
   onCleanup(() => {
     disposed = true;
-    if (!submittingPrompt) {
+    if (!editor && !submittingPrompt) {
       saveSessionDraft(null, text(), attach.images());
       rememberPromptDraft(text(), attach.images());
     }
@@ -565,110 +580,60 @@ export function HomeView() {
   };
 
   const submit = async (
-    opts: { ephemeral?: boolean; worktree?: boolean; branch?: string; base?: string } = {},
+    opts: StartOptions = {},
   ) => {
     const rawText = text();
     const t = rawText.trim();
     const quoted = quote().trim();
-    const prompt = quoted ? `<nova_quote>\n${quoted}\n</nova_quote>\n\n${t}` : t;
+
     const images = attach.images();
     const terminalId = terminalTargetId();
     const simple = simpleMode();
     const target = simple ? null : roam();
     if (
-      (!t && images.length === 0) ||
+      (!editor && !t && images.length === 0) ||
       busy() ||
       (!cwd() && !target && !simple) ||
       (!simple && !peerReady()) ||
       (!simple && usesPeerModels() && configAgentKinds().length === 0)
     ) return;
-    const wtOn = terminalId === undefined && !simple && opts.worktree === true && worktreeAvailable();
-    const branch = opts.branch?.trim() ?? "";
-    const base = wtOn ? opts.base?.trim() ?? "" : "";
+    if (editor && terminalId === undefined && !simple) {
+      const source = usesPeerModels() ? peerModelSource(agentKind()) : undefined;
+      const choice = modelChoices(agentKind(), source).find(m => m.value === model());
+      if (!choice || choice._meta?.["nova.ai/botUnavailable"] === true) {
+        void message("所选模型或推理档不可用，请重新选择。", { kind: "error" });
+        return;
+      }
+      if (worktree() && !worktreeAvailable()) {
+        void message("当前目录无法使用已选工作树，请重新选择目录或取消独立工作树。", { kind: "error" });
+        return;
+      }
+    }
+    const wtOn = terminalId === undefined && !simple && !!(opts.worktree || worktree()) && worktreeAvailable();
+    const branch = wtOn ? (opts.branch ?? wtBranchDraft()).trim() : "";
+    const base = wtOn ? (opts.base ?? branchQuery()).trim() : "";
     if (wtOn && !branch && !base) return; // 新分支名与基于分支至少填一个（留空分支名 = 直接用所选分支）
     submittingPrompt = true;
-    rememberPromptHistory(t, images);
     setBusy(true);
     try {
-      if (terminalId !== undefined) {
-        const preset = terminalPreset();
-        if (!preset) throw new Error("所选终端菜单已移除，请重新选择");
-        const delegateDraft =
-          preset.mode === "antigravity" || preset.mode === "codex"
-            ? takeNewSessionDelegateDraft()
-            : null;
-        await createTerminalThread(
-          cwd(),
-          preset,
-          { text: quoted ? prompt : rawText, images },
-          delegateDraft,
-        );
-      } else if (simple) {
-        const targetModel = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
-        const scratch = await api.scratchDir();
-        const delegateDraft = takeNewSessionDelegateDraft();
-        createThreadOptimistic(
-          scratch,
-          targetModel.agentKind,
-          targetModel.model,
-          "build",
-          "",
-          prompt,
-          images,
-          opts.ephemeral ?? false,
-          "",
-          delegateDraft,
-        );
-      } else if (!isSupportedAgentKind(agentKind())) {
-        throw new Error("此后端已移除，请先选择其他后端后再发送");
-      } else if (target) {
-        const roamingId = await createRoamingThread(
-          target.peer,
-          target.folder,
-          agentKind(),
-          model(),
-          mode(),
-          prompt,
-          wtOn,
-          branch,
-          base,
-        );
-        await sendPromptTo(roamingId, prompt, images);
-      } else if (wtOn) {
-        // 先校验 /fire，避免建完 worktree 才因语法错误失败。
-        assertBuiltinPrompt(t, images);
-        const delegateDraft = takeNewSessionDelegateDraft();
-        await createThread(
-          cwd(),
-          agentKind(),
-          model(),
-          mode(),
-          "",
-          opts.ephemeral ?? false,
-          true,
-          branch,
-          base,
-          { text: prompt, images },
-          delegateDraft,
-        );
-      } else {
-        const ephemeral = opts.ephemeral ?? false;
-        // 乐观进入聊天页：消息立即上屏，后台建会话并补发，失败回退。
-        if (!ephemeral) lastUsed.setModel(agentKind(), model());
-        const delegateDraft = takeNewSessionDelegateDraft();
-        createThreadOptimistic(
-          cwd(),
-          agentKind(),
-          model(),
-          mode(),
-          "",
-          prompt,
-          images,
-          ephemeral,
-          "",
-          delegateDraft,
-        );
+      const active = simple ? resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels) : { agentKind: agentKind(), model: model() };
+      const profile: SessionProfile = {
+        ...active, mode: simple ? "build" : mode(),
+        reasoningEffort: active.model === editor?.profile.model ? editor.profile.reasoningEffort : "",
+        cwd: cwd(), freshScratch: !!editor && !target && isScratch(cwd()),
+        quote: quoted, terminalMenuId: terminalId, simple,
+        roam: target ? { peerToken: target.peer.token, folder: target.folder } : null,
+        ephemeral: terminalId === undefined && !target && (ephemeral() || !!opts.ephemeral),
+        worktree: wtOn, branch, base,
+        delegate: supportsSessionDelegate() ? (editor ? delegate() : takeNewSessionDelegateDraft()) : null,
+      };
+      if (editor) {
+        if (terminalId !== undefined) profile.menuRevision = await menuRevision(terminalId);
+        editor.save(profile, { text: rawText, images });
+        return;
       }
+      rememberPromptHistory(t, images);
+      await startNewSession(profile, { text: rawText, images });
       setText("");
       setQuote("");
       setSlashStart(null);
@@ -679,7 +644,7 @@ export function HomeView() {
       submittingPrompt = false;
     } catch (error) {
       submittingPrompt = false;
-      if (disposed && terminalId !== undefined) rememberPromptDraft(rawText, images);
+      if (!editor && disposed && terminalId !== undefined) rememberPromptDraft(rawText, images);
       await message(String(error), { kind: "error" });
     } finally {
       setBusy(false);
@@ -717,12 +682,11 @@ export function HomeView() {
       );
       return;
     }
-    if (!text().trim() && attach.images().length === 0) {
+    if (!editor && !text().trim() && attach.images().length === 0) {
       void message("请先在输入框描述任务，再用 worktree 执行。", { kind: "info" });
       return;
     }
-    setWtBranchDraft("");
-    setBranchQuery("");
+    if (!editor) { setWtBranchDraft(""); setBranchQuery(""); }
     setBranchOpen(false);
     setBranchFiltering(false);
     setBranchList(null);
@@ -917,7 +881,18 @@ export function HomeView() {
   );
 
   return (
-    <main class="home">
+    <main class={["home", { "session-profile": !!editor }]}>
+      <Show when={editor}>
+        <div class="bot-row"><h3>{editor?.input ? "本次新建会话" : "默认新建会话"}</h3>
+          <button onClick={editor?.close}>取消配置</button></div>
+        <Show when={!terminalTargetId() && !roaming()}>
+          <label><input type="checkbox" checked={ephemeral()} onChange={e => setEphemeral(e.currentTarget.checked)} />临时会话（重启后清除）</label>
+        </Show>
+        <Show when={!terminalTargetId() && !simpleMode() && (worktreeAvailable() || worktree())}>
+          <button onClick={() => worktree() ? setWorktree(false) : openWorktreeDialog()}>{worktree() ? "取消独立工作树" : "使用独立工作树"}</button>
+        </Show>
+        <p>终端沿用设置中的账号、参数和审批方式。普通命令终端只填入草稿，由你手动发送。</p>
+      </Show>
       <Show when={state.theme === "ink-dark"}><StarAtlasView /></Show>
       <Show when={effectsReady() && isSteinsTheme(state.theme)}><SteinsArt /></Show>
       <Show when={effectsReady() && isFateTheme(state.theme)}><Loading><FateHome hasRecent={recent().length > 0} /></Loading></Show>
@@ -1125,6 +1100,7 @@ export function HomeView() {
           </Show>
           <div class="composer-input-wrap">
             <textarea
+              hidden={!!editor && !editor.input}
               ref={textareaRef}
               class="composer-input"
               placeholder={composerPlaceholder()}
@@ -1180,6 +1156,7 @@ export function HomeView() {
               fallback={<span class="pill roam-models-loading">模型：加载对方模型…</span>}
             >
               <ModelPicker
+                isolatedDraft={!!editor}
                 agentKind={agentKind()}
                 agentKinds={configAgentKinds()}
                 model={model()}
@@ -1215,7 +1192,7 @@ export function HomeView() {
             </Show>
             <div class="composer-actions">
               <Show when={supportsSessionDelegate()}>
-                <SessionDelegateBar draftMode />
+                <SessionDelegateBar draftMode localDraft={editor ? { read: delegate, write: d => { setDelegate(d); } } : undefined} />
               </Show>
               <Show when={isWebStarlinkMode()}>
                 <button
@@ -1231,7 +1208,7 @@ export function HomeView() {
               <button
                 class="composer-btn send"
                 disabled={
-                  (!text().trim() && attach.images().length === 0) ||
+                  (!editor && !text().trim() && attach.images().length === 0) ||
                   (!cwd() && !roam() && !simpleMode()) ||
                   busy() ||
                   (!simpleMode() && !peerReady()) ||
@@ -1240,14 +1217,14 @@ export function HomeView() {
                 onClick={(e) => void submit({ ephemeral: e.ctrlKey || e.metaKey })}
                 title={terminalTargetId() !== undefined ? "打开终端（Enter）" : "发送（Enter）· Ctrl+Enter 临时会话"}
               >
-                <IconSend size={16} />
+                <Show when={editor} fallback={<IconSend size={16} />}>使用此配置</Show>
               </button>
             </div>
           </div>
           </div>
         </div>
 
-        <Show when={recent().length > 0}>
+        <Show when={!editor && recent().length > 0}>
           <div class="recent">
             <div class="recent-label">
               <span>最近会话</span>

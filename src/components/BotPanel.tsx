@@ -1,13 +1,15 @@
 import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { enabledAgentKinds, ensureModelOptions, modelChoices, refreshThreads, state } from "../store";
 import { newBrowserUuid as uuid } from "../browserUuid";
-import { acpVariants } from "../modelEfforts";
+import { Portal } from "@solidjs/web";
+import { HomeView } from "./HomeView";
+import type { SessionInput, SessionProfile } from "../newSession";
 import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
-import type { WorkTarget } from "../bots/conversation";
+
 import {
   botId, bots, cancel, collapsed, current, edit, localBots, notifyError, panel, removeBot,
-  saveBot, select, send, setCollapsed, setPanel, watchBots,
+  saveBot, select, send, sessionProfile, setCollapsed, setPanel, watchBots,
 } from "../bots/runtime";
 import { active, forget, phases, remember, selectedTask, sensitive, type Bot, type Task } from "../bots/conversation";
 import { IconChat, IconPlus, IconSend, IconX } from "./icons";
@@ -32,25 +34,18 @@ export function BotRail() {
   </Show>;
 }
 
-const encode = (target: WorkTarget) => target.agentKind + ":" + target.model;
-const decode = (value: string): WorkTarget => {
-  const [agentKind, ...model] = value.split(":");
-  const id = model.join(":");
-  const reasoningEffort = agentKind === "antigravity" ? acpVariants(modelChoices(agentKind)).get(id)?.[1] : undefined;
-  return { agentKind, model: id, reasoningEffort };
-};
 const managed = () => state.settings?.simpleMode ? state.modelOptions.lyra?.serverSceneModels?.lightweight : undefined;
 const light = () => managed() ?? state.settings?.sceneModels?.lightweight?.find(t => t.agentKind === "lyra")?.model ?? "";
 
-function availableModels(chat = false) {
-  return enabledAgentKinds().filter(k => !chat || k === "lyra").flatMap(agentKind =>
+function chatModels() {
+  return enabledAgentKinds().filter(k => k === "lyra").flatMap(agentKind =>
     modelChoices(agentKind).filter(c => !!c.value && c._meta?.["nova.ai/botUnavailable"] !== true &&
       (!state.settings?.simpleMode || (agentKind === "lyra" && c.value === managed())))
-      .map(c => ({ id: chat ? c.value : encode({ agentKind, model: c.value }), name: agentKind + " · " + c.name })));
+      .map(c => ({ id: c.value, name: agentKind + " · " + c.name })));
 }
 
-function ModelSelect(props: { label: string; value: string; change: (v: string) => void; chat?: boolean; placeholder: string }) {
-  const options = () => availableModels(props.chat);
+function ModelSelect(props: { label: string; value: string; change: (v: string) => void; placeholder: string }) {
+  const options = () => chatModels();
   return <select aria-label={props.label} title={props.label} value={props.value} onChange={e => props.change(e.currentTarget.value)}>
     <option value="">{props.placeholder}</option>
     <Show when={props.value && !options().some(o => o.id === props.value)}>
@@ -60,22 +55,55 @@ function ModelSelect(props: { label: string; value: string; change: (v: string) 
   </select>;
 }
 
+function SessionChoice(props: {
+  label: string;
+  profile: SessionProfile;
+  input?: SessionInput;
+  change: (profile: SessionProfile, input: SessionInput) => void;
+}) {
+  const [open, setOpen] = createSignal(false);
+  const name = () => {
+    const id = props.profile.terminalMenuId;
+    if (id === undefined) return props.profile.model || "选择模型或终端";
+    return state.settings?.terminalMenuItems.find(m => m.id === id)?.name || "终端已移除";
+  };
+  return <>
+    <button class="bot-session-choice" aria-label={props.label} title={props.label + " · " + name()} onClick={() => setOpen(true)}>
+      {props.label} · {name()}{props.input?.images.length ? " · 附件 " + props.input.images.length : ""}
+    </button>
+    <Show when={open()}>
+      <Portal>
+        <div class="session-profile-overlay" role="dialog" aria-label={props.label} onKeyDown={e => e.stopPropagation()}>
+          <HomeView editor={{
+            profile: props.profile, input: props.input, close: () => setOpen(false),
+            save: (profile, input) => { props.change(profile, input); setOpen(false); },
+          }} />
+        </div>
+      </Portal>
+    </Show>
+  </>;
+}
+
 function Settings(props: { bot?: Bot; close: () => void }) {
   const id = props.bot?.id;
   const [name, setName] = createSignal(props.bot?.name ?? "");
   const [model, setModel] = createSignal(props.bot?.model ?? light());
-  const [worker, setWorker] = createSignal(props.bot ? encode(props.bot.worker) : (managed() ? "lyra:" + managed() : ""));
-  const [cwd, setCwd] = createSignal(props.bot?.cwd ?? "");
+  const [profile, setProfile] = createSignal<SessionProfile>(props.bot ? sessionProfile(props.bot) : {
+    cwd: "", freshScratch: true, roam: null, quote: "", mode: "build", reasoningEffort: "",
+    agentKind: "lyra", model: managed() ?? "",
+  });
   const [auto, setAuto] = createSignal(props.bot?.remember ?? true);
   const [confirm, setConfirm] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
-  const ready = () => name().trim() && availableModels(true).some(o => o.id === model()) &&
-    availableModels().some(o => o.id === worker());
+  const ready = () => name().trim() && chatModels().some(o => o.id === model()) &&
+    (profile().terminalMenuId !== undefined || !!profile().model);
   const save = async () => {
     if (saving() || !ready()) return;
     setSaving(true);
     try {
-      await saveBot({ name: name().trim(), model: model(), worker: decode(worker()), cwd: cwd(), remember: auto() }, id);
+      const seed = profile();
+      await saveBot({ name: name().trim(), model: model(), profile: seed,
+        remember: auto() }, id);
       props.close();
     } catch (e) { notifyError(e); } finally { setSaving(false); }
   };
@@ -83,19 +111,9 @@ function Settings(props: { bot?: Bot; close: () => void }) {
     <h3>{id ? "管理 Bot" : "创建个人 Bot"}</h3>
     <label>名称<input aria-label="Bot 名称" maxlength={30} value={name()} onInput={e => setName(e.currentTarget.value)} /></label>
     <label>常驻对话 · 建议轻量长上下文
-      <ModelSelect label="常驻对话模型" chat value={model()} change={setModel} placeholder="选择对话模型" />
+      <ModelSelect label="常驻对话模型" value={model()} change={setModel} placeholder="选择对话模型" />
     </label>
-    <label>默认工作模型
-      <ModelSelect label="默认工作模型" value={worker()} change={setWorker} placeholder="选择工作模型" />
-    </label>
-    <label>新工作的目录
-      <select value={cwd()} aria-label="工作目录" onChange={e => setCwd(e.currentTarget.value)}>
-        <option value="">独立临时目录</option>
-        <For each={[...new Set([...state.projects.map(p => p.path), cwd()].filter(Boolean))]}>{path =>
-          <option selected={path === cwd()} value={path}>{path}</option>
-        }</For>
-      </select>
-    </label>
+    <SessionChoice label="默认新建会话" profile={profile()} change={p => setProfile(p)} />
     <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我明确给出的称呼、语言和偏好</label>
     <p>聊天和记忆保存在本机。相关记忆会随对话发送给所选模型。明确要求执行时，Bot 将当前消息交给独立工作会话。关闭 Nova 后工作可能中断。</p>
     <div class="bot-row">
@@ -179,7 +197,7 @@ function MemoryPanel(props: { bot: Bot; close: () => void }) {
   </div>;
 }
 
-const requestedModel = (t: Task) => [t.target.model, t.target.reasoningEffort].filter(Boolean).join(" · ");
+const requestedModel = (t: Task) => [t.sessionName, t.target.model || (t.terminal ? "终端默认" : ""), t.target.reasoningEffort].filter(Boolean).join(" · ");
 const scrollPositions = new Map<string, number>();
 function Conversation(props: { bot: Bot }) {
   const id = props.bot.id;
@@ -193,7 +211,8 @@ function Conversation(props: { bot: Bot }) {
     requestId = uuid();
   }
   const [draft, setDraft] = createSignal(localStorage.getItem(draftKey) ?? "");
-  const [override, setOverride] = createSignal("");
+  const [override, setOverride] = createSignal<SessionProfile>();
+  const [attachments, setAttachments] = createSignal<SessionInput["images"]>([]);
   const [submitting, setSubmitting] = createSignal(false);
   const update = (v: string) => {
     if (draft() !== v) requestId = uuid();
@@ -208,9 +227,9 @@ function Conversation(props: { bot: Bot }) {
     if (submitting() || props.bot.pending || !input.trim()) return;
     setSubmitting(true);
     try {
-      if (await send(id, input, model ? decode(model) : undefined, key)) {
+      if (await send(id, input, model, key, attachments())) {
         if (localStorage.getItem(requestKey) === key && draft() === input) update("");
-        if (override() === model) setOverride("");
+        if (override() === model) { setOverride(undefined); setAttachments([]); }
       }
     } catch (e) { notifyError(e); } finally { setSubmitting(false); }
   };
@@ -242,8 +261,8 @@ function Conversation(props: { bot: Bot }) {
         <summary>工作 · {props.bot.tasks.length}</summary>
         <For each={[...props.bot.tasks].reverse()}>{task =>
           <div class={["bot-row", { "bot-selected": task.id === props.bot.selected }]}>
-            <button class="bot-work" title={task.title + "\n请求 · " + task.target.agentKind + " / " + requestedModel(task) + "\n执行器确认 · " + (task.confirmed || "尚未确认")} onClick={() => void choose(task).catch(notifyError)}>{task.title}</button>
-            <small>{requests().some(p => p.threadId === task.id) ? "待确认" : phases[task.phase]}</small>
+            <button class="bot-work" title={task.title + "\n请求 · " + requestedModel(task) + "\n执行器确认 · " + (task.confirmed || "尚未确认")} onClick={() => void choose(task).catch(notifyError)}>{task.title}</button>
+            <small>{requests().some(p => p.threadId === task.id) ? "待确认" : task.attention || phases[task.phase]}</small>
             <Show when={task.phase === "running" || task.phase === "waiting"}>
               <button onClick={() => void cancel(id, task.id).catch(notifyError)}>取消</button>
             </Show>
@@ -292,7 +311,10 @@ function Conversation(props: { bot: Bot }) {
           }
         }} />
       <div class="bot-row">
-        <ModelSelect label="本次新工作模型" value={override()} change={setOverride} placeholder={"新工作 · " + props.bot.worker.model} />
+        <SessionChoice label="本次新建会话" profile={override() ?? sessionProfile(props.bot)}
+          input={{ text: draft(), images: attachments() }}
+          change={(p, input) => { setOverride(p); update(input.text); setAttachments(input.images); }} />
+        <Show when={override()}><button aria-label="恢复默认会话配置" onClick={() => { setOverride(undefined); setAttachments([]); }}>重置</button></Show>
         <button class="bot-primary" aria-label="发送给 Bot" disabled={!draft().trim() || submitting() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
       </div>
     </div>
