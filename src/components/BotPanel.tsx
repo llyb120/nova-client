@@ -8,19 +8,32 @@ import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
-  available, botId, bots, cancel, change, collapsed, createBot, current, directory, localBots, notifyError, panel, removeBot,
-  clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed, setPanel, watchBots, watchRemote,
+  available, botId, bots, cancel, change, closeBotPane, collapsed, createBot, creatingPane, directory, getBotView,
+  localBots, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
+  clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed,
+  setCreatingPane, setPanel, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
 import { ask, clearViewer, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, remoteSession, unreadLines, waiting } from "../bots/viewer";
 import { matching, type memoryPage, type View } from "../bots/exchange";
-import { active, phases, selectedTask, sensitive, type Task } from "../bots/conversation";
+import { active, phases, selectedTask, sensitive, type AskForm, type ReplyTarget, type Task } from "../bots/conversation";
 import { IconChat, IconPlus, IconSend, IconX } from "./icons";
 import { PermissionCard } from "./PermissionCard";
 import "./BotPanel.css";
 
+function botNeedsAttention(id: string) {
+  const b = bots().find(x => x.id === id);
+  if (!b) return false;
+  return b.tasks.some(t =>
+    t.phase === "waiting" || (t.attention && t.attention !== "已排队") || state.permissions.some(p => p.threadId === t.id));
+}
+
+function botHasRunning(id: string) {
+  const b = bots().find(x => x.id === id);
+  return !!b?.tasks.some(active);
+}
+
 export function BotRail() {
-  const attention = () => bots().some(b => b.tasks.some(t =>
-    t.phase === "waiting" || (t.attention && t.attention !== "已排队") || state.permissions.some(p => p.threadId === t.id)));
+  const attention = () => bots().some(b => botNeedsAttention(b.id));
   return <Show when={available()} fallback={
     <Show when={outdatedHost()}>
       <button class="rail-btn" aria-label="个人 Bot" title="目标机版本较旧"
@@ -28,14 +41,29 @@ export function BotRail() {
     </Show>
   }>
     <div class="sidebar-rail-group bot-rail">
-      <button class={["rail-btn", { active: panel() }]} aria-label="个人 Bot" title="个人 Bot"
-        onClick={() => select(botId() || bots()[0]?.id || "")}>
+      <button class={["rail-btn", { active: panel() && !collapsed() }]} aria-label="个人 Bot" title="个人 Bot"
+        onClick={() => {
+          if (collapsed()) { setCollapsed(false); return; }
+          select(botId() || directory()[0]?.id || "");
+        }}>
         <IconChat size={18} />
         <Show when={attention()}><span class="sidebar-rail-dot" /></Show>
       </button>
-      <For each={bots().slice(0, 5)}>{bot =>
-        <button class={["rail-btn", { active: panel() && botId() === bot.id }]} title={bot.name}
-          aria-label={"选择 " + bot.name} onClick={() => select(bot.id)}>{Array.from(bot.name)[0]}</button>
+      <For each={directory()}>{bot =>
+        <button
+          class={["rail-btn", "bot-rail-avatar", { active: openBotIds().includes(bot.id) && !collapsed() }]}
+          title={bot.name + (openBotIds().includes(bot.id) ? "（点击关闭分屏）" : "（点击打开分屏）")}
+          aria-label={"选择 " + bot.name}
+          onClick={() => toggleBotPane(bot.id)}
+        >
+          <span>{Array.from(bot.name)[0]}</span>
+          <Show when={botNeedsAttention(bot.id)}>
+            <span class="sidebar-rail-dot" />
+          </Show>
+          <Show when={!botNeedsAttention(bot.id) && botHasRunning(bot.id)}>
+            <span class="bot-rail-running-dot" />
+          </Show>
+        </button>
       }</For>
     </div>
   </Show>;
@@ -113,7 +141,7 @@ function Settings(props: { bot?: View; close: () => void }) {
       <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我明确给出的称呼、语言和偏好</label>
     </>}</Show>
     <p>对话使用{localBots() ? "本机" : "目标机"}的轻量化场景模型。聊天和记忆保存在该设备，相关记忆会随对话发送给模型。</p>
-    <Show when={!id}><p>默认记住你明确给出的称呼、语言和偏好，可在管理中关闭。需要执行工作时再配置会话。</p></Show>
+    <Show when={!id}><p>默认记住你明确给出的称呼、语言和偏好，可在管理中关闭。需要执行工作时 Bot 会自主选择合适的项目和模型，也可在管理中固定默认会话。</p></Show>
     <div class="bot-row">
       <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{id ? "保存" : "创建"}</button>
       <Show when={directory().length}><button onClick={close}>返回</button></Show>
@@ -204,6 +232,155 @@ function MemoryPanel(props: { bot: View; close: () => void }) {
   </div>;
 }
 
+function AskFormCard(props: {
+  form: AskForm;
+  disabled?: boolean;
+  alreadySubmitted?: boolean;
+  onSubmit: (summaryText: string) => Promise<void>;
+}) {
+  const initialValues = () => {
+    const init: Record<string, string> = {};
+    for (const f of props.form.fields) {
+      if (f.defaultValue !== undefined) init[f.id] = f.defaultValue;
+      else if ((f.kind === "select" || f.kind === "radio") && f.options?.length) init[f.id] = f.options[0].value;
+      else init[f.id] = "";
+    }
+    return init;
+  };
+  const [values, setValues] = createSignal<Record<string, string>>(initialValues());
+  const [customValues, setCustomValues] = createSignal<Record<string, string>>({});
+  const [checkedMap, setCheckedMap] = createSignal<Record<string, string[]>>({});
+  const [submitted, setSubmitted] = createSignal(false);
+  const [submitting, setSubmitting] = createSignal(false);
+  const isSubmitted = () => submitted() || !!props.alreadySubmitted;
+
+  const setField = (id: string, val: string) => setValues(prev => ({ ...prev, [id]: val }));
+  const toggleCheck = (id: string, val: string) => {
+    setCheckedMap(prev => {
+      const list = prev[id] ?? [];
+      const next = list.includes(val) ? list.filter(x => x !== val) : [...list, val];
+      return { ...prev, [id]: next };
+    });
+  };
+
+  const canSubmit = () => {
+    if (isSubmitted() || submitting() || props.disabled) return false;
+    for (const f of props.form.fields) {
+      if (!f.required) continue;
+      if (f.kind === "checkbox") {
+        if (!(checkedMap()[f.id]?.length)) return false;
+      } else {
+        const raw = values()[f.id] ?? "";
+        const val = raw === "__custom__" ? (customValues()[f.id] ?? "").trim() : raw.trim();
+        if (!val) return false;
+      }
+    }
+    return true;
+  };
+
+  const handleSubmit = async (e: Event) => {
+    e.preventDefault();
+    if (!canSubmit()) return;
+    const lines: string[] = [];
+    for (const f of props.form.fields) {
+      if (f.kind === "checkbox") {
+        const picked = checkedMap()[f.id] ?? [];
+        if (picked.length) lines.push(`- ${f.label}：${picked.join("、")}`);
+      } else {
+        const raw = values()[f.id] ?? "";
+        const val = raw === "__custom__" ? (customValues()[f.id] ?? "").trim() : raw.trim();
+        if (val) lines.push(`- ${f.label}：${val}`);
+      }
+    }
+    if (!lines.length) return;
+    const header = props.form.title ? `已补充「${props.form.title}」：` : "已补充以下信息：";
+    setSubmitting(true);
+    try {
+      await props.onSubmit(`${header}\n${lines.join("\n")}`);
+      setSubmitted(true);
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form class="bot-ask-form" onSubmit={e => void handleSubmit(e)}>
+      <Show when={props.form.title}><div class="bot-ask-form-title">{props.form.title}</div></Show>
+      <For each={props.form.fields}>{field =>
+        <div class="bot-ask-field">
+          <label class="bot-ask-label">
+            {field.label}
+            <Show when={field.required}><span class="bot-ask-req">*</span></Show>
+          </label>
+          <Show when={field.kind === "text"}>
+            <input
+              type="text"
+              disabled={isSubmitted() || props.disabled}
+              placeholder={field.placeholder || `请输入${field.label}`}
+              value={values()[field.id] ?? ""}
+              onInput={e => setField(field.id, e.currentTarget.value)}
+            />
+          </Show>
+          <Show when={field.kind === "select"}>
+            <select
+              disabled={isSubmitted() || props.disabled}
+              value={values()[field.id] ?? ""}
+              onChange={e => setField(field.id, e.currentTarget.value)}
+            >
+              <For each={field.options ?? []}>{opt =>
+                <option value={opt.value}>{opt.label}</option>
+              }</For>
+              <option value="__custom__">自定义输入…</option>
+            </select>
+            <Show when={values()[field.id] === "__custom__"}>
+              <input
+                type="text"
+                disabled={isSubmitted() || props.disabled}
+                placeholder={field.placeholder || `输入自定义${field.label}`}
+                value={customValues()[field.id] ?? ""}
+                onInput={e => setCustomValues(prev => ({ ...prev, [field.id]: e.currentTarget.value }))}
+              />
+            </Show>
+          </Show>
+          <Show when={field.kind === "radio"}>
+            <div class="bot-ask-chips">
+              <For each={field.options ?? []}>{opt =>
+                <button
+                  type="button"
+                  disabled={isSubmitted() || props.disabled}
+                  class={["bot-ask-chip", { selected: values()[field.id] === opt.value }]}
+                  onClick={() => setField(field.id, opt.value)}
+                >{opt.label}</button>
+              }</For>
+            </div>
+          </Show>
+          <Show when={field.kind === "checkbox"}>
+            <div class="bot-ask-chips">
+              <For each={field.options ?? []}>{opt =>
+                <button
+                  type="button"
+                  disabled={isSubmitted() || props.disabled}
+                  class={["bot-ask-chip", { selected: (checkedMap()[field.id] ?? []).includes(opt.value) }]}
+                  onClick={() => toggleCheck(field.id, opt.value)}
+                >{opt.label}</button>
+              }</For>
+            </div>
+          </Show>
+        </div>
+      }</For>
+      <div class="bot-row bot-ask-actions">
+        <Show when={!isSubmitted()} fallback={<small>已提交回复</small>}>
+          <button type="submit" class="bot-primary" disabled={!canSubmit()}>
+            {submitting() ? "提交中…" : (props.form.submitLabel || "确认并发送")}
+          </button>
+        </Show>
+      </div>
+    </form>
+  );
+}
+
 const requestedModel = (t: Task) => [t.sessionName, t.target.model || (t.terminal ? "终端默认" : ""), t.target.reasoningEffort].filter(Boolean).join(" · ");
 const scrollPositions = new Map<string, number>();
 function Conversation(props: { bot: View }) {
@@ -224,8 +401,10 @@ function Conversation(props: { bot: View }) {
   const [draft, setDraft] = createSignal((desktop ? localStorage.getItem(draftKey) : drafts.get(id)?.text) ?? "");
   const [override, setOverride] = createSignal<SessionProfile>();
   const [attachments, setAttachments] = createSignal<SessionInput["images"]>([]);
+  const [replyTo, setReplyTo] = createSignal<ReplyTarget | undefined>(undefined);
   const [submitting, setSubmitting] = createSignal(false);
   const [sendError, setSendError] = createSignal("");
+  let composerInput: HTMLTextAreaElement | undefined;
   const update = (v: string) => {
     if (draft() !== v) requestId = uuid();
     setDraft(v);
@@ -245,15 +424,20 @@ function Conversation(props: { bot: View }) {
     const original = props.bot.lines.at(-2);
     return original?.role === "user" ? original.text : "";
   };
+  const pickReply = (target: ReplyTarget) => {
+    setReplyTo(target);
+    composerInput?.focus();
+  };
   const submit = async () => {
-    const input = draft(), model = override(), key = requestId;
+    const input = draft(), model = override(), key = requestId, target = replyTo();
     if (submitting() || props.bot.pending || !input.trim()) return;
     setSubmitting(true);
     setSendError("");
     try {
-      if (await send(id, input, model, key, attachments())) {
+      if (await send(id, input, model, key, attachments(), target)) {
         if (requestId === key && draft() === input && session === remoteSession()) update("");
         if (override() === model) { setOverride(undefined); setAttachments([]); }
+        if (replyTo() === target) setReplyTo(undefined);
       }
     } catch (e) {
       if (session === remoteSession()) setSendError(e instanceof Error ? e.message : String(e));
@@ -267,7 +451,7 @@ function Conversation(props: { bot: View }) {
     if (!state.threads.some(t => t.id === task.id)) throw Error("工作会话不存在或已被清理");
     if (session !== remoteSession() || !available()) return;
     await activateTab(task.id, { exactThread: true });
-    if (matchMedia("(max-width: 1119px)").matches) setCollapsed(true);
+    if (matchMedia("(max-width: 720px)").matches) setCollapsed(true);
   };
   let history!: HTMLDivElement;
   let stick = !scrollPositions.has(id);
@@ -290,8 +474,12 @@ function Conversation(props: { bot: View }) {
         <summary>工作 · {props.bot.tasks.length}</summary>
         <For each={[...props.bot.tasks].reverse()}>{task =>
           <div class={["bot-row", { "bot-selected": task.id === props.bot.selected }]}>
-            <button class="bot-work" title={task.title + "\n请求 · " + requestedModel(task) + "\n执行器确认 · " + (task.confirmed || "尚未确认")} onClick={() => void choose(task).catch(notifyError)}>{task.title}</button>
+            <button class="bot-work" title={task.title + "\n请求 · " + requestedModel(task) + "\n执行器确认 · " + (task.confirmed || "尚未确认")} onClick={() => void choose(task).catch(notifyError)}>
+              <Show when={task.chain}><span class="bot-chain-badge">链 {task.chain!.step}/{task.chain!.total}</span></Show>
+              {task.title}
+            </button>
             <small>{waiting().includes(task.id) || requests().some(p => p.threadId === task.id) ? "待确认" : task.attention || phases[task.phase]}</small>
+            <button class="bot-inline-action" title="针对此任务回复" onClick={() => pickReply({ kind: "task", id: task.id, title: task.title, phase: task.phase })}>回复</button>
             <Show when={task.phase === "running" || task.phase === "waiting"}>
               <button onClick={() => void cancel(id, task.id).catch(notifyError)}>取消</button>
             </Show>
@@ -304,15 +492,45 @@ function Conversation(props: { bot: View }) {
       if (history.clientHeight) stick = history.scrollHeight - history.scrollTop - history.clientHeight < 36;
     }}>
       <Show when={!props.bot.lines.length}>
-        <div class="bot-empty"><IconChat size={24} /><h3>和 {props.bot.name} 聊聊</h3><p>讨论和提问留在这里。需要动手时，直接告诉我交付目标，我会另开工作会话。</p></div>
+        <div class="bot-empty"><IconChat size={24} /><h3>和 {props.bot.name} 聊聊</h3><p>我可以查阅全部 Nova 会话、直接完成简单命令、自动续聊或开启工作会话，也可以编排多步任务链。</p></div>
       </Show>
       <Show when={props.bot.lines.length > visible() || unreadLines()}><button onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
       <For each={props.bot.lines.slice(-visible())}>{l =>
         <article class={"bot-" + l.role} title={l.chatModel ? "该轮轻量化模型 · " + l.chatModel : undefined}>
-          {l.text}
-          <Show when={props.bot.tasks.find(t => t.id === l.task && t.linked)}>{task =>
-            <button class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
+          <Show when={l.replyTo}>{ref =>
+            <div class="bot-quote-ref">
+              {ref().kind === "task"
+                ? `回复任务 · ${(ref() as Extract<ReplyTarget, { kind: "task" }>).title}`
+                : `回复${(ref() as Extract<ReplyTarget, { kind: "message" }>).role === "user" ? "我" : props.bot.name} · ${(ref() as Extract<ReplyTarget, { kind: "message" }>).snippet}`}
+            </div>
           }</Show>
+          <div class="bot-msg-body">{l.text}</div>
+          <Show when={l.askForm}>{form =>
+            <AskFormCard
+              form={form()}
+              disabled={!!props.bot.pending}
+              alreadySubmitted={props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
+              onSubmit={async text => {
+                await send(id, text, undefined, uuid(), [], {
+                  kind: "message",
+                  id: l.id,
+                  role: l.role,
+                  snippet: l.text.slice(0, 100),
+                  task: l.task,
+                });
+              }}
+            />
+          }</Show>
+          <div class="bot-msg-footer">
+            <Show when={props.bot.tasks.find(t => t.id === l.task && t.linked)}>{task =>
+              <button class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
+            }</Show>
+            <button
+              class="bot-reply-btn"
+              title="回复此消息"
+              onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task })}
+            >回复</button>
+          </div>
         </article>
       }</For>
       <Show when={props.bot.pending}><small>正在回复…</small></Show>
@@ -329,6 +547,16 @@ function Conversation(props: { bot: View }) {
     </div>
     <div class="bot-composer">
       <Show when={sendError()}><small class="bot-model" role="alert">{sendError()}</small></Show>
+      <Show when={replyTo()}>{target =>
+        <div class="bot-reply-banner">
+          <span>
+            {target().kind === "task"
+              ? `回复任务 · ${(target() as Extract<ReplyTarget, { kind: "task" }>).title}`
+              : `回复${(target() as Extract<ReplyTarget, { kind: "message" }>).role === "user" ? "我" : props.bot.name} · ${(target() as Extract<ReplyTarget, { kind: "message" }>).snippet}`}
+          </span>
+          <button aria-label="取消回复引用" onClick={() => setReplyTo(undefined)}><IconX size={12} /></button>
+        </div>
+      }</Show>
       <Show when={selectedTask(props.bot)}>{t =>
         <div class="bot-row"><small>当前工作 · {t().title}</small>
           <button onClick={() => void change(id, {kind: "select"}).catch(notifyError)}>取消选中</button></div>
@@ -336,7 +564,7 @@ function Conversation(props: { bot: View }) {
       <Show when={selectedTask(props.bot)}>{t =>
         <small class="bot-model">请求 · {requestedModel(t())}　执行器确认 · {t().confirmed || "尚未确认"}</small>
       }</Show>
-      <textarea aria-label="Bot 消息" value={draft()} rows={3} maxlength={12000} placeholder="给 Bot 发消息…"
+      <textarea ref={composerInput} aria-label="Bot 消息" value={draft()} rows={3} maxlength={12000} placeholder="给 Bot 发消息…"
         onInput={e => update(e.currentTarget.value)}
         onKeyDown={e => {
           if (e.key === "Enter" && !e.isComposing && !e.shiftKey) {
@@ -355,8 +583,109 @@ function Conversation(props: { bot: View }) {
   </>;
 }
 
+const DEFAULT_PANE_WIDTH = 368;
+const MIN_PANE_WIDTH = 280;
+const MAX_PANE_WIDTH = 640;
+
+function readSavedWidth(key: string): number | null {
+  try {
+    const raw = localStorage.getItem(key);
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) && n >= MIN_PANE_WIDTH && n <= MAX_PANE_WIDTH ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function BotPane(props: { id: string; single: boolean }) {
+  const [view, setView] = createSignal<"chat" | "settings" | "memory">("chat");
+  const widthKey = () => "nova.bot.paneWidth." + props.id;
+  const [paneWidth, setPaneWidth] = createSignal<number | null>(readSavedWidth(widthKey()));
+  const bot = () => getBotView(props.id);
+
+  createEffect(() => props.id, () => {
+    setView("chat");
+    setPaneWidth(readSavedWidth(widthKey()));
+  });
+
+  const startResize = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const target = (e.currentTarget as HTMLElement).parentElement;
+    const startW = target ? target.getBoundingClientRect().width : (paneWidth() ?? DEFAULT_PANE_WIDTH);
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(MIN_PANE_WIDTH, Math.min(MAX_PANE_WIDTH, Math.round(startW + ev.clientX - startX)));
+      setPaneWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const w = paneWidth();
+      if (w) try { localStorage.setItem(widthKey(), String(w)); } catch {}
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  return (
+    <aside
+      class={["bot-panel", { "bot-collapsed": collapsed(), "bot-focused": botId() === props.id }]}
+      style={paneWidth() ? { width: `${paneWidth()}px` } : undefined}
+      aria-label={bot() ? `${bot()!.name} Bot 分屏` : "个人 Bot 聊天"}
+      data-bot-pane={props.id}
+      onPointerDown={() => setBotId(props.id)}
+    >
+      <header class="bot-row">
+        <select aria-label="选择 Bot" value={props.id} onChange={e => {
+          const nextId = e.currentTarget.value;
+          if (nextId && nextId !== props.id) {
+            if (localBots()) {
+              closeBotPane(props.id);
+              select(nextId);
+            } else {
+              select(nextId);
+            }
+          }
+        }}>
+          <For each={directory()}>{item => <option value={item.id} selected={item.id === props.id}>{item.name}</option>}</For>
+        </select>
+        <button aria-label="创建 Bot" title="创建 Bot" onClick={() => openCreateBotPane()}><IconPlus size={16} /></button>
+        <button class="bot-back" onClick={() => setCollapsed(true)}>工作区</button>
+        <button
+          title={props.single ? "退出 Bot 模式" : "关闭此 Bot 分屏"}
+          aria-label={props.single ? "退出 Bot 模式" : `关闭 ${bot()?.name || "Bot"} 分屏`}
+          onClick={() => closeBotPane(props.id)}
+        ><IconX size={16} /></button>
+      </header>
+      <Show when={notice()}><p role="alert">{notice()}</p></Show>
+      <Show when={bot()?.id} keyed fallback={<p class="bot-loading">正在读取目标机 Bot…</p>}>
+        {id => <>
+          <div class="bot-row bot-nav">
+            <button class={{ active: view() === "chat" }} onClick={() => setView("chat")}>聊天</button>
+            <button class={{ active: view() === "memory" }} onClick={() => setView("memory")}>记忆</button>
+            <button class={{ active: view() === "settings" }} onClick={() => setView("settings")}>管理</button>
+            <small title={"当前轻量化场景 · " + currentScene()}>轻量化 · {currentScene()}</small>
+          </div>
+          <Show when={view() === "settings"}><Settings bot={bot()} close={() => setView("chat")} /></Show>
+          <Show when={view() === "memory"}><MemoryPanel bot={bot()!} close={() => setView("chat")} /></Show>
+          <div class="bot-conversation" hidden={view() !== "chat"} data-bot={id}><Conversation bot={bot()!} /></div>
+        </>}
+      </Show>
+      <div
+        class="bot-split-resizer"
+        title="拖动调整 Bot 分屏宽度（双击重置）"
+        onPointerDown={startResize}
+        onDblClick={() => {
+          setPaneWidth(null);
+          try { localStorage.removeItem(widthKey()); } catch {}
+        }}
+      />
+    </aside>
+  );
+}
+
 export function BotPanel() {
-  const [view, setView] = createSignal<"chat" | "new" | "settings" | "memory">("chat");
   const owner = createMemo(localBots);
   const sessionId = createMemo(remoteSession);
   createEffect(owner, local => local ? watchBots() : undefined);
@@ -373,39 +702,30 @@ export function BotPanel() {
     };
   });
   createEffect(() => panel() && sessionId(), active => active ? watchRemote() : undefined);
-  createEffect(() => [botId(), panel()] as const, () => { setView("chat"); });
   createEffect(() => panel() && available() ? enabledAgentKinds() : [], kinds => {
     for (const k of kinds) void ensureModelOptions(k);
   });
+  const totalPanes = () => openBotIds().length + (creatingPane() ? 1 : 0);
   return <Show when={available() && panel()}>
-    <aside class={["bot-panel", { "bot-collapsed": collapsed() }]} aria-label="个人 Bot 聊天">
-      <header class="bot-row">
-        <select aria-label="选择 Bot" value={botId()} onChange={e => select(e.currentTarget.value)}>
-          <For each={directory()}>{bot => <option value={bot.id} selected={bot.id === botId()}>{bot.name}</option>}</For>
-        </select>
-        <button aria-label="创建 Bot" title="创建 Bot" onClick={() => setView("new")}><IconPlus size={16} /></button>
-        <button class="bot-back" onClick={() => setCollapsed(true)}>工作区</button>
-        <button title="退出 Bot 模式" aria-label="退出 Bot 模式" onClick={() => setPanel(false)}><IconX size={16} /></button>
-      </header>
-      <Show when={notice()}><p role="alert">{notice()}</p></Show>
-      <Show when={current()?.id} keyed fallback={
-        <Show when={localBots() || (loaded() && !botId() && !directory().length && !notice())} fallback={<p>正在读取目标机 Bot…</p>}>
-          <Settings close={() => setView("chat")} />
-        </Show>
-      }>
-        {id => <>
-          <div class="bot-row bot-nav">
-            <button onClick={() => setView("chat")}>聊天</button>
-            <button onClick={() => setView("memory")}>记忆</button>
-            <button onClick={() => setView("settings")}>管理</button>
-            <small title={"当前轻量化场景 · " + currentScene()}>轻量化 · {currentScene()}</small>
-          </div>
-          <Show when={view() === "new"}><Settings close={() => setView("chat")} /></Show>
-          <Show when={view() === "settings"}><Settings bot={current()} close={() => setView("chat")} /></Show>
-          <Show when={view() === "memory"}><MemoryPanel bot={current()!} close={() => setView("chat")} /></Show>
-          <div class="bot-conversation" hidden={view() !== "chat"} data-bot={id}><Conversation bot={current()!} /></div>
-        </>}
+    <div class={["bot-panels-host", { "bot-collapsed": collapsed() }]}>
+      <For each={openBotIds()}>{id => <BotPane id={id} single={totalPanes() === 1} />}</For>
+      <Show when={creatingPane()}>
+        <aside class={["bot-panel", "bot-panel-create", { "bot-collapsed": collapsed() }]} aria-label="创建个人 Bot">
+          <header class="bot-row">
+            <strong class="bot-create-heading">新建个人 Bot</strong>
+            <button class="bot-back" onClick={() => setCollapsed(true)}>工作区</button>
+            <button
+              title="关闭"
+              aria-label={totalPanes() === 1 ? "退出 Bot 模式" : "关闭新建面板"}
+              onClick={() => setCreatingPane(false)}
+            ><IconX size={16} /></button>
+          </header>
+          <Show when={notice()}><p role="alert">{notice()}</p></Show>
+          <Show when={localBots() || loaded() || !notice()} fallback={<p class="bot-loading">正在读取目标机 Bot…</p>}>
+            <Settings close={() => setCreatingPane(false)} />
+          </Show>
+        </aside>
       </Show>
-    </aside>
+    </div>
   </Show>;
 }

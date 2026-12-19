@@ -8,27 +8,51 @@ import { expire, prepareBook } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { showToast, state, setState, sendPromptTo } from "../store";
+import { enabledAgentKinds, lastUsed, modelChoices, showToast, state, setState, sendPromptTo } from "../store";
+import { resolveSimpleModeTarget } from "../simpleMode";
 import { startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import { enqueuePrompt, failedQueueIds, queuedPrompts, removeQueuedPrompt, releasePromptQueue } from "../promptQueue";
 import { enqueueTerminalPrompt, terminalQueueFailedIds, terminalQueuedPrompts, removeTerminalQueuedPrompt, holdTerminalPromptQueue } from "../terminalPromptQueue";
 import { getTerminalGroup, sendTerminalCancel } from "../terminalSessions";
-import type { PromptImage, PermissionRequest } from "../types";
+import type { AgentKind, PromptImage, PermissionRequest } from "../types";
 import { projectTerminal } from "./terminalStatus";
 import {
   active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText, selectedTask,
-  sensitive, workInput, type Bot, type BotSettings, type Task, type WorkStatus,
+  sensitive, workInput,
+  type AskForm, type Bot, type BotSettings, type Decision, type Packet, type ReplyTarget,
+  type Task, type TaskChain, type WorkspaceContext, type WorkspaceSessionSummary, type WorkStatus,
 } from "./conversation";
 
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
 export const [bots, setBots] = createSignal<Bot[]>([]);
-export const [panel, setPanel] = createSignal(false);
+export const [openBotIds, setOpenBotIds] = createSignal<string[]>([]);
+export const [creatingPane, setCreatingPane] = createSignal(false);
 export const [botId, setBotId] = createSignal("");
 export const [collapsed, setCollapsed] = createSignal(false);
+export const panel = () => openBotIds().length > 0 || creatingPane();
+export function setPanel(open: boolean) {
+  if (!open) {
+    setOpenBotIds([]);
+    setCreatingPane(false);
+    setCollapsed(false);
+    return;
+  }
+  setCollapsed(false);
+  if (openBotIds().length > 0 || creatingPane()) return;
+  const first = botId() || directory()[0]?.id || "";
+  if (first) {
+    setBotId(first);
+    setOpenBotIds([first]);
+  } else {
+    setCreatingPane(true);
+  }
+}
 export const available = () => localBots() || !!remoteSession();
 export const directory = () => localBots() ? bots() : entries();
-export const current = (): View | undefined => localBots() ? bots().find(b => b.id === botId())
-  : remoteSession() && detail()?.id === botId() ? detail() : undefined;
+export const getBotView = (id: string): View | undefined => localBots()
+  ? bots().find(b => b.id === id)
+  : remoteSession() && detail()?.id === id ? detail() : undefined;
+export const current = (): View | undefined => getBotView(botId());
 export const notifyError = (e: unknown) => showToast(String(e));
 
 let database: Promise<IDBDatabase> | undefined;
@@ -83,11 +107,46 @@ async function edit(id: string, change: (bot: Bot) => void | false, create?: Bot
 }
 
 export function select(id: string) {
-  const switching = panel() && id !== botId();
-  setBotId(id || (localBots() ? bots()[0]?.id : "") || "");
-  setPanel(true);
+  const resolved = id || (localBots() ? bots()[0]?.id : directory()[0]?.id) || "";
+  const switching = panel() && resolved !== botId();
+  setBotId(resolved);
   setCollapsed(false);
-  if (switching && remoteSession()) void sync(id);
+  if (!resolved) {
+    setCreatingPane(true);
+    return;
+  }
+  setCreatingPane(false);
+  if (localBots()) {
+    setOpenBotIds(prev => (prev.includes(resolved) ? prev : [...prev, resolved]));
+  } else {
+    setOpenBotIds([resolved]);
+    if (switching && remoteSession()) void sync(resolved);
+  }
+}
+
+export function toggleBotPane(id: string) {
+  if (!id) {
+    select("");
+    return;
+  }
+  if (openBotIds().includes(id) && !collapsed()) {
+    closeBotPane(id);
+  } else {
+    select(id);
+  }
+}
+
+export function closeBotPane(id: string) {
+  setOpenBotIds(prev => {
+    const next = prev.filter(item => item !== id);
+    if (botId() === id) setBotId(next.at(-1) ?? directory()[0]?.id ?? "");
+    return next;
+  });
+}
+
+export function openCreateBotPane() {
+  setCreatingPane(true);
+  setCollapsed(false);
 }
 
 const requestPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
@@ -146,6 +205,7 @@ async function removeLocal(id: string, revision?: number) {
   localStorage.removeItem("nova.bot.request." + id);
   recent.delete(id);
   for (const [name, request] of creating) if (request === id) creating.delete(name);
+  closeBotPane(id);
   if (botId() === id) setBotId(bots()[0]?.id ?? "");
 }
 
@@ -157,12 +217,198 @@ export function sessionProfile(bot: BotSettings): SessionProfile {
   };
 }
 
+async function gatherWorkspaceContext(bot: Bot): Promise<WorkspaceContext> {
+  let sessions: WorkspaceSessionSummary[] = [];
+  let projects: Array<{ path: string; name: string }> = [];
+  try {
+    const listed = await invoke<{ sessions?: WorkspaceSessionSummary[]; projects?: Array<{ path: string; name: string }> } | null>(
+      "bot_list_sessions",
+      { limit: 30 },
+    );
+    if (listed && Array.isArray(listed.sessions)) sessions = listed.sessions;
+    if (listed && Array.isArray(listed.projects)) projects = listed.projects;
+  } catch {
+    // Fallback to renderer store state when command is unavailable (e.g. test fixtures).
+  }
+  if (!sessions.length && state.threads.length) {
+    sessions = state.threads
+      .filter(t => !t.subagent && !t.experienceThread)
+      .slice(0, 30)
+      .map(t => ({
+        id: t.id,
+        title: t.title,
+        cwd: t.cwd,
+        agentKind: t.agentKind,
+        model: t.terminalConfig?.model || t.model || "",
+        terminal: t.terminalConfig?.mode ?? null,
+        running: t.running,
+        updatedAt: t.updatedAt,
+      }));
+  }
+  if (!projects.length && state.projects.length) {
+    projects = state.projects.slice(0, 50).map(p => {
+      const parts = p.path.split(/[\\/]/).filter(Boolean);
+      return { path: p.path, name: parts.at(-1) || p.path };
+    });
+  }
+  const availableModels: Array<{ agentKind: string; model: string; name?: string }> = [];
+  for (const kind of enabledAgentKinds()) {
+    for (const choice of modelChoices(kind)) {
+      if (choice._meta?.["nova.ai/botUnavailable"]) continue;
+      if (availableModels.length >= 24) break;
+      availableModels.push({ agentKind: kind, model: choice.value, name: choice.name });
+    }
+  }
+  const terminalMenus = (state.settings?.terminalMenuItems ?? [])
+    .filter(m => m.name?.trim())
+    .slice(0, 12)
+    .map(m => ({ id: m.id, name: m.name, mode: m.mode, model: m.model || undefined }));
+  const def = sessionProfile(bot);
+  const defaultProfile = hasWorkTarget(bot)
+    ? {
+        cwd: def.cwd || undefined,
+        agentKind: def.agentKind,
+        model: def.model || undefined,
+        terminalMenuId: def.terminalMenuId,
+      }
+    : undefined;
+  return {
+    sessions: sessions.length ? sessions : undefined,
+    projects: projects.length ? projects : undefined,
+    availableModels: availableModels.length ? availableModels : undefined,
+    terminalMenus: terminalMenus.length ? terminalMenus : undefined,
+    defaultProfile,
+  };
+}
+
+function resolveAutonomousProfile(
+  bot: Bot,
+  hint: { cwd?: string; model?: string; agentKind?: string; terminalMenuId?: string },
+  override?: SessionProfile,
+): SessionProfile | null {
+  if (override && hasWorkTarget({ profile: override })) return override;
+  const base = sessionProfile(bot);
+  const simple = !!state.settings?.simpleMode;
+  if (simple) {
+    const managed = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
+    if (!managed.model) return null;
+    return {
+      ...base,
+      cwd: hint.cwd || base.cwd || "",
+      freshScratch: !(hint.cwd || base.cwd),
+      roam: null,
+      terminalMenuId: undefined,
+      agentKind: managed.agentKind,
+      model: managed.model,
+      simple: true,
+    };
+  }
+  // If user configured a default profile on the Bot, honor it while letting Bot-inferred cwd fill in scratch.
+  if (hasWorkTarget(bot)) {
+    const cwd = hint.cwd || base.cwd;
+    return { ...base, cwd, freshScratch: !cwd };
+  }
+  // Autonomous resolution from Bot hint -> lastUsed -> first available model.
+  if (hint.terminalMenuId) {
+    const preset = state.settings?.terminalMenuItems?.find(m => m.id === hint.terminalMenuId && m.name?.trim());
+    if (preset) {
+      const cwd = hint.cwd || base.cwd || state.projects[0]?.path || "";
+      return {
+        ...base,
+        cwd,
+        freshScratch: !cwd,
+        terminalMenuId: preset.id,
+        model: preset.model || "",
+      };
+    }
+  }
+  const kinds = enabledAgentKinds();
+  const preferredKind: AgentKind =
+    hint.agentKind && kinds.includes(hint.agentKind as AgentKind)
+      ? (hint.agentKind as AgentKind)
+      : kinds.includes("lyra")
+        ? "lyra"
+        : kinds[0] ?? "lyra";
+  const choices = modelChoices(preferredKind).filter(c => !c._meta?.["nova.ai/botUnavailable"]);
+  let resolvedKind: AgentKind = preferredKind;
+  let model = "";
+  if (hint.model) {
+    if (!choices.length || choices.some(c => c.value === hint.model)) {
+      model = hint.model;
+    } else {
+      for (const k of kinds) {
+        const kChoices = modelChoices(k).filter(c => !c._meta?.["nova.ai/botUnavailable"]);
+        if (kChoices.some(c => c.value === hint.model)) {
+          resolvedKind = k;
+          model = hint.model;
+          break;
+        }
+      }
+    }
+  }
+  if (!model) {
+    const recentModel = lastUsed.model(resolvedKind);
+    if (recentModel && (!choices.length || choices.some(c => c.value === recentModel))) {
+      model = recentModel;
+    } else if (choices.length) {
+      model = choices[0].value;
+    }
+  }
+  if (!model) return null;
+  let lastProject = "";
+  try { lastProject = localStorage.getItem("fd:lastNewThreadProject") || ""; } catch {}
+  const cwd = hint.cwd || base.cwd || lastProject || state.projects[0]?.path || "";
+  return {
+    ...base,
+    cwd,
+    freshScratch: !cwd,
+    agentKind: resolvedKind,
+    model,
+    terminalMenuId: undefined,
+  };
+}
+
+function buildMissingConfigForm(ws: WorkspaceContext): AskForm {
+  const fields: AskForm["fields"] = [];
+  if (ws.projects?.length) {
+    fields.push({
+      id: "cwd",
+      label: "目标项目目录",
+      kind: "select",
+      required: true,
+      options: ws.projects.slice(0, 12).map(p => ({ label: `${p.name} (${p.path})`, value: p.path })),
+    });
+  } else {
+    fields.push({
+      id: "cwd",
+      label: "目标项目目录",
+      kind: "text",
+      required: true,
+      placeholder: "输入项目绝对路径（例如 /path/to/repo）",
+    });
+  }
+  if (ws.availableModels?.length) {
+    fields.push({
+      id: "model",
+      label: "执行模型",
+      kind: "select",
+      required: true,
+      options: ws.availableModels.slice(0, 12).map(m => ({ label: m.name || m.model, value: m.model })),
+    });
+  }
+  return {
+    title: "补充任务执行配置",
+    submitLabel: "确认并执行",
+    fields,
+  };
+}
+
 async function status(botId: string, threadId: string, after: number) {
   if (!localBots()) throw Error("Bot 仅可在本机使用");
   const bot = bots().find(b => b.id === botId);
   const task = bot?.tasks.find(t => t.id === threadId);
   const input = bot?.lines.find(l => l.id === task?.request && l.role === "user")?.text;
-  const expected = input && workInput(input);
+  const expected = task?.dispatchedText ?? (input ? workInput(input) : undefined);
   const found = await invoke<WorkStatus | null>("bot_work_status", { botId, threadId, after, expected });
   if (!found || !task || !localBots()) return found;
   if (queuedPrompts().some(p => p.id === task.request) || terminalQueuedPrompts().some(p => p.id === task.request)) {
@@ -181,9 +427,352 @@ async function status(botId: string, threadId: string, after: number) {
 
 const busy = new Set<string>();
 const recent = new Map<string, { input: string; at: number }>();
+const chainAdvancing = new Set<string>();
 
-async function sendLocal(id: string, text: string, override?: SessionProfile, requestId = uuid(), images: PromptImage[] = [],
-  revision?: number, accepted?: (value: boolean) => void) {
+type QuickExecResult = { ok: boolean; exitCode: number; cwd: string; command: string; stdout: string; stderr: string };
+
+async function runQuickExec(cwd: string, command: string): Promise<QuickExecResult> {
+  return invoke<QuickExecResult>("bot_quick_exec", { cwd, command });
+}
+
+function formatQuickExecFallback(title: string, res: QuickExecResult): string {
+  const head = `${title} · ${res.ok ? "完成" : `失败 (exit ${res.exitCode})`}`;
+  const body = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
+  return body ? `${head}\n${body.slice(0, 1200)}` : head;
+}
+
+async function dispatchSingleTask(
+  id: string,
+  request: string,
+  input: string,
+  model: string,
+  decision: Extract<Decision, { action: "start" | "continue" }>,
+  ws: WorkspaceContext,
+  override?: SessionProfile,
+  images: PromptImage[] = [],
+  replyTo?: ReplyTarget,
+  chain?: TaskChain,
+  prevResult?: string,
+) {
+  const snapshot = bots().find(b => b.id === id);
+  if (!snapshot) return false;
+  const existingBotTask = decision.action === "continue"
+    ? snapshot.tasks.find(t => t.id === decision.threadId)
+    : undefined;
+  const adoptingThread = decision.action === "continue" && !existingBotTask
+    ? state.threads.find(t => t.id === decision.threadId && !t.subagent)
+    : undefined;
+  const continuing = decision.action === "continue" && (existingBotTask || adoptingThread);
+  const before = existingBotTask
+    ? await status(id, existingBotTask.id, existingBotTask.after)
+    : null;
+  const adoptedCursor = adoptingThread
+    ? await invoke<{ cursor?: number }>("bot_inspect_session", { threadId: adoptingThread.id, maxItems: 1 })
+        .then(r => (typeof r?.cursor === "number" ? r.cursor : 0))
+        .catch(() => 0)
+    : 0;
+  const resolvedProfile = decision.action === "start"
+    ? resolveAutonomousProfile(snapshot, decision, override)
+    : override ?? sessionProfile(snapshot);
+  const preset = decision.action === "start" && resolvedProfile ? terminalMenu(resolvedProfile.terminalMenuId) : undefined;
+  const promptForWorker = decision.prompt?.trim() || input;
+  const workText = workInput(
+    promptForWorker,
+    replyTo,
+    chain ? { name: chain.name, step: chain.step, total: chain.total, prevResult } : undefined,
+  );
+
+  const saved = await edit(id, bot => {
+    if (bot.pending && bot.pending !== request) return false;
+    delete bot.pending;
+    const respond = (answer: string, configureWork = false, askForm?: AskForm) => {
+      line(bot, "assistant", answer);
+      const last = bot.lines[bot.lines.length - 1];
+      last.chatModel = model;
+      if (configureWork) last.configureWork = true;
+      if (askForm) last.askForm = askForm;
+      bot.context.push({ role: "assistant", content: answer });
+    };
+    let task: Task;
+    if (decision.action === "continue") {
+      if (existingBotTask) {
+        const original = bot.tasks.find(t => t.id === existingBotTask.id);
+        if (!original || !before) return respond("原工作会话不可用，未重复派发。请确认是否另开工作。");
+        if (original.phase === "cancelling" || original.phase === "starting") return respond("工作正在切换状态，请稍后补充。");
+        if (override && (override.terminalMenuId !== original.menuId ||
+          (!original.terminal && (override.model !== before.target.model || override.agentKind !== before.target.agentKind)))) {
+          return respond("继续工作沿用原会话配置。如需更改，请在右侧工作会话操作。");
+        }
+        if (before.terminal === "command" || before.attention || original.attention) {
+          return respond("请在原工作会话处理终端输入、排队或审批。");
+        }
+        if (before.report && (active(original) || original.phase === "waiting")) applyReport(bot, original, before.report);
+        if (original.approval || state.permissions.some(p => p.threadId === original.id)) {
+          return respond("请在原工作会话处理审批，Bot 不会代为确认。");
+        }
+        task = original;
+        task.after = before.cursor;
+        task.target = { ...before.target, reasoningEffort: before.reasoningEffort };
+        delete task.confirmed;
+      } else if (adoptingThread) {
+        if (state.permissions.some(p => p.threadId === adoptingThread.id)) {
+          return respond("该会话正等待审批，请先在工作会话处理审批。");
+        }
+        const menuName = adoptingThread.terminalConfig?.menuItemId
+          ? state.settings?.terminalMenuItems?.find(m => m.id === adoptingThread.terminalConfig?.menuItemId)?.name
+          : undefined;
+        task = {
+          id: adoptingThread.id,
+          title: decision.title || adoptingThread.title || "续聊会话",
+          target: {
+            agentKind: adoptingThread.agentKind,
+            model: adoptingThread.terminalConfig?.model || adoptingThread.model || "",
+          },
+          terminal: adoptingThread.terminalConfig?.mode,
+          menuId: adoptingThread.terminalConfig?.menuItemId,
+          sessionName: menuName,
+          phase: "starting",
+          request,
+          linked: true,
+          adopted: true,
+          started: Date.now(),
+          after: adoptedCursor,
+        };
+        bot.tasks.push(task);
+      } else {
+        return respond("找不到对应的已有会话，请确认会话是否存在或让我为你新建工作会话。");
+      }
+    } else {
+      if (!resolvedProfile || !hasWorkTarget({ profile: resolvedProfile })) {
+        return respond(
+          "当前还没有可用的工作模型，请选择或补充执行配置后我立即为你启动会话：",
+          true,
+          buildMissingConfigForm(ws),
+        );
+      }
+      task = {
+        id: request,
+        title: decision.title,
+        target: {
+          agentKind: resolvedProfile.agentKind,
+          model: preset ? preset.model || "" : resolvedProfile.model,
+          reasoningEffort: preset ? undefined : resolvedProfile.reasoningEffort || undefined,
+        },
+        terminal: preset ? preset.mode ?? "command" : undefined,
+        menuId: preset?.id,
+        sessionName: preset?.name,
+        phase: "starting",
+        request,
+        linked: false,
+        started: Date.now(),
+        after: 0,
+      };
+      bot.tasks.push(task);
+    }
+    if (chain) task.chain = chain;
+    bot.selected = task.id;
+    task.request = request;
+    task.dispatchedText = workText;
+    task.phase = "starting";
+    task.started = Date.now();
+    bot.context.push({
+      role: "assistant",
+      content: JSON.stringify({ action: decision.action, title: task.title, threadId: task.id }),
+    });
+  });
+
+  const task = saved?.tasks.find(t => t.request === request);
+  if (!task) return true;
+  if (!localBots()) throw Error("请返回本机");
+
+  try {
+    if (continuing) {
+      const adopt = !!adoptingThread;
+      const claimed = await invoke<boolean>(
+        "claim_bot_input",
+        adopt
+          ? { botId: id, threadId: task.id, requestId: request, adopt: true }
+          : { botId: id, threadId: task.id, requestId: request },
+      );
+      if (!claimed) return true;
+      if (!localBots()) throw Error("请返回本机");
+      if (task.terminal) {
+        enqueueTerminalPrompt(task.id, workText, images, request);
+      } else if (before?.running || adoptingThread?.running) {
+        enqueuePrompt(task.id, workText, images, request);
+      } else {
+        await sendPromptTo(task.id, workText, images).finally(() => releasePromptQueue(task.id));
+      }
+    } else {
+      const threadId = await startNewSession(resolvedProfile!, { text: workText, images }, { botId: id, requestId: request });
+      if (threadId !== task.id) throw Error("会话登记未确认，请查看工作区");
+    }
+
+    const receipt = localBots() ? await status(id, task.id, task.after).catch(() => null) : null;
+    let completedForChain: Task | undefined;
+    await edit(id, bot => {
+      const work = bot.tasks.find(t => t.request === request);
+      if (!work || work.phase !== "starting") return false;
+      work.linked = true;
+      work.confirmed = receipt?.confirmed;
+      work.attention = receipt?.attention;
+      if (work.terminal === "command") finish(bot, work, "waiting", manualNotice);
+      else if (receipt?.report) {
+        applyReport(bot, work, receipt.report);
+        const nextPhase = work.phase as Task["phase"];
+        if (work.chain?.next?.length) {
+          if (nextPhase === "done") completedForChain = structuredClone(work);
+          else if (nextPhase === "failed" || nextPhase === "cancelled" || nextPhase === "interrupted") {
+            handleChainHalt(bot, work);
+          }
+        }
+      } else if (receipt?.running) work.phase = "running";
+    });
+    if (completedForChain) void advanceChain(id, completedForChain);
+    return true;
+  } catch (error) {
+    const message = publicText(String(error)).slice(0, 180);
+    const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
+    const observed = work && localBots() ? await status(id, work.id, work.after).catch(() => undefined) : undefined;
+    let completedForChain: Task | undefined;
+    await edit(id, bot => {
+      const t = bot.tasks.find(x => x.request === request);
+      if (!t) return false;
+      if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
+      if (observed?.report) {
+        applyReport(bot, t, observed.report);
+        const nextPhase = t.phase as Task["phase"];
+        if (t.chain?.next?.length) {
+          if (nextPhase === "done") completedForChain = structuredClone(t);
+          else if (nextPhase === "failed" || nextPhase === "cancelled" || nextPhase === "interrupted") {
+            handleChainHalt(bot, t);
+          }
+        }
+      } else if (observed?.running) {
+        t.phase = "running";
+      } else {
+        finish(bot, t, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
+        if (t.chain?.next?.length) handleChainHalt(bot, t);
+      }
+    });
+    if (completedForChain) void advanceChain(id, completedForChain);
+    return true;
+  }
+}
+
+function handleChainHalt(bot: Bot, task: Task) {
+  if (!task.chain?.next?.length) return;
+  const remaining = task.chain.next.length;
+  const { name, step, total } = task.chain;
+  task.chain.next = [];
+  line(bot, "assistant", `任务链「${name}」在第 ${step}/${total} 步停止，后续 ${remaining} 步未继续执行。`, task.id);
+}
+
+async function advanceChain(botId: string, completedTask: Task) {
+  const chain = completedTask.chain;
+  if (!chain || !chain.next.length || !localBots()) return;
+  const lockKey = `${botId}:${chain.id}:${chain.step}`;
+  if (chainAdvancing.has(lockKey)) return;
+  chainAdvancing.add(lockKey);
+  try {
+    const bot = bots().find(b => b.id === botId);
+    if (!bot) return;
+    const prevLine = [...bot.lines].reverse().find(l => l.task === completedTask.id && l.role === "assistant");
+    const prevResult = prevLine?.text ?? "";
+    const steps = [...chain.next];
+    let stepNum = chain.step;
+    // Clear next on the completed task so reconcile never re-triggers it.
+    await edit(botId, b => {
+      const t = b.tasks.find(x => x.id === completedTask.id);
+      if (t?.chain) t.chain.next = [];
+    });
+    const model = await invoke<string>("personal_bot_lightweight").catch(() => "");
+    const ws = await gatherWorkspaceContext(bot);
+    let lastSummary = prevResult;
+    while (steps.length > 0 && localBots()) {
+      const step = steps.shift()!;
+      stepNum += 1;
+      const nextChain: TaskChain = { id: chain.id, name: chain.name, step: stepNum, total: chain.total, next: [...steps] };
+      if (step.action === "direct") {
+        try {
+          const res = await runQuickExec(step.cwd!, step.command!);
+          const summary = formatQuickExecFallback(`任务链「${chain.name}」第 ${stepNum}/${chain.total} 步 · ${step.title}`, res);
+          lastSummary = summary;
+          await edit(botId, b => {
+            line(b, "assistant", summary);
+            b.context.push({ role: "assistant", content: summary });
+          });
+          if (!res.ok) {
+            if (steps.length) {
+              await edit(botId, b => {
+                line(b, "assistant", `任务链「${chain.name}」在第 ${stepNum}/${chain.total} 步失败，后续 ${steps.length} 步已停止。`);
+              });
+            }
+            return;
+          }
+          continue;
+        } catch (err) {
+          await edit(botId, b => {
+            line(b, "assistant", `任务链「${chain.name}」第 ${stepNum}/${chain.total} 步执行失败：${publicText(String(err)).slice(0, 180)}`);
+          });
+          return;
+        }
+      }
+      const nextReq = uuid();
+      const nextDecision: Extract<Decision, { action: "start" | "continue" }> = step.action === "continue"
+        ? {
+            action: "continue",
+            reply: "",
+            title: step.title,
+            threadId: step.threadId || completedTask.id,
+            prompt: step.prompt || step.title,
+          }
+        : {
+            action: "start",
+            reply: "",
+            title: step.title,
+            cwd: step.cwd,
+            model: step.model,
+            agentKind: step.agentKind,
+            terminalMenuId: step.terminalMenuId,
+            prompt: step.prompt || step.title,
+          };
+      try {
+        await dispatchSingleTask(
+          botId,
+          nextReq,
+          step.prompt || step.title,
+          model,
+          nextDecision,
+          ws,
+          undefined,
+          [],
+          undefined,
+          nextChain,
+          lastSummary,
+        );
+      } catch (err) {
+        await edit(botId, b => {
+          line(b, "assistant", `任务链「${chain.name}」第 ${stepNum}/${chain.total} 步派发失败：${publicText(String(err)).slice(0, 180)}`);
+        });
+      }
+      return;
+    }
+  } finally {
+    chainAdvancing.delete(lockKey);
+  }
+}
+
+async function sendLocal(
+  id: string,
+  text: string,
+  override?: SessionProfile,
+  requestId = uuid(),
+  images: PromptImage[] = [],
+  revision?: number,
+  accepted?: (value: boolean) => void,
+  replyTo?: ReplyTarget,
+) {
   const input = text.trim();
   if (!input || busy.has(id) || !localBots()) return false;
   if (sensitive(input) || publicText(input) !== input) throw Error("请移除密钥或私有推理后再发送");
@@ -201,11 +790,14 @@ async function sendLocal(id: string, text: string, override?: SessionProfile, re
     // usable lightweight scene. Native chat checks the selection again.
     const model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
     if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
+    const existingBot = bots().find(b => b.id === id);
+    const ws = existingBot ? await gatherWorkspaceContext(existingBot) : {};
     const snapshot = await edit(id, bot => {
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
       if (bot.pending) return false;
-      request = appendInput(bot, input, requestId);
+      const hasWs = !!(ws.sessions?.length || ws.projects?.length || ws.availableModels?.length || ws.terminalMenus?.length || ws.defaultProfile);
+      request = appendInput(bot, input, requestId, replyTo || hasWs ? { replyTo, workspace: hasWs ? ws : undefined } : undefined);
     });
     if (!snapshot) return false;
     // The request ID is durable now. A lost viewer ACK never restarts the model.
@@ -213,95 +805,146 @@ async function sendLocal(id: string, text: string, override?: SessionProfile, re
     recent.set(id, { input, at: Date.now() });
     if (snapshot.pending !== request) return true;
     if (!localBots()) throw Error("请返回本机");
-    const raw = await invoke<string>("personal_bot_chat", { botId: id, model, messages: snapshot.context });
+
     const previous = selectedTask(snapshot);
-    const decision = snapshot.lines.at(-1)?.preference
-      ? { action: "chat", reply: "已更新私人记忆。", title: "" } as const
-      : decide(raw, input, previous);
-    const continuing = decision.action === "continue" && previous;
-    const before = continuing ? await status(id, continuing.id, continuing.after) : null;
-    const profile = override ?? sessionProfile(snapshot);
-    const preset = decision.action === "start" ? terminalMenu(profile.terminalMenuId) : undefined;
-    const saved = await edit(id, bot => {
-      if (bot.pending !== request) return false;
-      delete bot.pending;
-      const respond = (answer: string, configureWork = false) => {
-        line(bot, "assistant", answer);
-        const last = bot.lines[bot.lines.length - 1];
-        last.chatModel = model;
-        if (configureWork) last.configureWork = true;
-        bot.context.push({ role: "assistant", content: answer });
-      };
-      if (decision.action === "chat") return respond(decision.reply);
-      let task: Task;
-      if (continuing) {
-        const original = bot.tasks.find(t => t.id === continuing.id);
-        if (!original || !before) return respond("原工作会话不可用，未重复派发。请确认是否另开工作。");
-        if (original.phase === "cancelling" || original.phase === "starting") return respond("工作正在切换状态，请稍后补充。");
-        if (override && (override.terminalMenuId !== original.menuId ||
-          (!original.terminal && (override.model !== before.target.model || override.agentKind !== before.target.agentKind)))) {
-          return respond("继续工作沿用原会话配置。如需更改，请在右侧工作会话操作。");
+    let messages: Packet[] = [...snapshot.context];
+    let decision: Decision = snapshot.lines.at(-1)?.preference
+      ? { action: "chat", reply: "已更新私人记忆。", title: "" }
+      : { action: "chat", reply: "", title: "" };
+
+    if (!snapshot.lines.at(-1)?.preference) {
+      for (let hop = 0; hop < 3; hop++) {
+        if (!localBots()) throw Error("请返回本机");
+        const raw = await invoke<string>("personal_bot_chat", { botId: id, model, messages });
+        decision = decide(raw, input, previous, replyTo);
+        if (decision.action === "inspect") {
+          const inspectReq = decision;
+          let inspected: unknown = null;
+          if (inspectReq.threadId) {
+            const targetId = inspectReq.threadId;
+            inspected = await invoke("bot_inspect_session", { threadId: targetId, maxItems: 14 })
+              .catch(() => {
+                const t = state.threads.find(x => x.id === targetId);
+                return t ? { id: t.id, title: t.title, cwd: t.cwd, model: t.model, running: t.running } : { error: "找不到指定会话" };
+              });
+          } else {
+            inspected = await invoke("bot_list_sessions", { query: inspectReq.query, limit: 20 })
+              .catch(() => ({ sessions: ws.sessions ?? [], projects: ws.projects ?? [] }));
+          }
+          messages = [
+            ...messages,
+            { role: "assistant", content: JSON.stringify(inspectReq) },
+            { role: "user", content: JSON.stringify({ inspected, input }) },
+          ];
+          continue;
         }
-        if (before.terminal === "command" || before.attention || original.attention) {
-          return respond("请在原工作会话处理终端输入、排队或审批。");
+        if (decision.action === "direct") {
+          let directResult: QuickExecResult;
+          try {
+            directResult = await runQuickExec(decision.cwd, decision.command);
+          } catch (err) {
+            const msg = publicText(String(err)).slice(0, 240);
+            decision = { action: "chat", reply: `${decision.title} 未完成：${msg}`, title: "" };
+            break;
+          }
+          const summaryMessages: Packet[] = [
+            ...messages,
+            { role: "assistant", content: JSON.stringify(decision) },
+            { role: "user", content: JSON.stringify({ directResult, input }) },
+          ];
+          const followRaw = await invoke<string>("personal_bot_chat", { botId: id, model, messages: summaryMessages }).catch(() => "");
+          const follow = followRaw ? decide(followRaw, input, previous, replyTo) : null;
+          if (follow && follow.action === "chat" && follow.reply) {
+            decision = follow;
+          } else {
+            decision = { action: "chat", reply: formatQuickExecFallback(decision.title, directResult), title: "" };
+          }
+          break;
         }
-        if (before.report && (active(original) || original.phase === "waiting")) applyReport(bot, original, before.report);
-        if (original.approval || state.permissions.some(p => p.threadId === original.id)) return respond("请在原工作会话处理审批，Bot 不会代为确认。");
-        task = original;
-        task.after = before.cursor;
-        task.target = { ...before.target, reasoningEffort: before.reasoningEffort };
-        delete task.confirmed;
-      } else {
-        if (!hasWorkTarget({profile})) {
-          return respond("尚未派发。请点「本次新建会话」确认目录和工作模型或终端，再核对消息并发送。也可以在「管理」里设置默认会话。", true);
-        }
-        task = {
-          id: request, title: decision.title, target: { agentKind: profile.agentKind, model: preset ? preset.model || "" : profile.model,
-            reasoningEffort: preset ? undefined : profile.reasoningEffort || undefined },
-          terminal: preset ? preset.mode ?? "command" : undefined, menuId: preset?.id, sessionName: preset?.name, phase: "starting",
-          request, linked: false, started: Date.now(), after: 0,
-        };
-        bot.tasks.push(task);
+        break;
       }
-      bot.selected = task.id;
-      task.request = request;
-      task.phase = "starting";
-      task.started = Date.now();
-      bot.context.push({ role: "assistant", content: JSON.stringify({ action: decision.action, title: task.title }) });
-    });
-    const task = saved?.tasks.find(t => t.request === request);
-    if (!task) return true;
-    if (!localBots()) throw Error("请返回本机");
-    const text = workInput(input);
-    if (continuing) {
-      const claimed = await invoke<boolean>("claim_bot_input", { botId: id, threadId: task.id, requestId: request });
-      if (!claimed) return true;
-      if (!localBots()) throw Error("请返回本机");
-      if (task.terminal) {
-        enqueueTerminalPrompt(task.id, text, images, request);
-      } else if (before?.running) {
-        enqueuePrompt(task.id, text, images, request);
-      } else {
-        await sendPromptTo(task.id, text, images).finally(() => releasePromptQueue(task.id));
+      if (decision.action === "inspect") {
+        decision = { action: "chat", reply: "已查阅相关会话，请告诉我接下来希望如何处理。", title: "" };
       }
-    } else {
-      const threadId = await startNewSession(profile, { text, images }, { botId: id, requestId: request });
-      if (threadId !== task.id) throw Error("会话登记未确认，请查看工作区");
     }
-    // A dispatch acknowledgement can precede the executor's running flag.
-    // Keep "starting" until that flag (or an already completed turn) is visible.
-    const receipt = localBots() ? await status(id, task.id, task.after).catch(() => null) : null;
-    await edit(id, bot => {
-      const work = bot.tasks.find(t => t.request === request);
-      if (!work || work.phase !== "starting") return false;
-      work.linked = true;
-      work.confirmed = receipt?.confirmed;
-      work.attention = receipt?.attention;
-      if (work.terminal === "command") finish(bot, work, "waiting", manualNotice);
-      else if (receipt?.report) applyReport(bot, work, receipt.report);
-      else if (receipt?.running) work.phase = "running";
-    });
-    return true;
+
+    if (decision.action === "chat") {
+      await edit(id, bot => {
+        if (bot.pending !== request) return false;
+        delete bot.pending;
+        line(bot, "assistant", decision.reply);
+        const lastLine = bot.lines[bot.lines.length - 1];
+        lastLine.chatModel = model;
+        if (decision.form) lastLine.askForm = decision.form;
+        bot.context.push({ role: "assistant", content: decision.reply });
+      });
+      return true;
+    }
+
+    if (decision.action === "chain") {
+      const chainId = uuid();
+      const total = decision.steps.length;
+      const remaining = [...decision.steps];
+      let stepNum = 0;
+      let prevResult = "";
+      while (remaining.length > 0 && localBots()) {
+        const step = remaining.shift()!;
+        stepNum += 1;
+        if (step.action === "direct") {
+          try {
+            const res = await runQuickExec(step.cwd!, step.command!);
+            const summary = formatQuickExecFallback(`任务链「${decision.title}」第 ${stepNum}/${total} 步 · ${step.title}`, res);
+            prevResult = summary;
+            await edit(id, bot => {
+              if (bot.pending === request) delete bot.pending;
+              line(bot, "assistant", summary);
+              const lastLine = bot.lines[bot.lines.length - 1];
+              lastLine.chatModel = model;
+              bot.context.push({ role: "assistant", content: summary });
+            });
+            if (!res.ok) {
+              if (remaining.length) {
+                await edit(id, bot => {
+                  line(bot, "assistant", `任务链「${decision.title}」在第 ${stepNum}/${total} 步失败，后续 ${remaining.length} 步已停止。`);
+                });
+              }
+              return true;
+            }
+            continue;
+          } catch (err) {
+            await edit(id, bot => {
+              if (bot.pending === request) delete bot.pending;
+              line(bot, "assistant", `任务链「${decision.title}」第 ${stepNum}/${total} 步执行失败：${publicText(String(err)).slice(0, 180)}`);
+            });
+            return true;
+          }
+        }
+        const chain: TaskChain = { id: chainId, name: decision.title, step: stepNum, total, next: remaining };
+        const stepReq = stepNum === 1 ? request : uuid();
+        const stepDecision: Extract<Decision, { action: "start" | "continue" }> = step.action === "continue"
+          ? {
+              action: "continue",
+              reply: "",
+              title: step.title,
+              threadId: step.threadId || previous?.id || "",
+              prompt: step.prompt || step.title,
+            }
+          : {
+              action: "start",
+              reply: "",
+              title: step.title,
+              cwd: step.cwd,
+              model: step.model,
+              agentKind: step.agentKind,
+              terminalMenuId: step.terminalMenuId,
+              prompt: step.prompt || step.title,
+            };
+        return dispatchSingleTask(id, stepReq, step.prompt || input, model, stepDecision, ws, override, images, replyTo, chain, prevResult);
+      }
+      return true;
+    }
+
+    return dispatchSingleTask(id, request, input, model, decision, ws, override, images, replyTo);
   } catch (error) {
     if (!request) throw error;
     const message = publicText(String(error)).slice(0, 180);
@@ -332,6 +975,7 @@ async function cancelLocal(id: string, taskId: string, revision?: number) {
     if (revision !== undefined) checkRevision(b, revision);
     const t = b.tasks.find(t => t.id === taskId);
     if (!t || !localBots() || t.request !== original.request || t.after !== original.after || t.phase !== original.phase) return false;
+    if (t.chain?.next?.length) t.chain.next = [];
     if (found.report) return applyReport(b, t, found.report);
     if (t.phase === "waiting") finish(b, t, "cancelled", "已停止等待，未继续执行。");
     else { t.phase = "cancelling"; t.started = Date.now(); }
@@ -396,7 +1040,7 @@ async function serve(a: Action) {
         typeof a.text !== "string" || a.text.length > 12000 || !Array.isArray(a.images) ||
         a.images.some(i => !i.data || i.uri)) throw Error("请检查消息和上传的附件");
       return new Promise<boolean>((resolve, reject) => {
-        void sendLocal(a.id, a.text, a.override, a.request, a.images, a.revision, resolve).then(resolve, reject);
+        void sendLocal(a.id, a.text, a.override, a.request, a.images, a.revision, resolve, a.replyTo).then(resolve, reject);
       });
     }
     default:
@@ -417,7 +1061,7 @@ function hostListener() {
 }
 
 function revisionOf(id: string) {
-  const b = current();
+  const b = getBotView(id);
   if (!b || b.id !== id) throw Error(stale);
   return b.revision;
 }
@@ -425,7 +1069,10 @@ function revisionOf(id: string) {
 export async function sync(id = botId()) {
   if (!panel() || !remoteSession()) return;
   const next = await refresh(id);
-  if (next !== undefined && panel() && remoteSession() && id === botId()) setBotId(next);
+  if (next !== undefined && panel() && remoteSession() && id === botId()) {
+    setBotId(next);
+    setOpenBotIds(next ? [next] : []);
+  }
 }
 
 async function remote<T>(action: Action) {
@@ -459,9 +1106,16 @@ export async function change(id: string, action: Change) {
   await remote({...action, id, revision: revisionOf(id)});
 }
 
-export function send(id: string, text: string, override?: SessionProfile, request = uuid(), images: PromptImage[] = []) {
-  return localBots() ? sendLocal(id, text, override, request, images)
-    : remote<boolean>({kind: "send", id, revision: revisionOf(id), text, override, request, images});
+export function send(
+  id: string,
+  text: string,
+  override?: SessionProfile,
+  request = uuid(),
+  images: PromptImage[] = [],
+  replyTo?: ReplyTarget,
+) {
+  return localBots() ? sendLocal(id, text, override, request, images, undefined, undefined, replyTo)
+    : remote<boolean>({kind: "send", id, revision: revisionOf(id), text, override, request, images, replyTo});
 }
 
 export function cancel(id: string, task: string) {
@@ -510,16 +1164,28 @@ async function reconcile(id: string, snapshot: Task) {
   const grace = Date.now() - snapshot.started < (found?.worktree || found?.roaming || found?.terminal ? 90000 : 12000);
   const changed = found?.running && (snapshot.phase === "starting" || snapshot.phase === "waiting" || found.confirmed !== snapshot.confirmed || snapshot.attention !== found.attention);
   if (found?.terminal !== "command" && !found?.report && !changed && (found?.running || grace || (found && snapshot.phase === "waiting"))) return;
+  let completedForChain: Task | undefined;
   await edit(id, bot => {
     const task = bot.tasks.find(t => t.id === snapshot.id);
     if (!task || task.request !== snapshot.request || task.after !== snapshot.after || !watched(task)) return false;
     if (found) { task.linked = true; task.confirmed = found.confirmed; task.attention = found.attention; }
     if (found?.terminal === "command") finish(bot, task, "waiting", manualNotice);
-    else if (found?.report) applyReport(bot, task, found.report);
-    else if (found?.running) { if (task.phase !== "cancelling") task.phase = "running"; }
-    else if (!grace) finish(bot, task, "interrupted", "未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。");
-    else return false;
+    else if (found?.report) {
+      applyReport(bot, task, found.report);
+      const nextPhase = task.phase as Task["phase"];
+      if (task.chain?.next?.length) {
+        if (nextPhase === "done") completedForChain = structuredClone(task);
+        else if (nextPhase === "failed" || nextPhase === "cancelled" || nextPhase === "interrupted") {
+          handleChainHalt(bot, task);
+        }
+      }
+    } else if (found?.running) { if (task.phase !== "cancelling") task.phase = "running"; }
+    else if (!grace) {
+      finish(bot, task, "interrupted", "未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。");
+      if (task.chain?.next?.length) handleChainHalt(bot, task);
+    } else return false;
   });
+  if (completedForChain) void advanceChain(id, completedForChain);
 }
 
 // Observe even when the panel is closed. The native turn ledger survives lost
@@ -547,7 +1213,11 @@ export function watchBots() {
       if (disposed) return;
       for (const bot of request.result) prepareBook(bot);
       setBots(request.result);
-      if (panel() && !botId()) setBotId(request.result[0]?.id ?? "");
+      if (panel() && !botId()) {
+        const first = request.result[0]?.id ?? "";
+        setBotId(first);
+        if (first && !openBotIds().length) setOpenBotIds([first]);
+      }
       for (const bot of bots()) {
         if (bot.memory.some(m => m.expiresAt && m.expiresAt <= Date.now())) {
           await edit(bot.id, b => { expire(b); }).catch(notifyError);
@@ -564,5 +1234,5 @@ export function watchBots() {
       void poll();
     };
   }).catch(notifyError);
-  return () => { disposed = true; off?.(); clearTimeout(timer); setBots([]); recent.clear(); creating.clear(); };
+  return () => { disposed = true; off?.(); clearTimeout(timer); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
 }
