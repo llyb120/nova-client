@@ -208,7 +208,7 @@ const TABS: { id: SettingsTab; name: string; group: string }[] = [
   { id: "appearance", name: "外观", group: "常规" },
   { id: "vault", name: "密码本", group: "常规" },
   { id: "meteor", name: "Meteor", group: "工具与协作" },
-  { id: "jianlai", name: "剑来", group: "工具与协作" },
+  { id: "jianlai", name: "浏览器 / 电脑", group: "工具与协作" },
   { id: "worktree", name: "Worktree", group: "工具与协作" },
   { id: "team", name: "团队", group: "工具与协作" },
   { id: "starlink", name: "Starlink", group: "工具与协作" },
@@ -237,6 +237,9 @@ const ONBOARDING_STEPS: { title: string; tabs: SettingsTab[] }[] = [
 
 export function SettingsModal(props: { onClose: () => void; initialTab?: SettingsTab; onEnterSimpleMode?: () => void; onboarding?: boolean; onBackToModeChoice?: () => void }) {
   const s = untrack(() => snapshot(state.settings));
+  // Only override this setting when edited here. Other windows can change it while the dialog is open.
+  const [browserModeDraft, setBrowserModeDraft] = createSignal<boolean | undefined>(undefined);
+  const browserModeEnabled = () => browserModeDraft() ?? state.settings?.headlessBrowserEnabled ?? false;
   const [step, setStep] = createSignal(0);
   const [chromeDep, setChromeDep] = createSignal<Awaited<ReturnType<typeof api.chromeDependencyStatus>> | null>(null);
   const [chromeDepBusy, setChromeDepBusy] = createSignal(false);
@@ -1477,9 +1480,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     effortGovernorEnabled: effortGovernorEnabled(),
     ponytailLevel: ponytailLevel(),
     checkpointEnabled: checkpointEnabled(),
-    // 新会话页的开关，设置页不编辑，只保留原值。
-    // 这些字段弹窗里不直接编辑：读实时值，避免旧快照把另一处的改动回滚。
-    headlessBrowserEnabled: state.settings?.headlessBrowserEnabled ?? false,
+    headlessBrowserEnabled: browserModeEnabled(),
     contextRetrievalMode: contextRetrievalMode(),
     contextCompaction: contextCompaction(),
     projectMemoryEnabled: false,
@@ -2158,7 +2159,18 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           </Show>
           <Show when={tab() === "jianlai"}>
             <section class="settings-group">
-              <h3 class="settings-group-title">剑来 · Chrome 依赖</h3>
+              <h3 class="settings-group-title">浏览器模式</h3>
+              <label class="field">
+                <span class="field-label">默认浏览器模式</span>
+                <select value={browserModeEnabled() ? "smart" : "headed"} onChange={e => setBrowserModeDraft(e.currentTarget.value === "smart")}>
+                  <option value="headed">仅有头</option>
+                  <option value="smart">双引擎智能</option>
+                </select>
+                <span class="field-hint">仅有头：使用真实 Chrome，不启动无头进程。双引擎智能：还可在后台预览页面，并按需切到有头。保存后应用于这台电脑上的会话。</span>
+              </label>
+            </section>
+            <section class="settings-group">
+              <h3 class="settings-group-title">Chrome 依赖</h3>
               <p class="settings-group-desc">
                 browser_* 工具操作真实 Chrome 时需要本机安装 Google Chrome 并加载 Nova 自带的 Chrome 扩展。自动安装会使用「电脑操作」场景模型在临时目录开启新会话，由剑来操作 Chrome 完成安装并开启无痕模式。
               </p>
