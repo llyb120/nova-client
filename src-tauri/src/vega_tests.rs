@@ -211,3 +211,31 @@ async fn vega_real_mcp_and_git() {
     drop(service.stdin.take());
     assert!(service.wait().unwrap().success());
 }
+
+#[test]
+fn visibility_requires_an_enabled_vega_export_not_a_matching_service_name() {
+    let id = "xm0123456789abcdef0123456789abcdef";
+    for (url, yes) in [
+        (format!("https://vega.invalid/api/mcp/{id}"), true),
+        (format!("http://127.0.0.1:8000/api/mcp/{id}"), true),
+        (format!("http://[::1]/api/mcp/{id}"), true),
+        (format!("http://vega.invalid/api/mcp/{id}"), false),
+        (format!("https://user@vega.invalid/api/mcp/{id}"), false),
+        (format!("https://vega.invalid/prefix/api/mcp/{id}"), false),
+        (format!("https://vega.invalid/api/mcp/{id}/more"), false),
+        (format!("https://vega.invalid/api/mcp/{id}?foo=bar"), false),
+        (format!("https://vega.invalid/api/mcp/{id}#frag"), false),
+        ("https://vega.invalid/api/mcp/oauth".into(), false),
+        ("https://vega.invalid/api/mcp/xm001".into(), false),
+    ] {
+        assert_eq!(super::vega_url(&url), yes, "{url}");
+    }
+    let cfg = mcp::config_from_root(&json!({"mcpServers":{
+        "renamed":{"url":format!("https://host.invalid/api/mcp/{id}")},
+        "disabled":{"disabled":true,"url":format!("https://host.invalid/api/mcp/{id}")},
+        "vega":{"url":"https://host.invalid/mcp"},
+        "vega-cli":{"command":"vega"}
+    }})).unwrap();
+    let keys:Vec<_> = cfg.servers.iter().filter(|(_,s)| super::vega_server(s)).map(|(k,_)| k.as_str()).collect();
+    assert_eq!(keys, ["renamed"]);
+}

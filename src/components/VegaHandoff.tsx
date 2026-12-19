@@ -3,8 +3,7 @@ import { Portal } from "@solidjs/web";
 import { open, confirm, message as notify } from "@tauri-apps/plugin-dialog";
 import { api } from "../ipc";
 import { openThread, refreshThreads } from "../store";
-import { isTauriRuntime } from "../starlink/env";
-import { isStarlinkActive } from "../starlink/bridge";
+import { localDesktop, vegaAvailable } from "../vegaAvailability";
 import { IconX } from "./icons";
 import "./VegaHandoff.css";
 
@@ -51,9 +50,13 @@ type Draft = {
   };
 };
 const action = api.vega;
-export const localDesktop = () => isTauriRuntime() && !isStarlinkActive();
 
-export function VegaHandoff(props: { source?: string; project?: string }) {
+type HandoffProps = { source?: string; project?: string };
+export function VegaHandoff(props: HandoffProps) {
+  return <Show when={localDesktop() && vegaAvailable()}><HandoffPanel {...props} /></Show>;
+}
+
+function HandoffPanel(props: HandoffProps) {
   const [visible, setVisible] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -226,7 +229,7 @@ export function VegaHandoff(props: { source?: string; project?: string }) {
       }
     });
   return (
-    <Show when={localDesktop()}>
+    <>
       <button type="button" class="vega-trigger" onClick={start}>
         {title()}
       </button>
@@ -536,6 +539,6 @@ export function VegaHandoff(props: { source?: string; project?: string }) {
           </div>
         </Portal>
       </Show>
-    </Show>
+    </>
   );
 }

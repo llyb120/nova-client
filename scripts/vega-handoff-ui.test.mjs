@@ -17,7 +17,8 @@ try {
       'import {render} from "@solidjs/web";',
       'import {VegaHandoff} from "./src/components/VegaHandoff";',
       'import "./src/app.css";',
-      'render(()=><><VegaHandoff source="src"/><VegaHandoff project="/work"/></>,document.querySelector("#root"));',
+      'import {trackVegaAvailability} from "./src/vegaAvailability";',
+      'render(()=>{trackVegaAvailability();return <><VegaHandoff source="src"/><VegaHandoff project="/work"/></>},document.querySelector("#root"));',
     ].join("\n"),
   );
   server = await createServer({
@@ -35,14 +36,23 @@ try {
   await page.addInitScript(() => {
     window.calls = [];
     window.accept = false;
+    window.configured = false;
+    const callbacks = [];
+    // Preserve Tauri's event shape so the test can deliver the real save event.
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-      transformCallback: () => 1,
+      transformCallback: (cb) => callbacks.push(cb) - 1,
       invoke: async (cmd, args) => {
+        if (cmd === "plugin:event|listen" && args.event === "lyra:config-changed") {
+          window.configSaved = () => callbacks[args.handler]({ event: args.event, payload: {} });
+          return args.handler;
+        }
         if (cmd === "plugin:dialog|message") return window.accept ? "Ok" : "Cancel";
         if (cmd !== "vega_action") return;
         window.calls.push(args);
         switch (args.op) {
+          case "available": return window.configured;
+          case "poll": return null;
           case "options":
             return {
               servers: ["vega"],
@@ -97,6 +107,15 @@ try {
   const click = (name) => page.getByRole("button", { name, exact: true }).click();
   const dialog = page.getByRole("dialog");
   const bot = () => dialog.locator("select").nth(1).selectOption("emp1");
+  await page.waitForFunction(() => window.calls.some(c => c.op === "available"));
+  const triggers = page.locator(".vega-trigger");
+  assert.equal(await triggers.count(), 0);
+  assert.deepEqual(await page.evaluate(() => [...new Set(window.calls.map(c => c.op))]), ["available"]);
+  await page.evaluate(() => { window.configured = true; window.configSaved(); });
+  await triggers.first().waitFor();
+  assert.equal(await triggers.count(), 2);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.op === "poll").length), 1);
+  assert.equal(await page.evaluate(() => window.calls.some(c => c.op === "targets")), false);
   await click("交给 Vega 验证");
   await dialog.getByText(/provider\/small/).waitFor();
   await dialog.locator("summary").first().click();
@@ -149,7 +168,21 @@ try {
     ],
   );
   assert.equal(calls.find((c) => c.op === "log").input.id, "persist");
-  console.log("Vega desktop UI passed");
+  await click("从 Vega 接回");
+  await dialog.waitFor();
+  await page.evaluate(() => { window.configured = false; window.configSaved(); });
+  await triggers.first().waitFor({state: "detached"});
+  assert.equal(await dialog.count(), 0);
+  await page.evaluate(() => { window.configured = true; window.configSaved(); });
+  await triggers.first().waitFor();
+  assert.equal(await dialog.count(), 0);
+  // Non-Tauri web has neither controls nor availability/poll traffic.
+  await page.addInitScript(() => { Object.defineProperty(window, "__TAURI_INTERNALS__", {get:()=>undefined, set:()=>{}, configurable:true}); });
+  await page.reload();
+  await page.waitForLoadState("networkidle");
+  assert.equal(await triggers.count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.calls), []);
+  console.log("Vega desktop UI, config changes and web exclusion passed");
 } finally {
   await browser?.close();
   await server?.close();

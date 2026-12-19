@@ -12,12 +12,14 @@ Vega 需要支持 nova_* 工具的版本。管理员事先为对外 MCP 连接�
 {
   "mcpServers": {
     "vega": {
-      "url": "https://vega.example.org/api/mcp/CONFIG_ID",
+      "url": "https://vega.example.org/api/mcp/xm0123456789abcdef0123456789abcdef",
       "headers": { "Authorization": "Bearer {env:VEGA_MCP_TOKEN}" }
     }
   }
 }
 ```
+
+只有保存并启用了 Vega 导出的 HTTP MCP，才会显示两个交接入口并轮询已有任务。连接可以改名；入口根据配置识别，不会为了显示按钮联系 Vega，离线时仍可打开查看错误。
 
 送验需要在场景模型中指定轻量 Lyra 模型。操作时显示模型名，缺少配置时不会改用默认模型。使用有基础提交的 Git 仓库，origin 的单一拉取地址和推送地址必须一致，且与 Vega 授权地址完全相同。
 
