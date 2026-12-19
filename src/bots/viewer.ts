@@ -6,8 +6,13 @@ import { stale, type Action, type View, type Entry, type snapshot, type earlier 
 
 export function remoteSession() {
   const status = starlinkStatus();
-  return status.active && status.state === "connected" && status.targetId && hostWindowTabs()?.personalBots === 1
+  return status.active && status.state === "connected" && status.targetId && hostWindowTabs()?.personalBots === 2
     ? hostTabSession() : undefined;
+}
+
+export function outdatedHost() {
+  const status = starlinkStatus();
+  return status.active && status.state === "connected" && !!hostTabSession() && !remoteSession();
 }
 
 // No browser storage. Even late replies belong to exactly one paired socket.
@@ -36,11 +41,11 @@ export function clearViewer(disconnected = false) {
 
 export async function ask<T>(action: Action): Promise<T> {
   const session = remoteSession(), ticket = generation;
-  if (!session) throw Error("目标机 Bot 尚未连接");
+  if (!session) throw Error("请重新连接目标机并打开 Bot");
   try {
     return await invoke<T>("host_bot_request", { session, action });
   } finally {
-    if (session !== remoteSession() || ticket !== generation) throw Error("Bot 连接已变化");
+    if (session !== remoteSession() || ticket !== generation) throw Error("目标机连接已变化，请重连并核对 Bot 列表后再试");
   }
 }
 

@@ -1963,7 +1963,7 @@ async fn dispatch_invoke(
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
     }
-    if matches!(cmd.as_str(), "personal_bot_chat" | "claim_bot_input" | "bot_work_status")
+    if matches!(cmd.as_str(), "personal_bot_lightweight" | "personal_bot_chat" | "claim_bot_input" | "bot_work_status")
         || !frame["payload"]["botLink"].is_null()
     {
         return fail_text("请由目标机主窗口管理 Bot".into());
@@ -1975,7 +1975,7 @@ async fn dispatch_invoke(
             if session.is_nil() {
                 return fail_text("目标窗口未连接".into());
             }
-            snapshot["personalBots"] = json!(1);
+            snapshot["personalBots"] = json!(2);
             snapshot["editSession"] = Value::String(session.to_string());
             snapshot["canResumeTerminal"] = Value::Bool(true);
         }

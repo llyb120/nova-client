@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
-import { enabledAgentKinds, ensureModelOptions, modelChoices, refreshThreads, state } from "../store";
+import { enabledAgentKinds, ensureModelOptions, refreshThreads, state } from "../store";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { Portal } from "@solidjs/web";
 import { HomeView } from "./HomeView";
@@ -8,10 +8,10 @@ import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
-  available, botId, bots, cancel, change, collapsed, current, directory, localBots, notifyError, panel, removeBot,
+  available, botId, bots, cancel, change, collapsed, createBot, current, directory, localBots, notifyError, panel, removeBot,
   clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed, setPanel, watchBots, watchRemote,
 } from "../bots/runtime";
-import { ask, clearViewer, loaded, drafts, loadOlder, notice, olderTasks, remoteSession, unreadLines, waiting } from "../bots/viewer";
+import { ask, clearViewer, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, remoteSession, unreadLines, waiting } from "../bots/viewer";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import { active, phases, selectedTask, sensitive, type Task } from "../bots/conversation";
 import { IconChat, IconPlus, IconSend, IconX } from "./icons";
@@ -21,7 +21,12 @@ import "./BotPanel.css";
 export function BotRail() {
   const attention = () => bots().some(b => b.tasks.some(t =>
     t.phase === "waiting" || (t.attention && t.attention !== "已排队") || state.permissions.some(p => p.threadId === t.id)));
-  return <Show when={available()}>
+  return <Show when={available()} fallback={
+    <Show when={outdatedHost()}>
+      <button class="rail-btn" aria-label="个人 Bot" title="目标机版本较旧"
+        onClick={() => notifyError("请升级目标机 Nova，再从版本提示另开网页创建 Bot。")}><IconChat size={18} /></button>
+    </Show>
+  }>
     <div class="sidebar-rail-group bot-rail">
       <button class={["rail-btn", { active: panel() }]} aria-label="个人 Bot" title="个人 Bot"
         onClick={() => select(botId() || bots()[0]?.id || "")}>
@@ -36,25 +41,12 @@ export function BotRail() {
   </Show>;
 }
 
-const managed = () => state.settings?.simpleMode ? state.modelOptions.lyra?.serverSceneModels?.lightweight : undefined;
-const light = () => managed() ?? state.settings?.sceneModels?.lightweight?.find(t => t.agentKind === "lyra")?.model ?? "";
-
-function chatModels() {
-  return enabledAgentKinds().filter(k => k === "lyra").flatMap(agentKind =>
-    modelChoices(agentKind).filter(c => !!c.value && c._meta?.["nova.ai/botUnavailable"] !== true &&
-      (!state.settings?.simpleMode || (agentKind === "lyra" && c.value === managed())))
-      .map(c => ({ id: c.value, name: agentKind + " · " + c.name })));
-}
-
-function ModelSelect(props: { label: string; value: string; change: (v: string) => void; placeholder: string }) {
-  const options = () => chatModels();
-  return <select aria-label={props.label} title={props.label} value={props.value} onChange={e => props.change(e.currentTarget.value)}>
-    <option value="">{props.placeholder}</option>
-    <Show when={props.value && !options().some(o => o.id === props.value)}>
-      <option value={props.value} selected disabled>{props.value}（配置不可用）</option>
-    </Show>
-    <For each={options()}>{o => <option selected={o.id === props.value} value={o.id}>{o.name}</option>}</For>
-  </select>;
+// This label follows live Settings. The native Host resolves and checks
+// the actual selection independently before each request.
+function currentScene() {
+  if (state.settings?.simpleMode) return state.modelOptions.lyra?.serverSceneModels?.lightweight || "由中转站管理";
+  return state.settings?.lyraEnabled && state.settings.sceneModels?.lightweight?.find(
+    t => t.agentKind === "lyra" && t.model?.trim())?.model || "待配置";
 }
 
 function SessionChoice(props: {
@@ -66,7 +58,7 @@ function SessionChoice(props: {
   const [open, setOpen] = createSignal(false);
   const name = () => {
     const id = props.profile.terminalMenuId;
-    if (id === undefined) return props.profile.model || "选择模型或终端";
+    if (id === undefined) return props.profile.model || "配置工作会话";
     return state.settings?.terminalMenuItems.find(m => m.id === id)?.name || "终端已移除";
   };
   return <>
@@ -89,38 +81,42 @@ function SessionChoice(props: {
 function Settings(props: { bot?: View; close: () => void }) {
   const id = props.bot?.id, revision = props.bot?.revision;
   const [name, setName] = createSignal(props.bot?.name ?? "");
-  const [model, setModel] = createSignal(props.bot?.model ?? light());
-  const [profile, setProfile] = createSignal<SessionProfile>(props.bot ? sessionProfile(props.bot) : {
-    cwd: "", freshScratch: true, roam: null, quote: "", mode: "build", reasoningEffort: "",
-    agentKind: "lyra", model: managed() ?? "",
-  });
+  // An empty desktop may receive its first Bot from a paired phone.
+  // Show it immediately unless this window is filling in a different name.
+  createEffect(() => !id && !botId() && !name().trim() && directory()[0]?.id,
+    first => { if (first) select(first); });
+  const request = uuid();
+  const session = remoteSession();
+  const [profile, setProfile] = createSignal<SessionProfile>();
   const [auto, setAuto] = createSignal(props.bot?.remember ?? true);
   const [confirm, setConfirm] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
-  const ready = () => name().trim() && chatModels().some(o => o.id === model()) &&
-    (profile().terminalMenuId !== undefined || !!profile().model);
+  const ready = () => !!name().trim();
+  const close = () => {
+    if (!botId() && directory().length) select(directory()[0].id);
+    props.close();
+  };
   const save = async () => {
-    if (saving() || !ready()) return;
+    if (saving() || !ready() || session !== remoteSession()) return;
     setSaving(true);
     try {
-      const seed = profile();
-      await saveBot({ name: name().trim(), model: model(), profile: seed,
-        remember: auto() }, id, revision);
+      if (id) await saveBot({ name: name().trim(), remember: auto(), profile: profile() }, id, revision!);
+      else await createBot(name().trim(), request);
       props.close();
     } catch (e) { notifyError(e); } finally { setSaving(false); }
   };
   return <div class="bot-form">
     <h3>{id ? "管理 Bot" : "创建个人 Bot"}</h3>
     <label>名称<input aria-label="Bot 名称" maxlength={30} value={name()} onInput={e => setName(e.currentTarget.value)} /></label>
-    <label>常驻对话 · 建议轻量长上下文
-      <ModelSelect label="常驻对话模型" value={model()} change={setModel} placeholder="选择对话模型" />
-    </label>
-    <SessionChoice label="默认新建会话" profile={profile()} change={p => setProfile(p)} />
-    <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我明确给出的称呼、语言和偏好</label>
-    <p>聊天和记忆保存在{localBots() ? "本机" : "当前连接的目标机"}。相关记忆会随对话发送给所选模型。明确要求执行时，Bot 将当前消息交给独立工作会话。关闭 Nova 后工作可能中断。</p>
+    <Show when={props.bot}>{bot => <>
+      <SessionChoice label="默认新建会话" profile={profile() ?? sessionProfile(bot())} change={p => setProfile(p)} />
+      <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我明确给出的称呼、语言和偏好</label>
+    </>}</Show>
+    <p>对话使用{localBots() ? "本机" : "目标机"}的轻量化场景模型。聊天和记忆保存在该设备，相关记忆会随对话发送给模型。</p>
+    <Show when={!id}><p>默认记住你明确给出的称呼、语言和偏好，可在管理中关闭。需要执行工作时再配置会话。</p></Show>
     <div class="bot-row">
       <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{id ? "保存" : "创建"}</button>
-      <Show when={directory().length}><button onClick={props.close}>返回</button></Show>
+      <Show when={directory().length}><button onClick={close}>返回</button></Show>
       <Show when={id}><button onClick={() => setConfirm(true)}>删除 Bot</button></Show>
     </div>
     <Show when={confirm()}>
@@ -229,6 +225,7 @@ function Conversation(props: { bot: View }) {
   const [override, setOverride] = createSignal<SessionProfile>();
   const [attachments, setAttachments] = createSignal<SessionInput["images"]>([]);
   const [submitting, setSubmitting] = createSignal(false);
+  const [sendError, setSendError] = createSignal("");
   const update = (v: string) => {
     if (draft() !== v) requestId = uuid();
     setDraft(v);
@@ -243,16 +240,24 @@ function Conversation(props: { bot: View }) {
     if (v && !sensitive(v)) localStorage.setItem(draftKey, v);
     else localStorage.removeItem(draftKey);
   };
+  const workDraft = () => {
+    if (draft() || !props.bot.lines.at(-1)?.configureWork) return draft();
+    const original = props.bot.lines.at(-2);
+    return original?.role === "user" ? original.text : "";
+  };
   const submit = async () => {
     const input = draft(), model = override(), key = requestId;
     if (submitting() || props.bot.pending || !input.trim()) return;
     setSubmitting(true);
+    setSendError("");
     try {
       if (await send(id, input, model, key, attachments())) {
         if (requestId === key && draft() === input && session === remoteSession()) update("");
         if (override() === model) { setOverride(undefined); setAttachments([]); }
       }
-    } catch (e) { notifyError(e); } finally { setSubmitting(false); }
+    } catch (e) {
+      if (session === remoteSession()) setSendError(e instanceof Error ? e.message : String(e));
+    } finally { setSubmitting(false); }
   };
   const choose = async (task: Task, open = true) => {
     if (props.bot.selected !== task.id) await change(id, {kind: "select", task: task.id});
@@ -303,7 +308,7 @@ function Conversation(props: { bot: View }) {
       </Show>
       <Show when={props.bot.lines.length > visible() || unreadLines()}><button onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
       <For each={props.bot.lines.slice(-visible())}>{l =>
-        <article class={"bot-" + l.role}>
+        <article class={"bot-" + l.role} title={l.chatModel ? "该轮轻量化模型 · " + l.chatModel : undefined}>
           {l.text}
           <Show when={props.bot.tasks.find(t => t.id === l.task && t.linked)}>{task =>
             <button class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
@@ -323,6 +328,7 @@ function Conversation(props: { bot: View }) {
       }</For>
     </div>
     <div class="bot-composer">
+      <Show when={sendError()}><small class="bot-model" role="alert">{sendError()}</small></Show>
       <Show when={selectedTask(props.bot)}>{t =>
         <div class="bot-row"><small>当前工作 · {t().title}</small>
           <button onClick={() => void change(id, {kind: "select"}).catch(notifyError)}>取消选中</button></div>
@@ -340,7 +346,7 @@ function Conversation(props: { bot: View }) {
         }} />
       <div class="bot-row">
         <SessionChoice label="本次新建会话" profile={override() ?? sessionProfile(props.bot)}
-          input={{ text: draft(), images: attachments() }}
+          input={{ text: workDraft(), images: attachments() }}
           change={(p, input) => { setOverride(p); update(input.text); setAttachments(input.images); }} />
         <Show when={override()}><button aria-label="恢复默认会话配置" onClick={() => { setOverride(undefined); setAttachments([]); }}>重置</button></Show>
         <button class="bot-primary" aria-label="发送给 Bot" disabled={!draft().trim() || submitting() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
@@ -360,7 +366,11 @@ export function BotPanel() {
       setPanel(false); setBotId(""); clearViewer(true); clearRestoredApprovals(); scrollPositions.clear();
     };
     window.addEventListener("pagehide", clear);
-    return () => { window.removeEventListener("pagehide", clear); clear(); };
+    return () => {
+      window.removeEventListener("pagehide", clear);
+      if (panel()) notifyError("Bot 连接已结束，请重新连接目标机后打开 Bot 并核对列表。");
+      clear();
+    };
   });
   createEffect(() => panel() && sessionId(), active => active ? watchRemote() : undefined);
   createEffect(() => [botId(), panel()] as const, () => { setView("chat"); });
@@ -388,7 +398,7 @@ export function BotPanel() {
             <button onClick={() => setView("chat")}>聊天</button>
             <button onClick={() => setView("memory")}>记忆</button>
             <button onClick={() => setView("settings")}>管理</button>
-            <small title={current()!.model}>{current()!.model}</small>
+            <small title={"当前轻量化场景 · " + currentScene()}>轻量化 · {currentScene()}</small>
           </div>
           <Show when={view() === "new"}><Settings close={() => setView("chat")} /></Show>
           <Show when={view() === "settings"}><Settings bot={current()} close={() => setView("chat")} /></Show>

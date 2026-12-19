@@ -108,7 +108,7 @@ fn parse(mut payload: Value, session: uuid::Uuid) -> Reply {
     let action = payload["action"].take();
     let limit = match action["kind"].as_str() {
         Some(
-            "read" | "approval" | "history" | "tasks" | "memory" | "forget" | "remember" | "select"
+            "read" | "create" | "approval" | "history" | "tasks" | "memory" | "forget" | "remember" | "select"
             | "remove" | "cancel",
         ) => 8192,
         Some("save") => 128 * 1024,

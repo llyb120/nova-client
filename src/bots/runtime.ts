@@ -16,7 +16,7 @@ import { getTerminalGroup, sendTerminalCancel } from "../terminalSessions";
 import type { PromptImage, PermissionRequest } from "../types";
 import { projectTerminal } from "./terminalStatus";
 import {
-  active, appendInput, applyReport, decide, finish, line, newBot, publicText, selectedTask,
+  active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText, selectedTask,
   sensitive, workInput, type Bot, type BotSettings, type Task, type WorkStatus,
 } from "./conversation";
 
@@ -54,7 +54,12 @@ async function edit(id: string, change: (bot: Bot) => void | false, create?: Bot
     request.onsuccess = () => {
       try {
         if (!localBots()) throw Error(stale);
-        if (create && request.result) throw Error("Bot 已存在");
+        // Replaying a create after a lost ACK must never replace the record.
+        if (create && request.result) {
+          if (request.result.name !== create.name) throw Error(stale);
+          saved = request.result;
+          return;
+        }
         const bot: Bot = request.result ?? create;
         if (!bot || bot.id !== id) return;
         prepareBook(bot);
@@ -79,23 +84,57 @@ async function edit(id: string, change: (bot: Bot) => void | false, create?: Bot
 
 export function select(id: string) {
   const switching = panel() && id !== botId();
-  setBotId(id);
+  setBotId(id || (localBots() ? bots()[0]?.id : "") || "");
   setPanel(true);
   setCollapsed(false);
   if (switching && remoteSession()) void sync(id);
 }
 
-async function saveLocal(settings: BotSettings, id?: string, revision?: number) {
-  if (!settings.name.trim() || !settings.model || (!settings.profile?.model && settings.profile?.terminalMenuId === undefined)) throw Error("请填写名称并选择对话模型和工作会话");
-  const { name, model, profile, remember } = settings;
-  const clean = { name, model, profile, remember };
-  const bot = id ? undefined : newBot(clean);
-  const saved = await edit(id ?? bot!.id, b => {
-    if (id && revision !== undefined) checkRevision(b, revision);
-    Object.assign(b, clean); delete b.worker; delete b.cwd;
-  }, bot);
-  if (!saved) throw Error(stale);
-  return saved.id;
+const requestPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+
+function botName(value: string) {
+  if (typeof value !== "string" || !value.trim() || value.length > 30) throw Error("请填写 Bot 名称（最多 30 个字符）");
+  return value.trim();
+}
+
+// A phone and the desktop can submit the same new name at the same time
+// with different UUIDs. Reject this brief overlap only. Long-lived replay
+// protection is the per-request key in the desktop transaction above.
+const creating = new Map<string, string>();
+async function createLocal(value: string, request: string) {
+  if (typeof request !== "string" || !requestPattern.test(request)) throw Error("创建请求已失效，请重新打开创建表单");
+  const name = botName(value);
+  const pending = creating.get(name);
+  if (pending && pending !== request) throw Error("同名 Bot 刚刚在另一窗口创建，请核对 Bot 列表。");
+  const bot = newBot({ name, remember: true }, request);
+  creating.set(name, request);
+  const clear = () => { if (creating.get(name) === request) creating.delete(name); };
+  try {
+    await edit(request, () => {}, bot);
+    window.setTimeout(clear, 2000);
+    return request;
+  } catch (e) {
+    clear();
+    throw e;
+  }
+}
+
+type Changes = Pick<BotSettings, "name" | "remember" | "profile">;
+
+async function saveLocal(settings: Changes, id: string, revision: number) {
+  const { name, profile, remember } = settings;
+  if (typeof remember !== "boolean" || (profile && !hasWorkTarget({profile}))) throw Error("请核对 Bot 配置");
+  if (!await edit(id, b => {
+    checkRevision(b, revision);
+    b.name = botName(name);
+    b.remember = remember;
+    // Omitted means untouched, including older worker/cwd and CLI bindings.
+    if (profile) {
+      b.profile = profile;
+      delete b.worker;
+      delete b.cwd;
+    }
+  })) throw Error(stale);
 }
 
 async function removeLocal(id: string, revision?: number) {
@@ -106,6 +145,7 @@ async function removeLocal(id: string, revision?: number) {
   localStorage.removeItem("nova.bot.draft." + id);
   localStorage.removeItem("nova.bot.request." + id);
   recent.delete(id);
+  for (const [name, request] of creating) if (request === id) creating.delete(name);
   if (botId() === id) setBotId(bots()[0]?.id ?? "");
 }
 
@@ -148,10 +188,19 @@ async function sendLocal(id: string, text: string, override?: SessionProfile, re
   if (!input || busy.has(id) || !localBots()) return false;
   if (sensitive(input) || publicText(input) !== input) throw Error("请移除密钥或私有推理后再发送");
   const last = recent.get(id);
-  if (last?.input === input && Date.now() - last.at < 2000) return false;
+  if (last?.input === input && Date.now() - last.at < 2000) {
+    // A newly confirmed profile can immediately complete the blocked request.
+    // The durable request ID, revision and per-Bot lock still reject replays.
+    const bot = bots().find(b => b.id === id);
+    if (!bot?.lines.at(-1)?.configureWork || !(override || hasWorkTarget(bot))) return false;
+  }
   busy.add(id);
   let request = "";
   try {
+    // Keep the draft and all memory changes intact if the Host has no
+    // usable lightweight scene. Native chat checks the selection again.
+    const model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
+    if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
     const snapshot = await edit(id, bot => {
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
@@ -164,7 +213,7 @@ async function sendLocal(id: string, text: string, override?: SessionProfile, re
     recent.set(id, { input, at: Date.now() });
     if (snapshot.pending !== request) return true;
     if (!localBots()) throw Error("请返回本机");
-    const raw = await invoke<string>("personal_bot_chat", { botId: id, model: snapshot.model, messages: snapshot.context });
+    const raw = await invoke<string>("personal_bot_chat", { botId: id, model, messages: snapshot.context });
     const previous = selectedTask(snapshot);
     const decision = snapshot.lines.at(-1)?.preference
       ? { action: "chat", reply: "已更新私人记忆。", title: "" } as const
@@ -176,8 +225,11 @@ async function sendLocal(id: string, text: string, override?: SessionProfile, re
     const saved = await edit(id, bot => {
       if (bot.pending !== request) return false;
       delete bot.pending;
-      const respond = (answer: string) => {
+      const respond = (answer: string, configureWork = false) => {
         line(bot, "assistant", answer);
+        const last = bot.lines[bot.lines.length - 1];
+        last.chatModel = model;
+        if (configureWork) last.configureWork = true;
         bot.context.push({ role: "assistant", content: answer });
       };
       if (decision.action === "chat") return respond(decision.reply);
@@ -200,6 +252,9 @@ async function sendLocal(id: string, text: string, override?: SessionProfile, re
         task.target = { ...before.target, reasoningEffort: before.reasoningEffort };
         delete task.confirmed;
       } else {
+        if (!hasWorkTarget({profile})) {
+          return respond("尚未派发。请点「本次新建会话」确认目录和工作模型或终端，再核对消息并发送。也可以在「管理」里设置默认会话。", true);
+        }
         task = {
           id: request, title: decision.title, target: { agentKind: profile.agentKind, model: preset ? preset.model || "" : profile.model,
             reasoningEffort: preset ? undefined : profile.reasoningEffort || undefined },
@@ -318,10 +373,9 @@ async function serve(a: Action) {
     const waiting = state.permissions.filter(p => owner?.tasks.some(t => t.id === p.threadId && active(t)));
     return { ...result, waiting: waiting.map(p => p.threadId) };
   }
+  if (a.kind === "create") return createLocal(a.name, a.request);
   if (a.kind === "save") {
-    if (a.id && !Number.isSafeInteger(a.revision)) throw Error(stale);
-    if (typeof a.settings.remember !== "boolean" || a.settings.name.length > 30 ||
-        typeof a.settings.model !== "string" || !a.settings.profile) throw Error("请核对 Bot 配置");
+    if (!a.id) throw Error("请更新目标机并另开网页，再创建 Bot");
     return saveLocal(a.settings, a.id, a.revision);
   }
   const b = bots().find(b => b.id === a.id);
@@ -338,7 +392,7 @@ async function serve(a: Action) {
     case "remove": return removeLocal(a.id, a.revision);
     case "cancel": return cancelLocal(a.id, a.task, a.revision);
     case "send": {
-      if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(a.request) ||
+      if (typeof a.request !== "string" || !requestPattern.test(a.request) ||
         typeof a.text !== "string" || a.text.length > 12000 || !Array.isArray(a.images) ||
         a.images.some(i => !i.data || i.uri)) throw Error("请检查消息和上传的附件");
       return new Promise<boolean>((resolve, reject) => {
@@ -379,14 +433,19 @@ async function remote<T>(action: Action) {
   try { return await ask<T>(action); }
   finally {
     if (session && session === remoteSession()) await sync();
-    if (session !== remoteSession()) throw Error("Bot 连接已变化");
+    if (session !== remoteSession()) throw Error("目标机连接已变化，请重连并核对 Bot 列表后再试");
   }
 }
 
-export async function saveBot(settings: BotSettings, id?: string, revision?: number) {
-  const saved = localBots() ? await saveLocal(settings, id, revision) :
-    await remote<string>({kind: "save", settings, id, revision});
+export async function createBot(name: string, request: string) {
+  const saved = localBots() ? await createLocal(name, request)
+    : await remote<string>({kind: "create", name, request});
   select(saved);
+}
+
+export async function saveBot(settings: Changes, id: string, revision: number) {
+  if (localBots()) return saveLocal(settings, id, revision);
+  await remote({kind: "save", settings, id, revision});
 }
 
 export async function removeBot(id: string, revision: number) {
@@ -505,5 +564,5 @@ export function watchBots() {
       void poll();
     };
   }).catch(notifyError);
-  return () => { disposed = true; off?.(); clearTimeout(timer); setBots([]); recent.clear(); };
+  return () => { disposed = true; off?.(); clearTimeout(timer); setBots([]); recent.clear(); creating.clear(); };
 }

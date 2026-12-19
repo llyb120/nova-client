@@ -19,6 +19,7 @@ import { PaneColumnsHost } from "./components/PaneColumnsHost";
 import { GlobalRightDock, rightDockDocked } from "./components/GlobalRightDock";
 import { HomeView } from "./components/HomeView";
 import { BotPanel } from "./components/BotPanel";
+import { available as botsAvailable, botId, panel as botPanelOpen, select as openBot } from "./bots/runtime";
 import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
@@ -298,6 +299,8 @@ export default function App() {
     (missing) => {
       if (missing && onboardingFlow() === null) {
         setOnboardingFlow("choose");
+      } else if (!missing && onboardingFlow() === "choose") {
+        setOnboardingFlow(null);
       }
     },
   );
@@ -503,11 +506,12 @@ export default function App() {
         </Portal>
       </Show>
 
-      <Show when={onboardingFlow() === "choose" || onboardingFlow() === "simple" || onboardingFlow() === "chrome"}>
+      <Show when={(onboardingFlow() === "choose" && !botPanelOpen()) || onboardingFlow() === "simple" || onboardingFlow() === "chrome"}>
         <OnboardingWizard
           step={onboardingFlow() as OnboardingStep}
           onStepChange={(step) => setOnboardingFlow(step)}
           onSelectManual={() => setOnboardingFlow("manual")}
+          onOpenBots={botsAvailable() ? () => openBot(botId()) : undefined}
           onFinish={() => setOnboardingFlow(null)}
         />
       </Show>

@@ -5,7 +5,7 @@ import type { PromptImage } from "../types";
 import { forget, remember, type Bot, type BotSettings, type Task } from "./conversation.ts";
 import { memoryKinds, type Kind } from "./memory.ts";
 
-export type View = Pick<Bot, "id" | "revision" | "name" | "model" | "remember" | "profile" | "worker" |
+export type View = Pick<Bot, "id" | "revision" | "name" | "remember" | "profile" | "worker" |
   "cwd" | "lines" | "tasks" | "selected" | "pending">;
 export type Entry = Pick<View, "id" | "name">;
 export type Change =
@@ -15,7 +15,8 @@ export type Change =
 type Scoped = { id: string; revision: number };
 export type Action =
   | { kind: "read"; id: string; revision?: number }
-  | { kind: "save"; settings: BotSettings; id?: string; revision?: number }
+  | { kind: "create"; name: string; request: string }
+  | (Scoped & { kind: "save"; settings: Pick<BotSettings, "name" | "remember" | "profile"> })
   | { kind: "approval"; id: string; task: string }
   | (Scoped & (Change | { kind: "cancel"; task: string } | { kind: "remove" }
     | { kind: "send"; text: string; override?: SessionProfile; request: string; images: PromptImage[] }
@@ -66,12 +67,12 @@ export function snapshot(bots: Bot[], id: string, revision?: number) {
   const index = bots.map(({id, name}) => ({id, name}));
   const b = bots.find(b => b.id === id) ?? bots[0];
   if (!b || (b.id === id && b.revision === revision)) return { index };
-  const { name, model, profile, worker, cwd, remember, pending, selected, lines, tasks } = b;
+  const { name, profile, worker, cwd, remember, pending, selected, lines, tasks } = b;
   const recent = page(lines, lines.length);
   const links = new Set(recent.map(l => l.task));
   const visible = tasks.filter((t, i) => i >= tasks.length - 32 || t.id === selected || links.has(t.id) ||
     ["running","waiting","starting","cancelling"].includes(t.phase));
-  const bot: View = { id: b.id, revision: b.revision, name, model, profile, worker, cwd, remember,
+  const bot: View = { id: b.id, revision: b.revision, name, profile, worker, cwd, remember,
     selected, pending, lines: recent, tasks: visible };
   return { index, bot, lineCount: lines.length, taskCursor: Math.max(0, tasks.length - 32) };
 }
