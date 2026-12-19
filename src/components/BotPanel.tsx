@@ -18,7 +18,7 @@ import "./BotPanel.css";
 
 export function BotRail() {
   const attention = () => bots().some(b => b.tasks.some(t =>
-    t.phase === "waiting" || state.permissions.some(p => p.threadId === t.id)));
+    t.phase === "waiting" || (t.attention && t.attention !== "已排队") || state.permissions.some(p => p.threadId === t.id)));
   return <Show when={localBots()}>
     <div class="sidebar-rail-group bot-rail">
       <button class={["rail-btn", { active: panel() }]} aria-label="个人 Bot" title="个人 Bot"

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { formatTerminalPromptWithPaths } from "../src/agyTerminalPrompt.ts";
 import { projectTerminal } from "../src/bots/terminalStatus.ts";
 import { applyReport, newBot, workInput } from "../src/bots/conversation.ts";
 
@@ -14,6 +15,11 @@ test("a public terminal receipt belongs to an exact input after its cursor", () 
   assert.equal(view([]).report, null);
   assert.equal(view([{ ...turn, prompt: input + " 这是别的工作" }]).report, null);
   assert.equal(view([turn], "idle", { after: 1 }).report, null);
+  const attached = formatTerminalPromptWithPaths(input, ["/fixture/a b.txt", "/fixture/b.txt"]);
+  assert.equal(view([{ ...turn, prompt: "会话说明\n\n" + attached }]).report.answer, turn.response);
+  assert.equal(view([{ ...turn, prompt: attached + "\n其他任务" }]).report, null);
+  assert.equal(view([turn, { prompt: "手动" }], "reviewing").report.answer, turn.response);
+  assert.equal(view([], null, {}, "exited").report.reason, "aborted");
   assert.equal(view([{ ...turn, response: "" }]).report, null);
   assert.equal(view([turn], "working").report, null);
   assert.equal(view([turn], null, {}, null).report, null);

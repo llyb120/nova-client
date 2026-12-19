@@ -111,6 +111,8 @@ export function formatAgyPromptAfterImagePaste(
   return "";
 }
 
+export const TERMINAL_ATTACHMENT_SEPARATOR = "\n\n附件文件：\n";
+
 /** 将用户输入与附件路径合成为适合终端 CLI 的多行提示词。 */
 export function formatTerminalPromptWithPaths(text: string, paths: string[]): string {
   const trimmed = text.replace(/\r\n/g, "\n").trim();
@@ -126,7 +128,7 @@ export function formatTerminalPromptWithPaths(text: string, paths: string[]): st
   if (!trimmed) {
     return `请查看以下附件文件：\n${lines.join("\n")}`;
   }
-  return `${trimmed}\n\n附件文件：\n${lines.join("\n")}`;
+  return `${trimmed}${TERMINAL_ATTACHMENT_SEPARATOR}${lines.join("\n")}`;
 }
 
 export function clampAgySplitRatio(ratio: number): number {
