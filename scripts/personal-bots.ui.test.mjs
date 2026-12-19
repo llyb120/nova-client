@@ -160,6 +160,10 @@ try {
   assert.equal((await starts()).length, 0);
   await button("记忆").click();
   await bot.getByText("小松", { exact: true }).waitFor();
+  const memorySource = await page.evaluate(async () => {
+    const { current } = await import("/src/bots/runtime.ts");
+    return current().memory[0].source;
+  });
   await button("编辑").click();
   await label("记忆内容").fill("松果");
   await button("保存记忆").click();
@@ -267,6 +271,14 @@ try {
   await button("删除").click();
   await bot.getByText("松果", { exact: true }).waitFor({ state: "hidden" });
   assert.doesNotMatch(await bot.innerText(), /重启后交付/);
+  await page.reload();
+  await label("选择 松").click();
+  const replayed = await page.evaluate(async source => {
+    const { current, send } = await import("/src/bots/runtime.ts");
+    await send(current().id, "叫我小松", undefined, source);
+    return [current().memory.length, Object.keys(current().removed).length, window.calls.length];
+  }, memorySource);
+  assert.deepEqual(replayed, [0, 1, 0]);
   await label("选择 竹").click();
   await bot.getByText(/重启后交付/).waitFor();
   assert.equal(await message.inputValue(), "");
@@ -276,6 +288,32 @@ try {
   await bot.getByText("小竹", { exact: true }).waitFor();
   assert.equal((await starts()).length, 0);
   await button("返回聊天").click();
+  const chatCalls = () => page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat"));
+  const beforeLocal = (await chatCalls()).length;
+  await send("记住 [松林] 决定：上线时间：周二");
+  await send("记住 [竹林] 承诺：上线时间：周四");
+  await send("忘记 上线时间");
+  await bot.getByText(/多个同名主题/).waitFor();
+  assert.equal((await chatCalls()).length, beforeLocal);
+  await send("松林的发版时间是什么？");
+  const firstRecall = (await chatCalls()).at(-1).messages;
+  const tail = messages => JSON.parse(messages.at(-1).content);
+  assert.equal(tail(firstRecall).memory[0].value, "周二");
+  assert.doesNotMatch(JSON.stringify(firstRecall), /周四/);
+  await send("更正记忆 [松林] 上线时间：周五");
+  await send("松林的发布时间是什么？");
+  const nextRecall = (await chatCalls()).at(-1).messages;
+  assert.deepEqual(nextRecall.slice(0, firstRecall.length), firstRecall);
+  assert.equal(tail(nextRecall).memory[0].value, "周五");
+  await send("忘记 [松林] 上线时间");
+  await button("记忆").click();
+  await label("查找记忆").fill("竹林");
+  await bot.getByText("周四", {exact: true}).waitFor();
+  await label("查找记忆").fill("松林");
+  await bot.getByText("没有匹配的记忆").waitFor();
+  await button("返回聊天").click();
+  assert.equal((await chatCalls()).length - beforeLocal, 2);
+  assert.equal((await starts()).length, 0);
   await send("另开工作待审批");
   await bot.getByText(/需要审批，请打开工作会话确认/).waitFor();
   await send("补充无需等待审批");

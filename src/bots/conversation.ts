@@ -1,11 +1,15 @@
 import { newBrowserUuid as uuid } from "../browserUuid.ts";
 import type { ModelTarget } from "../types";
+import { capture, expire, recall, takeChanges, type MemoryBook } from "./memory.ts";
+import { sensitive, publicText } from "./privacy.ts";
+export { sensitive, publicText } from "./privacy.ts";
+export { remember, forget } from "./memory.ts";
 
 export type WorkTarget = ModelTarget & { reasoningEffort?: string };
 export type Role = "user" | "assistant";
 export type Packet = { role: Role; content: string };
-export type ChatLine = { id: string; role: Role; text: string; task?: string; preference?: boolean };
-export type Memory = { key: string; value: string; source: string };
+export type ChatLine = { id: string; role: Role; text: string; task?: string; preference?: boolean; privateContext?: boolean };
+
 export const phases = {
   starting: "派发中", running: "执行中", waiting: "待补充", cancelling: "取消中",
   done: "完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
@@ -17,9 +21,9 @@ export type Task = {
 export type BotSettings = {
   name: string; model: string; worker: WorkTarget; cwd: string; remember: boolean;
 };
-export type Bot = BotSettings & {
-  id: string; revision: number; lines: ChatLine[]; memory: Memory[]; tasks: Task[];
-  selected?: string; pending?: string; context: Packet[]; changes: string[];
+export type Bot = BotSettings & MemoryBook & {
+  id: string; revision: number; lines: ChatLine[]; tasks: Task[];
+  selected?: string; pending?: string; context: Packet[];
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
@@ -27,7 +31,7 @@ export type WorkStatus = {
 };
 
 export function newBot(settings: BotSettings): Bot {
-  return { ...settings, id: uuid(), revision: 0, lines: [], memory: [], tasks: [], context: [], changes: [] };
+  return { ...settings, id: uuid(), revision: 0, lines: [], memory: [], memoryVersion: 0, removed: {}, tasks: [], context: [], changes: [] };
 }
 
 export function line(bot: Bot, role: Role, text: string, task?: string, id = uuid()) {
@@ -39,70 +43,35 @@ export function line(bot: Bot, role: Role, text: string, task?: string, id = uui
 export const selectedTask = (bot: Bot) => bot.tasks.find(t => t.id === bot.selected);
 export const active = (task: Task) => ["starting", "running", "cancelling"].includes(task.phase);
 
-const secret = /-----BEGIN [^-]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[a-z0-9_-]{8,}|bearer\s+\S+|(?:api[_ -]?key|password|token|secret|密码|密钥|令牌)\s*(?:[:=：]|是|为)\s*\S+|:\/\/[^\s/]+:[^\s/]+@|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i;
-export const sensitive = (text: string) => secret.test(text);
-export function publicText(text: string) {
-  const clean = text.replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, "").trim();
-  return sensitive(clean) ? "内容可能包含密钥，已隐藏。" : clean;
-}
-
-export function remember(bot: Bot, key: string, value: string, source: string) {
-  key = key.trim();
-  value = value.trim();
-  if (!key || !value || key.length > 32 || value.length > 180 || sensitive(key + "：" + value)) {
-    throw Error("请填写简短、不含密钥的记忆（主题 32 字，内容 180 字以内）");
-  }
-  const previous = bot.memory.find(m => m.key === key);
-  if (previous) {
-    previous.value = value;
-    previous.source = source;
-    bot.changes.push(key);
-  } else bot.memory.push({ key, value, source });
-}
-
-export function forget(bot: Bot, key: string) {
-  bot.memory = bot.memory.filter(m => m.key !== key);
-  bot.changes.push(key);
-}
-
-// Only the user's own, explicit stable preferences qualify. Never mine a worker,
-// assistant, code block, question, one-off instruction, or inferred identity.
-function learn(bot: Bot, input: string, source: string) {
-  if (!bot.remember || /[\n?？`]|这次|本次|暂时|不要记|别记/.test(input) || sensitive(input)) return;
-  const match = input.match(/^(?:请)?(?:记住[：:,， ]*)?(?:以后|今后|长期|始终)?(?:请)?(叫我|称呼我为|我偏好|我喜欢用|用.{1,16}回复我)(.{0,100}?)?[。.!！]?$/);
-  if (!match) return;
-  const [, kind, detail = ""] = match;
-  const language = kind.startsWith("用");
-  const key = language ? "回复语言" : kind.startsWith("我") ? "偏好" : "称呼";
-  const value = language ? kind.slice(1, -3) : detail.trim();
-  if (!value || (language && detail) || sensitive(key + "：" + value)) return;
-  if (/[，,。；;！!]|帮我|请执行|请实现|然后|再把/.test(value) || (key === "称呼" && value.length > 24)) return;
-  remember(bot, key, value, source);
-  bot.lines[bot.lines.length - 1].preference = true;
-}
-
 // Persist the exact user packet before the HTTP call. A correction is a new
 // tail delta. A compaction starts a new context, leaving the transcript intact.
 export function appendInput(bot: Bot, input: string, requestId = uuid()) {
+  if (bot.lines.some(l => l.id === requestId)) throw Error("此消息已处理");
+  expire(bot);
   const source = line(bot, "user", input, undefined, requestId);
-  learn(bot, input, source);
+  const captured = capture(bot, input, source);
+  if (captured.local || captured.learned) bot.lines[bot.lines.length - 1].preference = true;
+  if (captured.local) {
+    // Local management does not call a provider, append a worker goal, or
+    // consume the correction waiting for the next conversational packet.
+    line(bot, "assistant", captured.local);
+    return source;
+  }
   const selected = selectedTask(bot);
   const size = bot.context.reduce((sum, m) => sum + m.content.length, 0);
   let recap: string[] | undefined;
-  if (size + input.length > 48000 || bot.context.length >= 128) {
+  if (size + input.length > 48000 || bot.context.length >= 128 || bot.changes.length > 8) {
     // Omit superseded preferences and their echoed acknowledgements. Current
     // values are supplied afresh, and the full local transcript stays intact.
     const recent = bot.lines.slice(-25, -1);
-    recap = recent.filter((l, i) => !l.preference && !(l.role === "assistant" && recent[i - 1]?.preference))
+    recap = recent.filter((l, i) => !l.task && !l.preference &&
+      !(l.role === "assistant" && (!i || recent[i - 1]?.preference || recent[i - 1]?.privateContext)))
       .map(l => l.role + " " + l.text.slice(0, 160));
     bot.context = [];
   }
-  const memory = bot.memory.filter(m =>
-    ["称呼", "回复语言", "偏好"].includes(m.key) || input.includes(m.key) || /记忆|记得|偏好/.test(input)
-  ).slice(-8).map(({ key, value }) => ({ key, value }));
-  const corrections = [...new Set(bot.changes)].map(key => ({
-    key, value: bot.memory.find(m => m.key === key)?.value ?? null,
-  }));
+  const memory = recall(bot, input, selected?.title);
+  const corrections = takeChanges(bot, memory);
+  if (memory.length || corrections.length) bot.lines[bot.lines.length - 1].privateContext = true;
   const results: string[] = [];
   for (let i = bot.lines.length - 2; i >= 0 && results.length < 6; i--) {
     const update = bot.lines[i];
@@ -113,7 +82,6 @@ export function appendInput(bot: Bot, input: string, requestId = uuid()) {
     recap, selected: selected && { title: selected.title, status: phases[selected.phase] },
     memory, corrections, results, input,
   }) });
-  bot.changes = [];
   bot.pending = source;
   return source;
 }
@@ -130,7 +98,7 @@ export function decide(raw: string, input: string, selected?: Task): Decision {
     !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
   if (discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
     /(?:[吗呢么]|如何|怎么样|可行|合适)[？?。 ]*$/.test(input) ||
-    /^(?:为什么|怎么理解|如何理解|这是什么|有什么区别|能否解释|what is |why |how does )|先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only/i.test(input)) {
+    /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )|先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only/i.test(input)) {
     return chat("先只讨论，没有派发工作。");
   }
   const title = typeof output.title === "string" ? publicText(output.title).slice(0, 56) : "";

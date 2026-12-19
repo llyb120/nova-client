@@ -3,6 +3,7 @@ import { enabledAgentKinds, ensureModelOptions, modelChoices, refreshThreads, st
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { acpVariants } from "../modelEfforts";
 import { activateTab } from "../sessionTabsStore";
+import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 import type { WorkTarget } from "../bots/conversation";
 import {
   botId, bots, cancel, collapsed, current, edit, localBots, notifyError, panel, removeBot,
@@ -96,7 +97,7 @@ function Settings(props: { bot?: Bot; close: () => void }) {
       </select>
     </label>
     <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我明确给出的称呼、语言和偏好</label>
-    <p>聊天和记忆保存在本机，并随对话发送给所选模型。明确要求执行时，Bot 将当前消息交给独立工作会话。关闭 Nova 后工作可能中断。</p>
+    <p>聊天和记忆保存在本机。相关记忆会随对话发送给所选模型。明确要求执行时，Bot 将当前消息交给独立工作会话。关闭 Nova 后工作可能中断。</p>
     <div class="bot-row">
       <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{id ? "保存" : "创建"}</button>
       <Show when={bots().length}><button onClick={props.close}>返回</button></Show>
@@ -113,31 +114,68 @@ function Settings(props: { bot?: Bot; close: () => void }) {
 }
 
 function MemoryPanel(props: { bot: Bot; close: () => void }) {
+  const owner = props.bot.id;
   const [key, setKey] = createSignal("");
   const [value, setValue] = createSignal("");
-  const [editing, setEditing] = createSignal(false);
-  const reset = () => { setKey(""); setValue(""); setEditing(false); };
+  const [scope, setScope] = createSignal("");
+  const [kind, setKind] = createSignal<Kind>("fact");
+  const [until, setUntil] = createSignal("");
+  const [editing, setEditing] = createSignal<Memory>();
+  const [filter, setFilter] = createSignal("");
+  const [limit, setLimit] = createSignal(20);
+  const [now, setNow] = createSignal(Date.now());
+  const timer = window.setInterval(() => setNow(Date.now()), 30000);
+  onCleanup(() => clearInterval(timer));
+  const matches = () => {
+    const q = filter().trim().toLowerCase();
+    return props.bot.memory.filter(m => (!m.expiresAt || m.expiresAt > now()) &&
+      [m.key, m.value, m.scope, memoryKinds[m.kind]].some(s => s.toLowerCase().includes(q)))
+      .sort((a, b) => b.version - a.version);
+  };
+  const reset = () => { setKey(""); setValue(""); setKind("fact"); setScope(""); setUntil(""); setEditing(undefined); };
+  const localTime = (time: number) => new Date(time - new Date(time).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const load = (m: Memory) => {
+    setKey(m.key); setValue(m.value); setKind(m.kind); setScope(m.scope); setEditing(m);
+    setUntil(m.expiresAt ? localTime(m.expiresAt) : "");
+  };
   const save = () => {
     const k = key(), v = value();
-    void edit(props.bot.id, b => remember(b, k, v, "manual")).then(reset).catch(notifyError);
+    const options = {
+      kind: kind(), scope: scope(), expiresAt: until() ? new Date(until()).getTime() : undefined,
+      expectedVersion: editing()?.version,
+    };
+    void edit(owner, b => {
+      remember(b, k, v, "manual", options);
+    }).then(reset).catch(notifyError);
   };
   return <div class="bot-form">
     <div class="bot-row"><h3>私人记忆</h3><button onClick={props.close}>返回聊天</button></div>
-    <p>只属于此 Bot。更正和删除从下次输入生效，已发送的聊天保留原文。</p>
-    <For each={props.bot.memory}>{m =>
+    <p>仅供此 Bot 按需回忆，不会授权执行。可直接说「记住 时区：上海」或「忘记 时区」。更正和删除不改写已发送的聊天。</p>
+    <div class="bot-row">
+      <select aria-label="记忆类型" value={kind()} onChange={e => setKind(e.currentTarget.value as Kind)}>
+        <For each={Object.keys(memoryKinds) as Kind[]}>{k => <option selected={kind() === k} value={k}>{memoryKinds[k]}</option>}</For>
+      </select>
+      <input aria-label="记忆范围" placeholder="范围（可选）" disabled={!!editing()} value={scope()} maxlength={32} onInput={e => setScope(e.currentTarget.value)} />
+    </div>
+    <input placeholder="记忆主题" aria-label="记忆主题" disabled={!!editing()} value={key()} maxlength={32} onInput={e => setKey(e.currentTarget.value)} />
+    <textarea aria-label="记忆内容" placeholder="内容" value={value()} maxlength={180} onInput={e => setValue(e.currentTarget.value)} />
+    <label>到期时间（留空长期保留）<input aria-label="记忆到期时间" type="datetime-local" value={until()} onInput={e => setUntil(e.currentTarget.value)} /></label>
+    <div class="bot-row"><button class="bot-primary" disabled={!key() || !value()} onClick={save}>保存记忆</button>
+      <button onClick={reset}>{editing() ? "取消编辑" : "清空"}</button></div>
+    <input aria-label="查找记忆" placeholder="搜索主题、内容、范围或类型" value={filter()} onInput={e => { setFilter(e.currentTarget.value); setLimit(20); }} />
+    <For each={matches().slice(0, limit())} fallback={<p>没有匹配的记忆</p>}>{m =>
       <section>
-        <strong>{m.key}</strong><p>{m.value}</p>
+        <small>{memoryKinds[m.kind]} · {m.scope || "通用"}{m.expiresAt ? " · 到期 " + new Date(m.expiresAt).toLocaleString() : ""}</small>
+        <div><strong>{m.key}</strong></div><p>{m.value}</p>
+        <small>{m.updatedAt ? new Date(m.updatedAt).toLocaleString() : "旧版记录"}</small>
         <div class="bot-row">
           <small title={props.bot.lines.find(l => l.id === m.source)?.text}>{m.source === "manual" ? "手动维护" : "来自你的消息"}</small>
-          <button onClick={() => { setKey(m.key); setValue(m.value); setEditing(true); }}>编辑</button>
-          <button onClick={() => { void edit(props.bot.id, b => forget(b, m.key)).then(reset).catch(notifyError); }}>删除</button>
+          <button onClick={() => load(m)}>编辑</button>
+          <button onClick={() => { void edit(owner, b => forget(b, m.key, m.scope, m.version)).then(reset).catch(notifyError); }}>删除</button>
         </div>
       </section>
     }</For>
-    <input placeholder="记忆主题" aria-label="记忆主题" disabled={editing()} value={key()} maxlength={32} onInput={e => setKey(e.currentTarget.value)} />
-    <textarea aria-label="记忆内容" placeholder="内容" value={value()} maxlength={180} onInput={e => setValue(e.currentTarget.value)} />
-    <div class="bot-row"><button class="bot-primary" disabled={!key() || !value()} onClick={save}>保存记忆</button>
-      <button onClick={reset}>清空</button></div>
+    <Show when={matches().length > limit()}><button onClick={() => setLimit(n => n + 20)}>显示更多</button></Show>
   </div>;
 }
 

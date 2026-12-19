@@ -31,7 +31,7 @@ test("remember only narrow user preferences, preserve source and apply correctio
   for (const text of ["这次叫我鱼", "叫我鱼？", "我偏好表格（不要记）", "我在想", "叫我松，然后帮我执行", "用中文回复我\n这次"]) appendInput(a, text);
   assert.deepEqual(a.memory, []);
   appendInput(a, "请叫我松", "source");
-  assert.deepEqual(a.memory, [{ key: "称呼", value: "松", source: "source" }]);
+  assert.deepEqual(a.memory.map(({ key, value, source }) => ({ key, value, source })), [{ key: "称呼", value: "松", source: "source" }]);
   appendInput(a, "用中文回复我");
   assert.equal(a.memory[1].value, "中文");
   const prefix = structuredClone(a.context);

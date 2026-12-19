@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
+import { expire, prepareBook } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
@@ -41,7 +42,9 @@ export async function edit(id: string, change: (bot: Bot) => void | false, creat
       try {
         if (create && request.result) throw Error("Bot 已存在");
         const bot: Bot = request.result ?? create;
-        if (!bot || bot.id !== id || change(bot) === false) return;
+        if (!bot || bot.id !== id) return;
+        prepareBook(bot);
+        if (change(bot) === false) return;
         bot.revision++;
         if (remove) store.delete(id);
         else store.put(bot);
@@ -106,10 +109,13 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
     });
     if (!snapshot) return false;
     recent.set(id, { input, at: Date.now() });
+    if (snapshot.pending !== request) return true;
     if (!localBots()) throw Error("请返回本机");
     const raw = await invoke<string>("personal_bot_chat", { botId: id, model: snapshot.model, messages: snapshot.context });
     const previous = selectedTask(snapshot);
-    const decision = decide(raw, input, previous);
+    const decision = snapshot.lines.at(-1)?.preference
+      ? { action: "chat", reply: "已更新私人记忆。", title: "" } as const
+      : decide(raw, input, previous);
     const continuing = decision.action === "continue" && previous;
     const before = continuing ? await status(id, continuing.id, continuing.after) : null;
     const saved = await edit(id, bot => {
@@ -255,8 +261,12 @@ export function watchBots() {
     request.onerror = () => notifyError(request.error);
     request.onsuccess = async () => {
       if (disposed) return;
+      for (const bot of request.result) prepareBook(bot);
       setBots(request.result);
       for (const bot of bots()) {
+        if (bot.memory.some(m => m.expiresAt && m.expiresAt <= Date.now())) {
+          await edit(bot.id, b => { expire(b); }).catch(notifyError);
+        }
         if (bot.pending && !busy.has(bot.id)) await edit(bot.id, b => {
           if (!b.pending || b.pending !== bot.pending || busy.has(bot.id)) return false;
           delete b.pending;

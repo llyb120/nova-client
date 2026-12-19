@@ -61,6 +61,8 @@
 .bot-panel p { margin: 4px 0; color: var(--text-muted); }
 .bot-panel h3 { margin: 6px 0 0; font-weight: 600; font-size: 15px; }
 .bot-form { display: flex; flex-direction: column; gap: 14px; padding: 16px; overflow: auto; }
+.bot-form > * { flex-shrink: 0; }
+.bot-form section > small { white-space: normal; }
 .bot-form section { overflow-wrap: anywhere; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .bot-form label { color: var(--text-dim); }
 .bot-form label > :is(select, input) { margin-top: 5px; }
