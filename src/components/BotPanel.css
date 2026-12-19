@@ -139,3 +139,16 @@
 .session-profile > button, .session-profile .bot-row button {
   padding: 6px 12px; background: var(--bg-input); color: var(--text); border-radius: 8px;
 }
+
+:root[data-mobile] .bot-panel {
+  inset: 0;
+  z-index: 50;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+:root[data-mobile] .bot-panel :is(select, textarea, input) { font-size: 16px; }
+:root[data-mobile] .bot-panel button { min-height: 36px; }
+:root[data-mobile] .bot-panel .bot-row { min-width: 0; }
+:root[data-mobile] .bot-panel .bot-composer { margin: 4px 8px 8px; flex: none; }
+:root[data-mobile] .bot-panel .bot-composer textarea { max-height: 12dvh; }
+:root[data-mobile] .bot-panel .bot-history { padding: 8px 14px; }
+:root[data-mobile] .home.session-profile { max-height: 92dvh; max-width: 100%; padding: 12px; }

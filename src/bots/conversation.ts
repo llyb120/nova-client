@@ -46,7 +46,7 @@ export function line(bot: Bot, role: Role, text: string, task?: string, id = uui
   return entry.id;
 }
 
-export const selectedTask = (bot: Bot) => bot.tasks.find(t => t.id === bot.selected);
+export const selectedTask = (bot: Pick<Bot, "tasks" | "selected">) => bot.tasks.find(t => t.id === bot.selected);
 export const active = (task: Task) => ["starting", "running", "cancelling"].includes(task.phase);
 
 // Persist the exact user packet before the HTTP call. A correction is a new

@@ -136,6 +136,19 @@ function handleMockCommand(cmd, payload) {
     case "get_host_window_tabs":
       if (failWindowRead) throw new Error("Host read failed");
       return windowTabs;
+    case "host_bot_request": {
+      assert.equal(payload.session, windowTabs.editSession);
+      const { kind, revision } = payload.action;
+      if (kind === "memory") return { items: [{key:"时区", value:"测试地区", scope:"", kind:"fact", version:1}], more:false };
+      assert.equal(kind, "read");
+      const index = [{ id:"host-bot", name:"配对助手" }, { id:"second-bot", name:"第二助手" }];
+      const entry = index.find(b => b.id === payload.action.id) ?? index[0];
+      if (revision === 1) return { index };
+      return { index, lineCount:1, taskCursor:0, bot: {
+        ...entry, revision:1, model:"offline/chat", remember:true, tasks:[],
+        lines:[{id:"host-line",role:"assistant",text:entry === index[0] ? "目标机历史" : "第二段聊天"}],
+      }};
+    }
     case "edit_host_window_tab": {
       const { action, rootId, threadId, window, session, revision, source } = payload;
       assert.deepEqual([window, session, revision, source],
@@ -1085,6 +1098,54 @@ async function testWritableHostTabs(page) {
   console.log("PASS target tab opens, lost ACK, order, pin, close and newly created chat");
 }
 
+async function testPairedBot(page) {
+  const [a] = restoredThreads;
+  const button = name => page.getByRole("button", {name, exact:true});
+  const prior = calls.length;
+  const actions = () => calls.slice(prior).filter(([cmd]) => cmd === "host_bot_request").map(([,p]) => p.action.kind);
+  assert.equal(await page.locator(".bot-rail").count(), 0, "old Host cannot serve Bots");
+  windowTabs = { ...hostLayout("bots",1,[a],a), editSession:"phone", personalBots:1 };
+  await page.reload();
+  await button("打开导航").tap();
+  await button("个人 Bot").waitFor();
+  assert.deepEqual(actions(), [], "no eager Bot transfer");
+  await button("个人 Bot").tap();
+  await page.locator(".bot-history").getByText("目标机历史").waitFor();
+  assert.ok(!actions().includes("memory"));
+  const draft = page.getByLabel("Bot 消息");
+  await draft.fill("临时私人草稿");
+  const choose = page.getByLabel("选择 Bot", {exact:true});
+  await choose.selectOption("second-bot");
+  await page.locator(".bot-history").getByText("第二段聊天").waitFor();
+  assert.equal(await draft.inputValue(),"");
+  await choose.selectOption("host-bot");
+  await page.locator(".bot-history").getByText("目标机历史").waitFor();
+  assert.equal(await draft.inputValue(),"临时私人草稿");
+  const rect = await page.locator(".bot-panel").boundingBox();
+  assert.equal(rect.width, page.viewportSize().width);
+  await button("记忆").tap();
+  await page.locator(".bot-form section").getByText("测试地区").waitFor();
+  assert.ok(actions().includes("memory"));
+  await button("返回聊天").tap();
+  windowTabs = {...windowTabs,revision:2};
+  invalidateWindowTabs();
+  await page.waitForTimeout(300);
+  assert.equal(await draft.inputValue(), "临时私人草稿");
+  assert.equal(await page.evaluate(async () =>
+    (await indexedDB.databases()).some(d => d.name === "nova-personal-bots") ||
+    JSON.stringify([localStorage, sessionStorage]).includes("临时私人草稿")), false);
+  windowTabs = {...windowTabs, editSession:"next",revision:3};
+  invalidateWindowTabs();
+  await page.locator(".bot-panel").waitFor({state:"detached"});
+  await button("打开导航").tap();
+  await button("个人 Bot").tap();
+  await draft.waitFor();
+  assert.equal(await draft.inputValue(), "");
+  assert.ok(!actions().includes("send"));
+  await button("退出 Bot 模式").tap();
+  console.log("PASS paired phone Bot demand reads, tab updates and connection cleanup");
+}
+
 async function testMirroredTerminal(page) {
   const [a] = restoredThreads;
   const shell = { ...a, id: "desktop-shell", title: "桌面 Bash", terminalThread: true, terminalConfig: {} };
@@ -1599,6 +1660,7 @@ try {
       await testMobileHistory(page);
       await testCloseHostTab(page);
       await testWritableHostTabs(page);
+      await testPairedBot(page);
       await testMirroredTerminal(page);
       await testCompactCli(page);
       await testHttpTerminal(page);

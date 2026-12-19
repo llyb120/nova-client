@@ -6193,6 +6193,8 @@ pub fn run() {
             regenerate_automation_mcp_token,
             starlink::starlink_status,
             starlink::starlink_publish_window_tabs,
+            starlink::bots::starlink_claim_bot,
+            starlink::bots::starlink_finish_bot,
             starlink::starlink_claim_tab_edit,
             starlink::starlink_finish_tab_edit,
             starlink::get_host_window_tabs,
