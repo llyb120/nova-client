@@ -112,8 +112,8 @@ export function OnboardingWizard(props: {
         ...preSettings,
         simpleMode: true,
         sceneModels: {
+          ...preSettings.sceneModels,
           lightweight: [selected.lightweight],
-          coding: [selected.coding],
           computer: [selected.computer],
         },
       };
@@ -231,7 +231,7 @@ export function OnboardingWizard(props: {
                 </div>
                 <p class="onboarding-mode-sub">面向开发者 · 自由配置服务商与各项细节</p>
                 <ul class="onboarding-mode-list">
-                  <li>手动配置 Lyra 模型服务商与三个场景模型</li>
+                  <li>手动配置 Lyra 模型服务商与两个场景模型</li>
                   <li>保留项目选择器、模型选择器与 Git Worktree</li>
                   <li>保留完整的高级工具控制</li>
                 </ul>

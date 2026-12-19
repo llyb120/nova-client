@@ -12,23 +12,13 @@ test("thread list preserves the persisted auto-mode marker", () => {
   assert.match(projection, /auto_scene:\s*t\.auto_scene\.clone\(\)/);
 });
 
-test("chat, sidebar and recent threads label only automatic non-employee sessions", () => {
-  for (const file of ["ChatView", "Sidebar", "HomeView"]) {
-    const match = source(`src/components/${file}.tsx`).match(
-      /<Show when=\{([^\n]+)\}>\s*<span class="agent-badge auto-mode-badge"[^>]*>\s*(自动(?:模式)?)/,
-    );
-    assert.ok(match, `${file} must visibly label automatic sessions`);
-    // Exercise the actual rendering guard rather than a duplicate predicate.
-    const visible = new Function("currentMeta", "activeThread", "t", "state", `return !!(${match[1]});`);
-    for (const [thread, expected] of [
-      [{}, false],
-      [{ autoScene: null }, false],
-      [{ autoScene: "" }, false],
-      ...["lightweight", "coding", "computer"].map((autoScene) => [{ autoScene }, true]),
-      [{ autoScene: "computer", employeeThread: true }, false],
-    ]) {
-      assert.equal(visible(() => thread, () => thread, thread, {settings:{simpleMode:false}}), expected, file);
-      if (file !== "HomeView") assert.equal(visible(() => thread, () => thread, thread, {settings:{simpleMode:true}}), false, file);
-    }
+test("retired automatic entry and model replay stay absent while manual and browser controls remain", () => {
+  for (const file of ["ChatView", "Sidebar", "HomeView", "shinjuku/Shinjuku"]) {
+    assert.doesNotMatch(source(`src/components/${file}.tsx`), /auto-mode-badge|setAutoMode|aria-label="自动模式"/);
   }
+  const home = source("src/components/HomeView.tsx");
+  assert.match(home, /<ModelPicker/);
+  assert.match(home, /<BrowserSwitchGlyph/);
+  assert.doesNotMatch(source("src/store.ts"), /autoFailover|setAutoMode/);
+  assert.doesNotMatch(source("src/components/SettingsModal.tsx"), /编码模型/);
 });

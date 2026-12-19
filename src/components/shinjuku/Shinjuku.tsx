@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js"
 import { onStarlinkReconnected } from "../../starlink/bridge";
 import { isWebStarlinkMode } from "../../starlink/env";
 import { themeModule } from "../../themeAssets";
-import { modelChoices, resolveAvailableModel, sceneModel, state } from "../../store";
+import { modelChoices, resolveAvailableModel, state } from "../../store";
 import type { mountDuo, Phase } from "./playback";
 import { teamFor, teams } from "./teams";
 import { Signature } from "./Signature";
@@ -14,7 +14,6 @@ interface Props {
   agentKind: string;
   model: string;
   peer?: string | null;
-  automatic?: boolean;
   thread?: string;
   focused?: boolean;
   running?: boolean;
@@ -25,13 +24,6 @@ export default function Shinjuku(props: Props) {
   const target = createMemo(() => {
     if (!chat && state.settings?.simpleMode) {
       return { agentKind: "lyra", model: state.modelOptions.lyra?.serverSceneModels?.lightweight ?? "" };
-    }
-    if (!chat && props.automatic) {
-      try {
-        return sceneModel("lightweight");
-      } catch {
-        return { agentKind: "", model: "" };
-      } // 场景尚未配置
     }
     return { agentKind: props.agentKind, model: props.model };
   });

@@ -1,3 +1,4 @@
+import { BotRail } from "./BotPanel";
 import { getVersion } from "@tauri-apps/api/app";
 import { createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
@@ -183,6 +184,7 @@ export function Sidebar(props: {
           </Show>
         </div>
 
+        <BotRail />
         <div class="sidebar-rail-spacer" />
         <div class="sidebar-rail-divider" aria-hidden="true" />
 

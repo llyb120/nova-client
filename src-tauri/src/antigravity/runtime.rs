@@ -1192,7 +1192,7 @@ impl AntigravityRuntime {
     ) {
         let account = self.account_gate.try_read();
         let mut title_job: Option<(String, String)> = None;
-        let (cwd, model, reasoning_effort, saved_session_id, saved_account_id, initial_context) = {
+        let (cwd, model, reasoning_effort, saved_session_id, saved_account_id, initial_context, bot_work) = {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
             let Some(thread) = store.get_mut(&thread_id) else {
@@ -1230,6 +1230,7 @@ impl AntigravityRuntime {
                 session_id,
                 account_id,
                 context,
+                thread.bot_work.is_some(),
             );
             store.save_thread(&thread_id);
             values
@@ -1258,6 +1259,7 @@ impl AntigravityRuntime {
                     &cwd,
                     model.as_deref(),
                     reasoning_effort.as_deref(),
+                    bot_work,
                     saved_session_id.as_deref(),
                     saved_account_id.as_deref(),
                     initial_context,
@@ -1333,6 +1335,7 @@ impl AntigravityRuntime {
         cwd: &str,
         requested_model: Option<&str>,
         requested_effort: Option<&str>,
+        bot_work: bool,
         saved_session_id: Option<&str>,
         saved_account_id: Option<&str>,
         mut extra_context: Option<String>,
@@ -1380,6 +1383,10 @@ impl AntigravityRuntime {
                 let switch_res = self
                     .sync_binding_model_and_effort(&acquired, requested_model, requested_effort)
                     .await;
+                if bot_work && switch_res.is_err() {
+                    self.drop_and_terminate_binding(thread_id, &acquired);
+                    return Err(AcpError::spawn("Bot 请求的模型或思考强度不可用，未使用默认配置"));
+                }
                 if let Err(ModelSwitchError::HalfSwitched { error }) = switch_res {
                     let _ = self.app.emit(
                         EV_LOG,
@@ -1413,6 +1420,16 @@ impl AntigravityRuntime {
                     );
                 }
 
+                if bot_work {
+                    let binding = acquired.lock().await;
+                    let confirmed = verified_bot_model(requested_model, requested_effort,
+                        binding.active_model.as_deref(), binding.active_effort.as_deref())?;
+                    drop(binding);
+                    let state = self.app.state::<AppState>();
+                    if let Some(item) = crate::personal_bot::confirm(&state, thread_id, &confirmed) {
+                        let _ = self.emit_update(thread_id, &item);
+                    }
+                }
                 binding_arc = Some(acquired);
             }
 
@@ -3476,4 +3493,21 @@ fn elicitation_text_routing_builds_expected_answers_and_decline() {
             "content": { "q0_other": "使用 Python 方案" }
         })
     );
+}
+
+fn verified_bot_model(model: Option<&str>, effort: Option<&str>, active: Option<&str>, level: Option<&str>) -> Result<String, AcpError> {
+    if model.is_none_or(str::is_empty) || model != active || (effort.is_some() && effort != level) {
+        return Err(AcpError::spawn("执行器未确认 Bot 请求的模型或思考强度，已停止"));
+    }
+    let model = active.unwrap_or_default();
+    Ok(level.map_or_else(|| model.into(), |value| format!("{model} · {value}")))
+}
+
+#[test]
+fn personal_bot_requires_executor_confirmation() {
+    let model = Some("worker");
+    let effort = Some("high");
+    assert!(verified_bot_model(model, effort, Some("other"), effort).is_err());
+    assert!(verified_bot_model(model, effort, model, None).is_err());
+    assert_eq!(verified_bot_model(model, effort, model, effort).unwrap(), "worker · high");
 }

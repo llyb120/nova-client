@@ -1,3 +1,4 @@
+import type { SessionLink } from "./types";
 import { newBrowserUuid } from "./browserUuid";
 import { nextRunningThread } from "./nextRunningThread";
 import { listen } from "@tauri-apps/api/event";
@@ -151,24 +152,6 @@ export function setHeadlessBrowserEnabled(enabled: boolean) {
   void api.patchUiPreferences({ headlessBrowserEnabled: enabled }).catch(error => {
     setState(s => { if (s.settings) s.settings.headlessBrowserEnabled = previous; });
     showToast(`保存无头浏览器开关失败：${String(error)}`);
-  });
-}
-
-const AUTO_MODE_KEY = "fd:autoMode";
-
-/** 新会话页的「自动模式」：后端 settings.json 是可靠存储，localStorage 只做首帧兜底。 */
-export function setAutoMode(enabled: boolean) {
-  const settings = state.settings;
-  if (settings && settings.autoMode === enabled) return;
-  const previousLocal = localStorage.getItem(AUTO_MODE_KEY) === "1";
-  const previousSetting = settings?.autoMode === true;
-  localStorage.setItem(AUTO_MODE_KEY, enabled ? "1" : "0");
-  setState(s => { if (s.settings) s.settings.autoMode = enabled; });
-  if (!settings) return;
-  void api.patchUiPreferences({ autoMode: enabled }).catch(error => {
-    localStorage.setItem(AUTO_MODE_KEY, previousLocal ? "1" : "0");
-    setState(s => { if (s.settings) s.settings.autoMode = previousSetting; });
-    showToast(`保存自动模式失败：${String(error)}`);
   });
 }
 
@@ -1262,7 +1245,8 @@ export function setView(view: AppStore["view"]) {
 export function openNewSession(quote = "", sourceThreadId?: string | null) {
   if (isFateTheme(state.theme)) setState(s => { s.fateChapter = drawChapter(s.fateChapter); });
   const id = sourceThreadId !== undefined ? sourceThreadId : state.currentId;
-  if (id && !isPendingThreadId(id)) {
+  // A Bot work tab must never seed manual model, effort, directory or delegation defaults.
+  if (id && !isPendingThreadId(id) && !state.threads.find(t => t.id === id)?.personalWork) {
     inheritSessionDelegateDraft(id);
     const isCurrent = id === state.currentId;
     const pane = !isCurrent ? paneThreads[id] : undefined;
@@ -1697,6 +1681,7 @@ export async function createRoamingThread(
   worktreeBranch = "",
   worktreeBase = "",
   targetColumnId?: string | null,
+  botLink?: SessionLink,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
@@ -1713,6 +1698,7 @@ export async function createRoamingThread(
     worktree,
     worktreeBranch.trim() || null,
     worktreeBase.trim() || null,
+    botLink,
   );
   rememberThreadSnapshot(t);
   if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
@@ -2310,6 +2296,7 @@ export async function createThread(
   worktreePrompt?: PromptDraft,
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
+  botLink?: SessionLink,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
@@ -2327,24 +2314,27 @@ export async function createThread(
       worktree,
       worktreeBranch.trim() || null,
       worktreeBase.trim() || null,
+      null,
+      botLink,
     );
   } catch (err) {
-    if (delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    if (!botLink && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
     throw err;
   }
   rememberThreadSnapshot(t);
   if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
-  void applyPendingPreset(t.id);
+  if (!botLink) void applyPendingPreset(t.id);
   if (delegateDraft?.enabled && delegateDraft.targets.length > 0) {
     try {
       await applyDelegateDraftToThread(t.id, delegateDraft);
     } catch (err) {
+      if (botLink) throw err;
       showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
   const storedAgentKind = t.agentKind;
-  lastUsed.setMode(storedAgentKind, t.mode ?? "");
-  lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
+  if (!botLink) lastUsed.setMode(storedAgentKind, t.mode ?? "");
+  if (!botLink) lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
   const meta = threadMetaFromThread(t, false);
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
@@ -2410,6 +2400,7 @@ export async function createTerminalThread(
   draft?: PromptDraft,
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
+  botLink?: SessionLink,
 ): Promise<string> {
   const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
   const initialCurrentId = state.currentId;
@@ -2456,20 +2447,21 @@ export async function createTerminalThread(
   };
   let t: Thread;
   try {
-    t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig);
+    t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig, botLink);
   } catch (err) {
-    if (supportsDelegate && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    if (!botLink && supportsDelegate && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
     throw err;
   }
-  if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
   rememberThreadSnapshot(t);
   if (supportsDelegate && delegateDraft?.enabled && delegateDraft.targets.length > 0) {
     try {
       await applyDelegateDraftToThread(t.id, delegateDraft);
     } catch (err) {
+      if (botLink) throw err;
       showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
   const meta: ThreadMeta = {
     ...threadMetaFromThread(t, false),
     terminalThread: true,
@@ -2788,7 +2780,7 @@ export function createThreadOptimistic(
   text: string,
   images: PromptImage[],
   ephemeral: boolean,
-  autoScene = "",
+  _legacyScene = "", // Retain positional compatibility with delegate drafts.
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
 ): void {
@@ -2844,7 +2836,6 @@ export function createThreadOptimistic(
         null,
         null,
         null,
-        autoScene || null,
       );
       createdId = t.id;
       if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
@@ -4541,10 +4532,7 @@ function applySettingsFromBackend(settings: Settings) {
   }
   if (settings.workspaceLayout) applyWorkspaceLayoutFromBackend(settings.workspaceLayout);
   if (!settings.headlessBrowserEnabled) clearPendingWorkspaceBrowsers();
-  // 自动模式：只把后端值同步到本地，绝不反调后端（否则 A/B 两机会来回推）。
-  if (typeof settings.autoMode === "boolean") {
-    try { localStorage.setItem(AUTO_MODE_KEY, settings.autoMode ? "1" : "0"); } catch { /* 存储不可用。 */ }
-  }
+
 }
 
 // 文件侧栏全局偏好：拖动/切换会高频触发，防抖后只发 patch。
@@ -4777,13 +4765,6 @@ export async function initStore() {
             ? advanceFireRelay(e.payload.threadId)
             : suspendFireRelay(e.payload.threadId, manuallyInterrupted);
           void action.catch((error) => console.error("Fire relay failed", error));
-        }
-        // 兼容独立场景入口；普通 Lyra 自动会话由运行时临时换模，后端拒绝这里的重发。
-        const failedAgent = threadId === state.currentId
-          ? state.agentKind
-          : state.threads.find((thread) => thread.id === threadId)?.agentKind;
-        if (e.payload.stopReason === "error" && isSupportedAgentKind(failedAgent)) {
-          void api.autoFailover(threadId).catch((error) => console.error("Auto failover failed", error));
         }
         if (
           e.payload.threadId === state.currentId &&
@@ -5037,7 +5018,7 @@ export async function initStore() {
       }, 3000);
     }),
 
-    // 自动模式失败的模型被后端降到场景末尾：同步本地设置，避免之后保存设置时回写旧顺序。
+    // 场景备用模型的顺序已调整：同步本地设置，避免之后保存设置时回写旧顺序。
     listen<SceneModels>("settings:scene-models", (event) => {
       if (state.settings) setState(s => { if (s.settings) s.settings.sceneModels = event.payload; });
     }),

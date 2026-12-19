@@ -15,7 +15,7 @@ test('relay provider is added or reused without altering other providers', () =>
 test('one server selection for all scenes including effort, never selects a local or old per-scene override', () => {
   const fetched = { m:{serverModel:true, variants:{high:{},medium:{}}}, other:{serverComputer:true, modalities:{input:['image']}} };
   const target = {agentKind:'lyra', model:'team/m/variant/medium'};
-  assert.deepEqual(selectServerSceneModels('team', fetched), {lightweight:target,coding:target,computer:target,displayName:'m'});
+  assert.deepEqual(selectServerSceneModels('team', fetched), {lightweight:target,computer:target,displayName:'m'});
   fetched.m.serverModelVariant = 'high';
   assert.equal(selectServerSceneModels('team', fetched).computer.model,'team/m/variant/high');
   assert.throws(() => selectServerSceneModels('team', {other:{}}), /未指定/);
@@ -24,13 +24,17 @@ test('one server selection for all scenes including effort, never selects a loca
   assert.deepEqual(resolveSimpleModeTarget(scenes), target);
   const base = {simpleMode:true, sceneModels:{}};
   const next = mergeSimpleModeServerScenes(base, scenes);
-  assert.deepEqual(next.sceneModels, {lightweight:[target],coding:[target],computer:[target]});
+  assert.deepEqual(next.sceneModels, {lightweight:[target],computer:[target]});
   assert.equal(mergeSimpleModeServerScenes(next, scenes), null);
+  const legacy = [{agentKind:'lyra', model:'old/code'}];
+  const migrated = mergeSimpleModeServerScenes({...base,sceneModels:{coding:legacy}}, scenes);
+  assert.deepEqual(migrated.sceneModels, {...next.sceneModels,coding:legacy});
   assert.equal(mergeSimpleModeServerScenes({...base,simpleMode:false}, scenes), null);
 });
 test('simple submits the server target in scratch without opting into automatic routing', () => {
   const home = readFileSync(new URL('../src/components/HomeView.tsx', import.meta.url), 'utf8');
-  const branch = home.split('} else if (simple) {')[1].split('} else if')[0];
+  assert.match(home, /await startNewSession\(profile/);
+  const branch = readFileSync(new URL('../src/newSession.ts', import.meta.url), 'utf8');
   assert.match(branch, /resolveSimpleModeTarget\(state\.modelOptions\.lyra\?\.serverSceneModels\)/);
   assert.match(branch, /api\.scratchDir\(\)/);
   assert.doesNotMatch(branch, /"lightweight"|sceneModel\(/);

@@ -1,3 +1,4 @@
+import type { SessionLink } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import type { AgyAskSubmissionItem } from "./agyTerminalPrompt";
 import type { ExclusiveChatIdentity } from "./components/ExclusiveChatMark";
@@ -264,7 +265,7 @@ export const api = {
     worktreeBranch: string | null = null,
     worktreeBase: string | null = null,
     parentThreadId: string | null = null,
-    autoScene: string | null = null,
+    botLink?: SessionLink,
   ) =>
     invoke<Thread>("create_thread", {
       cwd,
@@ -277,20 +278,21 @@ export const api = {
       worktreeBranch,
       worktreeBase,
       parentThreadId,
-      autoScene,
+      ...(botLink ? { botLink } : {}),
     }),
-  autoFailover: (threadId: string) => invoke<boolean>("auto_failover", { threadId }),
   createStageThread: (sourceThreadId: string, inheritSourceModel = false) =>
     invoke<Thread>("create_stage_thread", { sourceThreadId, inheritSourceModel }),
   createTerminalThread: (
     cwd: string,
     title?: string | null,
     terminalConfig?: TerminalSessionConfig | null,
+    botLink?: SessionLink,
   ) =>
     invoke<Thread>("create_terminal_thread", {
       cwd,
       title: title ?? null,
       terminalConfig: terminalConfig ?? null,
+      ...(botLink ? { botLink } : {}),
     }),
   getAgyTerminalPrompts: (threadId: string) =>
     invoke<AgyUserPrompt[]>("get_agy_terminal_prompts", { threadId }),
@@ -515,6 +517,7 @@ export const api = {
     worktree = false,
     worktreeBranch: string | null = null,
     worktreeBase: string | null = null,
+    botLink?: SessionLink,
   ) =>
     invoke<Thread>("create_roaming_thread", {
       peerToken,
@@ -527,6 +530,7 @@ export const api = {
       worktree,
       worktreeBranch,
       worktreeBase,
+      ...(botLink ? { botLink } : {}),
     }),
   respondRoamRequest: (
     reqId: string,
@@ -572,13 +576,12 @@ export const api = {
     invoke<{ name: string; dataBase64: string }>("starlink_read_local_file", { path }),
   starlinkWriteLocalFile: (path: string, dataBase64: string) =>
     invoke<void>("starlink_write_local_file", { path, dataBase64 }),
-  /** 只更新界面偏好（主题/文件侧栏/收藏模型/无头/自动模式），不跑设置校验也不重启后端。 */
+  /** 只更新界面偏好（主题/文件侧栏/收藏模型/无头），不跑设置校验也不重启后端。 */
   patchUiPreferences: (patch: {
     theme?: string;
     workspaceLayout?: WorkspaceLayoutPrefs;
     modelFavorites?: string[];
     headlessBrowserEnabled?: boolean;
-    autoMode?: boolean;
   }) => invoke<Settings>("patch_ui_preferences", { patch }),
   removeSkill: (name: string) => invoke<void>("remove_skill", { name }),
   syncSkills: () => invoke<void>("sync_skills"),

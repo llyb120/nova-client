@@ -54,6 +54,10 @@ export interface SessionDelegateBarProps {
   compact?: boolean;
   /** 新会话草稿模式（如 HomeView）：尚未创建会话，配置暂存本地并在创建会话时自动启用 */
   draftMode?: boolean;
+  localDraft?: {
+    read: typeof getNewSessionDelegateDraft;
+    write: typeof setNewSessionDelegateDraft;
+  };
 }
 
 const PLANNING_STAGE_RE = /规划|方案|设计|plan/i;
@@ -130,7 +134,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   );
 
   const config = createMemo(() =>
-    isDraft() ? getNewSessionDelegateDraft() : getSessionDelegateConfig(props.threadId),
+    isDraft() ? (props.localDraft?.read ?? getNewSessionDelegateDraft)() : getSessionDelegateConfig(props.threadId),
   );
   const enabled = createMemo(() => {
     const cfg = config();
@@ -582,7 +586,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const normalized = validateAndNormalizeDraft();
     if (!normalized) return;
     if (isDraft()) {
-      setNewSessionDelegateDraft({
+      (props.localDraft?.write ?? setNewSessionDelegateDraft)({
         enabled: true,
         targets: normalized.targets,
         stages: normalized.stages,
@@ -613,7 +617,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const cfg = config();
     if (!cfg || saving()) return;
     if (isDraft()) {
-      setNewSessionDelegateDraft({
+      (props.localDraft?.write ?? setNewSessionDelegateDraft)({
         enabled: false,
         targets: cloneTargets(cfg.targets),
         stages: cloneStages(cfg.stages),
@@ -640,7 +644,8 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const handleModalDisable = async () => {
     if (saving()) return;
     if (isDraft()) {
-      clearNewSessionDelegateDraft();
+      if (props.localDraft) props.localDraft.write(null);
+      else clearNewSessionDelegateDraft();
       setModalOpen(false);
       return;
     }

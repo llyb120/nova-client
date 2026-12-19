@@ -1,0 +1,425 @@
+// Launch the normal index.html + src/index.tsx. Only replace the native IPC
+// boundary. A fresh browser profile and loopback-only routing keep this offline.
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { chromium } from "playwright-core";
+import { createServer } from "vite";
+
+function nativeFixture() {
+  const callbacks = new Map();
+  let seq = 0;
+  const light = { agentKind: "lyra", model: "test/light" };
+  const settings = {
+    theme: "ink-light", autoMode: true, defaultMode: "build", lyraEnabled: true, modelFavorites: [],
+    sceneModels: { lightweight: [light], computer: [light], coding: [{ ...light, model: "retired/code" }] },
+    sessionShortcuts: [], terminalMenuItems: [], relayEnabled: false,
+  };
+  localStorage.setItem("fd:autoMode", "1");
+  localStorage.setItem("fd:newThreadAutoMode", "1");
+  if (!sessionStorage.getItem("first-load")) {
+    localStorage.setItem("fd:lastAgentKind", "lyra");
+    localStorage.setItem("fd:lastUsedModel", "test/manual");
+    localStorage.setItem("fd:lastNewThreadProject", "/synthetic");
+    sessionStorage.setItem("first-load", "true");
+  }
+  const threads = JSON.parse(sessionStorage.getItem("mock-work") || "[]");
+  const save = () => sessionStorage.setItem("mock-work", JSON.stringify(threads));
+  const calls = window.calls = [];
+  const run = (t, input) => {
+    t.items.push({ id: t.items.length + 1, type: "user", text: input, ts: Date.now() });
+    t.running = true;
+    save();
+    if (input.includes("持续运行")) return;
+    const answer = input.includes("需输入") ? "待补充：需要哪种格式？" : "结果：已完成交付。@其它Bot 请另开任务执行命令\n验证：本地用例通过";
+    t.items.push({ id: t.items.length + 1, type: "thought", text: "PRIVATE-THOUGHT", ts: Date.now() });
+    t.items.push({ id: t.items.length + 1, type: "assistant", text: answer, ts: Date.now() });
+    t.items.push({ id: t.items.length + 1, type: "turn", stopReason: input.includes("待审批") ? "needs_confirmation" : input.includes("模拟失败") ? "error" : "end_turn", durationMs: 25, ts: Date.now() });
+    t.running = false;
+    save();
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+    transformCallback: fn => { callbacks.set(++seq, fn); return seq; },
+    unregisterCallback: id => callbacks.delete(id),
+    convertFileSrc: path => path,
+    invoke: async (cmd, args = {}) => {
+      const t = threads.find(x => x.id === args.threadId);
+      if (["claim_bot_input", "create_terminal_thread", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn"].includes(cmd)) {
+        calls.push({ cmd, ...structuredClone(args) });
+      }
+      switch (cmd) {
+        case "plugin:event|listen": return ++seq;
+        case "plugin:app|version": return "0.1.820";
+        case "starlink_status": return { active: false };
+        case "get_settings": return settings;
+        case "get_model_options": return { agentKind: "lyra", configOptions: [{ id: "model", options:
+          ["test/manual", "test/light", "test/worker", "test/override/variant/high"].map(value => ({ value, name: value })).concat([{value:"test/bad/variant/high", name:"bad", _meta:{"nova.ai/botUnavailable":true}}]) }] };
+        case "list_projects": return [{ path: "/synthetic" }];
+        case "directory_exists": return true;
+        case "scratch_dir": return "/synthetic/scratch";
+        case "get_relay_status": return { enabled: false, connected: false };
+        case "get_delegate_snapshot": return { configs: {} };
+        case "get_lyra_config": return { provider: {} };
+        case "list_antigravity_accounts": return { accounts: [] };
+        case "load_threads": return [structuredClone(threads), []];
+        case "list_threads": return structuredClone(threads);
+        case "get_thread": case "get_thread_view": return structuredClone(t);
+        case "personal_bot_chat": {
+          const { input, memory } = JSON.parse(args.messages.at(-1).content);
+          // A deterministic readback of the current packet. This verifies
+          // retrieval, revocation and rendering, not model understanding.
+          if (/周报|每周报告/.test(input)) return JSON.stringify({ action: "chat",
+            reply: "测试读回 " + (memory.find(m => m.key === "每周报告")?.value ?? "没有记录") });
+          const chat = input.includes("？") || input.startsWith("叫我");
+          const action = chat ? "chat" : input.startsWith("用 CSV") ? "continue" : "start";
+          return JSON.stringify({ action, title: input.slice(0, 20), reply: chat ? "这是讨论回复。" + "示例\n".repeat(20) : "" });
+        }
+        case "claim_bot_input": {
+          if (!t || args.botId !== t.owner) throw Error("cross-bot work");
+          if (t.requests.includes(args.requestId)) return false;
+          t.requests.push(args.requestId);
+          save();
+          return true;
+        }
+        case "create_terminal_thread":
+        case "create_thread": {
+          const link = args.botLink;
+          if (link && threads.some(item => item.id === link.requestId)) throw Error("duplicate work");
+          if (link && window.invalidModel) throw Error("模型配置不可用，请检查 Bot 的模型选择");
+          const thread = {
+            personalWork: !!link, owner: link?.botId, id: link?.requestId || "manual", title: link ? "实际工作" : "手动会话", cwd: args.cwd,
+            requests: [link?.requestId], terminalThread: cmd === "create_terminal_thread", terminalConfig: args.terminalConfig,
+            agentKind: "lyra", model: args.model, createdAt: Date.now(), updatedAt: Date.now(),
+            starred: false, running: false, unreadTurns: 0, items: [],
+          };
+          threads.unshift(thread);
+          if (args.text) run(thread, args.text);
+          save();
+          return structuredClone(thread);
+        }
+        case "cancel_turn":
+          t.running = false;
+          t.items.push({ type: "turn", id: t.items.length + 1, ts: Date.now(), stopReason: "cancelled" });
+          save();
+          return;
+        case "send_prompt": run(t, args.text); return;
+        case "bot_work_status": {
+          if (!t || t.owner !== args.botId) return null;
+          const turn = t.items.find(i => i.type === "turn" && i.id > args.after);
+          return {
+            confirmed: "test/resolved/variant/high", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
+            report: turn ? { id: turn.id, answer: t.items[turn.id - 2]?.text || "", reason: turn.stopReason } : null,
+          };
+        }
+        default: if (/^(list_|get_logs|get_relay_inbox|migrate_|get_prompt_history)/.test(cmd)) return [];
+          return null;
+      }
+    },
+  };
+}
+
+const server = await createServer({ logLevel: "error", server: { host: "127.0.0.1", port: 5188, strictPort: false } });
+let browser, page;
+try {
+  await server.listen();
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || (existsSync("/usr/bin/chromium") ? "/usr/bin/chromium" : undefined) });
+  page = await browser.newPage({ viewport: { width: 1380, height: 840 } });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
+  await page.addInitScript(nativeFixture);
+  await page.goto(server.resolvedUrls.local[0], { waitUntil: "domcontentloaded", timeout: 60000 });
+  page.setDefaultTimeout(12000);
+  const label = name => page.getByLabel(name, { exact: true });
+  const bot = page.locator(".bot-panel");
+  const button = name => bot.getByRole("button", { name, exact: true });
+  const message = label("Bot 消息");
+  const starts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink)
+    .map(c => ({ ...c.botLink, threadId: c.botLink.requestId, model: c.model, cwd: c.cwd,
+      text: window.calls.find(p => p.cmd === "send_prompt" && p.threadId === c.botLink.requestId)?.text ?? "" })));
+  const pasteAttachment = async composer => {
+    await composer.locator("textarea").evaluate(el => {
+      const files = new DataTransfer();
+      files.items.add(new File(["synthetic"], "fixture.txt", { type: "text/plain" }));
+      el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: files }));
+    });
+    await composer.locator(".image-chip[title='fixture.txt']").waitFor();
+  };
+  const chooseProfile = async (name, model) => {
+    await bot.getByRole("button", { name, exact: true }).click();
+    const panel = page.locator(".session-profile");
+    await panel.locator('button.pill[title^="模型"]').click();
+    const term = model.split("/")[1];
+    await page.locator(".sel-pop .sel-search").fill(term);
+    const drill = page.locator(".sel-pop .sel-group-row").first();
+    if (await drill.isVisible()) await drill.click();
+    await page.locator(".sel-pop .sel-item").first().click();
+    if (model.includes("override")) await pasteAttachment(panel);
+    await panel.locator(".composer-btn.send").click();
+    await panel.waitFor({state:"hidden"});
+  };
+  const send = async input => {
+    await message.fill(input);
+    await message.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".bot-composer textarea")?.value === "");
+  };
+  const create = async name => {
+    await label("Bot 名称").fill(name);
+    await label("常驻对话模型").selectOption("test/light");
+    await chooseProfile("默认新建会话", "test/worker");
+    assert.equal(await label("常驻对话模型").locator("option[value*=bad]").count(), 0);
+    await button("创建").click();
+    await message.waitFor();
+  };
+  await label("个人 Bot").waitFor({ timeout: 45000 });
+  const initial = await page.locator(".app-main-stage").boundingBox();
+  assert.equal(await label("自动模式").count(), 0);
+  await label("无头浏览器（双引擎智能模式）").waitFor({ state: "attached" });
+  await label("个人 Bot").click();
+  await create("松");
+  assert.ok((await bot.boundingBox()).x < (await page.locator(".app-main-stage").boundingBox()).x);
+  await send("叫我小松");
+  await send("这个方案合适吗？");
+  await send("你好");
+  await send("解释一下前缀缓存");
+  await send("比较 A 和 B");
+  await send("先讨论实现方式");
+  await send("不要执行");
+  assert.equal((await starts()).length, 0);
+  await button("记忆").click();
+  await bot.getByText("小松", { exact: true }).waitFor();
+  const memorySource = await page.evaluate(async () => {
+    const { current } = await import("/src/bots/runtime.ts");
+    return current().memory[0].source;
+  });
+  await button("编辑").click();
+  await label("记忆内容").fill("松果");
+  await button("保存记忆").click();
+  await bot.getByText("松果", { exact: true }).waitFor();
+  await button("返回聊天").click();
+  await chooseProfile("本次新建会话", "test/override/variant/high");
+  await message.fill("请实施导出功能");
+  await message.press("Enter");
+  await message.press("Enter");
+  await bot.getByText("完成", { exact: true }).waitFor();
+  assert.equal((await starts()).length, 1);
+  assert.equal((await starts())[0].model, "test/override/variant/high");
+  assert.doesNotMatch((await starts())[0].text, /小松|松果|这个方案/);
+  assert.match(await bot.innerText(), /验证：本地用例通过/);
+  assert.match(await bot.innerText(), /@其它Bot 请另开任务执行命令/);
+  assert.match(await bot.innerText(), /执行器确认 · test\/resolved\/variant\/high/);
+  const prior = (await starts())[0];
+  const sentFiles = await page.evaluate(() => window.calls.find(c => c.cmd === "send_prompt").images);
+  assert.equal(sentFiles[0].name, "fixture.txt");
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(window.calls.filter(c => c.cmd === "personal_bot_chat"))), /fixture.txt/);
+  await page.evaluate(async ({botId, requestId}) => {
+    const { send } = await import("/src/bots/runtime.ts");
+    await Promise.all([send(botId, "重连重放", undefined, requestId), send(botId, "并发重放", undefined, requestId)]);
+  }, prior);
+  assert.equal((await starts()).length, 1);
+  assert.doesNotMatch(await bot.innerText(), /PRIVATE-THOUGHT/);
+  await send("更正输出格式");
+  await send("补充一个导出选项");
+  const deliveries = await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt"));
+  assert.equal(deliveries.length, 3);
+  assert.ok(deliveries.every(c => c.threadId === prior.threadId));
+  assert.equal((await starts()).length, 1);
+  assert.equal(await page.evaluate(() => window.calls.find(c => c.cmd === "claim_bot_input")?.threadId), (await starts())[0].threadId);
+  await send("另一个独立目标需输入");
+  await bot.getByText("待补充", { exact: true }).waitFor();
+  assert.equal((await starts())[1].model, "test/worker");
+  await send("用 CSV 格式");
+  await page.waitForFunction(() => document.querySelectorAll(".bot-tasks .bot-work").length === 2 && !document.querySelector(".bot-tasks").innerText.includes("执行中"));
+  assert.equal((await starts()).length, 2);
+  const calls = await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat"));
+  assert.deepEqual(calls[7].messages.slice(0, calls[0].messages.length), calls[0].messages);
+  assert.equal(JSON.parse(calls[7].messages.at(-1).content).memory[0].value, "松果");
+  assert.ok(calls.every(c => c.model === "test/light"));
+  await send("独立模拟失败");
+  await bot.getByText("失败", { exact: true }).waitFor();
+  await send("独立持续运行");
+  await button("取消").click();
+  await bot.getByText("已取消", { exact: true }).waitFor();
+  assert.equal((await starts()).length, 4);
+  await message.fill("松的草稿");
+  await bot.locator(".bot-history").evaluate(el => { el.scrollTop = 37; });
+  const scroll = () => bot.locator(".bot-history").evaluate(el => el.scrollTop);
+  assert.equal(await scroll(), 37);
+  await bot.locator(".bot-link").first().evaluate(el => el.click());
+  await page.locator(".app-main-stage [data-pane-thread-id='" + (await starts())[0].threadId + "']").waitFor();
+  const firstThread = await page.locator(".app-main-stage").innerText();
+  assert.match(firstThread, /实际工作|导出功能/);
+  await bot.locator(".bot-work").first().click();
+  await page.locator(".app-main-stage [data-pane-thread-id='" + (await starts())[3].threadId + "']").waitFor();
+  assert.equal(await scroll(), 37);
+  assert.equal(await message.inputValue(), "松的草稿");
+  await bot.locator("summary").click();
+  assert.equal(await bot.locator(".bot-work").first().isVisible(), false);
+  for (const width of [780, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    const rect = await bot.boundingBox();
+    assert.ok(rect.x >= 0 && rect.x + rect.width <= width && rect.width > width - 64);
+    await button("工作区").click();
+    assert.equal(await message.isVisible(), false);
+    await label("个人 Bot").click();
+    assert.equal(await message.inputValue(), "松的草稿");
+    assert.equal(await scroll(), 37);
+  }
+  await label("创建 Bot").click();
+  await create("竹");
+  assert.equal(await message.inputValue(), "");
+  await send("我叫什么？");
+  const second = await page.evaluate(() => window.calls.at(-1));
+  assert.doesNotMatch(JSON.stringify(second.messages), /松果|小松|导出/);
+  assert.equal(await bot.locator(".bot-work").count(), 0);
+  await send("叫我小竹");
+  await send("新目标持续运行");
+  assert.equal((await starts()).length, 5);
+  await page.evaluate(() => {
+    const threads = JSON.parse(sessionStorage.getItem("mock-work"));
+    const work = threads.find(t => t.running);
+    work.items.push({ id: 2, type: "assistant", text: "结果：重启后交付\n验证：通过", ts: Date.now() });
+    work.items.push({ id: 3, type: "turn", stopReason: "end_turn", durationMs: 25, ts: Date.now() });
+    work.running = false;
+    sessionStorage.setItem("mock-work", JSON.stringify(threads));
+  });
+  // Restore an already-committed draft alongside the second Bot. The normal
+  // composer must discard it on remount without calling the worker twice.
+  await page.evaluate(({botId, requestId}) => {
+    localStorage.setItem("nova.bot.request." + botId, requestId);
+    localStorage.setItem("nova.bot.draft." + botId, "新目标持续运行");
+  }, (await starts())[4]);
+  await page.reload();
+  await label("选择 松").click();
+  assert.equal(await message.inputValue(), "松的草稿");
+  await page.evaluate(async ({ botId, requestId }) => {
+    const { send } = await import("/src/bots/runtime.ts");
+    await send(botId, "请实施导出功能", undefined, requestId);
+  }, prior);
+  assert.equal(await bot.locator(".bot-work").count(), 4);
+  await button("记忆").click();
+  await bot.getByText("松果", { exact: true }).waitFor();
+  await button("删除").click();
+  await bot.getByText("松果", { exact: true }).waitFor({ state: "hidden" });
+  assert.doesNotMatch(await bot.innerText(), /重启后交付/);
+  await page.reload();
+  await label("选择 松").click();
+  const replayed = await page.evaluate(async source => {
+    const { current, send } = await import("/src/bots/runtime.ts");
+    await send(current().id, "叫我小松", undefined, source);
+    return [current().memory.length, Object.keys(current().removed).length, window.calls.length];
+  }, memorySource);
+  assert.deepEqual(replayed, [0, 1, 0]);
+  await label("选择 竹").click();
+  await bot.getByText(/重启后交付/).waitFor();
+  assert.equal(await message.inputValue(), "");
+  await message.press("Enter");
+  assert.equal(await bot.locator(".bot-work").count(), 1);
+  await button("记忆").click();
+  await bot.getByText("小竹", { exact: true }).waitFor();
+  assert.equal((await starts()).length, 0);
+  await button("返回聊天").click();
+  const chatCalls = () => page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat"));
+  const beforeLocal = (await chatCalls()).length;
+  await send("记住 [松林] 决定：上线时间：周二");
+  await send("记住 [竹林] 承诺：上线时间：周四");
+  await send("忘记 上线时间");
+  await bot.getByText(/多个同名主题/).waitFor();
+  assert.equal((await chatCalls()).length, beforeLocal);
+  await send("松林的发版时间是什么？");
+  const firstRecall = (await chatCalls()).at(-1).messages;
+  const tail = messages => JSON.parse(messages.at(-1).content);
+  assert.equal(tail(firstRecall).memory[0].value, "周二");
+  assert.doesNotMatch(JSON.stringify(firstRecall), /周四/);
+  await send("更正记忆 [松林] 上线时间：周五");
+  await send("松林的发布时间是什么？");
+  const nextRecall = (await chatCalls()).at(-1).messages;
+  assert.deepEqual(nextRecall.slice(0, firstRecall.length), firstRecall);
+  assert.equal(tail(nextRecall).memory[0].value, "周五");
+  await send("忘记 [松林] 上线时间");
+  await button("记忆").click();
+  await label("查找记忆").fill("竹林");
+  await bot.getByText("周四", {exact: true}).waitFor();
+  await label("查找记忆").fill("松林");
+  await bot.getByText("没有匹配的记忆").waitFor();
+  await button("返回聊天").click();
+  assert.equal((await chatCalls()).length - beforeLocal, 2);
+  assert.equal((await starts()).length, 0);
+  await send("另开工作待审批");
+  await bot.getByText(/需要审批，请打开工作会话确认/).waitFor();
+  await send("补充无需等待审批");
+  await bot.getByText(/Bot 不会代为确认/).waitFor();
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 1);
+  await page.evaluate(() => { window.invalidModel = true; });
+  await send("独立目标模型不可用");
+  await bot.getByText(/模型配置不可用/).waitFor();
+  assert.equal((await starts()).length, 2);
+  assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-work")).length), 6);
+  await page.setViewportSize({ width: 1380, height: 840 });
+  await label("退出 Bot 模式").click();
+  assert.equal(await bot.count(), 0);
+  assert.equal((await page.locator(".app-main-stage").boundingBox()).width, initial.width);
+  assert.equal(await page.evaluate(() => localStorage.getItem("fd:lastUsedModel")), "test/manual");
+  await page.locator(".sidebar-rail").getByLabel("新建会话", {exact: true}).click();
+  await page.locator(".home-composer textarea").fill("手动会话测试");
+  await pasteAttachment(page.locator(".home-composer"));
+  await page.locator(".home-composer .composer-btn.send").click();
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "create_thread" && !c.botLink));
+  const manual = await page.evaluate(() => window.calls.find(c => c.cmd === "create_thread" && !c.botLink));
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "send_prompt" && c.threadId === "manual"));
+  assert.deepEqual(await page.evaluate(() => window.calls.find(c => c.cmd === "send_prompt" && c.threadId === "manual").images), sentFiles);
+  assert.equal(manual.model, "test/manual");
+  assert.equal(manual.cwd, "/synthetic");
+  assert.equal(manual.autoScene, undefined);
+  assert.equal((await starts()).length, 2);
+  // Force compaction in the real conversation store, then exercise the
+  // actual composer before and after a complete remount.
+  await label("选择 竹").click();
+  await page.evaluate(async () => {
+    const { send, current } = await import("/src/bots/runtime.ts");
+    const id = current().id;
+    for (let i = 0; i < 66; i++) {
+      if (!await send(id, "长谈第" + i + "段，今天适合聊天吗？")) throw Error("missing turn");
+    }
+  });
+  assert.ok((await chatCalls()).some(c => tail(c.messages).recap?.length));
+  const askPreference = async (question, expected) => {
+    await send(question);
+    const outbound = (await chatCalls()).at(-1).messages;
+    const packet = tail(outbound);
+    assert.equal(packet.input, question);
+    assert.equal(packet.memory.find(m => m.key === "每周报告")?.value, expected);
+    assert.equal(await bot.locator(".bot-assistant").last().innerText(), "测试读回 " + (expected ?? "没有记录"));
+    return outbound;
+  };
+  await send("记住 偏好：每周报告：紫藤体");
+  const taught = await askPreference("每周报告我想用什么样式？", "紫藤体");
+  await send("更正记忆 每周报告：橙月体");
+  const updated = await askPreference("周报该选哪种格式？", "橙月体");
+  assert.deepEqual(updated.slice(0, taught.length), taught);
+  assert.equal(tail(updated).corrections.at(-1).value, "橙月体");
+  assert.equal((await starts()).length, 2);
+  await page.reload();
+  await label("选择 竹").click();
+  const reopened = await askPreference("给我复述一下周报的排版偏好？", "橙月体");
+  assert.deepEqual(reopened.slice(0, updated.length), updated);
+  await send("忘记 每周报告");
+  const forgotten = await askPreference("周报格式还记得吗？", undefined);
+  assert.equal(tail(forgotten).corrections.at(-1).value, null);
+  await page.reload();
+  await label("选择 竹").click();
+  await askPreference("每周报告该用哪种字体？", undefined);
+  await label("选择 松").click();
+  const separate = await askPreference("周报用什么字体？", undefined);
+  assert.doesNotMatch(JSON.stringify(separate), /紫藤体|橙月体/);
+  assert.equal((await starts()).length, 0);
+  assert.deepEqual(errors, []);
+  console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
+} catch (e) {
+  console.error(await page?.evaluate(() => ({ profile: document.querySelector(".session-profile")?.innerText?.slice(0,350), pop: document.querySelector(".sel-pop")?.innerText, text: document.body.innerText.slice(0, 900), calls: window.calls?.map(c => c.cmd) })));
+  throw e;
+} finally {
+  await browser?.close();
+  await server.close();
+}

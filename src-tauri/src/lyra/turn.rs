@@ -27,6 +27,7 @@ pub enum TurnEvent {
     /// 补充输入实际从队列交付给本轮；仅供展示，不改变调度。
     Steer(Value),
     MessageStart { model: String, effort_only: bool },
+    ExecutorModel(String),
     TextDelta(String),
     ThinkingDelta(String),
     ToolStart { id: String, name: String, args: Value },
@@ -113,6 +114,8 @@ pub struct Session {
     pub agents: Option<AgentHandle>,
     /// 仅自动主会话启用，临时模型栈不写入线程配置或分叉历史。
     pub scenes: Option<crate::lyra::scene::Routing>,
+    /// Bot work keeps the explicitly selected effort even during recovery.
+    pub bot_work: bool,
     /// 循环内推理预算（高级开关，默认关）；None = 关闭，始终使用用户选的档位。
     pub governor: Option<EffortGovernor>,
     /// 自动化会话单轮最大工具回合数上限；None 表示不限。
@@ -1572,7 +1575,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         let mut retries = 0;
         let mut context_recoveries = 0;
         let mut output_recovery = s.context.take_output_exhausted(&exhaustion_key(&s.model))
-            .then(|| output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()));
+            .then(|| if s.bot_work { s.model.clone() } else { output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()) });
         let mut tool_rounds: usize = 0;
         let mut ctf_shell_read_nudged = false;
         let mut stuck_detector = StuckLoopDetector::default();
@@ -1798,6 +1801,15 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 Some(effort) if effort_only => with_variant(&base, effort),
                 _ => base,
             };
+            // The executor resolves aliases and effort before the request.
+            // This is not a claim about a provider's internal routing.
+            if s.bot_work {
+                let executed = format!("{}/{}", recovery.model.provider, recovery.model.id);
+                on_event(TurnEvent::ExecutorModel(match effort.as_deref() {
+                    Some(level) => with_variant(&executed, level),
+                    None => executed,
+                }));
+            }
             on_event(TurnEvent::MessageStart { model, effort_only });
             let request_started = std::time::Instant::now();
             let mut speculative = SpeculativePool::default();
@@ -1997,7 +2009,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         continue;
                     }
                     if is_output_length_error(&error) && output_recovery.is_none() {
-                        let (next, notice) = match output_recovery_model(&s.model) {
+                        let (next, notice) = match if s.bot_work { None } else { output_recovery_model(&s.model) } {
                             Some(model) => {
                                 let level = model.thinking_level.as_deref().unwrap_or("low").to_owned();
                                 (model, format!("{error}；临时调整思考强度为 {level}，最多恢复一次"))
@@ -3687,6 +3699,7 @@ pub(crate) mod tests {
             steer: Arc::new(Mutex::new(VecDeque::new())),
             agents: None,
             scenes: None,
+            bot_work: false,
             governor: None,
             max_tool_rounds: None,
             stuck_loop_guard: false,

@@ -718,6 +718,9 @@ pub struct Thread {
     /// 自动模式会话的场景 key；None = 普通会话，场景切换与失效切换不生效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_scene: Option<String>,
+    /// Local dispatch receipts only. No Bot memory or conversation is part of the work prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_work: Option<crate::personal_bot::Binding>,
     /// MCP 会话来源及任务类型（chrome / desktop / both）；不决定 Lyra 工具权限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_scope: Option<String>,
@@ -878,6 +881,7 @@ impl Thread {
             parent_thread_id: None,
             stage_source_thread_id: None,
             auto_scene: None,
+            bot_work: None,
             automation_scope: None,
             scheduled_task_id: None,
             scheduled_task_name: None,
@@ -1503,6 +1507,8 @@ pub struct ThreadMeta {
     /// 自动模式标记随会话列表返回，供界面区分普通会话。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_scene: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub personal_work: bool,
     /// 由日程定时任务触发的会话标识（供侧栏显示「定时」徽标）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_task_id: Option<String>,
@@ -2218,6 +2224,7 @@ impl ThreadStore {
                 copy.title = title.to_string();
             }
             // 不复用 session：下一次发送走现有历史接力，不能写入源 session。
+            copy.bot_work = None;
             copy.acp_session_id = None;
             copy.acp_account_id = None;
             copy.pending_stage_context = None;

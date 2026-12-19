@@ -2265,17 +2265,6 @@ button {
 }
 .titlebar-view .chat-title-input { flex: 0 1 240px; min-width: 120px; padding: 3px 8px; font-size: 13px; }
 .titlebar-view .chat-star { flex-basis: 26px; width: 26px; height: 26px; margin-left: 0; border-radius: 7px; }
-.titlebar-view .auto-mode-badge {
-  height: 20px;
-  padding: 0 7px;
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-  border-radius: 999px;
-  background: var(--accent-dim);
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 18px;
-}
 .titlebar-view .chat-cwd {
   flex: 0 1 auto;
   min-width: 0;
@@ -4131,11 +4120,6 @@ button {
   position: absolute;
 }
 
-.auto-mode-badge {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-}
 
 .thread-ephemeral {
   flex-shrink: 0;
@@ -7126,7 +7110,7 @@ button {
   fill: var(--accent);
   transform: translateX(10.8px);
 }
-/* 语义图标：回答“这个开关管什么”——闪电=自动模式，窗口=无头浏览器 */
+/* 无头浏览器开关 */
 .composer-auto .switch-mark {
   flex: none;
   color: var(--text-faint);

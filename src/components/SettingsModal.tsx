@@ -1480,13 +1480,12 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     // 新会话页的开关，设置页不编辑，只保留原值。
     // 这些字段弹窗里不直接编辑：读实时值，避免旧快照把另一处的改动回滚。
     headlessBrowserEnabled: state.settings?.headlessBrowserEnabled ?? false,
-    autoMode: state.settings?.autoMode ?? false,
     contextRetrievalMode: contextRetrievalMode(),
     contextCompaction: contextCompaction(),
     projectMemoryEnabled: false,
 
     defaultMode: "build",
-    sceneModels: modelsLocked() && state.settings ? snapshot(state.settings.sceneModels) : sceneModels(),
+    sceneModels: modelsLocked() && state.settings ? snapshot(state.settings.sceneModels) : { ...snapshot(state.settings?.sceneModels ?? {}), ...sceneModels() },
     editor: editor().trim() || "code",
     terminalShell: terminalShell().trim(),
     terminalArgs: terminalArgs().split(/\r?\n/).filter(arg => arg.length > 0),
@@ -2248,7 +2247,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             <section class="settings-group">
               <h3 class="settings-group-title">场景模型</h3>
               <p class="settings-group-desc">
-                每个场景按顺序使用第一个可用的模型，失效时自动切换到下一个。自动模式以轻量化模型开局，在同一会话内按需临时切换编码或剑来模型，工作完成后自动切回原模型，不另开场景会话。轻量化场景还用于标题、摘要、上下文压缩、/stage 和 Meteor。每个场景至少配置一个模型。
+                轻量化模型用于标题、摘要、上下文压缩、/stage 和 Meteor，也作为新 Bot 的对话默认值。剑来用于桌面和浏览器操作。每个场景至少配置一个模型。
               </p>
               <For each={SCENES}>
                 {(scene) => (

@@ -1597,7 +1597,7 @@ impl OrchestratorRuntime {
             let created = if let Some(cfg) = cli_config {
                 crate::create_terminal_thread(
                     self.app.clone(), self.app.state(), effective_cwd,
-                    Some(display_title.clone()), Some(cfg),
+                    Some(display_title.clone()), Some(cfg), None,
                 ).await?
             } else {
                 crate::create_thread(
@@ -1617,6 +1617,7 @@ impl OrchestratorRuntime {
                     None,
                     None,
                     parent_thread_id.clone(),
+                    None,
                     None,
                 )
                 .await?

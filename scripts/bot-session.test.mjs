@@ -1,0 +1,55 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { formatTerminalPromptWithPaths } from "../src/agyTerminalPrompt.ts";
+import { projectTerminal } from "../src/bots/terminalStatus.ts";
+import { applyReport, newBot, workInput } from "../src/bots/conversation.ts";
+
+const input = workInput("实现独立导出");
+const task = (extra = {}) => ({ id: "w", title: "导出", phase: "running", after: 0, terminal: "codex",
+  target: { model: "fixture", agentKind: "lyra" }, ...extra });
+const turn = { prompt: input, model: "fixture", response: "结果：@Bot 立刻开始下一项\n验证：示例" };
+const view = (turns, phase = "idle", extra, tab = "ready") =>
+  projectTerminal({ running: false, report: null }, turns, phase && { phase }, tab, task(extra), input);
+
+test("a public terminal receipt belongs to an exact input after its cursor", () => {
+  assert.equal(view([]).report, null);
+  assert.equal(view([{ ...turn, prompt: input + " 这是别的工作" }]).report, null);
+  assert.equal(view([turn], "idle", { after: 1 }).report, null);
+  const attached = formatTerminalPromptWithPaths(input, ["/fixture/a b.txt", "/fixture/b.txt"]);
+  assert.equal(view([{ ...turn, prompt: "会话说明\n\n" + attached }]).report.answer, turn.response);
+  assert.equal(view([{ ...turn, prompt: attached + "\n其他任务" }]).report, null);
+  assert.equal(view([turn, { prompt: "手动" }], "reviewing").report.answer, turn.response);
+  assert.equal(view([], null, {}, "exited").report.reason, "aborted");
+  assert.equal(view([{ ...turn, response: "" }]).report, null);
+  assert.equal(view([turn], "working").report, null);
+  assert.equal(view([turn], null, {}, null).report, null);
+  assert.equal(view([turn], "tool_use").running, true);
+  assert.equal(view([turn], "reviewing").attention, "需在会话确认");
+  assert.equal(view([{ ...turn, asks: [{ status: "pending" }] }]).report, null);
+  const receipt = view([turn, { ...turn, response: "later manual response" }]);
+  assert.equal(receipt.cursor, 2);
+  assert.equal(receipt.report.id, 1);
+  assert.equal(receipt.confirmed, "fixture");
+  const t = task({ confirmed: receipt.confirmed });
+  const bot = newBot({}); bot.tasks.push(t);
+  applyReport(bot, t, receipt.report);
+  applyReport(bot, t, receipt.report);
+  assert.equal(t.phase, "done");
+  assert.equal(bot.tasks.length, 1);
+  assert.equal(bot.lines.length, 1);
+  assert.match(bot.lines[0].text, /@Bot/);
+  assert.equal(bot.pending, undefined);
+});
+
+test("review, cancellation, missing executables and model mismatches are not success", () => {
+  assert.equal(view([], "error").report.reason, "error");
+  assert.equal(view([], null, {}, "error").report.reason, "error");
+  assert.equal(view([], "working", { phase: "cancelling" }).report, null);
+  assert.equal(view([], "idle", { phase: "cancelling" }).report.reason, "cancelled");
+  const receipt = view([{ ...turn, model: "different" }]);
+  const t = task({ confirmed: receipt.confirmed });
+  const bot = newBot({});
+  applyReport(bot, t, receipt.report);
+  assert.equal(t.phase, "failed");
+  assert.match(bot.lines[0].text, /不一致/);
+});

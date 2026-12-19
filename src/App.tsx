@@ -18,6 +18,7 @@ import { SessionSearchModal } from "./components/SessionSearchModal";
 import { PaneColumnsHost } from "./components/PaneColumnsHost";
 import { GlobalRightDock, rightDockDocked } from "./components/GlobalRightDock";
 import { HomeView } from "./components/HomeView";
+import { BotPanel } from "./components/BotPanel";
 import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
@@ -470,6 +471,7 @@ export default function App() {
           />
         </div>
 
+        <BotPanel />
         {/* 主工作区：自 TitleBar 顶部开始竖向分列，新会话页与工具视图永远全屏 */}
         <div class="app-main-stage">
           <Show

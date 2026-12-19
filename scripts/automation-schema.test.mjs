@@ -67,22 +67,9 @@ test('ordinary agents stay separate from internal scene switching and fallback',
   assert.match(nativeSpawn,/"context"/);
   assert.doesNotMatch(session,/fn scene_spawn\(/);
   assert.doesNotMatch(lib+threads,/request_escalation|register_auto_escalation|pending_escalation|fn escalates?\(/);
-  const context = lib.match(/fn auto_mode_context\([\s\S]*?\n\}/)?.[0];
-  assert.ok(context);
-  assert.match(context,/switch_scene/);
-  assert.match(context,/默认由目标场景完成剩余任务并直接交付/);
-  assert.match(context,/resume 参数写明具体后续工作/);
-  assert.match(context,/仅还原初始模型配置，不额外请求模型/);
-  assert.doesNotMatch(context,/自动恢复之前的模型继续用户任务/);
-  assert.doesNotMatch(context,/scope\.scene\.label\(\)|结论会交回上游|spawn_agent/);
-  const fallback = lib.match(/fn auto_failover\([\s\S]*?\n\}/)?.[0];
-  assert.ok(fallback);
-  const guard = /if thread\.agent_kind == AgentKind::Lyra \{\s*return Ok\(false\);\s*\}/;
-  assert.match(fallback,guard,'ordinary Lyra fallback must stay inside the runtime, not replay via IPC');
-  const guardAt = fallback.search(guard);
-  for (const effect of ['thread.items','set_thread_agent(','dispatch_prompt(']) {
-    assert.ok(fallback.indexOf(effect)>guardAt,`${effect} must stay after the Lyra guard`);
-  }
+  assert.doesNotMatch(lib,/fn auto_mode_context\(|fn auto_failover\(/);
+  assert.match(lib,/thread\.pending_stage_context = stage_context;/);
+  assert.match(lib,/fn explicit_desktop[\s\S]*Some\(settings::Scene::Computer\)/);
 });
 test('New browser_* engine uses pointer-driven virtual cursor, SoM badges, and 6 clean schemas', async()=>{
   const tools = JSON.parse(await readFile(new URL('./browser-tools.json', import.meta.url), 'utf8'));
@@ -117,7 +104,7 @@ test('Built-in desktop automation uses fork Cua Driver over stdio MCP and keeps 
   assert.match(context, /KEEP_FRAMES.*keep\[index\] = true/);
 });
 
-test('AI execution never pauses for manual confirmation', async()=>{
+test('Bot work uses UI approval while ordinary and scheduled execution preserve their policy', async()=>{
   const read = path=>readFile(new URL(path,import.meta.url),'utf8');
   const [bridge,runtime,mcp,delegate,advisors,terminal] = await Promise.all([
     '../src-tauri/src/lyra/bridge.rs',
@@ -127,8 +114,8 @@ test('AI execution never pauses for manual confirmation', async()=>{
     '../src-tauri/src/orchestrator/advisors.rs',
     '../src-tauri/src/orchestrator/terminal_advisors.rs',
   ].map(read));
-  assert.match(bridge,/let confirm_policy = crate::lyra::turn::ConfirmPolicy::Off;/);
-  assert.doesNotMatch(bridge,/ConfirmPolicy::(?:Ui|McpPause)/);
+  assert.match(bridge,/let confirm_policy = if bot_work \{\s*crate::lyra::turn::ConfirmPolicy::Ui[^;]*else \{\s*crate::lyra::turn::ConfirmPolicy::Off/);
+  assert.doesNotMatch(bridge,/ConfirmPolicy::McpPause/);
   assert.doesNotMatch(runtime,/confirmMode|confirmToken|autoConfirmHighRisk/);
   assert.doesNotMatch(mcp,/"(?:confirm_token|auto_confirm_high_risk|auto_confirm)"\s*:/);
   assert.doesNotMatch(mcp,/needs_confirmation/);

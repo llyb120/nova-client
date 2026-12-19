@@ -21,11 +21,10 @@ export interface ModelTarget {
 }
 
 /** 预设场景：每个场景一个有序模型列表，按顺序取第一个可用的，失效时切换下一个。 */
-export type SceneKey = "lightweight" | "coding" | "computer";
-export type SceneModels = Record<SceneKey, ModelTarget[]>;
+export type SceneKey = "lightweight" | "computer";
+export type SceneModels = Record<SceneKey, ModelTarget[]> & { readonly coding?: ModelTarget[] };
 export const SCENES: { key: SceneKey; label: string; hint: string }[] = [
-  { key: "lightweight", label: "轻量化", hint: "自动模式会话的起手模型；标题、摘要、上下文压缩、/stage、Meteor" },
-  { key: "coding", label: "编码", hint: "写代码、改仓库、调试和构建测试" },
+  { key: "lightweight", label: "轻量化", hint: "个人 Bot 对话默认值、标题、摘要、上下文压缩、/stage、Meteor" },
   { key: "computer", label: "剑来", hint: "操作桌面应用与浏览器" },
 ];
 export const scenesReady = (scenes?: Partial<SceneModels>) =>
@@ -250,9 +249,10 @@ export interface ThreadMeta {
   codexSessionId?: string | null;
   /** 会话树父节点：预检会话后的开发子会话会指向预检会话 */
   parentThreadId?: string | null;
-  /** 普通 /stage 引用的源会话；用于导航显示 Stage 自己的会话名。 */
-  /** 自动模式会话的场景 key；普通会话为空 */
+  /** 旧场景标记，仅显式桌面场景仍生效。 */
   autoScene?: string | null;
+  personalWork?: boolean;
+  /** 普通 /stage 引用的源会话。 */
   stageSourceThreadId?: string | null;
   /** 由日程表定时任务自动启动的会话关联字段 */
   scheduledTaskId?: string | null;
@@ -499,7 +499,7 @@ export interface ModelOptions {
   /** 服务端 /v2/provider 明确指定的简易模式场景模型（简易模式开启时自动同步）。 */
   serverSceneModels?: {
     lightweight: string;
-    coding: string;
+    coding?: string;
     computer: string;
   } | null;
 }
@@ -558,6 +558,8 @@ export interface SessionShortcut {
 }
 
 /** 从当前会话进入新会话页时暂存的目录/模型，供 HomeView 继承。 */
+export interface SessionLink { botId: string; requestId: string }
+
 export interface PendingNewSessionSeed {
   cwd: string;
   agentKind: AgentKind;
@@ -646,7 +648,7 @@ export interface Settings {
   starlinkHostEnabled?: boolean;
   /** 最近一次用过的 Starlink 中转地址（空 = 回退 relayServer）。 */
   starlinkServer?: string;
-  /** 新会话页的「自动模式」开关（跨机同步）。 */
+  /** 仅供旧设置无损往返，不影响新会话。 */
   autoMode?: boolean;
   /** 外观 → 文件侧栏的全局偏好；旧版配置可能没有。 */
   workspaceLayout?: WorkspaceLayoutPrefs | null;

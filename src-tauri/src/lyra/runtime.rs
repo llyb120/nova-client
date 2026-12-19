@@ -180,7 +180,7 @@ impl LyraRuntime {
             return false;
         }
         let mut title_job: Option<(String, String)> = None;
-        let (cwd, model, mode, reasoning_effort, context, session_id) = {
+        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work) = {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
             let Some(thread) = store.get_mut(&thread_id) else {
@@ -196,9 +196,15 @@ impl LyraRuntime {
             let session_id = thread.acp_session_id.clone();
             let item = show_user.then(|| thread.push_user(text.clone(), images.clone()));
             if show_user && thread.title == "新会话" {
-                let fallback = derive_title(&text, !images.is_empty());
-                thread.title = fallback.clone();
-                title_job = Some((text.clone(), fallback));
+                if thread.bot_work.is_some() {
+                    // Keep delegated input out of the optional title provider.
+                    let goal = text.lines().nth(1).unwrap_or(&text);
+                    thread.title = format!("Bot · {}", derive_title(goal, !images.is_empty()));
+                } else {
+                    let fallback = derive_title(&text, !images.is_empty());
+                    thread.title = fallback.clone();
+                    title_job = Some((text.clone(), fallback));
+                }
                 let _ = self.app.emit(EV_THREADS, json!({}));
             }
             if let Some(item) = &item {
@@ -211,6 +217,7 @@ impl LyraRuntime {
                 thread.reasoning_effort.clone(),
                 context,
                 session_id,
+                thread.bot_work.is_some(),
             );
             store.save_thread(&thread_id);
             values
@@ -295,6 +302,7 @@ impl LyraRuntime {
             "lightweightModel": lightweight_model,
             "parts": parts
         });
+        if bot_work { request["botWork"] = json!(true); }
         if let Some(profile) = options.tool_profile.filter(|s| !s.is_empty()) {
             request["toolProfile"] = json!(profile);
         }
@@ -771,6 +779,7 @@ impl LyraRuntime {
         };
         // Lyra 分身 的 Stage 只用于展示，不经主轮次的短生命周期事件通道。
         request["novaThreadId"] = json!(thread_id);
+        let bot_work = request["botWork"] == true;
         let session = crate::lyra::spawn_prompt(
             None,
             request,
@@ -790,7 +799,7 @@ impl LyraRuntime {
         let crate::lyra::InProcessSession { events, task, .. } = session;
         let mut source = events;
         let event_result = self
-            .read_events(thread_id, run_epoch, &mut source)
+            .read_events(thread_id, run_epoch, bot_work, &mut source)
             .await;
         // 仅当注册项仍属于本回合时才移除（新回合可能已重新注册）。
         {
@@ -823,6 +832,7 @@ impl LyraRuntime {
         &self,
         thread_id: &str,
         run_epoch: u64,
+        bot_work: bool,
         source: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     ) -> Result<ReadEventsOutcome, String> {
         let mut item_ids = HashMap::new();
@@ -848,6 +858,13 @@ impl LyraRuntime {
             }
             match event_type {
                 Some("ready") => {}
+                Some("executor_model") if bot_work => {
+                    let state = self.app.state::<AppState>();
+                    if let Some(item) = event["model"].as_str().and_then(|m| crate::personal_bot::confirm(&state, thread_id, m)) {
+                        let _ = self.emit_update(thread_id, &item);
+                    }
+                }
+                Some("executor_model") => {}
                 Some("timing") => {
                     let phase = event
                         .get("phase")
@@ -1055,7 +1072,9 @@ impl LyraRuntime {
         let Some(request_id) = permission.get("id").and_then(Value::as_str) else {
             return;
         };
-        let request_key = format!("lyr-perm-{thread_id}-{request_id}");
+        // Provider tool IDs may repeat across turns. A stale click must never
+        // resolve a later tool with the same provider ID.
+        let request_key = format!("lyr-perm-{thread_id}-{}", uuid::Uuid::new_v4());
         self.pending_permissions.lock().unwrap().insert(
             request_key.clone(),
             (thread_id.to_string(), request_id.to_string()),
@@ -1096,9 +1115,9 @@ impl LyraRuntime {
             .map(|bridge| bridge.control.clone())
             .ok_or("Lyra 会话已结束")?;
         let reply = match option_id {
-            "reject" => "reject",
+            "once" | "allow_once" => "once",
             "session" | "allow_always" => "session",
-            _ => "once",
+            _ => "reject",
         };
         write_control(&control, &json!({ "action": "permission", "requestId": request_id, "reply": reply })).await?;
         let _ = self.app.emit(
@@ -1132,6 +1151,14 @@ impl LyraRuntime {
                 .or_insert_with(Instant::now);
         } else {
             self.running.lock().unwrap().remove(thread_id);
+            let mut expired = Vec::new();
+            self.pending_permissions.lock().unwrap().retain(|key, (owner, _)| {
+                if owner == thread_id { expired.push(key.clone()); }
+                owner != thread_id
+            });
+            for key in expired {
+                let _ = self.app.emit(crate::acp::EV_PERMISSION_RESOLVED, json!({ "requestKey": key }));
+            }
         }
         let _ = self.app.emit(
             EV_TURN,

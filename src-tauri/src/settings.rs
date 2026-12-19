@@ -47,7 +47,7 @@ pub struct ModelTarget {
     pub model: String,
 }
 
-/// 预设场景：自动模式、Stage、Meteor 等入口按场景取模型。
+/// Coding 只用于兼容旧记录；新设置只开放轻量与电脑操控。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scene {
     Lightweight,
@@ -56,6 +56,7 @@ pub enum Scene {
 }
 
 impl Scene {
+    pub const CONFIGURABLE: [Scene; 2] = [Scene::Lightweight, Scene::Computer];
     pub const ALL: [Scene; 3] = [Scene::Lightweight, Scene::Coding, Scene::Computer];
 
     pub fn key(self) -> &'static str {
@@ -95,6 +96,7 @@ impl Scene {
 #[serde(rename_all = "camelCase", default)]
 pub struct SceneModels {
     pub lightweight: Vec<ModelTarget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub coding: Vec<ModelTarget>,
     pub computer: Vec<ModelTarget>,
 }
@@ -124,9 +126,9 @@ impl SceneModels {
         true
     }
 
-    /// 先决条件：三个场景都至少配置一个模型。
+    /// 先决条件：两个可配置场景都至少配置一个模型。
     pub fn ready(&self) -> bool {
-        Scene::ALL.into_iter().all(|scene| !self.get(scene).is_empty())
+        Scene::CONFIGURABLE.into_iter().all(|scene| !self.get(scene).is_empty())
     }
 }
 
@@ -370,7 +372,7 @@ pub struct Settings {
     /// 外观 → 文件侧栏的全局偏好；None = 旧版配置未写过。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_layout: Option<WorkspaceLayoutPrefs>,
-    /// 新会话页的「自动模式」开关（跨机同步）。
+    /// 旧版兼容字段，不用于启动或选择模型。
     #[serde(default)]
     pub auto_mode: bool,
     /// 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>`。
@@ -569,6 +571,24 @@ mod tests {
     fn removed_taskbar_status_toggle_still_loads() {
         // 旧配置里的 Butterfly 开关已移除；带着它的配置仍须能解析。
         assert!(serde_json::from_str::<Settings>(r#"{"taskbarStatusEnabled":false}"#).is_ok());
+    }
+
+    #[test]
+    fn retired_coding_is_optional_and_never_becomes_a_default() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "autoMode":true, "sceneModels":{
+                "lightweight":[{"agentKind":"lyra","model":"local/light"}],
+                "computer":[{"agentKind":"lyra","model":"local/desktop"}]
+            }
+        })).unwrap();
+        assert!(settings.scene_models.ready());
+        assert!(serde_json::to_value(&settings).unwrap()["sceneModels"].get("coding").is_none());
+        settings.scene_models.coding.push(ModelTarget { agent_kind:"lyra".into(),model:"old/code".into() });
+        let next: Settings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(next.scene_models.lightweight[0].model, "local/light");
+        assert_eq!(next.scene_models.computer[0].model, "local/desktop");
+        assert_eq!(next.scene_models.coding[0].model, "old/code");
+        assert!(next.scene_models.ready());
     }
 
     #[test]

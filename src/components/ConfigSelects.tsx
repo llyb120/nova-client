@@ -124,6 +124,7 @@ export function modelOptionsOf(
   source?: ModelOptions | null,
   foldEfforts = false,
   keep?: string,
+  isolatedDraft = false,
 ): SelectOption[] {
   if (!isSupportedAgentKind(agentKind)) return [];
   const encode = (value: string) => (merged ? encodeModelValue(agentKind, value) : value);
@@ -134,7 +135,7 @@ export function modelOptionsOf(
     ? effortConfig.currentValue
     : undefined;
   const defaultEfforts = new Map<string, string>();
-  const choices = modelChoices(agentKind, source);
+  const choices = modelChoices(agentKind, source).filter(m => !isolatedDraft || m._meta?.["nova.ai/botUnavailable"] !== true);
   const nativeVariants = agentKind === "lyra" ? undefined : acpVariants(choices);
   // 有 DeepSeek V4.1 Flash 时，旧的 V4 Flash / V4 Pro 都已被取代，不再列出。
   const retiredDeepSeek = choices.some((m) => /deepseek.*v4\.1[-_\s]*flash/i.test(`${m.name} ${m.value}`));
@@ -180,9 +181,10 @@ export function stepModelEffort(
   model: string,
   delta: number,
   source?: ModelOptions | null,
+  isolatedDraft = false,
 ): string | null {
   if (!isSupportedAgentKind(agentKind)) return null;
-  return stepEffort(model, modelOptionsOf(agentKind, false, source, true, model), delta);
+  return stepEffort(model, modelOptionsOf(agentKind, false, source, true, model, isolatedDraft), delta);
 }
 
 /** 按最近使用（组内取该模型名下最近的一次）倒序，其次显示名（分组名再标签）忽略大小写排序；
@@ -230,6 +232,7 @@ export function groupedModelOptions(
  *  二级：模型名 → 供应商+模型全名，收藏置顶；同系列只留最高版本。
  *  思考强度在模型之后再多一级（不选则用默认强度）。多后端时值里仍编码 agentKind。 */
 export function ModelPicker(props: {
+  isolatedDraft?: boolean;
   agentKind: AgentKind;
   agentKinds?: AgentKind[];
   model: string;
@@ -261,9 +264,9 @@ export function ModelPicker(props: {
 
   const modelOptions = createMemo<SelectOption[]>(() => {
     if (!merged()) {
-      return modelOptionsOf(props.agentKind, false, sourceOf(props.agentKind), true, props.model);
+      return modelOptionsOf(props.agentKind, false, sourceOf(props.agentKind), true, props.model, props.isolatedDraft);
     }
-    return sortModelOptions(kinds().flatMap((k) => modelOptionsOf(k, true, sourceOf(k), true, props.model)));
+    return sortModelOptions(kinds().flatMap((k) => modelOptionsOf(k, true, sourceOf(k), true, props.model, props.isolatedDraft)));
   });
 
   const effectiveModel = createMemo(() => {
@@ -297,7 +300,7 @@ export function ModelPicker(props: {
       return;
     }
     if (!merged()) {
-      if (v) rememberModelPick(props.agentKind, v);
+      if (v && !props.isolatedDraft) rememberModelPick(props.agentKind, v);
       props.onPickModel(props.agentKind, v);
       return;
     }
@@ -308,7 +311,7 @@ export function ModelPicker(props: {
     }
     const decoded = decodeModelValue(v);
     if (!decoded) return;
-    rememberModelPick(decoded.agentKind, decoded.model);
+    if (!props.isolatedDraft) rememberModelPick(decoded.agentKind, decoded.model);
     props.onPickModel(decoded.agentKind, decoded.model);
   };
 

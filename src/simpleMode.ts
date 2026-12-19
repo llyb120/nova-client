@@ -17,7 +17,7 @@ export function selectServerSceneModels(providerId: string, fetched: Record<stri
   const variants = Object.keys(model.variants ?? {}).sort();
   const variant = model.serverModelVariant || [model.options?.reasoningEffort, "medium", "high", "niu-m"].find(v => variants.includes(v)) || variants.find(v => v !== "none") || variants[0];
   const target: ModelTarget = { agentKind: "lyra", model: `${providerId}/${id}${variant ? `/variant/${variant}` : ""}` };
-  return { lightweight: target, coding: target, computer: target, displayName: model.name || id };
+  return { lightweight: target, computer: target, displayName: model.name || id };
 }
 
 // 模型 ID 不变时中转路径仍可能已升级；安装会话开始前等待路由刷新落盘。
@@ -37,9 +37,9 @@ export function resolveSimpleModeTarget(scenes: ModelOptions["serverSceneModels"
 export function mergeSimpleModeServerScenes(settings: Settings | null | undefined, scenes: ModelOptions["serverSceneModels"] | undefined | null): Settings | null {
   if (!settings?.simpleMode || !scenes?.lightweight?.trim()) return null;
   const target = resolveSimpleModeTarget(scenes);
-  if ((["lightweight", "coding", "computer"] as const).every(k => {
+  if ((["lightweight", "computer"] as const).every(k => {
     const list = settings.sceneModels?.[k];
     return list?.length === 1 && list[0].agentKind === target.agentKind && list[0].model === target.model;
   })) return null;
-  return { ...settings, sceneModels: { lightweight: [target], coding: [target], computer: [target] } };
+  return { ...settings, sceneModels: { ...settings.sceneModels, lightweight: [target], computer: [target] } };
 }
