@@ -22,7 +22,11 @@ try {
   const panel = await readFile('src/components/WorkspacePanel.tsx', 'utf8');
   assert.doesNotMatch(panel, /WorkspaceTerminal|mode\(\) === "terminal"/);
   const home = await readFile('src/components/HomeView.tsx', 'utf8');
-  assert.match(home, /createTerminalThread\(/);
+  assert.match(home, /terminalMenuId:\s*terminalId/);
+  assert.match(home, /await startNewSession\(profile,/);
+  const session = await readFile('src/newSession.ts', 'utf8');
+  assert.match(session, /const preset = terminalMenu\(terminalMenuId\)/);
+  assert.match(session, /return createTerminalThread\(cwd, preset,/);
   assert.match(home, /terminalMenuItems/);
   const settingsModal = await readFile('src/components/SettingsModal.tsx', 'utf8');
   assert.match(settingsModal, /自定义终端菜单/);
@@ -38,6 +42,7 @@ import { workspaceLayout, setWorkspaceLayout, syncWorkspaceOpen } from './src/wo
 import { terminalApi, getTerminalGroup } from './src/terminalSessions';
 import { state, setState, setTheme, openNewSession } from './src/store';
 import { api } from './src/ipc';
+import { startNewSession } from './src/newSession';
 import './src/app.css';
 const created=[],closed=[],writes=[];
 terminalApi.create=async(id,threadId,cwd,cols,rows,channel)=>{created.push({id,threadId,cwd});};
@@ -46,6 +51,13 @@ terminalApi.write=async(id,data)=>{writes.push({id,data});};
 terminalApi.resize=async()=>{};terminalApi.ack=async()=>{};
 api.listWorkspaceDirectory=async()=>({entries:[],truncated:false});
 api.reportActivity=async()=>{};
+api.listThreads=async()=>JSON.parse(JSON.stringify(state.threads));
+api.listProjects=async()=>[];
+const requests=[];
+api.createTerminalThread=async(cwd,title,terminalConfig)=>{
+  requests.push({cwd,title,terminalConfig});
+  return {id:'term-preset',title,cwd,agentKind:'lyra',createdAt:1,updatedAt:1,terminalThread:true,terminalConfig,items:[]};
+};
 flush(() => setState(s => {
   Object.assign(s, {
     currentId:null,
@@ -56,10 +68,12 @@ flush(() => setState(s => {
     title:'终端',
     threads:[
       { id:'term-1', title:'终端', cwd:'/project/term', agentKind:'lyra', createdAt:1, updatedAt:1, running:false, starred:false, unreadTurns:0, terminalThread:true },
-      { id:'term-preset', title:'Plain Shell', cwd:'/project/term', agentKind:'lyra', createdAt:1, updatedAt:1, running:false, starred:false, unreadTurns:0, terminalThread:true, terminalConfig:{ initCommand:'', shell:'', args:[] } },
       { id:'chat-a', title:'对话 A', cwd:'/project/chat', agentKind:'lyra', createdAt:2, updatedAt:2, running:false, starred:false, unreadTurns:0 },
     ],
-    settings:{ terminalInitCommand:'echo global-cmd', terminalFontSize:13 },
+    settings:{ terminalInitCommand:'echo global-cmd', terminalFontSize:13, terminalMenuItems:[
+      {id:'other',name:'Other',mode:'command',command:'echo other',shell:'',args:[]},
+      {id:'plain',name:'Plain Shell',mode:'command',command:'',shell:'',args:[]},
+    ] },
   });
 }));
 setTheme('ink-light');
@@ -67,7 +81,12 @@ function Fixture(){
   const currentIsTerminal = () => !!state.threads.find(t => t.id === state.currentId)?.terminalThread;
   const group=()=>state.currentId?getTerminalGroup('thread:'+state.currentId):undefined;
   const active=()=>group()?.tabs().find(t=>t.id===group()?.activeId());
-  window.homeTest={created,closed,writes,group,active,layout:()=>({...workspaceLayout}),
+  window.homeTest={created,closed,writes,group,active,requests,
+    createPreset:()=>startNewSession(
+      {cwd:'/project/term',terminalMenuId:'plain',quote:'',roam:null,agentKind:'lyra',model:'',mode:'build',reasoningEffort:''},
+      {text:'draft only',images:[]},
+    ),
+    layout:()=>({...workspaceLayout}),
     theme:setTheme,newSession:openNewSession,
     openPanel:()=>setWorkspaceLayout({open:true,mode:'files'}),
     route:(id,view='home')=>{
@@ -195,7 +214,11 @@ render(()=><Fixture/>,document.getElementById('root')!);
   assert.equal(await page.locator('.workspace-panel').count(), 1);
   assert.equal(await page.locator('.workspace-modes button', { hasText: '终端' }).count(), 0);
   assert.deepEqual(await page.evaluate(() => window.homeTest.closed), []);
-  await page.evaluate(() => window.homeTest.route('term-preset'));
+  // Exercise the shared new-session path instead of preloading a terminal thread.
+  assert.equal(await page.evaluate(() => window.homeTest.createPreset()), 'term-preset');
+  assert.deepEqual(await page.evaluate(() => window.homeTest.requests.map(({cwd,title,terminalConfig}) =>
+    [cwd, title, terminalConfig.menuItemId, terminalConfig.mode, terminalConfig.initCommand])),
+    [['/project/term', 'Plain Shell', 'plain', 'command', '']]);
   await page.waitForFunction(() => window.homeTest.created.at(-1)?.threadId === 'term-preset' && window.homeTest.active()?.status() === 'running');
   assert.equal(await page.evaluate(() => window.homeTest.active().initCommand), '');
   await page.evaluate(() => window.homeTest.route('term-1'));
