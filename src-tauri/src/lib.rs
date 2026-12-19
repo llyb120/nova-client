@@ -28,6 +28,7 @@ mod nova_tools_native;
 mod nova_control;
 mod path_env;
 mod personal_bot;
+mod bot_history;
 mod relay;
 mod relay_socket;
 mod remote;
@@ -6082,6 +6083,7 @@ pub fn run() {
             import_codex_accounts,
             create_thread,
             personal_bot::personal_bot_lightweight,
+            bot_history::personal_bot_store,
             personal_bot::personal_bot_chat,
             personal_bot::claim_bot_input,
             personal_bot::bot_work_status,

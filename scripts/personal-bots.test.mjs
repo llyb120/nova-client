@@ -4,6 +4,8 @@ import {
   appendInput, applyReport, decide, forget, line, newBot, publicText, remember, workInput, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
 
+import { buildRouting, latestVisibleHumanTurn } from "../src/bots/routing.ts";
+
 const settings = { name: "test", model: "local/light", worker: { agentKind: "lyra", model: "local/work/variant/high" }, cwd: "", remember: true };
 const packet = bot => JSON.parse(bot.context.at(-1).content);
 const task = () => ({ id: "w", request: "w", after: 0, phase: "running", title: "导出", target: settings.worker, linked: true });
@@ -209,4 +211,19 @@ test("contextual routing uses the user's recent topic, not the latest receipt or
   assert.deepEqual(routePacket(buildRouting(bot,"刚才那个补充一项")),[{title:a.title,status:"done"}]);
   assert.equal(followUp("继续加一项",{tasks:[],lines:[]}).action,"chat");
   assert.equal(followUp("请独立生成邮件",{...bot,tasks:[a],lines:[]}).action,"chat");
+});
+
+test("stored human topic can outlive the bounded tail without overriding a newer human turn", () => {
+  const old = {...task(), id:"one", title:"第一件工作"}, latest = {...task(), id:"two", title:"另一件工作"};
+  const bot = newBot(settings);
+  bot.tasks.push(old, latest);
+  bot.lines.push({id:"human", role:"user", text:"第一件工作的结果？", topicTask:"one"});
+  bot.lastHumanTurn = latestVisibleHumanTurn(bot);
+  assert.deepEqual(bot.lastHumanTurn,{id:"human",task:"one"});
+  bot.lines = Array.from({length:32},(_,i)=>({id:"passive"+i,role:"assistant",task:"two",text:"自动回执"}));
+  assert.equal(buildRouting(bot,"刚才那个补充回归检查").target?.id,"one");
+  bot.lines.push({id:"preference",role:"user",preference:true,text:"叫我松"});
+  assert.equal(buildRouting(bot,"刚才那个补充回归检查").target?.id,"one");
+  bot.lines.push({id:"new",role:"user",text:"只是闲聊"});
+  assert.equal(buildRouting(bot,"刚才那个补充回归检查").target,undefined);
 });

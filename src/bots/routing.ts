@@ -14,12 +14,20 @@ export function sessionNameInInput(input: string) {
 }
 export const referencedId = (reply?: ReplyTarget) => reply?.kind === "message" ? reply.task : reply?.id;
 
+export function latestVisibleHumanTurn(bot: Pick<Bot, "tasks" | "lines">): Bot["lastHumanTurn"] {
+  const recentUser = bot.lines.findLast(l => l.role === "user" && !l.preference);
+  if (!recentUser) return undefined;
+  const task = recentUser.topicTask || referencedId(recentUser.replyTo) ||
+    bot.tasks.find(t => t.linked && (t.id === recentUser.id || t.request === recentUser.id))?.id;
+  return { id: recentUser.id, task };
+}
+
 function taskChoice(task: Task): RouteChoice {
   return { kind: "task", id: task.id, title: publicText(task.title).slice(0, 100), phase: task.phase };
 }
 
 export function buildRouting(
-  bot: Pick<Bot, "tasks" | "lines">,
+  bot: Pick<Bot, "tasks" | "lines" | "lastHumanTurn">,
   input: string,
   namedMatches: RouteChoice[] = [],
 ) {
@@ -32,9 +40,8 @@ export function buildRouting(
     return named ? title === named : title.length >= 2 && comparable.includes(title);
   });
   if (named) matches = [...new Map([...matches, ...namedMatches].map(t => [t.id, t])).values()];
-  const recentUser = bot.lines.findLast(l => l.role === "user" && !l.preference);
-  const visibleId = recentUser && (recentUser.topicTask || referencedId(recentUser.replyTo) ||
-    bot.tasks.find(t => t.linked && (t.id === recentUser.id || t.request === recentUser.id))?.id);
+  // A more recent human turn with no work topic also overrides old focus.
+  const visibleId = (latestVisibleHumanTurn(bot) ?? bot.lastHumanTurn)?.task;
   const previous = visibleId ? byId.get(visibleId) : undefined;
   const follows = follow.test(input) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
   const shortAnswer = answer.test(input) && (!!previous || own.some(t => t.kind === "task" && t.phase === "waiting"));

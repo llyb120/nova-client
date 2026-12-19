@@ -95,6 +95,8 @@ export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
   selected?: string; pending?: string; context: Packet[];
   conciergeContextStart?: number;
+  /** Internal routing only: keep the latest human focus when older lines page out. */
+  lastHumanTurn?: { id: string; task?: string };
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
