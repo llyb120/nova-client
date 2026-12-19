@@ -1318,21 +1318,28 @@ async function testBotSidebarAndRecovery(page) {
     assert.equal(await page.evaluate(async () =>
       (await indexedDB.databases()).some(d => d.name === "nova-personal-bots") ||
       JSON.stringify([localStorage, sessionStorage]).includes("另一目标机助手")), false);
-    console.log("PASS Bot cold index, new on Host/web, selected details, stable reads, errors, reconnect and target switch");
   } finally {
     holdBotReply = undefined;
     rejectedBotRead = "";
     rejectedBotIndex = false;
     legacyBots = previousBots;
     windowTabs = previous;
-    if (second) {
-      await page.goto("about:blank");
-      await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
-      second.destroy();
+    try {
+      if (second) {
+        await page.goto("about:blank");
+        await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+        // The initial commit can be the pairing page. Wait for its redirect
+        // and for Host A's interface before the next test reloads this page.
+        await page.locator('meta[name="test-host"][content="A"]').waitFor({ state: "attached" });
+        await button("打开导航").waitFor();
+      }
+    } finally {
+      second?.destroy();
+      secondRelay?.closeAllConnections();
+      secondRelay?.close();
     }
-    secondRelay?.closeAllConnections();
-    secondRelay?.close();
   }
+  console.log("PASS Bot cold index, new on Host/web, selected details, stable reads, errors, reconnect and target switch");
 }
 
 async function testMirroredTerminal(page) {
