@@ -120,6 +120,19 @@ fn rewrite_codex_init_command_only_touches_interactive_invocations() {
 }
 
 #[test]
+fn remote_resume_checks_the_exact_session_in_the_pinned_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let index = dir.path().join("session_index.jsonl");
+    let unrelated = json!({ "id": uuid::Uuid::new_v4().to_string(), "thread_name": sid });
+    std::fs::write(&index, unrelated.to_string()).unwrap();
+    assert!(!rollout::has_bound_session(dir.path(), &sid));
+    std::fs::write(index, json!({ "id": sid }).to_string()).unwrap();
+    assert!(rollout::has_bound_session(dir.path(), &sid));
+    assert!(!rollout::has_bound_session(tempfile::tempdir().unwrap().path(), &sid));
+}
+
+#[test]
 fn rollout_parser_reads_turns_images_models_and_asks_from_native_jsonl() {
     let dir = tempfile::tempdir().unwrap();
     let sid = "01a26da6-857e-7663-8a8a-16e7e98c4363";
@@ -203,6 +216,7 @@ fn rollout_parser_reads_turns_images_models_and_asks_from_native_jsonl() {
     std::fs::write(&rollout_path, body).unwrap();
 
     assert!(rollout::codex_session_exists(dir.path(), sid, None));
+    assert!(rollout::has_bound_session(dir.path(), sid));
     let turns = rollout::read_codex_turns(dir.path(), sid, None);
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].prompt, "看看这张图");

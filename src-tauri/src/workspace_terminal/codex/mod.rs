@@ -584,7 +584,7 @@ pub(super) async fn launch(
     channel: Channel<TerminalEvent>,
     cfg: &crate::threads::TerminalSessionConfig,
     allow_resume: bool,
-    advisor: bool,
+    launch: &super::Launch<'_>,
 ) -> Result<TerminalCreateResult, String> {
     let path = state
         .settings
@@ -652,17 +652,25 @@ pub(super) async fn launch(
             .unwrap_or((None, None))
     };
 
+    let remote_resume = matches!(launch, super::Launch::Starlink(_));
     let resume_id = if allow_resume {
         saved_session_id.as_deref().filter(|sid| {
             effective_codex_home.as_deref().is_some_and(|home| {
-                rollout::codex_session_exists(home, sid, saved_rollout_path.as_deref())
+                if remote_resume {
+                    rollout::has_bound_session(home, sid)
+                } else {
+                    rollout::codex_session_exists(home, sid, saved_rollout_path.as_deref())
+                }
             })
         })
     } else {
         None
     };
 
-    if advisor && saved_session_id.is_some() && resume_id.is_none() {
+    if remote_resume && resume_id.is_none() {
+        return Err("原 Codex 会话存档不可用，请在目标电脑检查账号和记录".into());
+    }
+    if matches!(launch, super::Launch::Advisor) && saved_session_id.is_some() && resume_id.is_none() {
         return Err("无法恢复 Codex CLI 历史，请检查账号及会话记录，或重置指挥会话绑定".into());
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -724,6 +732,7 @@ pub(super) async fn launch(
     // 一次性令牌仅注入 TUI，不暴露给 app-server 及工具子进程。
     tui.env(AUTH_ENV, &token);
 
+    launch.recheck()?;
     let child = server
         .spawn()
         .map_err(|e| format!("启动 Codex app-server 失败：{e}"))?;

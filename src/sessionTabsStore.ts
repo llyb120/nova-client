@@ -1828,6 +1828,7 @@ createRoot(() => {
         reorderTabs(rootId, action.anchor, action.after, owner.id);
         return null;
       }
+      if (action.kind !== "close") return "不支持的标签操作";
       if (isTabPinned(rootId)) return "请先取消固定";
       // A restored terminal may not have been started yet. Desktop close
       // would implicitly select (and launch) it, which a phone must not do.

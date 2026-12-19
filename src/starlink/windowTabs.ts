@@ -1,3 +1,4 @@
+import type { TerminalMenuMode } from "../types";
 import { createSignal } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -11,6 +12,7 @@ export interface WindowTab {
 interface WindowTabs {
   version: 1;
   canClose?: boolean;
+  canResumeTerminal?: boolean;
   editSession?: string;
   personalBots?: number;
   window: "main";
@@ -59,7 +61,8 @@ export function isHostWindowThread(threadId: string): boolean {
 // pending/failed window read cannot make a mirrored tab launchable.
 export function canStartHistoryTerminal(threadId: string): boolean {
   const snapshot = hostWindowTabs();
-  return snapshot === unsupported || (!!snapshot?.revision && !isHostWindowThread(threadId));
+  return snapshot === unsupported ||
+    (!!snapshot?.revision && !snapshot.editSession && !isHostWindowThread(threadId));
 }
 
 interface WindowReader {
@@ -116,7 +119,8 @@ export async function refreshHostWindowTabs() {
 
 type CloseRequest = Pick<WindowTabs, "window" | "source" | "revision"> & Pick<WindowTab, "rootId" | "threadId">;
 
-type TabAction = { kind: "open" } | { kind: "close" } | { kind: "pin"; pinned: boolean } |
+type TabAction = { kind: "resumeTerminal"; mode: TerminalMenuMode; binding: string | null } |
+  { kind: "open" } | { kind: "close" } | { kind: "pin"; pinned: boolean } |
   { kind: "move"; anchor: string; after: boolean };
 type EditRequest = CloseRequest & { session: string; sequence: number; action: TabAction };
 
