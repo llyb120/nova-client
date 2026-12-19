@@ -74,10 +74,17 @@ impl Routing {
         Err(error)
     }
 
+    // A desktop-only request can fall back within that scene. Never
+    // advertise a coding switch or add historical routing rules to it.
+    fn routes_between_scenes(&self) -> bool {
+        // Scope is fixed at installation. Candidate availability must not change a cached tool prefix.
+        self.targets.iter().any(|(scene, _)| *scene != Scene::Computer)
+    }
+
     fn tools_for(&self, model: &Resolved) -> Vec<Tool> {
         let desktop = model.model.supports_images && (self.active == Scene::Computer || self.model(Scene::Computer, 0).is_ok_and(|(_, target)| same_model(model, &target)));
         let mut tools: Vec<_> = self.tools.iter().filter(|tool| desktop || (!crate::jianlai_tools::is_tool(tool.name) && !crate::browser::tools::is_tool(tool.name))).cloned().collect();
-        if self.targets.iter().any(|(_, models)| !models.is_empty()) {
+        if self.routes_between_scenes() {
             tools.push(Tool {
                 name: TOOL,
                 description: SWITCH_SCENE_DESCRIPTION.into(),
@@ -96,7 +103,7 @@ impl Routing {
             .and_then(|(_, models)| models.iter().position(|m| m.as_ref().is_ok_and(|m| same_model(m, &session.model))))
             .unwrap_or(usize::MAX);
         session.tools = self.tools_for(&session.model);
-        session.system_prompt.push_str(ROUTING_RULES);
+        if self.routes_between_scenes() { session.system_prompt.push_str(ROUTING_RULES); }
         session.scenes = Some(self);
         configure(session, false);
     }
@@ -324,6 +331,23 @@ mod tests {
             targets: vec![(Scene::Coding, vec![Ok(coding)]), (Scene::Computer, vec![Ok(computer)])],
             system_prompt: session.system_prompt.clone(), tools,
         }.install(session);
+    }
+
+    #[test]
+    fn explicit_desktop_keeps_browser_without_coding_routing() {
+        let mut s = test_session(String::new(), std::env::temp_dir());
+        s.read_only = false;
+        s.model.model.supports_images = true;
+        s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+        Routing {
+            active: Scene::Computer, attempt: 0, stack: Vec::new(),
+            names: Vec::new(), failed: Vec::new(), on_failed: None,
+            targets: vec![(Scene::Computer, vec![Ok(s.model.clone())])],
+            system_prompt: s.system_prompt.clone(), tools: s.tools.clone(),
+        }.install(&mut s);
+        assert!(s.tools.iter().any(|t| t.name == "browser_view"));
+        assert!(!s.tools.iter().any(|t| t.name == TOOL));
+        assert!(!s.system_prompt.contains(ROUTING_RULES));
     }
 
     #[test]

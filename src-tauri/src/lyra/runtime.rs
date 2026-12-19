@@ -180,7 +180,7 @@ impl LyraRuntime {
             return false;
         }
         let mut title_job: Option<(String, String)> = None;
-        let (cwd, model, mode, reasoning_effort, context, session_id) = {
+        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work) = {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
             let Some(thread) = store.get_mut(&thread_id) else {
@@ -211,6 +211,7 @@ impl LyraRuntime {
                 thread.reasoning_effort.clone(),
                 context,
                 session_id,
+                thread.bot_work.is_some(),
             );
             store.save_thread(&thread_id);
             values
@@ -295,6 +296,7 @@ impl LyraRuntime {
             "lightweightModel": lightweight_model,
             "parts": parts
         });
+        if bot_work { request["botWork"] = json!(true); }
         if let Some(profile) = options.tool_profile.filter(|s| !s.is_empty()) {
             request["toolProfile"] = json!(profile);
         }
@@ -771,6 +773,7 @@ impl LyraRuntime {
         };
         // Lyra 分身 的 Stage 只用于展示，不经主轮次的短生命周期事件通道。
         request["novaThreadId"] = json!(thread_id);
+        let bot_work = request["botWork"] == true;
         let session = crate::lyra::spawn_prompt(
             None,
             request,
@@ -790,7 +793,7 @@ impl LyraRuntime {
         let crate::lyra::InProcessSession { events, task, .. } = session;
         let mut source = events;
         let event_result = self
-            .read_events(thread_id, run_epoch, &mut source)
+            .read_events(thread_id, run_epoch, bot_work, &mut source)
             .await;
         // 仅当注册项仍属于本回合时才移除（新回合可能已重新注册）。
         {
@@ -823,6 +826,7 @@ impl LyraRuntime {
         &self,
         thread_id: &str,
         run_epoch: u64,
+        bot_work: bool,
         source: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     ) -> Result<ReadEventsOutcome, String> {
         let mut item_ids = HashMap::new();
@@ -848,6 +852,13 @@ impl LyraRuntime {
             }
             match event_type {
                 Some("ready") => {}
+                Some("executor_model") if bot_work => {
+                    let state = self.app.state::<AppState>();
+                    if let Some(item) = event["model"].as_str().and_then(|m| crate::personal_bot::confirm(&state, thread_id, m)) {
+                        let _ = self.emit_update(thread_id, &item);
+                    }
+                }
+                Some("executor_model") => {}
                 Some("timing") => {
                     let phase = event
                         .get("phase")

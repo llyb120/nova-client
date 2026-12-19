@@ -18,7 +18,6 @@ import {
   createTerminalThread,
   createThread,
   createThreadOptimistic,
-  sceneModel,
   enabledAgentKinds,
   ensureModelOptions,
   ensurePeerBranches,
@@ -32,7 +31,6 @@ import {
   roamingPeers,
   sendPromptTo,
   setHeadlessBrowserEnabled,
-  setAutoMode,
   state,
   takePendingNewSessionSeed,
   assertBuiltinPrompt,
@@ -76,10 +74,9 @@ import { TypewriterText } from "./TypewriterText";
 
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
-const AUTO_MODE_KEY = "fd:newThreadAutoMode";
 
 /** 开关图标：斜切轨道 + 语义小图标；开启态由 `input:checked ~` 在 CSS 里换色并推动滑块 */
-function SwitchGlyph(props: { mark: "auto" | "browser" }) {
+function BrowserSwitchGlyph() {
   return (
     <>
       <svg class="switch-glyph" width="22" height="13" viewBox="0 0 22 13" aria-hidden="true">
@@ -88,19 +85,10 @@ function SwitchGlyph(props: { mark: "auto" | "browser" }) {
           <rect class="switch-thumb" x="4.4" y="2.6" width="5" height="7.8" rx="0.8" />
         </g>
       </svg>
-      <Show
-        when={props.mark === "auto"}
-        fallback={
-          <svg class="switch-mark" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-            <rect x="1.6" y="2.4" width="8.8" height="7.2" rx="1" />
-            <path d="M1.6 5.2h8.8" />
-          </svg>
-        }
-      >
-        <svg class="switch-mark" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-          <path d="M7.4 1.2 2.4 7h3.3l-1.4 3.8L9.6 4.6H6.3z" />
-        </svg>
-      </Show>
+      <svg class="switch-mark" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <rect x="1.6" y="2.4" width="8.8" height="7.2" rx="1" />
+        <path d="M1.6 5.2h8.8" />
+      </svg>
     </>
   );
 }
@@ -131,18 +119,11 @@ export function HomeView() {
     sessionSeed && !sessionSeed.roam ? sessionSeed.terminalMenuId : undefined,
   );
   const simpleMode = () => !!state.settings?.simpleMode;
-  // 自动模式：按提示词自动选择项目目录与场景模型；场景模型配置只在此模式下用于新会话。
-  // 真相源是 settings.json（跨机同步）；settings 未就绪时先用本机缓存避免首帧闪烁。
-  const auto = () => state.settings ? Boolean(state.settings.autoMode) : localStorage.getItem(AUTO_MODE_KEY) === "1";
-  const toggleAuto = (on: boolean) => {
-    if (on) setTerminalMenuId(undefined);
-    setAutoMode(on);
-  };
   const [roam, setRoam] = createSignal<{ peer: Peer; folder: string } | null>(null);
-  const terminalTargetId = () => !simpleMode() && !auto() && !roam() ? terminalMenuId() : undefined;
+  const terminalTargetId = () => !simpleMode() && !roam() ? terminalMenuId() : undefined;
   const terminalMenus = createMemo(() => (state.settings?.terminalMenuItems ?? []).filter((item) => item.name.trim()));
   const terminalPreset = () => terminalMenus().find((item) => item.id === terminalTargetId());
-  const effectiveRoaming = () => !simpleMode() && !auto() && !!roam();
+  const effectiveRoaming = () => !simpleMode() && !!roam();
   const supportsSessionDelegate = () =>
     !effectiveRoaming() &&
     (terminalTargetId() === undefined ||
@@ -312,7 +293,7 @@ export function HomeView() {
   // ===== 漫游：用对端（host）的模型列表，而不是本机的（本机模型对方可能没有）=====
   const roaming = () => !!roam();
   const usesPeerModels = () => roaming();
-  createEffect(() => !auto() && !roaming() && terminalTargetId() === undefined && !showWorktreeDialog() && state.settings?.antigravityEnabled && agentKind() === "antigravity" ? cwd() : "", dir => {
+  createEffect(() => !roaming() && terminalTargetId() === undefined && !showWorktreeDialog() && state.settings?.antigravityEnabled && agentKind() === "antigravity" ? cwd() : "", dir => {
     if (!dir) return;
     const timer = window.setTimeout(() => void api.warmAntigravityDraft(dir).catch(() => {}), 250);
     return () => window.clearTimeout(timer);
@@ -567,14 +548,12 @@ export function HomeView() {
 
   const composerPlaceholder = () => {
     if (isTouchDevice()) {
-      if (auto()) return "描述任务，自动选择项目与模型";
       if (!simpleMode() && !cwd() && !roam()) return "先选择一个项目目录…";
       if (terminalTargetId() !== undefined) return "输入内容，点发送打开终端";
       const target = roam();
       return target ? `描述任务，将在 ${target.peer.name} 的机器上执行` : "描述任务，回车换行";
     }
     if (simpleMode()) return "描述任务，Enter 发送 · Shift+Enter 换行";
-    if (auto()) return "描述任务，自动选择项目与模型（Enter 发送 · Ctrl+Enter 临时会话）";
     if (terminalTargetId() !== undefined) return cwd()
       ? `输入内容，Enter 打开${terminalPreset()?.name.trim() || "终端"}，Shift+Enter 换行`
       : "先选择打开终端的项目目录…";
@@ -595,16 +574,15 @@ export function HomeView() {
     const images = attach.images();
     const terminalId = terminalTargetId();
     const simple = simpleMode();
-    const autoMode = !simple && auto();
-    const target = simple || autoMode ? null : roam();
+    const target = simple ? null : roam();
     if (
       (!t && images.length === 0) ||
       busy() ||
-      (!cwd() && !target && !autoMode && !simple) ||
+      (!cwd() && !target && !simple) ||
       (!simple && !peerReady()) ||
       (!simple && usesPeerModels() && configAgentKinds().length === 0)
     ) return;
-    const wtOn = terminalId === undefined && !simple && !autoMode && opts.worktree === true && worktreeAvailable();
+    const wtOn = terminalId === undefined && !simple && opts.worktree === true && worktreeAvailable();
     const branch = opts.branch?.trim() ?? "";
     const base = wtOn ? opts.base?.trim() ?? "" : "";
     if (wtOn && !branch && !base) return; // 新分支名与基于分支至少填一个（留空分支名 = 直接用所选分支）
@@ -641,25 +619,8 @@ export function HomeView() {
           "",
           delegateDraft,
         );
-      } else if (!autoMode && !isSupportedAgentKind(agentKind())) {
+      } else if (!isSupportedAgentKind(agentKind())) {
         throw new Error("此后端已移除，请先选择其他后端后再发送");
-      } else if (autoMode) {
-        // 直接以轻量化场景模型开局：由它判断是否把整块工作按场景转交，并选择项目目录。
-        const { agentKind: autoKind, model: autoModel } = sceneModel("lightweight");
-        const scratch = await api.scratchDir();
-        const delegateDraft = takeNewSessionDelegateDraft();
-        createThreadOptimistic(
-          scratch,
-          autoKind,
-          autoModel,
-          mode(),
-          "",
-          prompt,
-          images,
-          opts.ephemeral ?? false,
-          "lightweight",
-          delegateDraft,
-        );
       } else if (target) {
         const roamingId = await createRoamingThread(
           target.peer,
@@ -966,7 +927,6 @@ export function HomeView() {
             agentKind={terminalPreset()?.mode ?? agentKind()}
             model={terminalPreset()?.model ?? model()}
             peer={effectiveRoaming() ? roamPeerToken() : undefined}
-            automatic={auto()}
           /></Loading>
         </Show>
         <Show when={state.theme === "ink-dark"}><StarAtlasIntro /></Show>
@@ -1188,12 +1148,6 @@ export function HomeView() {
             />
           </div>
           <div class="composer-bar">
-            <Show when={!simpleMode()}>
-              <label class="pill composer-auto" title="以轻量化模型开局，按需把编码或剑来工作交给对应场景模型（设置 → 场景模型）">
-                <input type="checkbox" role="switch" aria-label="自动模式" checked={auto()} onChange={(e) => toggleAuto(e.currentTarget.checked)} />
-                <SwitchGlyph mark="auto" />
-              </label>
-            </Show>
             <label
               class="pill composer-auto"
               title="智能双引擎浏览器：开启后同时支持真实 Chrome 已有标签与后台无头预览（无头画面可一键「切到有头」打开真实 Chrome 并切换 AI 控制）；关闭则为纯有头模式，不启动无头进程"
@@ -1205,9 +1159,9 @@ export function HomeView() {
                 checked={!!state.settings?.headlessBrowserEnabled}
                 onChange={(e) => setHeadlessBrowserEnabled(e.currentTarget.checked)}
               />
-              <SwitchGlyph mark="browser" />
+              <BrowserSwitchGlyph />
             </label>
-            <Show when={!auto() && !simpleMode()}>
+            <Show when={!simpleMode()}>
             <ProjectPicker
               value={cwd()}
               onChange={selectProject}
@@ -1278,7 +1232,7 @@ export function HomeView() {
                 class="composer-btn send"
                 disabled={
                   (!text().trim() && attach.images().length === 0) ||
-                  (!cwd() && !roam() && !auto() && !simpleMode()) ||
+                  (!cwd() && !roam() && !simpleMode()) ||
                   busy() ||
                   (!simpleMode() && !peerReady()) ||
                   (!simpleMode() && usesPeerModels() && configAgentKinds().length === 0)
@@ -1327,9 +1281,6 @@ export function HomeView() {
                       animate={state.titleTyping[t.id]}
                     />
                     <Show when={!simpleMode()}>
-                      <Show when={t.autoScene && !t.employeeThread}>
-                        <span class="agent-badge auto-mode-badge" title="自动模式会话：可按任务切换场景模型，失败时切换备用模型">自动</span>
-                      </Show>
                       <span class={`agent-badge ${badge().cls}`} title={badge().title}>
                         <Show
                           when={t.terminalThread}

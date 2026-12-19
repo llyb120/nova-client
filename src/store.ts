@@ -154,24 +154,6 @@ export function setHeadlessBrowserEnabled(enabled: boolean) {
   });
 }
 
-const AUTO_MODE_KEY = "fd:autoMode";
-
-/** 新会话页的「自动模式」：后端 settings.json 是可靠存储，localStorage 只做首帧兜底。 */
-export function setAutoMode(enabled: boolean) {
-  const settings = state.settings;
-  if (settings && settings.autoMode === enabled) return;
-  const previousLocal = localStorage.getItem(AUTO_MODE_KEY) === "1";
-  const previousSetting = settings?.autoMode === true;
-  localStorage.setItem(AUTO_MODE_KEY, enabled ? "1" : "0");
-  setState(s => { if (s.settings) s.settings.autoMode = enabled; });
-  if (!settings) return;
-  void api.patchUiPreferences({ autoMode: enabled }).catch(error => {
-    localStorage.setItem(AUTO_MODE_KEY, previousLocal ? "1" : "0");
-    setState(s => { if (s.settings) s.settings.autoMode = previousSetting; });
-    showToast(`保存自动模式失败：${String(error)}`);
-  });
-}
-
 /** 在首屏渲染前调用，按已保存偏好设置主题，避免明暗闪烁 */
 export function initTheme() {
   applyThemeToDom(readThemePref());
@@ -1262,7 +1244,8 @@ export function setView(view: AppStore["view"]) {
 export function openNewSession(quote = "", sourceThreadId?: string | null) {
   if (isFateTheme(state.theme)) setState(s => { s.fateChapter = drawChapter(s.fateChapter); });
   const id = sourceThreadId !== undefined ? sourceThreadId : state.currentId;
-  if (id && !isPendingThreadId(id)) {
+  // A Bot work tab must never seed manual model, effort, directory or delegation defaults.
+  if (id && !isPendingThreadId(id) && !state.threads.find(t => t.id === id)?.personalWork) {
     inheritSessionDelegateDraft(id);
     const isCurrent = id === state.currentId;
     const pane = !isCurrent ? paneThreads[id] : undefined;
@@ -2788,7 +2771,7 @@ export function createThreadOptimistic(
   text: string,
   images: PromptImage[],
   ephemeral: boolean,
-  autoScene = "",
+  _legacyScene = "", // Retain positional compatibility with delegate drafts.
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
 ): void {
@@ -2844,7 +2827,6 @@ export function createThreadOptimistic(
         null,
         null,
         null,
-        autoScene || null,
       );
       createdId = t.id;
       if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
@@ -4541,10 +4523,7 @@ function applySettingsFromBackend(settings: Settings) {
   }
   if (settings.workspaceLayout) applyWorkspaceLayoutFromBackend(settings.workspaceLayout);
   if (!settings.headlessBrowserEnabled) clearPendingWorkspaceBrowsers();
-  // 自动模式：只把后端值同步到本地，绝不反调后端（否则 A/B 两机会来回推）。
-  if (typeof settings.autoMode === "boolean") {
-    try { localStorage.setItem(AUTO_MODE_KEY, settings.autoMode ? "1" : "0"); } catch { /* 存储不可用。 */ }
-  }
+
 }
 
 // 文件侧栏全局偏好：拖动/切换会高频触发，防抖后只发 patch。
@@ -4777,13 +4756,6 @@ export async function initStore() {
             ? advanceFireRelay(e.payload.threadId)
             : suspendFireRelay(e.payload.threadId, manuallyInterrupted);
           void action.catch((error) => console.error("Fire relay failed", error));
-        }
-        // 兼容独立场景入口；普通 Lyra 自动会话由运行时临时换模，后端拒绝这里的重发。
-        const failedAgent = threadId === state.currentId
-          ? state.agentKind
-          : state.threads.find((thread) => thread.id === threadId)?.agentKind;
-        if (e.payload.stopReason === "error" && isSupportedAgentKind(failedAgent)) {
-          void api.autoFailover(threadId).catch((error) => console.error("Auto failover failed", error));
         }
         if (
           e.payload.threadId === state.currentId &&
@@ -5037,7 +5009,7 @@ export async function initStore() {
       }, 3000);
     }),
 
-    // 自动模式失败的模型被后端降到场景末尾：同步本地设置，避免之后保存设置时回写旧顺序。
+    // 场景备用模型的顺序已调整：同步本地设置，避免之后保存设置时回写旧顺序。
     listen<SceneModels>("settings:scene-models", (event) => {
       if (state.settings) setState(s => { if (s.settings) s.settings.sceneModels = event.payload; });
     }),

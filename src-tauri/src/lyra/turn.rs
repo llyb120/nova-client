@@ -27,6 +27,7 @@ pub enum TurnEvent {
     /// 补充输入实际从队列交付给本轮；仅供展示，不改变调度。
     Steer(Value),
     MessageStart { model: String, effort_only: bool },
+    ExecutorModel(String),
     TextDelta(String),
     ThinkingDelta(String),
     ToolStart { id: String, name: String, args: Value },
@@ -1798,6 +1799,13 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 Some(effort) if effort_only => with_variant(&base, effort),
                 _ => base,
             };
+            // The executor resolves aliases and effort before the request.
+            // This is not a claim about a provider's internal routing.
+            let executed = format!("{}/{}", recovery.model.provider, recovery.model.id);
+            on_event(TurnEvent::ExecutorModel(match effort.as_deref() {
+                Some(level) => with_variant(&executed, level),
+                None => executed,
+            }));
             on_event(TurnEvent::MessageStart { model, effort_only });
             let request_started = std::time::Instant::now();
             let mut speculative = SpeculativePool::default();

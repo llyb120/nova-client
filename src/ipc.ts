@@ -264,7 +264,6 @@ export const api = {
     worktreeBranch: string | null = null,
     worktreeBase: string | null = null,
     parentThreadId: string | null = null,
-    autoScene: string | null = null,
   ) =>
     invoke<Thread>("create_thread", {
       cwd,
@@ -277,9 +276,7 @@ export const api = {
       worktreeBranch,
       worktreeBase,
       parentThreadId,
-      autoScene,
     }),
-  autoFailover: (threadId: string) => invoke<boolean>("auto_failover", { threadId }),
   createStageThread: (sourceThreadId: string, inheritSourceModel = false) =>
     invoke<Thread>("create_stage_thread", { sourceThreadId, inheritSourceModel }),
   createTerminalThread: (
@@ -572,13 +569,12 @@ export const api = {
     invoke<{ name: string; dataBase64: string }>("starlink_read_local_file", { path }),
   starlinkWriteLocalFile: (path: string, dataBase64: string) =>
     invoke<void>("starlink_write_local_file", { path, dataBase64 }),
-  /** 只更新界面偏好（主题/文件侧栏/收藏模型/无头/自动模式），不跑设置校验也不重启后端。 */
+  /** 只更新界面偏好（主题/文件侧栏/收藏模型/无头），不跑设置校验也不重启后端。 */
   patchUiPreferences: (patch: {
     theme?: string;
     workspaceLayout?: WorkspaceLayoutPrefs;
     modelFavorites?: string[];
     headlessBrowserEnabled?: boolean;
-    autoMode?: boolean;
   }) => invoke<Settings>("patch_ui_preferences", { patch }),
   removeSkill: (name: string) => invoke<void>("remove_skill", { name }),
   syncSkills: () => invoke<void>("sync_skills"),

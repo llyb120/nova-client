@@ -332,6 +332,7 @@ fn turn_event_sink_with_permissions<'a>(
     let mut started_tools = std::collections::HashMap::new();
     move |event| match event {
         TurnEvent::Steer(message) => emit(&json!({ "type": "steer", "message": message })),
+        TurnEvent::ExecutorModel(model) => emit(&json!({"type":"executor_model", "model":model})),
         TurnEvent::MessageStart { model, effort_only } => {
             agent_message_index += 1;
             if !current_model.is_empty() && current_model != model {
@@ -529,6 +530,9 @@ async fn handle_prompt(
     let selection = if settings.simple_mode {
         Some(managed.as_ref().and_then(|v| v["lightweight"].as_str()).ok_or("中转站尚未指定可用模型")?)
     } else { request.get("model").and_then(Value::as_str) };
+    if request["botWork"] == true && (selection.is_none_or(str::is_empty) || selection != request["model"].as_str()) {
+        return Err("Bot 请求的工作模型已不可用，未切换模型".into());
+    }
     let resolved = config::resolve_model(&config_value, selection, &env)?;
     let thinking_level = resolved.thinking_level.clone().or_else(|| {
         if settings.simple_mode { return None; }
@@ -563,18 +567,20 @@ async fn handle_prompt(
     text = expand_team_skill_command(&text, &session_team_skills);
     text = expand_skill_command(&text, &skills);
     let auto_change_project = settings.auto_change_project_enabled;
-    // 自动模式在本会话内临时切场景模型（含请求失败时的同场景模型降级）。
-    let auto = app.as_ref().zip(thread_key).and_then(|(app, id)| {
-        use tauri::Manager;
-        crate::auto_scope(&app.state::<crate::AppState>(), id)
-    });
-    let routing = app.as_ref().and_then(|app| {
+    // 只有明确的电脑操控场景保留同场景候选。历史自动会话按其保存的模型继续。
+    let routing = app.as_ref().zip(thread_key).and_then(|(app, id)| {
         use tauri::Manager;
         let state = app.state::<crate::AppState>();
-        auto.as_ref().map(|scope| (scope.scene, crate::settings::Scene::ALL.into_iter()
-            .map(|scene| (scene, state.scene_models(scene).into_iter().map(|(_, model)| model).collect())).collect::<Vec<_>>()))
+        if settings.simple_mode || !state.store.lock().unwrap().get(id).is_some_and(crate::explicit_desktop) {
+            return None;
+        }
+        let scene = crate::settings::Scene::Computer;
+        let models = state.scene_models(scene).into_iter().map(|(_, model)| model).collect();
+        Some((scene, vec![(scene, models)]))
     });
-    let desktop = routing.is_some() || auto.as_ref().is_none_or(crate::AutoScope::desktop);
+    // Ordinary turns keep the existing desktop tools. Read-only and explicit
+    // browser / desktop tool scopes are applied separately below.
+    let desktop = true;
     if desktop {
         resolved
             .model

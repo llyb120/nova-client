@@ -169,7 +169,10 @@ await migrate(partial, async targets => targets.map(t => t.model === 'known' ? {
 assert.deepEqual(partial.snapshot(), partialBefore);
 
 const entry = readFileSync(new URL('./index.tsx', import.meta.url), 'utf8');
-assert.ok(entry.indexOf('await migrateLocalModelSelections()') < entry.indexOf('render(() => <App />'));
+// App may be wrapped in the top-level error boundary.
+const migration = entry.indexOf('await migrateLocalModelSelections()');
+const appRender = entry.search(/render\(\(\) => [^\n]*<App \/>/);
+assert.ok(migration >= 0 && appRender > migration);
 const store = readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
 assert.match(store, /localModelMigration \?\?=/);
 console.log('Local model selection migration: batching, exact provenance, effort, favorites, save failures and bootstrap ordering passed.');

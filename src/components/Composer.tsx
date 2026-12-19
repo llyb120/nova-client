@@ -159,12 +159,11 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
   onSettled(() => { attach.set(initialDraft?.images ?? []); });
 
   const running = () => !!(threadId() && state.running[threadId()]);
-  // 自动模式场景切换只改本轮会话模型、不落线程配置；选择器跟随最近一轮实际使用的模型（含轮次结束后），
-  // 直到用户手动选择或开始新一轮。
+  // 运行中展示实际模型。历史轮次的临时模型不能覆盖下一条消息的手动选择。
   const [picked, setPicked] = createSignal(false);
   createEffect(() => [threadId(), running()], () => { setPicked(false); });
   const shownModel = () => {
-    const live = picked() ? "" : liveModel(view.items());
+    const live = picked() || !running() ? "" : liveModel(view.items());
     const model = view.model();
     return !live || model === live || model.startsWith(`${live}/`) ? model : live;
   };

@@ -67,22 +67,9 @@ test('ordinary agents stay separate from internal scene switching and fallback',
   assert.match(nativeSpawn,/"context"/);
   assert.doesNotMatch(session,/fn scene_spawn\(/);
   assert.doesNotMatch(lib+threads,/request_escalation|register_auto_escalation|pending_escalation|fn escalates?\(/);
-  const context = lib.match(/fn auto_mode_context\([\s\S]*?\n\}/)?.[0];
-  assert.ok(context);
-  assert.match(context,/switch_scene/);
-  assert.match(context,/默认由目标场景完成剩余任务并直接交付/);
-  assert.match(context,/resume 参数写明具体后续工作/);
-  assert.match(context,/仅还原初始模型配置，不额外请求模型/);
-  assert.doesNotMatch(context,/自动恢复之前的模型继续用户任务/);
-  assert.doesNotMatch(context,/scope\.scene\.label\(\)|结论会交回上游|spawn_agent/);
-  const fallback = lib.match(/fn auto_failover\([\s\S]*?\n\}/)?.[0];
-  assert.ok(fallback);
-  const guard = /if thread\.agent_kind == AgentKind::Lyra \{\s*return Ok\(false\);\s*\}/;
-  assert.match(fallback,guard,'ordinary Lyra fallback must stay inside the runtime, not replay via IPC');
-  const guardAt = fallback.search(guard);
-  for (const effect of ['thread.items','set_thread_agent(','dispatch_prompt(']) {
-    assert.ok(fallback.indexOf(effect)>guardAt,`${effect} must stay after the Lyra guard`);
-  }
+  assert.doesNotMatch(lib,/fn auto_mode_context\(|fn auto_failover\(/);
+  assert.match(lib,/thread\.pending_stage_context = stage_context;/);
+  assert.match(lib,/fn explicit_desktop[\s\S]*Some\(settings::Scene::Computer\)/);
 });
 test('New browser_* engine uses pointer-driven virtual cursor, SoM badges, and 6 clean schemas', async()=>{
   const tools = JSON.parse(await readFile(new URL('./browser-tools.json', import.meta.url), 'utf8'));

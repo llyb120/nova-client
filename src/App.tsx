@@ -1,3 +1,4 @@
+import { BotPanel } from "./components/BotPanel";
 import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { listen } from "@tauri-apps/api/event";
@@ -470,6 +471,7 @@ export default function App() {
           />
         </div>
 
+        <BotPanel />
         {/* 主工作区：自 TitleBar 顶部开始竖向分列，新会话页与工具视图永远全屏 */}
         <div class="app-main-stage">
           <Show

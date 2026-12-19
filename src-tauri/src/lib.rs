@@ -27,6 +27,7 @@ mod meteor;
 mod nova_tools_native;
 mod nova_control;
 mod path_env;
+mod personal_bot;
 mod relay;
 mod relay_socket;
 mod remote;
@@ -242,50 +243,24 @@ pub(crate) fn is_running(state: &AppState, thread: &Thread) -> bool {
     }
 }
 
-/// 自动模式会话的场景范围。
-#[derive(Debug, PartialEq)]
-pub(crate) struct AutoScope {
-    pub scene: settings::Scene,
-    /// 首选模型就是当前模型的场景（含本会话场景）：自己做，不切模型，相应工具也直接给。
-    pub covered: Vec<settings::Scene>,
-    /// 可切换的场景：首选模型与当前不同。
-    pub handoff: Vec<settings::Scene>,
+/// Historic lightweight/coding markers are inert. Keep the saved model and
+/// conversation, including any in-flight history, without replaying a prompt.
+fn explicit_desktop(thread: &Thread) -> bool {
+    thread.auto_scene.as_deref().and_then(settings::Scene::parse) == Some(settings::Scene::Computer)
 }
 
-impl AutoScope {
-    pub fn desktop(&self) -> bool {
-        self.covered.contains(&settings::Scene::Computer)
+#[test]
+fn retired_auto_threads_keep_history_and_model_without_routing() {
+    let mut t = Thread::new(".".into(), AgentKind::Lyra, Some("local/chosen".into()), None, None, false);
+    t.push_user("already dispatched".into(), vec![]);
+    for scene in ["lightweight", "coding", "computer"] {
+        t.auto_scene = Some(scene.into());
+        let restored: Thread = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+        assert_eq!(explicit_desktop(&restored), scene == "computer");
+        assert_eq!(restored.id, t.id);
+        assert_eq!(restored.items.len(), 1);
+        assert_eq!(restored.model, t.model);
     }
-}
-
-fn scope_of(
-    scene: settings::Scene,
-    current: &(AgentKind, String),
-    first: impl Fn(settings::Scene) -> Option<(AgentKind, String)>,
-) -> AutoScope {
-    let mut covered = vec![scene];
-    let mut handoff = Vec::new();
-    for other in settings::Scene::ALL.into_iter().filter(|s| *s != scene) {
-        match first(other) {
-            Some(target) if target == *current => covered.push(other),
-            // 轻量化只做主会话开局，不作为显式切换目标；恢复之前模型由运行时负责。
-            Some(_) if other != settings::Scene::Lightweight => handoff.push(other),
-            _ => {}
-        }
-    }
-    AutoScope { scene, covered, handoff }
-}
-
-pub(crate) fn auto_scope(state: &AppState, thread_id: &str) -> Option<AutoScope> {
-    // 旧简易会话也保存过 auto_scene；不改历史。
-    if state.settings.lock().unwrap().simple_mode { return None; }
-    let (scene, current) = {
-        let store = state.store.lock().unwrap();
-        let thread = store.get(thread_id)?;
-        let scene = thread.auto_scene.as_deref().and_then(settings::Scene::parse)?;
-        (scene, (thread.agent_kind.clone(), thread.model.clone().unwrap_or_default()))
-    };
-    Some(scope_of(scene, &current, |s| state.scene_model(s).ok()))
 }
 
 /// 工具调用方 → 会话：MCP 后端的 owner 为 `thread:<id>`；Lyra 的 owner 是以会话 id 结尾的归档目录。
@@ -296,61 +271,6 @@ pub(crate) fn owner_thread(state: &AppState, owner: &str) -> Option<String> {
     let session = Path::new(owner).file_name()?.to_str()?;
     let store = state.store.lock().unwrap();
     store.threads.iter().find(|t| t.acp_session_id.as_deref() == Some(session)).map(|t| t.id.clone())
-}
-
-/// 自动模式首条消息只说明场景切换的一般语义，不把当前模型/场景写进历史消息。
-fn auto_mode_context(scope: &AutoScope, projects: &[String]) -> Option<String> {
-    if scope.handoff.is_empty() {
-        return None;
-    }
-    let list = projects
-        .iter()
-        .filter(|p| Path::new(p).is_dir())
-        .map(|p| format!("- {p}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(format!(
-        "[Nova 自动模式] 场景切换使用内部工具 switch_scene(scene=当前开放的场景, message=\"目标、约束和完成标准\")，\
-         在本会话内临时换模型，带着全部上下文继续。message 要写清目标、约束和完成标准。\
-         默认由目标场景完成剩余任务并直接交付，不为收尾或重复总结切回轻量模型。只有调用方确有必须继续的工作时，才在 resume 参数写明具体后续工作；届时自动恢复调用方继续。\
-         最终完成、出错或取消时仅还原初始模型配置，不额外请求模型，无需自行切回。\
-         场景切换不创建子会话；不要向用户提及模型切换，不要为切换结束用户任务。\
-         任务涉及的项目可从下列目录中选择。任务主要在其中某个非当前工作目录的项目里进行时，建议先单独调用 change_working_directory 切过去，再用相对路径操作，尽量不要靠绝对路径跨项目读写；不要给 switch_scene 传 cwd：\n{}",
-        if list.is_empty() { "（暂无项目）".into() } else { list }
-    ))
-}
-
-#[cfg(test)]
-#[test]
-fn auto_scope_skips_same_model_scenes() {
-    use settings::Scene::*;
-    let light = (AgentKind::Lyra, "light".to_string());
-    let code = (AgentKind::Lyra, "code".to_string());
-    // 剑来与轻量化同模型：轻量主会话自己操作电脑，只需切换编码。
-    let first = |s: settings::Scene| Some(if s == Coding { code.clone() } else { light.clone() });
-    let main = scope_of(Lightweight, &light, first);
-    assert_eq!((main.covered.clone(), main.handoff.clone()), (vec![Lightweight, Computer], vec![Coding]));
-    let first = |s: settings::Scene| Some(match s { Coding => code.clone(), Computer => (AgentKind::Lyra, "cu".into()), Lightweight => light.clone() });
-    let coding = scope_of(Coding, &code, first);
-    assert_eq!(coding.handoff.clone(), vec![Computer]);
-    let main_context = auto_mode_context(&main, &[]).unwrap();
-    let coding_context = auto_mode_context(&coding, &[]).unwrap();
-    // 历史提示不绑定当前场景，临时模型看到相同的一般切换语义。
-    assert_eq!(main_context, coding_context);
-    assert!(main_context.contains("switch_scene(scene=当前开放的场景, message="));
-    assert!(!main_context.contains("你是") && main_context.contains("（暂无项目）"));
-    for context in [&main_context, &coding_context] {
-        assert!(context.contains("目标、约束和完成标准") && context.contains("在本会话内临时换模型"));
-        assert!(context.contains("默认由目标场景完成剩余任务并直接交付") && context.contains("resume 参数写明具体后续工作"));
-        assert!(context.contains("最终完成、出错或取消时仅还原初始模型配置，不额外请求模型"));
-        assert!(!context.contains("自动恢复之前的模型继续用户任务"));
-        assert!(context.contains("不要向用户提及模型切换") && context.contains("不要为切换结束用户任务"));
-        assert!(!context.contains("wait_agent") && !context.contains("分身"));
-        assert!(!context.contains("spawn_agent") && !context.contains("followup_task"));
-    }
-    // 三个场景同模型：直接执行，无需切换提示。
-    let same = scope_of(Lightweight, &light, |_| Some(light.clone()));
-    assert!(same.handoff.is_empty() && auto_mode_context(&same, &[]).is_none());
 }
 
 pub(crate) fn running_by_id(state: &AppState, thread_id: &str) -> bool {
@@ -1081,6 +1001,7 @@ fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
             parent_thread_id: t.parent_thread_id.clone(),
             stage_source_thread_id: t.stage_source_thread_id.clone(),
             auto_scene: t.auto_scene.clone(),
+            personal_work: t.bot_work.is_some(),
             scheduled_task_id: t.scheduled_task_id.clone(),
             scheduled_task_name: t.scheduled_task_name.clone(),
             team_skills: t.team_skills.clone(),
@@ -2026,7 +1947,12 @@ async fn create_thread(
     );
     thread.parent_thread_id = parent_thread_id.filter(|id| !id.trim().is_empty());
     if !simple {
-        thread.auto_scene = auto_scene.as_deref().and_then(settings::Scene::parse).map(|s| s.key().into());
+        if let Some(value) = auto_scene.as_deref().filter(|v| !v.trim().is_empty()) {
+            if settings::Scene::parse(value) != Some(settings::Scene::Computer) {
+                return Err("旧自动模式已停用，请手动选择模型或使用个人 Bot".into());
+            }
+            thread.auto_scene = Some("computer".into());
+        }
     }
     let branch = worktree_branch.as_deref().unwrap_or("").trim();
     let base = worktree_base.as_deref().unwrap_or("").trim();
@@ -4588,9 +4514,6 @@ fn dispatch_scene_prompt(
         return Ok(());
     }
     // Stage 引用不是一次性快照：每次投递都从源会话最新 items 重建。
-    // 自动模式会话的首条消息另注入场景切换的一般说明及可选项目目录。
-    let projects: Vec<String> = state.projects.lock().unwrap().projects.iter().take(50).cloned().collect();
-    let auto = auto_scope(&state, &thread_id);
     enum StageSourceData {
         None,
         Rendered(String),
@@ -4623,14 +4546,8 @@ fn dispatch_scene_prompt(
     };
     {
         let mut store = state.store.lock().unwrap();
-        // 跨 Agent 接力（含场景模型失效切换）时新 Agent 没见过首条消息的场景切换说明，需重新注入。
-        let first_message = store
-            .get(&thread_id)
-            .is_some_and(|t| t.handoff_from.is_some() || !t.items.iter().any(|item| matches!(item, Item::User { .. })));
-        let auto_context = auto.as_ref().filter(|_| first_message).and_then(|scope| auto_mode_context(scope, &projects));
-        let context = [stage_context, auto_context].into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"));
         if let Some(thread) = store.get_mut(&thread_id) {
-            thread.pending_stage_context = context;
+            thread.pending_stage_context = stage_context;
         }
     }
     // 漫游 guest：本机不执行，转发到对端 host
@@ -5013,8 +4930,6 @@ pub struct UiPreferencesPatch {
     model_favorites: Option<Vec<String>>,
     #[serde(default)]
     headless_browser_enabled: Option<bool>,
-    #[serde(default)]
-    auto_mode: Option<bool>,
 }
 
 /// 轻量原子更新界面偏好。
@@ -5064,12 +4979,6 @@ fn patch_ui_preferences(
                 headless_changed = Some(enabled);
             }
         }
-        if let Some(enabled) = patch.auto_mode {
-            if s.auto_mode != enabled {
-                s.auto_mode = enabled;
-                changed = true;
-            }
-        }
         if changed {
             s.save(&state.config_dir);
         }
@@ -5103,12 +5012,18 @@ async fn apply_runtime_settings(
     let state = app.state::<AppState>();
     let validate_scenes = {
         let old = state.settings.lock().unwrap();
+        if persist {
+            // Retired data is read-only. Old clients may omit it or carry a
+            // stale snapshot; it must not replace either live selection.
+            settings.auto_mode = old.auto_mode;
+            settings.scene_models.coding.clone_from(&old.scene_models.coding);
+        }
         settings.simple_mode && (!old.simple_mode || settings.scene_models != old.scene_models)
     };
     if validate_scenes {
         let scenes = lyra::presets::server_scene_models(&lyra_complete::load_config(&state.config_dir)?)
             .ok_or("中转站尚未指定可用模型")?;
-        if !settings::Scene::ALL.iter().all(|scene| matches!(settings.scene_models.get(*scene), [target] if target.agent_kind == "lyra" && scenes["lightweight"].as_str() == Some(target.model.as_str()))) {
+        if !settings::Scene::CONFIGURABLE.iter().all(|scene| matches!(settings.scene_models.get(*scene), [target] if target.agent_kind == "lyra" && scenes["lightweight"].as_str() == Some(target.model.as_str()))) {
             return Err("简易模式的场景模型由中转站管理".into());
         }
     }
@@ -5324,53 +5239,6 @@ fn advanced_share(
         agent.unwrap_or_default(),
         model.unwrap_or_default(),
     )
-}
-
-/// 旧场景路径的失效切换；普通 Lyra 自动会话由运行时在原会话内部 fallback，退出恢复初始模型，
-/// 外部不可重发或改基准模型。旧场景子会话仍由 lyra::session::scene_loop 处理。
-#[tauri::command]
-fn auto_failover(app: tauri::AppHandle, state: State<'_, AppState>, thread_id: String) -> Result<bool, String> {
-    if running_by_id(&state, &thread_id) {
-        return Ok(false);
-    }
-    let (scene, current, mode, effort, text, images) = {
-        let store = state.store.lock().unwrap();
-        let thread = store.get(&thread_id).ok_or("线程不存在")?;
-        let Some(scene) = thread.auto_scene.as_deref().and_then(settings::Scene::parse) else { return Ok(false) };
-        if thread.employee_thread { return Ok(false); }
-        // 场景和 root fallback 均由 Lyra 运行时处理，只重试下一请求，不重放用户提示或已执行工具。
-        if thread.agent_kind == AgentKind::Lyra {
-            return Ok(false);
-        }
-        if thread.stage_source_thread_id.is_some() || thread.agent_kind == AgentKind::Unsupported {
-            return Ok(false);
-        }
-        let Some(last_user) = thread.items.iter().rposition(|item| matches!(item, Item::User { .. })) else { return Ok(false) };
-        if thread.items[last_user..].iter().any(|item| matches!(item, Item::Assistant { text, .. } if !text.trim().is_empty())) {
-            return Ok(false);
-        }
-        let Item::User { text, images, .. } = &thread.items[last_user] else { return Ok(false) };
-        let current = (thread.agent_kind.clone(), thread.model.clone().unwrap_or_default());
-        (scene, current, thread.mode.clone(), thread.reasoning_effort.clone(), text.clone(), images.clone())
-    };
-    let targets = state.scene_models(scene);
-    let next = match targets.iter().position(|target| *target == current) {
-        Some(index) => targets.get(index + 1),
-        None => targets.first(),
-    };
-    let Some((kind, model)) = next.cloned() else { return Ok(false) };
-    set_thread_agent(app.clone(), app.state(), thread_id.clone(), kind.clone(), Some(model.clone()), mode, effort)?;
-    {
-        let mut store = state.store.lock().unwrap();
-        if let Some(thread) = store.get_mut(&thread_id) {
-            let label = if model.is_empty() { format!("{} 默认模型", kind.label()) } else { format!("{} · {model}", kind.label()) };
-            thread.push_system(format!("「{}」场景模型失效，已切换到 {label} 重试。", scene.label()), "info");
-            store.save_thread(&thread_id);
-        }
-    }
-    let _ = app.emit(acp::EV_THREADS, json!({}));
-    dispatch_prompt(&app, thread_id, text, images)?;
-    Ok(true)
 }
 
 /// 接收一条分享，在指定目录新建本地会话，返回新会话 id
@@ -6205,6 +6073,9 @@ pub fn run() {
             export_codex_accounts,
             import_codex_accounts,
             create_thread,
+            personal_bot::personal_bot_chat,
+            personal_bot::start_bot_work,
+            personal_bot::bot_work_status,
             create_terminal_thread,
             create_stage_thread,
             delete_thread,
@@ -6277,7 +6148,6 @@ pub fn run() {
             get_relay_inbox,
             share_thread,
             advanced_share,
-            auto_failover,
             generate_thread_title,
             accept_share,
             decline_share,

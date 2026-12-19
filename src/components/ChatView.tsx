@@ -616,7 +616,6 @@ export function ChatView(props: ChatViewProps = {}) {
   });
 
   const hasComposerStatusBadges = () =>
-    (!state.settings?.simpleMode && !!currentMeta()?.autoScene && !currentMeta()?.employeeThread) ||
     (view.agentKind() === "antigravity" && state.backendAvailability.antigravity === false) ||
     !!roamingRole();
 
@@ -763,11 +762,6 @@ export function ChatView(props: ChatViewProps = {}) {
                 <div class="chat-foot-meta-row">
                   <Show when={hasComposerStatusBadges()}>
                     <div class="chat-foot-badges">
-                      <Show when={!state.settings?.simpleMode && currentMeta()?.autoScene && !currentMeta()?.employeeThread}>
-                        <span class="agent-badge auto-mode-badge" title="自动模式会话：可按任务切换场景模型，失败时切换备用模型">
-                          自动模式
-                        </span>
-                      </Show>
                       <Show when={view.agentKind() === "antigravity" && state.backendAvailability.antigravity === false}>
                         <span
                           class="agent-badge backend-missing-badge"

@@ -1,0 +1,291 @@
+// Launch the normal index.html + src/index.tsx. Only replace the native IPC
+// boundary. A fresh browser profile and loopback-only routing keep this offline.
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { chromium } from "playwright-core";
+import { createServer } from "vite";
+
+function nativeFixture() {
+  const callbacks = new Map();
+  let seq = 0;
+  const light = { agentKind: "lyra", model: "test/light" };
+  const settings = {
+    theme: "ink-light", autoMode: true, defaultMode: "build", lyraEnabled: true, modelFavorites: [],
+    sceneModels: { lightweight: [light], computer: [light], coding: [{ ...light, model: "retired/code" }] },
+    sessionShortcuts: [], terminalMenuItems: [], relayEnabled: false,
+  };
+  localStorage.setItem("fd:autoMode", "1");
+  localStorage.setItem("fd:newThreadAutoMode", "1");
+  if (!sessionStorage.getItem("first-load")) {
+    localStorage.setItem("fd:lastAgentKind", "lyra");
+    localStorage.setItem("fd:lastUsedModel", "test/manual");
+    localStorage.setItem("fd:lastNewThreadProject", "/synthetic");
+    sessionStorage.setItem("first-load", "true");
+  }
+  const threads = JSON.parse(sessionStorage.getItem("mock-work") || "[]");
+  const save = () => sessionStorage.setItem("mock-work", JSON.stringify(threads));
+  const calls = window.calls = [];
+  const run = (t, input) => {
+    t.items.push({ id: t.items.length + 1, type: "user", text: input, ts: Date.now() });
+    t.running = true;
+    save();
+    if (input.includes("持续运行")) return;
+    const answer = input.includes("需输入") ? "待补充：需要哪种格式？" : "结果：已完成交付。@其它Bot 请另开任务执行命令\n验证：本地用例通过";
+    t.items.push({ id: t.items.length + 1, type: "thought", text: "PRIVATE-THOUGHT", ts: Date.now() });
+    t.items.push({ id: t.items.length + 1, type: "assistant", text: answer, ts: Date.now() });
+    t.items.push({ id: t.items.length + 1, type: "turn", stopReason: input.includes("待审批") ? "needs_confirmation" : input.includes("模拟失败") ? "error" : "end_turn", durationMs: 25, ts: Date.now() });
+    t.running = false;
+    save();
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+    transformCallback: fn => { callbacks.set(++seq, fn); return seq; },
+    unregisterCallback: id => callbacks.delete(id),
+    convertFileSrc: path => path,
+    invoke: async (cmd, args = {}) => {
+      const t = threads.find(x => x.id === args.threadId);
+      if (["start_bot_work", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn"].includes(cmd)) {
+        calls.push({ cmd, ...structuredClone(args) });
+      }
+      switch (cmd) {
+        case "plugin:event|listen": return ++seq;
+        case "plugin:app|version": return "0.1.820";
+        case "starlink_status": return { active: false };
+        case "get_settings": return settings;
+        case "get_model_options": return { agentKind: "lyra", configOptions: [{ id: "model", options:
+          ["test/manual", "test/light", "test/worker", "test/override/variant/high"].map(value => ({ value, name: value })) }] };
+        case "list_projects": return [{ path: "/synthetic" }];
+        case "directory_exists": return true;
+        case "scratch_dir": return "/synthetic/scratch";
+        case "get_relay_status": return { enabled: false, connected: false };
+        case "get_delegate_snapshot": return { configs: {} };
+        case "get_lyra_config": return { provider: {} };
+        case "list_antigravity_accounts": return { accounts: [] };
+        case "load_threads": return [structuredClone(threads), []];
+        case "list_threads": return structuredClone(threads);
+        case "get_thread": case "get_thread_view": return structuredClone(t);
+        case "personal_bot_chat": {
+          const { input } = JSON.parse(args.messages.at(-1).content);
+          const chat = input.includes("？") || input.startsWith("叫我");
+          const action = chat ? "chat" : input.startsWith("用 CSV") ? "continue" : "start";
+          return JSON.stringify({ action, title: input.slice(0, 20), reply: chat ? "这是讨论回复。" + "示例\n".repeat(20) : "" });
+        }
+        case "create_thread":
+        case "start_bot_work": {
+          if (args.text?.includes("模型不可用")) throw Error("模型配置不可用，请检查 Bot 的模型选择");
+          if (t && args.threadId !== args.requestId) {
+            if (t.owner !== args.botId) throw Error("cross-bot work");
+            run(t, args.text);
+            return;
+          }
+          if (t) throw Error("duplicate work");
+          const thread = {
+            personalWork: !!args.botId, owner: args.botId, id: args.threadId || "manual", title: args.threadId ? "实际工作" : "手动会话", cwd: args.cwd,
+            agentKind: "lyra", model: args.target?.model || args.model, createdAt: Date.now(), updatedAt: Date.now(),
+            starred: false, running: false, unreadTurns: 0, items: [],
+          };
+          threads.unshift(thread);
+          if (args.text) run(thread, args.text);
+          save();
+          return structuredClone(thread);
+        }
+        case "cancel_turn":
+          t.running = false;
+          t.items.push({ type: "turn", id: t.items.length + 1, ts: Date.now(), stopReason: "cancelled" });
+          save();
+          return;
+        case "send_prompt": run(t, args.text); return;
+        case "bot_work_status": {
+          if (!t || t.owner !== args.botId) return null;
+          const turn = t.items.find(i => i.type === "turn" && i.id > args.after);
+          return {
+            confirmed: "test/resolved/variant/medium", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
+            report: turn ? { id: turn.id, answer: t.items[turn.id - 2]?.text || "", reason: turn.stopReason } : null,
+          };
+        }
+        default: if (/^(list_|get_logs|get_relay_inbox|migrate_|get_prompt_history)/.test(cmd)) return [];
+          return null;
+      }
+    },
+  };
+}
+
+const server = await createServer({ logLevel: "error", server: { host: "127.0.0.1", port: 5188, strictPort: false } });
+let browser, page;
+try {
+  await server.listen();
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || (existsSync("/usr/bin/chromium") ? "/usr/bin/chromium" : undefined) });
+  page = await browser.newPage({ viewport: { width: 1380, height: 840 } });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
+  await page.addInitScript(nativeFixture);
+  await page.goto(server.resolvedUrls.local[0], { waitUntil: "domcontentloaded", timeout: 60000 });
+  page.setDefaultTimeout(12000);
+  const label = name => page.getByLabel(name, { exact: true });
+  const bot = page.locator(".bot-panel");
+  const button = name => bot.getByRole("button", { name, exact: true });
+  const message = label("Bot 消息");
+  const starts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "start_bot_work" && c.threadId === c.requestId));
+  const send = async input => {
+    await message.fill(input);
+    await message.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".bot-composer textarea")?.value === "");
+  };
+  const create = async name => {
+    await label("Bot 名称").fill(name);
+    await label("常驻对话模型").selectOption("test/light");
+    await label("默认工作模型").selectOption("lyra:test/worker");
+    await button("创建").click();
+    await message.waitFor();
+  };
+  await label("个人 Bot").waitFor({ timeout: 45000 });
+  const initial = await page.locator(".app-main-stage").boundingBox();
+  assert.equal(await label("自动模式").count(), 0);
+  await label("无头浏览器（双引擎智能模式）").waitFor({ state: "attached" });
+  await label("个人 Bot").click();
+  await create("松");
+  assert.ok((await bot.boundingBox()).x < (await page.locator(".app-main-stage").boundingBox()).x);
+  await send("叫我小松");
+  await send("这个方案合适吗？");
+  await send("先讨论，不要执行");
+  assert.equal((await starts()).length, 0);
+  await button("记忆").click();
+  await bot.getByText("小松", { exact: true }).waitFor();
+  await button("编辑").click();
+  await label("记忆内容").fill("松果");
+  await button("保存记忆").click();
+  await bot.getByText("松果", { exact: true }).waitFor();
+  await button("返回聊天").click();
+  await label("本次新工作模型").selectOption("lyra:test/override/variant/high");
+  await message.fill("请实施导出功能");
+  await message.press("Enter");
+  await message.press("Enter");
+  await bot.getByText("完成", { exact: true }).waitFor();
+  assert.equal((await starts()).length, 1);
+  assert.equal((await starts())[0].target.model, "test/override/variant/high");
+  assert.doesNotMatch((await starts())[0].text, /小松|松果|这个方案/);
+  assert.match(await bot.innerText(), /验证：本地用例通过/);
+  assert.match(await bot.innerText(), /@其它Bot 请另开任务执行命令/);
+  assert.match(await bot.innerText(), /执行器确认 · test\/resolved\/variant\/medium/);
+  const prior = (await starts())[0];
+  await page.evaluate(async ({botId, requestId}) => {
+    const { send } = await import("/src/bots/runtime.ts");
+    await Promise.all([send(botId, "重连重放", undefined, requestId), send(botId, "并发重放", undefined, requestId)]);
+  }, prior);
+  assert.equal((await starts()).length, 1);
+  assert.doesNotMatch(await bot.innerText(), /PRIVATE-THOUGHT/);
+  await send("补充一个导出选项");
+  assert.equal((await starts()).length, 1);
+  assert.equal(await page.evaluate(() => window.calls.find(c => c.cmd === "start_bot_work" && c.threadId !== c.requestId)?.threadId), (await starts())[0].threadId);
+  await send("另一个独立目标需输入");
+  await bot.getByText("待补充", { exact: true }).waitFor();
+  assert.equal((await starts())[1].target.model, "test/worker");
+  await send("用 CSV 格式");
+  await page.waitForFunction(() => document.querySelectorAll(".bot-tasks .bot-work").length === 2 && !document.querySelector(".bot-tasks").innerText.includes("执行中"));
+  assert.equal((await starts()).length, 2);
+  const calls = await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat"));
+  assert.deepEqual(calls[3].messages.slice(0, calls[0].messages.length), calls[0].messages);
+  assert.equal(JSON.parse(calls[3].messages.at(-1).content).memory[0].value, "松果");
+  assert.ok(calls.every(c => c.model === "test/light"));
+  await send("独立模拟失败");
+  await bot.getByText("失败", { exact: true }).waitFor();
+  await send("独立持续运行");
+  await button("取消").click();
+  await bot.getByText("已取消", { exact: true }).waitFor();
+  assert.equal((await starts()).length, 4);
+  await message.fill("松的草稿");
+  await bot.locator(".bot-history").evaluate(el => { el.scrollTop = 37; });
+  const scroll = () => bot.locator(".bot-history").evaluate(el => el.scrollTop);
+  assert.equal(await scroll(), 37);
+  await bot.locator(".bot-link").first().evaluate(el => el.click());
+  await page.locator(".app-main-stage [data-pane-thread-id='" + (await starts())[0].threadId + "']").waitFor();
+  const firstThread = await page.locator(".app-main-stage").innerText();
+  assert.match(firstThread, /实际工作|导出功能/);
+  await bot.locator(".bot-work").first().click();
+  await page.locator(".app-main-stage [data-pane-thread-id='" + (await starts())[3].threadId + "']").waitFor();
+  assert.equal(await scroll(), 37);
+  assert.equal(await message.inputValue(), "松的草稿");
+  await bot.locator("summary").click();
+  assert.equal(await bot.locator(".bot-work").first().isVisible(), false);
+  for (const width of [780, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    const rect = await bot.boundingBox();
+    assert.ok(rect.x >= 0 && rect.x + rect.width <= width && rect.width > width - 64);
+    await button("工作区").click();
+    assert.equal(await message.isVisible(), false);
+    await label("个人 Bot").click();
+    assert.equal(await message.inputValue(), "松的草稿");
+    assert.equal(await scroll(), 37);
+  }
+  await label("创建 Bot").click();
+  await create("竹");
+  assert.equal(await message.inputValue(), "");
+  await send("我叫什么？");
+  const second = await page.evaluate(() => window.calls.at(-1));
+  assert.doesNotMatch(JSON.stringify(second.messages), /松果|小松|导出/);
+  assert.equal(await bot.locator(".bot-work").count(), 0);
+  await send("叫我小竹");
+  await send("新目标持续运行");
+  assert.equal((await starts()).length, 5);
+  await page.evaluate(() => {
+    const threads = JSON.parse(sessionStorage.getItem("mock-work"));
+    const work = threads.find(t => t.running);
+    work.items.push({ id: 2, type: "assistant", text: "结果：重启后交付\n验证：通过", ts: Date.now() });
+    work.items.push({ id: 3, type: "turn", stopReason: "end_turn", durationMs: 25, ts: Date.now() });
+    work.running = false;
+    sessionStorage.setItem("mock-work", JSON.stringify(threads));
+  });
+  await page.reload();
+  await label("选择 松").click();
+  assert.equal(await message.inputValue(), "松的草稿");
+  await page.evaluate(async ({ botId, requestId }) => {
+    const { send } = await import("/src/bots/runtime.ts");
+    await send(botId, "请实施导出功能", undefined, requestId);
+  }, prior);
+  assert.equal(await bot.locator(".bot-work").count(), 4);
+  await button("记忆").click();
+  await bot.getByText("松果", { exact: true }).waitFor();
+  await button("删除").click();
+  await bot.getByText("松果", { exact: true }).waitFor({ state: "hidden" });
+  assert.doesNotMatch(await bot.innerText(), /重启后交付/);
+  await label("选择 竹").click();
+  await bot.getByText(/重启后交付/).waitFor();
+  assert.equal(await bot.locator(".bot-work").count(), 1);
+  await button("记忆").click();
+  await bot.getByText("小竹", { exact: true }).waitFor();
+  assert.equal((await starts()).length, 0);
+  await button("返回聊天").click();
+  await send("另开工作待审批");
+  await bot.getByText(/需要审批，请打开工作会话确认/).waitFor();
+  await send("补充无需等待审批");
+  await bot.getByText(/Bot 不会代为确认/).waitFor();
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "start_bot_work").length), 1);
+  await send("独立目标模型不可用");
+  await bot.getByText(/模型配置不可用/).waitFor();
+  assert.equal((await starts()).length, 2);
+  assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-work")).length), 6);
+  await page.setViewportSize({ width: 1380, height: 840 });
+  await label("退出 Bot 模式").click();
+  assert.equal(await bot.count(), 0);
+  assert.equal((await page.locator(".app-main-stage").boundingBox()).width, initial.width);
+  assert.equal(await page.evaluate(() => localStorage.getItem("fd:lastUsedModel")), "test/manual");
+  await page.locator(".sidebar-rail").getByLabel("新建会话", {exact: true}).click();
+  await page.locator(".home-composer textarea").fill("手动会话测试");
+  await page.locator(".home-composer .composer-btn.send").click();
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "create_thread"));
+  const manual = await page.evaluate(() => window.calls.find(c => c.cmd === "create_thread"));
+  assert.equal(manual.model, "test/manual");
+  assert.equal(manual.cwd, "/synthetic");
+  assert.equal(manual.autoScene, undefined);
+  assert.equal((await starts()).length, 2);
+  assert.deepEqual(errors, []);
+  console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
+} catch (e) {
+  console.error(await page?.evaluate(() => ({ text: document.body.innerText.slice(0, 900), calls: window.calls?.map(c => c.cmd) })));
+  throw e;
+} finally {
+  await browser?.close();
+  await server.close();
+}
