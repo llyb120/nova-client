@@ -2,7 +2,7 @@ import { createEffect, createSignal, onCleanup, onSettled, Show, untrack } from 
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { state } from "../store";
 import { holdTerminalPromptQueue } from "../terminalPromptQueue";
-import { canStartHistoryTerminal, editHostTab, hostTabSession, hostWindowTabs, hostWindowTarget } from "../starlink/windowTabs";
+import { canStartHistoryTerminal, savedCli, editHostTab, hostTabSession, hostWindowTabs, hostWindowTarget } from "../starlink/windowTabs";
 import { isMobileViewport, isTouchDevice } from "../responsive";
 import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalKeySteps, setTerminalGroupFontSize, retryMirroredTerminal, type TerminalCliKind, type TerminalTab } from "../terminalSessions";
 import "@xterm/xterm/css/xterm.css";
@@ -79,11 +79,8 @@ export function RemoteTerminalNotice(props: { tab: TerminalTab; cli?: boolean; s
       if (props.cli || cfg.initCommand?.trim() || cfg.args?.length) return;
       return { snapshot, item, mode, binding: null };
     }
-    const binding = mode === "antigravity" ? meta.agyConversationId :
-      mode === "devin" ? meta.devinSessionId : meta.codexSessionId;
-    if (!props.cli || !binding || (mode === "antigravity" && !cfg.agyAccountId) ||
-        (mode === "codex" && !cfg.codexAccountId)) return;
-    return { snapshot, item, mode, binding };
+    const cli = savedCli(meta);
+    if (props.cli && cli) return { snapshot, item, mode: cli.mode, binding: cli.binding };
   };
   const resume = async () => {
     const plan = recovery();
