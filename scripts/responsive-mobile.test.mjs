@@ -115,6 +115,7 @@ let windowTabs = null;
 let failWindowRead = false;
 let liveTerminals = [];
 let snapshotDelay = 0;
+let exitPty;
 let invalidateWindowTabs;
 let progressItems;
 let emitProgress;
@@ -374,11 +375,14 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
             else reply();
             if (frame.cmd === "terminal_create" || frame.cmd === "terminal_attach") {
               // 合成 PTY 就绪回显，测试不启动任何 CLI 或模型。
-              ws.send({
-                op: "channel", clientId: frame.clientId, index: 0, kind: "json",
+              const channel = {
+                op: "channel", clientId: frame.clientId, kind: "json",
                 chId: Number(frame.payload.onEvent.replace("__CHANNEL__:", "")),
+              };
+              ws.send({ ...channel, index: 0,
                 data: { type: "data", data: [...Buffer.from(frame.cmd === "terminal_create" ? "PTY READY\r\n" : "HOST PTY\r\n")] },
               });
+              exitPty = () => ws.send({ ...channel, index: 1, data: { type: "exit", code: 0 } });
             }
           } catch (err) {
             ws.send({
@@ -938,8 +942,14 @@ async function testCloseHostTab(page) {
   await button("已打开标签").tap();
   const close = t => button("关闭标签 " + t.title);
   assert.ok(await close(c).isDisabled());
+  assert.equal(await page.getByRole("tab", { name: /最近关闭/ }).count(), 0);
+  await button("刷新标签").tap();
   assert.deepEqual(await page.locator(".session-manager-tabs,.mobile-tab-row").evaluateAll(els =>
     els.filter(e => e.scrollWidth > e.clientWidth).map(e => e.className)), []);
+  await close(b).tap();
+  await button("取消").waitFor();
+  await page.goBack();
+  await page.locator(".web-dialog-modal").waitFor({ state: "hidden" });
   await close(b).tap();
   await button("取消").tap();
   await close(b).tap();
@@ -950,13 +960,17 @@ async function testCloseHostTab(page) {
   await page.locator(".web-dialog-text").filter({ hasText: "目标标签已变化" }).waitFor();
   await page.locator(".web-dialog-modal .primary").tap();
   assert.ok(!calls.slice(before).some(([cmd]) => cmd === "close_host_window_tab"));
+  const depth = await page.evaluate(() => history.length);
   for (const t of [b, a]) {
     await close(t).tap();
     await button("关闭标签").tap();
     await close(t).waitFor({ state: "detached" });
   }
   await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
-  await page.locator(".session-search-input .icon-btn").tap();
+  assert.equal(await page.evaluate(() => history.length), depth, "Host close must not duplicate the manager's history entry");
+  await page.goBack();
+  await page.locator(".session-search-modal").waitFor({ state: "hidden" });
+  await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
   await button("搜索会话").tap();
   await page.locator(".session-manager-row").filter({ hasText: a.title }).locator(".session-search-recent-main").tap();
   await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
@@ -1012,6 +1026,13 @@ async function testMirroredTerminal(page) {
   await page.getByRole("button", { name: "重连终端" }).tap();
   await page.locator(".xterm-rows").filter({ hasText: "HOST PTY" }).waitFor({ state: "attached" });
   assert.equal(snapshotDelay, 0);
+  await page.locator('.terminal-pip-icon-btn[aria-label="放大终端"]').tap();
+  await page.waitForFunction(() => history.state?.novaMobile?.layer === true);
+  liveTerminals = [];
+  exitPty();
+  await page.locator(".remote-terminal-notice").filter({ hasText: "未运行" }).waitFor();
+  await page.waitForFunction(() => history.state?.novaMobile?.layer === false);
+  await page.locator(".html-turn").filter({ hasText: "保留下来的回答" }).waitFor();
   assert.deepEqual(calls.slice(before).filter(([cmd]) => cmd === "terminal_attach").map(([,p]) => p.id), ["existing-pty", pty.id]);
   assert.ok(!calls.slice(before).some(([cmd]) => ["terminal_create", "terminal_write", "terminal_close", "terminal_write_prompt"].includes(cmd)));
   windowTabs = null;

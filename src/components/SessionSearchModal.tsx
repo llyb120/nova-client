@@ -78,6 +78,8 @@ function fmtTime(ts: number): string {
 /** 全部会话管理器 + 全局全文搜索（Ctrl/Cmd+K）：支持按项目分组、按收藏/打开/运行/未读/最近关闭筛选，以及收藏、固定、关闭标签、停止任务、删除会话。 */
 export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void>; onClose: () => void }) {
   const [query, setQuery] = createSignal("");
+  const [closing, setClosing] = createSignal(false);
+  let disposed = false;
   const [activeTab, setActiveTab] = createSignal<AllSessionsTab>(untrack(allSessionsInitialTab));
   const [results, setResults] = createSignal<Result[]>([]);
   const [searched, setSearched] = createSignal(false);
@@ -85,7 +87,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   let timer: number | undefined;
   let seq = 0;
 
-  onCleanup(() => window.clearTimeout(timer));
+  onCleanup(() => { disposed = true; window.clearTimeout(timer); });
 
   const visible = createMemo(() => visibleThreadsList(state.threads));
   const threadById = createMemo(() => new Map(visible().map((t) => [t.id, t])));
@@ -253,7 +255,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
       observer.observe(resultsRef, { childList: true, subtree: true });
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || document.querySelector(".web-dialog-modal")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -455,16 +457,19 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     if (ok) await deleteThread(thread.id);
   };
 
-  const [closing, setClosing] = createSignal(false);
   const closeMobileTab = async (id: string, title: string) => {
     const snapshot = hostWindowTabs();
     if (!snapshot) return closeTab(id, { force: true });
     if (closing()) return;
+    if (state.currentId === hostTabThread(id) && document.querySelector("[data-editing], .workspace-dirty:not(:empty)")) {
+      void message("请先处理当前未保存的编辑。", { title: "保留当前标签" });
+      return;
+    }
     setClosing(true);
     try {
       if (await confirm(`在目标电脑上关闭「${title}」？会话记录会保留，终端进程不会因此停止。`,
         { title: "关闭目标机标签", okLabel: "关闭标签", cancelLabel: "取消" })) {
-        await requestHostTabClose(snapshot, id);
+        if (!disposed) await requestHostTabClose(snapshot, id);
       }
     } catch (error) {
       void message(String(error), { title: "未确认关闭", kind: "warning" });
@@ -660,7 +665,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           <input
             ref={inputRef}
             type="search"
-            placeholder="搜索全部会话标题、提问和回复…"
+            placeholder={isMobileViewport() ? "搜索会话和内容" : "搜索全部会话标题、提问和回复…"}
             value={query()}
             onInput={(e) => search(e.currentTarget.value)}
           />
@@ -736,15 +741,23 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             >
               未读 ({unreadList().length})
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab() === "closed" ? "true" : "false"}
-              class={["session-manager-tab", { active: activeTab() === "closed" }]}
-              onClick={() => { setActiveTab("closed"); focusSearch(); }}
-            >
-              最近关闭 ({closedList().length})
-            </button>
+            <Show when={isMobileViewport() && hostWindowTabs()} fallback={
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab() === "closed" ? "true" : "false"}
+                class={["session-manager-tab", { active: activeTab() === "closed" }]}
+                onClick={() => { setActiveTab("closed"); focusSearch(); }}
+              >
+                最近关闭 ({closedList().length})
+              </button>
+            }>
+              {/* The Host publishes only open tabs, never a phone-local recently-closed list. */}
+              <button type="button" class="session-manager-tab" onClick={() => {
+                setActiveTab("open");
+                void refreshHostWindowTabs();
+              }}>刷新标签</button>
+            </Show>
             <Show when={activeTab() === "all" && isMultiProject()}>
               <button
                 type="button"

@@ -237,7 +237,6 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       return resolved;
     });
   };
-  useMobileDismiss(() => isFocused() && isCliSession() && pipMode() === "expanded", () => setPipMode("pip"), "content");
   const [agyTurns, setAgyTurns] = createSignal<AgyTurn[]>([]);
   const [turnsLoadedThreadId, setTurnsLoadedThreadId] = createSignal<string | null>(null);
   let transcriptRef: HtmlTranscriptHandle | undefined;
@@ -374,6 +373,10 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   const cached = untrack(activeTerminalTab);
   if (cached && untrack(cached.mirrorState)) retryMirroredTerminal(cached);
   const disconnected = () => activeTerminalTab()?.mirrorState() && activeTerminalTab();
+  const [startingSavedCli, setStartingSavedCli] = createSignal(false);
+  const showTerminal = () => !disconnected() && !startingSavedCli();
+  useMobileDismiss(() => isFocused() && isCliSession() && showTerminal() && pipMode() === "expanded",
+    () => setPipMode("pip"), "content");
 
   const syncCliPhaseFromBackend = (tid: string, tab: TerminalTab | undefined, isCancelled?: () => boolean) => {
     if (!tab || tab.status() !== "running") return;
@@ -1418,7 +1421,6 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     }
   };
 
-  const [startingSavedCli, setStartingSavedCli] = createSignal(false);
   let resumingCli = false;
   const resumeCliSession = async () => {
     if (resumingCli || !isCliSession()) return;
@@ -1784,7 +1786,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                   }}
                 />
               </div>
-              <Show when={!disconnected() && !startingSavedCli()}>
+              <Show when={showTerminal()}>
                 <TerminalPipOverlay
                   cliKind={cliKind()}
                   threadId={props.threadId}
