@@ -9,6 +9,8 @@
 //!
 //! 帧格式是 `{op, clientId, ...}`；`clientId` 是唯一由中转站解释的字段（定向/广播）。
 
+pub(crate) mod bots;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -66,6 +68,8 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "starlink_connect",
     "starlink_disconnect",
     "starlink_publish_window_tabs",
+    "starlink_claim_bot",
+    "starlink_finish_bot",
     "starlink_claim_tab_edit",
     "starlink_finish_tab_edit",
     "starlink_set_host_enabled",
@@ -1104,6 +1108,7 @@ pub fn starlink_finish_tab_edit(
 }
 
 pub struct StarlinkHost {
+    bot_requests: Mutex<HashMap<String, bots::Pending>>,
     pending_edit: Mutex<Option<PendingTabEdit>>,
     window_tabs: Mutex<WindowTabs>,
     conn: Mutex<Option<HostConn>>,
@@ -1126,6 +1131,7 @@ impl StarlinkHost {
     fn new() -> Self {
         Self {
             window_tabs: Mutex::new(WindowTabs::new()),
+            bot_requests: Mutex::new(HashMap::new()),
             pending_edit: Mutex::new(None),
             conn: Mutex::new(None),
             pairing: Mutex::new(None),
@@ -1433,6 +1439,7 @@ impl StarlinkHost {
                 *slot = None;
             }
         }
+        self.clear_bot_client(client_id);
         let dropped: Vec<u32> = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -1578,6 +1585,7 @@ impl StarlinkHost {
             result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx) => result,
         };
         *self.conn.lock().unwrap() = None;
+        self.bot_requests.lock().unwrap().clear();
         *self.pending_edit.lock().unwrap() = None;
         *self.window_tabs.lock().unwrap() = WindowTabs::new();
         self.relay_binary.store(false, Ordering::Relaxed);
@@ -1658,6 +1666,16 @@ impl StarlinkHost {
                                     }
                                 }
                                 "invoke" => {
+                                    if frame["cmd"] == "host_bot_request" {
+                                        let client = frame["clientId"].as_str().unwrap_or_default().to_owned();
+                                        let host = self.clone();
+                                        let session = host.client_caps(&client).tabs.id;
+                                        let app = app.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            host.dispatch_bot(&app, &client, session, frame).await;
+                                        });
+                                        continue;
+                                    }
                                     // `report_activity` 同步内联处理：
                                     //   1) 严格保证先于紧随其后的 `send_prompt` / `get_thread_view` 生效，绝不竞态丢首段流式输出；
                                     //   2) 按 clientId 独立登记在 `client_active_threads`，不覆盖本机主窗口的 `active_thread`；
@@ -1933,6 +1951,11 @@ async fn dispatch_invoke(
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
     }
+    if matches!(cmd.as_str(), "personal_bot_chat" | "claim_bot_input" | "bot_work_status")
+        || !frame["payload"]["botLink"].is_null()
+    {
+        return fail_text("请由目标机主窗口管理 Bot".into());
+    }
     if cmd == "get_host_window_tabs" {
         let mut snapshot = json!(get_host_window_tabs(app));
         if snapshot.is_object() {
@@ -1940,6 +1963,7 @@ async fn dispatch_invoke(
             if session.is_nil() {
                 return fail_text("目标窗口未连接".into());
             }
+            snapshot["personalBots"] = json!(1);
             snapshot["editSession"] = Value::String(session.to_string());
         }
         return InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": snapshot.to_string()}));
@@ -2117,7 +2141,7 @@ pub async fn starlink_write_local_file(
 }
 
 fn valid_event_name(event: &str) -> bool {
-    !event.is_empty()
+    event != bots::WAKE && !event.is_empty()
         && event.len() <= 128
         && event
             .bytes()

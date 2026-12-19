@@ -1,0 +1,84 @@
+// The main desktop keeps the original #66 database. These projections are
+// deliberately not a serialization of the stored Bot or its prompt.
+import type { SessionProfile } from "../newSession";
+import type { PromptImage } from "../types";
+import { forget, remember, type Bot, type BotSettings, type Task } from "./conversation.ts";
+import { memoryKinds, type Kind } from "./memory.ts";
+
+export type View = Pick<Bot, "id" | "revision" | "name" | "model" | "remember" | "profile" | "worker" |
+  "cwd" | "lines" | "tasks" | "selected" | "pending">;
+export type Entry = Pick<View, "id" | "name">;
+export type Change =
+  | { kind: "select"; task?: string }
+  | { kind: "remember"; key: string; value: string; options: { kind: Kind; scope: string; expectedVersion?: number; expiresAt?: number } }
+  | { kind: "forget"; key: string; scope: string; version: number };
+type Scoped = { id: string; revision: number };
+export type Action =
+  | { kind: "read"; id: string; revision?: number }
+  | { kind: "save"; settings: BotSettings; id?: string; revision?: number }
+  | { kind: "approval"; id: string; task: string }
+  | (Scoped & (Change | { kind: "cancel"; task: string } | { kind: "remove" }
+    | { kind: "send"; text: string; override?: SessionProfile; request: string; images: PromptImage[] }
+    | { kind: "memory"; search: string; offset: number }
+    | { kind: "history" | "tasks"; before: number }));
+
+export const stale = "Bot 已变化，请核对最新内容再操作。";
+export function checkRevision(b: Bot, revision: number) {
+  if (!Number.isSafeInteger(revision) || revision !== b.revision) throw Error(stale);
+}
+
+export function changeBot(b: Bot, action: Change) {
+  switch (action.kind) {
+    case "select":
+      if (action.task && !b.tasks.some(t => t.id === action.task)) throw Error(stale);
+      b.selected = action.task;
+      return;
+    case "remember": {
+      const { kind, scope, expiresAt, expectedVersion } = action.options;
+      if (!Object.hasOwn(memoryKinds, kind)) throw Error("未知记忆类型");
+      remember(b, action.key, action.value, "manual", { kind, scope, expiresAt, expectedVersion });
+      return;
+    }
+    case "forget": forget(b, action.key, action.scope, action.version); return;
+    default: throw Error("未知操作");
+  }
+}
+
+export function matching(b: Pick<Bot, "memory">, filter: string, now: number) {
+  const q = filter.trim().toLowerCase();
+  return b.memory.filter(m => (!m.expiresAt || m.expiresAt > now) &&
+    [m.key, m.value, m.scope, memoryKinds[m.kind]].some(s => s.toLowerCase().includes(q)))
+    .sort((a, b) => b.version - a.version);
+}
+
+export function memoryPage(b: Bot, search: string, offset: number) {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw Error(stale);
+  const rows = matching(b, search, Date.now());
+  return { items: rows.slice(offset, offset + 20), more: rows.length > offset + 20 };
+}
+
+export function page<T>(items: T[], before: number) {
+  if (!Number.isSafeInteger(before) || before < 0 || before > items.length) throw Error(stale);
+  return items.slice(Math.max(0, before - 32), before);
+}
+
+export function snapshot(bots: Bot[], id: string, revision?: number) {
+  const index = bots.map(({id, name}) => ({id, name}));
+  const b = bots.find(b => b.id === id) ?? bots[0];
+  if (!b || (b.id === id && b.revision === revision)) return { index };
+  const { name, model, profile, worker, cwd, remember, pending, selected, lines, tasks } = b;
+  const recent = page(lines, lines.length);
+  const links = new Set(recent.map(l => l.task));
+  const visible = tasks.filter((t, i) => i >= tasks.length - 32 || t.id === selected || links.has(t.id) ||
+    ["running","waiting","starting","cancelling"].includes(t.phase));
+  const bot: View = { id: b.id, revision: b.revision, name, model, profile, worker, cwd, remember,
+    selected, pending, lines: recent, tasks: visible };
+  return { index, bot, lineCount: lines.length, taskCursor: Math.max(0, tasks.length - 32) };
+}
+
+export function earlier(b: Bot, kind: "tasks" | "history", before: number) {
+  const lines = kind === "history" ? page(b.lines, before) : [];
+  const links = new Set(lines.map(l => l.task));
+  const tasks: Task[] = kind === "tasks" ? page(b.tasks, before) : b.tasks.filter(t => links.has(t.id));
+  return { lines, tasks };
+}

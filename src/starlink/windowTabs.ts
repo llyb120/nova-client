@@ -12,6 +12,7 @@ interface WindowTabs {
   version: 1;
   canClose?: boolean;
   editSession?: string;
+  personalBots?: number;
   window: "main";
   source: string;
   revision: number;

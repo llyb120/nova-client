@@ -28,7 +28,9 @@ export async function menuRevision(id?: string) {
   const preset = terminalMenu(id);
   if (!preset) return;
   const bytes = new TextEncoder().encode(JSON.stringify(preset));
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  // HTTP Starlink pages may lack SubtleCrypto. Keep the identical preset fingerprint.
+  const digest = crypto.subtle ? await crypto.subtle.digest("SHA-256", bytes)
+    : (await import("@noble/hashes/sha2.js")).sha256(bytes);
   return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
 }
 
