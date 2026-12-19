@@ -66,6 +66,7 @@ import {
 } from "./sessionTabsStore";
 import { WebDialogHost } from "./components/WebDialogHost";
 import { IconChevron, IconChevronLeft, IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
+import { StageRail } from "./components/StageRail";
 import { mobileTabMenu, setMobileTabMenu, isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
 import { canGoBack, mobileDismiss, mountMobileBack } from "./starlink/mobileHistory";
 import { pendingWebDialog, resolveWebDialog } from "./starlink/webFiles";
@@ -254,6 +255,9 @@ function MobileBar() {
           <Show when={showOpenTabs()}>{hostWindowTabsNotice() || `${openTabIds().length} 个标签`} · </Show>{connection()}
         </small>
       </button>
+      <Show keyed when={state.view === "home" && state.currentId}>
+        {id => <StageRail threadId={id} columnId={focusedColumnId()} mobile />}
+      </Show>
       <button type="button" aria-label="搜索会话" onClick={() => openAllSessionsModal("all")}><IconSearch size={18} /></button>
       <Show when={canOpenWorkspace()}>
         <button type="button" aria-label="打开工作区" onClick={() => setWorkspaceLayout({ open: true })}>
@@ -329,7 +333,7 @@ export default function App() {
       return !!thread && (!(route.mirrored || thread.terminalThread) || isHostWindowThread(route.id));
     },
     route => {
-      if (route.id) void activateTab(route.id, { exactThread: true }).catch(error => showToast(String(error)));
+      if (route.id) void activateTab(route.id, { exactThread: true, viewOnly: true }).catch(error => showToast(String(error)));
       else {
         setView(route.view);
         if (route.view === "home" && state.currentId) closeThread();
@@ -435,7 +439,7 @@ export default function App() {
       <Show when={effectsReady()}><SkyBackdrop atlas={state.view === "home" && !state.currentId} /></Show>
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
 
-      <Show when={isWebStarlinkMode()}><WebDialogHost /></Show>
+      <Show when={isWebStarlinkMode()}><Portal><WebDialogHost /></Portal></Show>
       <Show when={isMobileViewport() && !rightDockDocked()}><MobileBar /></Show>
       <div class="app-workbench">
         {/* 左侧 52px 贯通窄轨：顶部 44px 承接 Nova 图标 + 下方 Sidebar */}

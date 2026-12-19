@@ -1,5 +1,6 @@
+import { isMobileViewport } from "../responsive";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
-import { createTerminalTab, ensureTerminalTabStarted, getTerminalGroup } from "../terminalSessions";
+import { createTerminalTab, ensureTerminalTabStarted, getTerminalGroup, type TerminalCliKind } from "../terminalSessions";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
 import "./TerminalPipOverlay.css";
@@ -155,6 +156,7 @@ export function TerminalPipOverlay(props: {
   restoreMode?: "pip" | "expanded";
   onModeChange: (mode: TerminalPipMode) => void;
   cliLabel: string;
+  cliKind?: TerminalCliKind | null;
   cwd: string;
   initCommand?: string;
   altScreen?: boolean;
@@ -206,6 +208,7 @@ export function TerminalPipOverlay(props: {
           try {
             const tab = createTerminalTab(group, tid, props.cwd, {
               initCommand: props.initCommand,
+              expectedCli: props.cliKind,
               fontSize: props.fontSize,
               altScreen: props.altScreen,
               allowResume: true,
@@ -378,6 +381,7 @@ export function TerminalPipOverlay(props: {
           <div class="terminal-pip-expanded-actions">
             <button
               type="button"
+              hidden={isMobileViewport()}
               class="terminal-pip-action-btn"
               title="缩回右下角画中画小窗"
               onClick={() => props.onModeChange("pip")}
@@ -401,6 +405,7 @@ export function TerminalPipOverlay(props: {
           class="terminal-pip-expanded-body"
         >
           <WorkspaceTerminal
+            cliKind={props.cliKind}
             threadId={props.threadId}
             cwd={props.cwd}
             initCommand={props.initCommand}
@@ -419,7 +424,7 @@ export function TerminalPipOverlay(props: {
 
   return (
     <>
-      <Show when={props.mode === "minimized"}>
+      <Show when={!isMobileViewport() && props.mode === "minimized"}>
         <div
           class={[
             "terminal-pip-pill",
@@ -520,6 +525,7 @@ export function TerminalPipOverlay(props: {
               style={{ transform: `scale(${pipScale().toFixed(4)})` }}
             >
               <WorkspaceTerminal
+                cliKind={props.cliKind}
                 threadId={props.threadId}
                 cwd={props.cwd}
                 initCommand={props.initCommand}

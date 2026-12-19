@@ -70,6 +70,8 @@ function createHarness(overrides = {}) {
   const reloadListener = section('    listen<{ threadId: string }>("acp:reload",', '    // 团队/漫游中转站事件').trim().replace(/,$/, ";");
 
   const deps = {
+    hostWindowTabs: () => overrides.openOnHost ? {} : null,
+    createdThreadPaneBridge: { openOnHost: overrides.openOnHost },
     LruMap,
     state,
     api,
@@ -146,6 +148,18 @@ function createHarness(overrides = {}) {
     ...runtime,
   };
 }
+
+test("Starlink only requests a target tab on explicit navigation, never restore or reload", async () => {
+  const opened = [];
+  const h = createHarness({ openOnHost: id => opened.push(id) });
+  await h.openThread("restored", { viewOnly: true });
+  h.emit("acp:reload", { threadId: "restored" });
+  assert.deepEqual(opened, []);
+  await h.openThread("chosen");
+  await h.openThread("chosen");
+  await h.openThread("previous", { viewOnly: true });
+  assert.deepEqual(opened, ["chosen"]);
+});
 
 test("thread:meta-changed 和 thread:cwd-changed 原地更新缓存且不清除过期标记、不覆盖未传字段", async () => {
   const h = createHarness({

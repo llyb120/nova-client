@@ -217,14 +217,17 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
   const source = readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8");
   assert.match(source, /缓存命中率（当前会话累计）/);
   const file = ts.createSourceFile("Composer.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let stats;
+  let stats, hasUsage;
   const visit = node => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === "hasUsage") hasUsage = node;
+
     if (ts.isJsxElement(node) && node.openingElement.attributes.properties.some(attr => attr.getText(file) === 'class="composer-run-stats"')) stats = node.parent;
     ts.forEachChild(node, visit);
   };
   visit(file);
   assert.ok(stats);
-  const code = transformSync(`const view = ${stats.getText(file)};`, { loader: "tsx", jsxFactory: "h", jsxFragment: "Fragment", target: "esnext" }).code;
+  assert.ok(hasUsage);
+  const code = transformSync(`const ${hasUsage.getText(file)}; const view = ${stats.getText(file)};`, { loader: "tsx", jsxFactory: "h", jsxFragment: "Fragment", target: "esnext" }).code;
   const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", `${code}; return view;`);
   const h = (tag, props, ...children) => typeof tag === "function" ? tag({ ...props, children }) : children.join("");
   const Show = ({ when, children, fallback }) => when ? children.map(child => typeof child === "function" ? child(() => when) : child).join("") : fallback ?? "";

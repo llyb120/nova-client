@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { pickQuotaBuckets, quotaTone } from "../antigravityQuota";
@@ -26,6 +27,7 @@ export function TerminalCodexHandoffPicker(props: {
   currentAccountId?: string | null;
 }) {
   const [opened, setOpened] = createSignal(false);
+  useMobileDismiss(opened, () => { if (!busy()) setOpened(false); });
   const [submittingId, setSubmittingId] = createSignal<string | null>(null);
   const [extraNote, setExtraNote] = createSignal("");
   const [statusMsg, setStatusMsg] = createSignal("");

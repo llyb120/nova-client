@@ -1,3 +1,5 @@
+import { MobileChatSheet } from "./MobileChatSheet";
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
@@ -14,6 +16,7 @@ import type { ThreadMeta } from "../types";
 export interface StageRailProps {
   threadId?: string | null;
   horizontal?: boolean;
+  mobile?: boolean;
   columnId?: string;
 }
 
@@ -135,49 +138,63 @@ export function StageRail(props: StageRailProps) {
     }
   };
 
+  const [open, setOpen] = createSignal(false);
+  useMobileDismiss(() => !!props.mobile && !!stageContextMenu(), () => setStageContextMenu(null));
+  const rail = () => (
+    <aside class={["stage-rail", { horizontal: !!props.horizontal }]} aria-label="会话阶段导航">
+      <div class="stage-rail-count">
+        {stageThreads().length} {stageThreads().some((t) => isStageTitle(t.title)) ? "个节点" : "个事件"}
+      </div>
+      <For each={stageThreads()}>
+        {(thread, index) => (
+          <button
+            type="button"
+            class={[
+              "stage-rail-item",
+              {
+                active: thread.id === (pendingStageId() ?? activeThreadId()),
+                running: !!state.running[thread.id],
+                unread: stageUnread(thread) > 0,
+                subagent: thread.subagent,
+              },
+            ]}
+            title={thread.title}
+            onPointerDown={() => markThreadSwitchPointerDown()}
+            onClick={() => {
+              setStageContextMenu(null);
+              setOpen(false);
+              void jumpToStage(thread.id);
+            }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (!isSubagent() && !thread.subagent) {
+                setStageContextMenu({ x: event.clientX, y: event.clientY, thread });
+              }
+            }}
+          >
+            <span>{stageName(thread)}</span>
+            <small>{thread.subagent ? `分身 · 并行${state.running[thread.id] ? " · 执行中" : ""}` : index() + 1}</small>
+            <Show when={stageUnread(thread) > 0}>
+              <span class="thread-unread-badge">{stageUnread(thread) > 9 ? "9+" : stageUnread(thread)}</span>
+            </Show>
+          </button>
+        )}
+      </For>
+    </aside>
+  );
   return (
     <>
       <Show when={showStageRail()}>
-        <aside class={["stage-rail", { horizontal: !!props.horizontal }]} aria-label="会话阶段导航">
-          <div class="stage-rail-count">
-            {stageThreads().length} {stageThreads().some((t) => isStageTitle(t.title)) ? "个节点" : "个事件"}
-          </div>
-          <For each={stageThreads()}>
-            {(thread, index) => (
-              <button
-                type="button"
-                class={[
-                  "stage-rail-item",
-                  {
-                    active: thread.id === (pendingStageId() ?? activeThreadId()),
-                    running: !!state.running[thread.id],
-                    unread: stageUnread(thread) > 0,
-                    subagent: thread.subagent,
-                  },
-                ]}
-                title={thread.title}
-                onPointerDown={() => markThreadSwitchPointerDown()}
-                onClick={() => {
-                  setStageContextMenu(null);
-                  void jumpToStage(thread.id);
-                }}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (!isSubagent() && !thread.subagent) {
-                    setStageContextMenu({ x: event.clientX, y: event.clientY, thread });
-                  }
-                }}
-              >
-                <span>{stageName(thread)}</span>
-                <small>{thread.subagent ? `分身 · 并行${state.running[thread.id] ? " · 执行中" : ""}` : index() + 1}</small>
-                <Show when={stageUnread(thread) > 0}>
-                  <span class="thread-unread-badge">{stageUnread(thread) > 9 ? "9+" : stageUnread(thread)}</span>
-                </Show>
-              </button>
-            )}
-          </For>
-        </aside>
+        <Show when={props.mobile} fallback={rail()}>
+          <button type="button" class="mobile-stage-trigger" aria-haspopup="dialog"
+            aria-expanded={open() ? "true" : "false"} onClick={() => setOpen(true)}>
+            阶段 <span>{stageThreads().length}</span>
+          </button>
+          <Show when={open()}>
+            <MobileChatSheet title="会话阶段" onClose={() => setOpen(false)}>{rail()}</MobileChatSheet>
+          </Show>
+        </Show>
       </Show>
       <Portal>
         <Show when={!isSubagent() && stageContextMenu()} keyed>

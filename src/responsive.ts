@@ -35,8 +35,15 @@ export function initResponsiveLayout(): void {
     const viewport = window.visualViewport;
     if (viewport && viewport.scale !== 1) return;
     const height = Math.round(viewport?.height ?? window.innerHeight);
+    const heightChanged = height > 0 && root.style.getPropertyValue("--app-height") !== height + "px";
     if (height > 0) root.style.setProperty("--app-height", height + "px");
     root.style.setProperty("--app-top", Math.round(viewport?.offsetTop ?? 0) + "px");
+    if (heightChanged && mobile.matches) {
+      // Chromium can leave the focused preset below the newly resized
+      // scrollport. Don't move it while the user is just scrolling.
+      document.querySelector<HTMLElement>(".terminal-settings .field-input:focus")
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   };
   const schedule = () => { if (!pending) pending = requestAnimationFrame(update); };
   update();

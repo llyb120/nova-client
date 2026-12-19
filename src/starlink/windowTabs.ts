@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 
 export interface WindowTab {
@@ -9,6 +10,8 @@ export interface WindowTab {
 
 interface WindowTabs {
   version: 1;
+  canClose?: boolean;
+  editSession?: string;
   window: "main";
   source: string;
   revision: number;
@@ -51,12 +54,26 @@ export function isHostWindowThread(threadId: string): boolean {
   return !!hostWindowTabs()?.tabs.some(t => t.threadId === threadId || t.rootId === threadId);
 }
 
+// Standalone/headless history retains its explicit launch action. A
+// pending/failed window read cannot make a mirrored tab launchable.
+export function canStartHistoryTerminal(threadId: string): boolean {
+  const snapshot = hostWindowTabs();
+  return snapshot === unsupported || (!!snapshot?.revision && !isHostWindowThread(threadId));
+}
+
 interface WindowReader {
   target: () => string;
   read: () => Promise<WindowTabs | null>;
+  close: (tab: CloseRequest) => Promise<void>;
+  edit: (tab: EditRequest) => Promise<void>;
 }
 let reader: WindowReader | undefined;
 let readGeneration = 0;
+let snapshotTarget = "";
+
+export function hostWindowTarget(): string {
+  return reader?.target() ?? "";
+}
 
 export function clearHostWindowTabs() {
   reader = undefined;
@@ -91,8 +108,90 @@ export async function refreshHostWindowTabs() {
     setHostWindowTabs(snapshot === null ? unsupported : unavailable);
     return;
   }
+  snapshotTarget = target;
   setHostWindowTabs(previous =>
-    previous && previous.source === snapshot.source && previous.revision >= snapshot.revision ? previous : snapshot);
+    previous && previous.source === snapshot.source && previous.editSession === snapshot.editSession && previous.revision >= snapshot.revision ? previous : snapshot);
+}
+
+type CloseRequest = Pick<WindowTabs, "window" | "source" | "revision"> & Pick<WindowTab, "rootId" | "threadId">;
+
+type TabAction = { kind: "open" } | { kind: "close" } | { kind: "pin"; pinned: boolean } |
+  { kind: "move"; anchor: string; after: boolean };
+type EditRequest = CloseRequest & { session: string; sequence: number; action: TabAction };
+
+export function hostTabSession() {
+  const snapshot = hostWindowTabs();
+  return snapshot?.revision && snapshotTarget === hostWindowTarget() ? snapshot.editSession : undefined;
+}
+
+let sequence = 0;
+let edits = Promise.resolve();
+const opening = new Map<string, Promise<void>>();
+
+// Serialize edits from one viewer. Never replay after a timeout or carry a
+// queued action into another connection. A snapshot alone drives the strip.
+export function editHostTab(snapshot: WindowTabs, rootId: string, threadId: string, action: TabAction) {
+  const connection = reader;
+  const session = snapshot.editSession;
+  const run = async () => {
+    const current = hostWindowTabs();
+    if (!connection || reader !== connection || !snapshotTarget || connection.target() !== snapshotTarget ||
+        !current || current.source !== snapshot.source || current.editSession !== session ||
+        (current !== snapshot && action.kind !== "open")) {
+      throw new Error("目标标签已变化，请重新选择");
+    }
+    if (action.kind === "open" && current.tabs.some(t => t.rootId === rootId)) return;
+    const { window, source, revision } = current;
+    const tab = { window, source, revision, rootId, threadId };
+    try {
+      if (session) await connection.edit({ ...tab, session, sequence: ++sequence, action });
+      else if (action.kind === "close" && current.canClose === true) await connection.close(tab);
+      else throw new Error("目标机不支持修改窗口标签");
+    } finally {
+      if (reader === connection && hostWindowTabs()?.editSession === session) await refreshHostWindowTabs();
+    }
+  };
+  const task = edits.then(run);
+  edits = task.catch(() => {});
+  return task;
+}
+
+export function requestHostTabOpen(rootId: string, threadId: string, session: string | undefined) {
+  const snapshot = hostWindowTabs();
+  if (!snapshot || snapshot.tabs.some(t => t.rootId === rootId)) return Promise.resolve();
+  if (!session || snapshot.editSession !== session || session !== hostTabSession()) {
+    return Promise.reject(new Error("当前仅查看会话，未添加到目标机标签"));
+  }
+  const key = JSON.stringify([session, rootId]);
+  const pending = opening.get(key);
+  if (pending) return pending;
+  const request = editHostTab(snapshot, rootId, threadId, { kind: "open" }).finally(() => opening.delete(key));
+  opening.set(key, request);
+  return request;
+}
+
+export async function requestHostTabClose(snapshot: WindowTabs, rootId: string) {
+  const tab = snapshot.tabs.find(t => t.rootId === rootId);
+  if (snapshot !== hostWindowTabs() || snapshot.canClose !== true || !tab || tab.pinned) {
+    throw new Error("目标标签已变化，请重新选择");
+  }
+  return editHostTab(snapshot, rootId, tab.threadId, { kind: "close" });
+}
+
+// A forwarded event is only a wake-up. Refresh missing metadata before
+// claiming the one-shot command from the local main window.
+export function listenForTabEdits(prepare: (tab: EditRequest) => Promise<void>,
+  apply: (tab: EditRequest) => Promise<string | null>) {
+  return listen<string>("window-tabs:edit-request", async ({ payload: id }) => {
+    const claim = (inspect: boolean) => invoke<EditRequest>("starlink_claim_tab_edit", { id, inspect }).catch(() => null);
+    const preview = await claim(true);
+    if (!preview) return;
+    const ready = await prepare(preview).then(() => true, () => false);
+    const tab = await claim(false);
+    if (!tab) return;
+    const error = ready ? await apply(tab).catch(() => "无法修改目标标签，请检查目标电脑") : "无法读取目标会话";
+    await invoke("starlink_finish_tab_edit", { id, error }).catch(() => {});
+  });
 }
 
 // Serialise local IPC writes. A slow publish must never win over a newer

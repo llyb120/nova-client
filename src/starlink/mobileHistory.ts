@@ -101,10 +101,15 @@ export function mountMobileBack(
       if (!replace) index++;
       routes.length = index + 1;
       routes[index] = route;
-      write(!replace && !layer);
+      // If a Host close changes the selection underneath an open manager,
+      // its existing history entry still points at this same route index.
+      // Replacing it and pushing the manager again would swallow one Back.
+      if (!replace || !layer || !marker()?.layer) {
+        write(!replace && !layer);
+        layer = undefined;
+        reopen = undefined;
+      }
       resuming = false;
-      layer = undefined;
-      reopen = undefined;
     }
     setCanGoBack(index > 0);
     if (next) {

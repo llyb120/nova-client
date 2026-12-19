@@ -1,3 +1,4 @@
+import { isMobileViewport } from "../responsive";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { FateHeader } from "./ThemeScenes";
 import { listen } from "@tauri-apps/api/event";
@@ -64,6 +65,7 @@ import {
   createTerminalTab,
   getTerminalGroup,
   registerTerminalReclaimGuard,
+  retryMirroredTerminal,
   sendTerminalCancel,
   sendTerminalInput,
   sendTerminalKeySteps,
@@ -100,7 +102,8 @@ import {
   unregisterCurrentSessionActions,
 } from "../sessionTabsStore";
 import "./HtmlTurn.css";
-import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
+import { hostWindowTarget } from "../starlink/windowTabs";
+import WorkspaceTerminal, { confirmRemoteStart, RemoteTerminalNotice, type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
 
 
@@ -235,7 +238,6 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       return resolved;
     });
   };
-  useMobileDismiss(() => isFocused() && isCliSession() && pipMode() === "expanded", () => setPipMode("pip"), "content");
   const [agyTurns, setAgyTurns] = createSignal<AgyTurn[]>([]);
   const [turnsLoadedThreadId, setTurnsLoadedThreadId] = createSignal<string | null>(null);
   let transcriptRef: HtmlTranscriptHandle | undefined;
@@ -367,6 +369,15 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   };
 
   const activeTerminalTab = () => getTerminalGroup(`thread:${props.threadId}`).tabs()[0];
+
+  // An exited mirror can be cached while the desktop starts a new PTY.
+  const cached = untrack(activeTerminalTab);
+  if (cached && untrack(cached.mirrorState)) retryMirroredTerminal(cached);
+  const disconnected = () => activeTerminalTab()?.mirrorState() && activeTerminalTab();
+  const [startingSavedCli, setStartingSavedCli] = createSignal(false);
+  const showTerminal = () => !disconnected() && !startingSavedCli();
+  useMobileDismiss(() => isFocused() && isCliSession() && showTerminal() && pipMode() === "expanded",
+    () => setPipMode("pip"), "content");
 
   const syncCliPhaseFromBackend = (tid: string, tab: TerminalTab | undefined, isCancelled?: () => boolean) => {
     if (!tab || tab.status() !== "running") return;
@@ -774,7 +785,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
 
   const autoSendState = () => {
     const tab = activeTerminalTab();
-    if (terminalInteracted() || tab?.error() || tab?.status() === "error" || tab?.status() === "exited") return "cancelled" as const;
+    if (tab?.mirror || terminalInteracted() || tab?.error() || tab?.status() === "error" || tab?.status() === "exited") return "cancelled" as const;
     // shortcut: 除空闲信号外额外等待短暂输出静默，避开 TUI 初始化/resize 未稳态导致首字被吞。
     const readyByMode = isManagedCliMode();
     return readyByMode && tab?.status() === "running" && idleSessionId() === tab.id && settledIdleSessionId() === tab.id
@@ -1291,6 +1302,10 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   };
 
   const handleStopParkedSwarm = async (tab: TerminalTab) => {
+    if (tab.mirror) {
+      showToast("请在目标电脑上停止并恢复蜂群");
+      return;
+    }
     if (stoppingSwarm) return;
     stoppingSwarm = true;
     const tid = props.threadId;
@@ -1414,6 +1429,11 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     const tab = activeTerminalTab();
     resumingCli = true;
     try {
+      if (tab?.mirror && (!await confirmRemoteStart(tab, true) || disposedView ||
+          props.threadId !== tid || tab !== activeTerminalTab())) return;
+      // While replacing the disconnected viewer, the PiP mount effect must
+      // not claim the temporarily empty group and initiate another lookup.
+      if (tab?.mirror) setStartingSavedCli(true);
       holdTerminalPromptQueue(tid);
       resetLiveCliSessionState(tid);
       resetBriefSentRevision(tid);
@@ -1424,10 +1444,13 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         fontSize: state.settings?.terminalFontSize ?? 13,
         altScreen: untrack(isAgySession) || untrack(isCodexSession),
         allowResume: true,
+        expectedCli: cliKind(),
+        confirmedStart: !!tab?.mirror,
       };
       if (tab) {
         await closeTerminalTab(group, tab);
       }
+      if (tab?.mirror && tab.target !== hostWindowTarget()) return;
       if (!disposedView && untrack(() => props.threadId) === tid && group.tabs().length === 0) {
         createTerminalTab(group, tid, targetCwd, opts);
       }
@@ -1435,6 +1458,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     } catch (error) {
       if (!disposedView) showToast(`恢复 CLI 会话失败：${String(error)}`);
     } finally {
+      setStartingSavedCli(false);
       resumingCli = false;
     }
   };
@@ -1540,7 +1564,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           : isCodexSession()
             ? (agyLiveModelLabel() || codexModelLabel())
             : "";
-      return { tid, cli, cliName, modelLabel, wsOpen };
+      return { tid, cli, cliName, modelLabel, wsOpen, mirror: activeTerminalTab()?.mirror };
     },
     (snap) => {
       if (!snap) return;
@@ -1549,7 +1573,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         kind: "terminal",
         cliLabel: snap.cli ? snap.cliName : "终端",
         modelLabel: snap.modelLabel,
-        canResumeCli: snap.cli,
+        canResumeCli: snap.cli && !snap.mirror,
         resumeCliSession: () => { void resumeCliSession(); },
         canToggleWorkspace: true,
         workspaceOpen: snap.wsOpen,
@@ -1617,6 +1641,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
               </Show>
               <div ref={bindTerminalBodyRef} class="terminal-session-body">
                 <WorkspaceTerminal
+                  cliKind={cliKind()}
                   threadId={props.threadId}
                   cwd={cwd()}
                   initCommand={initCommand()}
@@ -1668,7 +1693,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                     const asks = () => turn()?.asks ?? [];
                     const hasPendingAsk = () => asks().some((a) => a.status === "pending");
                     const showPendingStrip = () =>
-                      !hasPendingAsk() &&
+                      !isMobileViewport() && !hasPendingAsk() &&
                       isLast() &&
                       (isRunningAgyPhase(agyPhase()) || hasPendingOptimistic());
                     const showErrorNote = () =>
@@ -1762,39 +1787,50 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                   }}
                 />
               </div>
-              <TerminalPipOverlay
-                threadId={props.threadId}
-                mode={pipMode()}
-                restoreMode={pipRestoreMode()}
-                onModeChange={setPipMode}
-                cliLabel={cliDisplayName()}
-                cwd={cwd()}
-                initCommand={initCommand()}
-                altScreen={isAgySession() || isCodexSession()}
-                statusSummary={terminalStatusSummary()}
-                agentStateLabel={agentState()?.label}
-                agentStateTone={agentState()?.tone}
-                attention={
-                  agyPhase() === "reviewing" ||
-                  agyPhase() === "error" ||
-                  activeTerminalTab()?.status() === "error"
-                }
-                focused={isFocused()}
-                fontSize={state.settings?.terminalFontSize ?? 13}
-                hostEl={() => pipHostRef}
-                onTerminalBodyRef={bindTerminalBodyRef}
-              />
+              <Show when={showTerminal()}>
+                <TerminalPipOverlay
+                  cliKind={cliKind()}
+                  threadId={props.threadId}
+                  mode={isMobileViewport() && pipMode() !== "expanded" ? "minimized" : pipMode()}
+                  restoreMode={pipRestoreMode()}
+                  onModeChange={setPipMode}
+                  cliLabel={cliDisplayName()}
+                  cwd={cwd()}
+                  initCommand={initCommand()}
+                  altScreen={isAgySession() || isCodexSession()}
+                  statusSummary={terminalStatusSummary()}
+                  agentStateLabel={agentState()?.label}
+                  agentStateTone={agentState()?.tone}
+                  attention={
+                    agyPhase() === "reviewing" ||
+                    agyPhase() === "error" ||
+                    activeTerminalTab()?.status() === "error"
+                  }
+                  focused={isFocused()}
+                  fontSize={state.settings?.terminalFontSize ?? 13}
+                  hostEl={() => pipHostRef}
+                  onTerminalBodyRef={bindTerminalBodyRef}
+                />
+              </Show>
             </div>
             <footer class="chat-foot">
-              <Show when={isAgySession() || isCodexSession()}>
+              <Show when={disconnected()} keyed>
+                {tab => <RemoteTerminalNotice tab={tab} cli start={() => void resumeCliSession()} />}
+              </Show>
+              <Show when={!isMobileViewport() && (isAgySession() || isCodexSession())}>
                 <div class="chat-foot-meta-row">
                   <SessionDelegateBar threadId={props.threadId} />
                 </div>
               </Show>
               <TerminalComposer
                 threadId={props.threadId}
+                mobileStatus={agentState()?.label || (isComposerRunning() ? "执行中" : "就绪")}
+                mobileTerminal={showTerminal() ? handleFocusTerminal : undefined}
                 barSlot={
                   <>
+                    <Show when={isMobileViewport() && (isAgySession() || isCodexSession())}>
+                      <SessionDelegateBar threadId={props.threadId} />
+                    </Show>
                     <Show when={isAgySession()}>
                       <TerminalAgyHandoffPicker
                         threadId={props.threadId}
@@ -1810,33 +1846,35 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                       />
                       <CodexQuotaBadge accountId={codexAccountId()} />
                     </Show>
-                    <button
-                      type="button"
-                      class={["terminal-composer-attach", "terminal-pip-toggle", { active: pipMode() !== "minimized" }]}
-                      title={
-                        pipMode() === "expanded"
-                          ? "缩回画中画小窗"
-                          : pipMode() === "pip"
-                            ? "放大 CLI 终端进行操作"
-                            : pipRestoreMode() === "expanded"
-                              ? "恢复放大 CLI 终端"
-                              : "显示 CLI 画中画小窗"
-                      }
-                      onClick={() =>
-                        setPipMode((m) => (m === "minimized" ? pipRestoreMode() : m === "pip" ? "expanded" : "pip"))
-                      }
-                    >
-                      <IconTerminal size={13} />
-                      <span>
-                        {pipMode() === "expanded"
-                          ? "缩回小窗"
-                          : pipMode() === "pip"
-                            ? "放大终端"
-                            : pipRestoreMode() === "expanded"
-                              ? "恢复终端"
-                              : "终端小窗"}
-                      </span>
-                    </button>
+                    <Show when={!isMobileViewport() && !disconnected()}>
+                      <button
+                        type="button"
+                        class={["terminal-composer-attach", "terminal-pip-toggle", { active: pipMode() !== "minimized" }]}
+                        title={
+                          pipMode() === "expanded"
+                            ? "缩回画中画小窗"
+                            : pipMode() === "pip"
+                              ? "放大 CLI 终端进行操作"
+                              : pipRestoreMode() === "expanded"
+                                ? "恢复放大 CLI 终端"
+                                : "显示 CLI 画中画小窗"
+                        }
+                        onClick={() =>
+                          setPipMode((m) => (m === "minimized" ? pipRestoreMode() : m === "pip" ? "expanded" : "pip"))
+                        }
+                      >
+                        <IconTerminal size={13} />
+                        <span>
+                          {pipMode() === "expanded"
+                            ? "缩回小窗"
+                            : pipMode() === "pip"
+                              ? "放大终端"
+                              : pipRestoreMode() === "expanded"
+                                ? "恢复终端"
+                                : "终端小窗"}
+                        </span>
+                      </button>
+                    </Show>
                   </>
                 }
                 agy

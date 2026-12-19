@@ -2555,7 +2555,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               </div>
             </section>
 
-            <section class="settings-group">
+            <section class="settings-group terminal-settings">
               <h3 class="settings-group-title">终端会话</h3>
               <div class="terminal-menu-config">
                 <div class="session-shortcut-head">

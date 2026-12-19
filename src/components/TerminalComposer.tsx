@@ -1,5 +1,6 @@
 import { useMobileDismiss } from "../starlink/mobileHistory";
-import { isTouchDevice } from "../responsive";
+import { MobileChatSheet } from "./MobileChatSheet";
+import { isMobileViewport, isTouchDevice } from "../responsive";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -70,12 +71,18 @@ export function TerminalComposer(props: {
   onSendQueuedNow?: (item: TerminalQueuedPrompt, steerNow: boolean) => void;
   topSlot?: JSX.Element;
   barSlot?: JSX.Element;
+  mobileStatus?: string;
+  mobileTerminal?: () => void;
 }) {
   let draftThreadId = untrack(() => props.threadId);
   const initialDraft = takeSessionDraft(terminalDraftKey(draftThreadId));
   const [text, setText] = createSignal(initialDraft?.text ?? "");
   const [sending, setSending] = createSignal(false);
   const [autoPending, setAutoPending] = createSignal(false);
+  const compact = () => props.agy && isMobileViewport();
+  const [sheet, setSheet] = createSignal<"tasks" | "more" | null>(null);
+  const dismiss = () => { setSheet(null); };
+  createEffect(() => [props.threadId, compact()], dismiss);
   const [showFinishedTasks, setShowFinishedTasks] = createSignal(false);
   const [swarmExpandedOverride, setSwarmExpandedOverride] = createSignal<boolean | null>(null);
   const [runClock, setRunClock] = createSignal(Date.now());
@@ -611,8 +618,21 @@ export function TerminalComposer(props: {
     return "Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴截图/文件与拖入附件";
   };
 
-  return (
-    <div class="terminal-composer-stack">
+  const fillButton = () => (
+    <Show when={props.agy}>
+      <button
+        type="button"
+        class="terminal-composer-fill"
+        disabled={empty() || (!props.terminalReady && !props.starting) || sending()}
+        title="仅将内容粘贴到 CLI 输入框，不自动回车"
+        onClick={() => { dismiss(); void submit(false); }}
+      >
+        仅填入
+      </button>
+    </Show>
+  );
+  const taskPanels = () => (
+    <>
       <Show when={swarm()}>
         {(sw) => (
           <section
@@ -644,7 +664,7 @@ export function TerminalComposer(props: {
                   type="button"
                   class="terminal-swarm-action"
                   title="放大终端并打开 /agents 查看或按 K 终止单个蜂群成员"
-                  onClick={() => props.onManageSwarmAgents?.()}
+                  onClick={() => { dismiss(); props.onManageSwarmAgents?.(); }}
                 >
                   管理
                 </button>
@@ -654,7 +674,7 @@ export function TerminalComposer(props: {
                   type="button"
                   class="terminal-swarm-action"
                   title="放大终端并打开/关闭蜂群看板（Alt+S）"
-                  onClick={() => props.onToggleSwarmBoard?.()}
+                  onClick={() => { dismiss(); props.onToggleSwarmBoard?.(); }}
                 >
                   <IconTerminal size={12} />看板
                 </button>
@@ -754,7 +774,7 @@ export function TerminalComposer(props: {
                         class="background-tasks-stop"
                         title="放大终端并打开 /tasks 查看或停止后台任务"
                         aria-label={`在终端管理后台任务 ${task.shortId}`}
-                        onClick={() => props.onOpenTasks?.()}
+                        onClick={() => { dismiss(); props.onOpenTasks?.(); }}
                       >
                         <IconTerminal size={12} />管理
                       </button>
@@ -765,6 +785,45 @@ export function TerminalComposer(props: {
             </div>
           </Show>
         </section>
+      </Show>
+    </>
+  );
+  const hasTasks = () => !!swarm() || background().length > 0;
+  const taskSummary = createMemo(() => {
+    const team = swarm();
+    return [
+      team && `协作 ${team.activeWorkers}/${Math.max(team.totalWorkers, team.activeWorkers)}`,
+      background().length ? `任务 ${backgroundRunning()}` : "",
+    ].filter(Boolean).join(" · ");
+  });
+  const openTerminal = () => { dismiss(); props.mobileTerminal?.(); };
+
+  return (
+    <div class="terminal-composer-stack">
+      <Show when={compact()} fallback={taskPanels()}>
+        <Show when={props.mobileTerminal || hasTasks()}>
+          <div class="mobile-cli-status">
+            <Show when={props.mobileTerminal}>
+              <button type="button" class="terminal-pip-icon-btn" aria-label="放大终端" onClick={openTerminal}>
+                <IconTerminal size={16} />
+                <span role="status">{cliLabel()} · {props.mobileStatus}</span>
+              </button>
+            </Show>
+            <Show when={hasTasks()}>
+              <button type="button" aria-haspopup="dialog" aria-label="查看任务详情"
+                aria-expanded={sheet() === "tasks" ? "true" : "false"} onClick={() => setSheet("tasks")}>
+                <span>{taskSummary()}</span>
+                <IconChevron size={12} open />
+              </button>
+            </Show>
+          </div>
+        </Show>
+        <Show when={sheet() === "tasks"}>
+          <MobileChatSheet title="任务详情" onClose={dismiss}>
+            <div class="mobile-cli-details">{cliLabel()} · {props.mobileStatus}</div>
+            <Show when={hasTasks()} fallback={<p>当前任务已结束</p>}>{taskPanels()}</Show>
+          </MobileChatSheet>
+        </Show>
       </Show>
       <Show when={queuedCount() > 0}>
         <div class="prompt-queue" aria-label="待发送提示词">
@@ -902,7 +961,23 @@ export function TerminalComposer(props: {
             <IconPaperclip size={14} />
             <span>附件</span>
           </button>
-          {props.barSlot}
+          <Show when={compact()} fallback={props.barSlot}>
+            <button type="button" class="terminal-composer-attach" aria-haspopup="dialog"
+              aria-expanded={sheet() === "more" ? "true" : "false"} onClick={() => setSheet("more")}>更多</button>
+            <Show when={sheet() === "more"}>
+              <MobileChatSheet title="终端操作" onClose={dismiss}>
+                <div class="terminal-mobile-options">
+                  {props.barSlot}
+                  <Show when={props.mobileTerminal}>
+                    <button type="button" class="terminal-composer-attach" onClick={openTerminal}>
+                      <IconTerminal size={16} />打开终端
+                    </button>
+                  </Show>
+                  {fillButton()}
+                </div>
+              </MobileChatSheet>
+            </Show>
+          </Show>
           <span class="terminal-composer-hint" title={hintText()}>
             {hintText()}
           </span>
@@ -923,17 +998,7 @@ export function TerminalComposer(props: {
                 <IconStop size={15} />
               </button>
             </Show>
-            <Show when={props.agy}>
-              <button
-                type="button"
-                class="terminal-composer-fill"
-                disabled={empty() || (!props.terminalReady && !props.starting) || sending()}
-                title="仅将内容粘贴到 CLI 输入框，不自动回车"
-                onClick={() => void submit(false)}
-              >
-                仅填入
-              </button>
-            </Show>
+            <Show when={!compact()}>{fillButton()}</Show>
             <button
               type="button"
               class="composer-btn send"

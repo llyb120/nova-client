@@ -9,6 +9,7 @@ import { hostWindowTabs } from "./starlink/windowTabs";
 import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
 import {
   closeTerminalGroup,
+  noteNewRemoteTerminal,
   dispatchRemoteTerminalAsk,
   dispatchRemoteTerminalCancel,
   dispatchRemoteTerminalSend,
@@ -414,6 +415,7 @@ export const [paneThreads, setPaneThreads] = createStore<Record<string, PaneThre
 const [paneExpanded, setPaneExpanded] = createStore<Record<string, Record<string, boolean>>>({});
 
 export interface CreatedThreadPaneBridge {
+  openOnHost(threadId: string): void;
   /** 在异步建会话开始前捕获本次新建应归属的目标分屏列（显式列 > 来源会话所在列 > 待建会话列 > 当前焦点列）。 */
   captureTargetColumn(explicitColumnId?: string | null, sourceThreadId?: string | null): string | null;
   /** 乐观创建占位开始：立即绑定占位 ID 到目标列并展示。 */
@@ -2009,7 +2011,9 @@ export async function ensureHistoryItems(ids?: number[], targetThreadId?: string
   }
 }
 
-export async function openThread(id: string) {
+export async function openThread(id: string, options?: { viewOnly?: boolean }) {
+  // Passive restores and transport updates must never reopen a closed tab.
+  if (!options?.viewOnly && state.currentId !== id && hostWindowTabs()) createdThreadPaneBridge?.openOnHost(id);
   if (state.unreadTurns[id]) setUnreadTurns(id, 0);
   const switching = state.currentId !== id;
   const request = ++openThreadRequest;
@@ -2472,6 +2476,7 @@ export async function createTerminalThread(
   };
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
+    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {
@@ -2555,6 +2560,7 @@ export async function handoffAgyTerminalThread(
   };
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
+    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {
@@ -2635,6 +2641,7 @@ export async function handoffCodexTerminalThread(
   };
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
+    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {
@@ -4783,7 +4790,7 @@ export async function initStore() {
           state.items.some((item) => item.id < 0)
         ) {
           // 后台 restore 被取消或自动重发失败：清掉尚未落库的乐观消息。
-          void openThread(e.payload.threadId);
+          void openThread(e.payload.threadId, { viewOnly: true });
         } else if (wasRunning) {
           // 收尾包（工具完成 + Turn 项）已经落到界面上就不必再拉快照：正常每轮零额外 IPC。
           // 只有序号跳号，或当前会话没收到收尾项（含后端 error 收尾）才补一次对账。
@@ -5120,7 +5127,7 @@ export async function initStore() {
     // 系统通知点击：跳转到对应会话
     listen<{ threadId: string }>("acp:notify-open", (e) => {
       setView("home");
-      void openThread(e.payload.threadId);
+      void openThread(e.payload.threadId, { viewOnly: true });
     }),
 
     // 漫游快照重同步（重连/轮次结束自愈）：用 reconcile 按 id 合并，保留未变条目的

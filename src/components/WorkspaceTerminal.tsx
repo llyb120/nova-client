@@ -1,6 +1,8 @@
-import { createEffect, createSignal, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import { canStartHistoryTerminal, hostWindowTarget } from "../starlink/windowTabs";
 import { isMobileViewport, isTouchDevice } from "../responsive";
-import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalKeySteps, setTerminalGroupFontSize, type TerminalTab } from "../terminalSessions";
+import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalKeySteps, setTerminalGroupFontSize, retryMirroredTerminal, type TerminalCliKind, type TerminalTab } from "../terminalSessions";
 import "@xterm/xterm/css/xterm.css";
 import "./WorkspaceTerminal.css";
 
@@ -39,7 +41,37 @@ function TerminalSurface(props: { tab: TerminalTab; autoFocus?: boolean; freezeF
 }
 export type TerminalAgentTone = "idle" | "running" | "waiting" | "done" | "error";
 
+function canStart(tab: TerminalTab) {
+  return !!tab.threadId && !tab.disposed && tab.mirrorState() === "missing" && !!tab.target &&
+    tab.target === hostWindowTarget() && canStartHistoryTerminal(tab.threadId);
+}
+
+// Existing history outside the target strip supports an intentional start.
+// A mirrored desktop tab is attach-only even after its process exits.
+export async function confirmRemoteStart(tab: TerminalTab, cli: boolean) {
+  if (!canStart(tab)) return false;
+  const ok = await confirm(cli
+    ? "将在目标电脑上按此会话的原配置启动 CLI，并尝试恢复保存的会话。"
+    : "将在目标电脑上启动新终端，并执行此会话配置的启动命令。", {
+    title: cli ? "恢复 CLI 会话" : "启动新终端", kind: "warning", okLabel: "确认启动", cancelLabel: "取消",
+  });
+  return ok && canStart(tab);
+}
+
+export function RemoteTerminalNotice(props: { tab: TerminalTab; cli?: boolean; start: () => void }) {
+  return <div class="remote-terminal-notice" role="status">
+    <span>{props.tab.mirrorState() === "ambiguous" ? "无法确定对应的终端，请在目标电脑检查" :
+      props.tab.mirrorState() === "offline" ? "暂时无法连接目标机终端" :
+      props.cli ? "目标机终端未运行，可查看会话记录" : "目标机终端未运行"}</span>
+    <button type="button" class="btn secondary" onClick={() => retryMirroredTerminal(props.tab)}>重连终端</button>
+    <Show when={canStart(props.tab)}>
+      <button type="button" class="btn secondary" onClick={props.start}>{props.cli ? "恢复 CLI 会话" : "启动新终端"}</button>
+    </Show>
+  </div>;
+}
+
 export default function WorkspaceTerminal(props: {
+  cliKind?: TerminalCliKind | null;
   threadId?: string;
   cwd: string;
   initCommand?: string;
@@ -69,14 +101,23 @@ export default function WorkspaceTerminal(props: {
     return { starting: "启动中", running: "运行中", exited: "已退出" }[status];
   };
   const tabOptions = () => ({
+    expectedCli: props.cliKind,
     initCommand: props.initCommand,
     fontSize: props.fontSize,
     altScreen: props.altScreen,
   });
-  const add = (allowResume = false, attachOnly = false) => {
+  const add = (allowResume = false, attachOnly = false, confirmedStart = false) => {
     if (group.tabs().length > 0) return;
-    try { setError(""); createTerminalTab(group, props.threadId ?? null, props.cwd, { ...tabOptions(), allowResume, attachOnly }); }
+    try { setError(""); createTerminalTab(group, props.threadId ?? null, props.cwd, { ...tabOptions(), allowResume, attachOnly, confirmedStart }); }
     catch (error) { setError(String(error)); }
+  };
+  let disposed = false;
+  onCleanup(() => { disposed = true; });
+  const startRemote = async () => {
+    const tab = active();
+    if (!tab || !await confirmRemoteStart(tab, false) || disposed || tab !== active() || tab.threadId !== props.threadId) return;
+    await closeTerminalTab(group, tab);
+    if (!disposed && tab.threadId === props.threadId && tab.target === hostWindowTarget()) add(true, false, true);
   };
   const restart = () => {
     const current = active();
@@ -117,10 +158,13 @@ export default function WorkspaceTerminal(props: {
   onSettled(() => { if (!group.tabs().length) add(true); });
   return <section class="workspace-terminal" aria-label="交互式终端">
     <Show when={error() || active()?.error()}><p class="workspace-error" role="alert">{error() || active()?.error()}</p></Show>
+    <Show when={!props.hideStatus && active()?.mirrorState() && active()} keyed>
+      {tab => <RemoteTerminalNotice tab={tab} start={() => void startRemote()} />}
+    </Show>
     <Show keyed when={active()} fallback={<div class="workspace-empty"><button onClick={() => add(true)}>启动终端</button></div>}>
       {tab => <TerminalSurface tab={tab} autoFocus={props.autoFocus} freezeFit={props.freezeFit} />}
     </Show>
-    <Show when={!props.hideStatus}>
+    <Show when={!props.hideStatus && !active()?.mirrorState()}>
       <div class="workspace-terminal-status">
         <span title={active()?.cwd || props.cwd}>{active()?.cwd || props.cwd || "默认目录"}</span>
         <span

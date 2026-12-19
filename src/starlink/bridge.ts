@@ -396,6 +396,12 @@ async function followHostWindow() {
     read: () => isWebStarlinkMode()
       ? webStarlinkClient.invoke("get_host_window_tabs")
       : invoke("get_host_window_tabs"),
+    edit: tab => isWebStarlinkMode()
+      ? webStarlinkClient.invoke("edit_host_window_tab", tab)
+      : invoke("edit_host_window_tab", tab),
+    close: tab => isWebStarlinkMode()
+      ? webStarlinkClient.invoke("close_host_window_tab", tab)
+      : invoke("close_host_window_tab", tab),
   });
 }
 

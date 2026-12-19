@@ -228,6 +228,7 @@ test("a forwarded AGY draft waits for CLI readiness, attempts only once and surv
     section("  const clearInput", "  const onKeyDown"),
   ].join("\n");
   const mount = new Function("props", "deps", `
+    const isMobileViewport = () => false;
     const { createMemo, createSignal, createEffect, untrack, onSettled, window, terminalDraftKey, takeSessionDraft,
       saveSessionDraft, createImageAttachments, formatTerminalPromptWithPaths, dropTerminalQueuedPromptsMatching, showToast } = deps;
     ${transformSync(body, { loader: "ts" }).code}

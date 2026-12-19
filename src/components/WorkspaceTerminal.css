@@ -1526,3 +1526,15 @@
 :root[data-theme="haibara-light"] .terminal-composer:focus-within {
   border-color: color-mix(in srgb, var(--accent) 58%, var(--seal));
 }
+
+.remote-terminal-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.remote-terminal-notice > span { flex: 1 1 148px; overflow-wrap: anywhere; }
+.remote-terminal-notice .btn { min-height: 40px; padding-inline: 10px; }

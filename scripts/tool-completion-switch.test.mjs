@@ -38,7 +38,7 @@ for (const cached of [false, true]) {
       currentId: value.id, loadingThread,
     });
     const dependencies = {
-      state, applyOp, showThreadSnapshot,
+      state, applyOp, showThreadSnapshot, hostWindowTabs: () => null,
       api: {
         reportActivity: () => { calls.push("activate"); return active.promise; },
         getThreadView: () => { calls.push("snapshot"); return snapshot.promise; },

@@ -3,7 +3,7 @@ import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
-import { hostWindowTabs, hostWindowTabsNotice, refreshHostWindowTabs } from "../starlink/windowTabs";
+import { hostWindowTabs, hostWindowTabsNotice, refreshHostWindowTabs, hostTabSession } from "../starlink/windowTabs";
 import {
   activeTabRootId,
   allSessionsFocusAt,
@@ -33,7 +33,7 @@ import {
   type AllSessionsTab,
 } from "../sessionTabsStore";
 import { setSidebarLayout, sidebarLayout } from "../sidebarLayout";
-import { deleteThread, setSearchReveal, setState, state } from "../store";
+import { closeThread, deleteThread, setSearchReveal, setState, state } from "../store";
 import type { ThreadMeta } from "../types";
 import { threadBadgeInfo } from "../utils";
 import {
@@ -78,6 +78,8 @@ function fmtTime(ts: number): string {
 /** 全部会话管理器 + 全局全文搜索（Ctrl/Cmd+K）：支持按项目分组、按收藏/打开/运行/未读/最近关闭筛选，以及收藏、固定、关闭标签、停止任务、删除会话。 */
 export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void>; onClose: () => void }) {
   const [query, setQuery] = createSignal("");
+  const [closing, setClosing] = createSignal(false);
+  let disposed = false;
   const [activeTab, setActiveTab] = createSignal<AllSessionsTab>(untrack(allSessionsInitialTab));
   const [results, setResults] = createSignal<Result[]>([]);
   const [searched, setSearched] = createSignal(false);
@@ -85,7 +87,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   let timer: number | undefined;
   let seq = 0;
 
-  onCleanup(() => window.clearTimeout(timer));
+  onCleanup(() => { disposed = true; window.clearTimeout(timer); });
 
   const visible = createMemo(() => visibleThreadsList(state.threads));
   const threadById = createMemo(() => new Map(visible().map((t) => [t.id, t])));
@@ -253,7 +255,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
       observer.observe(resultsRef, { childList: true, subtree: true });
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || document.querySelector(".web-dialog-modal")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -455,11 +457,21 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     if (ok) await deleteThread(thread.id);
   };
 
+  const closeMobileTab = async (id: string) => {
+    if (closing()) return;
+    setClosing(true);
+    try {
+      await closeTab(id, { force: true, cancelled: () => disposed });
+    } finally {
+      setClosing(false);
+    }
+  };
+
   // 使用分屏的实际活动线程，避免点回正在查看的子阶段时跳到根会话。
   const mobileOpenRow = (t: ThreadMeta) => {
     const owner = () => columnOfTab(t.id);
     const target = () => hostTabThread(t.id) ?? (owner()?.activeTabId === t.id ? owner()?.activeThreadId ?? t.id : t.id);
-    const current = () => state.view === "home" && activeTabRootId() === t.id;
+    const current = () => state.view === "home" && (hostWindowTabs() ? state.currentId === target() : activeTabRootId() === t.id);
     const project = () => projectKeyForThread(visible(), t);
     const status = createMemo(() => threadChainStatus(t.id));
     const title = () => threadById().get(target())?.title || t.title || "未命名会话";
@@ -482,9 +494,10 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           <button type="button" class="mobile-tab-action" aria-label="当前标签操作" aria-haspopup="menu"
             onClick={() => { props.onClose(); setMobileTabMenu(t.id); }}><IconMoreHorizontal size={18} /></button>
         </Show>
-        <Show when={!hostWindowTabs()}>
+        <Show when={!hostWindowTabs() || hostWindowTabs()?.canClose === true}>
           <button type="button" class="mobile-tab-action mobile-tab-close" aria-label={`关闭标签 ${title()}`}
-            onClick={() => void closeTab(t.id, { force: true })}><IconX size={17} /></button>
+            disabled={closing() || (!!hostWindowTabs() && isTabPinned(t.id))}
+            onClick={() => void closeMobileTab(t.id)}><IconX size={18} /></button>
         </Show>
       </div>
     );
@@ -600,7 +613,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               <IconStar size={12} filled={starred()} />
             </button>
           </Show>
-          <Show when={!hostWindowTabs()}>
+          <Show when={!hostWindowTabs() || (hostTabSession() && opened())}>
             <button
               type="button"
               class={["session-manager-act", { active: pinned() }]}
@@ -610,7 +623,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               <IconPin size={12} filled={pinned()} />
             </button>
           </Show>
-          <Show when={opened() && !hostWindowTabs()}>
+          <Show when={opened() && (!hostWindowTabs() || (hostWindowTabs()?.canClose && !pinned()))}>
             <button
               type="button"
               class="session-manager-act"
@@ -641,7 +654,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           <input
             ref={inputRef}
             type="search"
-            placeholder="搜索全部会话标题、提问和回复…"
+            placeholder={isMobileViewport() ? "搜索会话和内容" : "搜索全部会话标题、提问和回复…"}
             value={query()}
             onInput={(e) => search(e.currentTarget.value)}
           />
@@ -717,15 +730,23 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             >
               未读 ({unreadList().length})
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab() === "closed" ? "true" : "false"}
-              class={["session-manager-tab", { active: activeTab() === "closed" }]}
-              onClick={() => { setActiveTab("closed"); focusSearch(); }}
-            >
-              最近关闭 ({closedList().length})
-            </button>
+            <Show when={isMobileViewport() && hostWindowTabs()} fallback={
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab() === "closed" ? "true" : "false"}
+                class={["session-manager-tab", { active: activeTab() === "closed" }]}
+                onClick={() => { setActiveTab("closed"); focusSearch(); }}
+              >
+                最近关闭 ({closedList().length})
+              </button>
+            }>
+              {/* The Host publishes only open tabs, never a phone-local recently-closed list. */}
+              <button type="button" class="session-manager-tab" onClick={() => {
+                setActiveTab("open");
+                void refreshHostWindowTabs();
+              }}>刷新标签</button>
+            </Show>
             <Show when={activeTab() === "all" && isMultiProject()}>
               <button
                 type="button"
@@ -812,6 +833,20 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             </Show>
 
             <Show when={activeTab() === "open"}>
+              <Show when={isMobileViewport() && hostWindowTabs() && state.currentId &&
+                !hostWindowTabs()?.tabs.some(t => t.rootId === activeTabRootId())}>
+                <div class="mobile-history-view">
+                  <span>仅查看 · {threadById().get(state.currentId!)?.title || "未命名会话"}</span>
+                  <button type="button" class="btn secondary" onClick={() => {
+                    const current = hostWindowTabs()?.current;
+                    if (current) void open(current);
+                    else { props.onClose(); closeThread(); }
+                  }}>结束查看</button>
+                </div>
+              </Show>
+              <Show when={hostWindowTabs()?.revision && !hostTabSession()}>
+                <div class="mobile-tab-note">当前目标机不支持从这里添加或移动标签，仅可查看会话</div>
+              </Show>
               <For
                 each={openList()}
                 fallback={

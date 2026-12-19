@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { createEffect, createMemo, createSignal, createStore, For, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
@@ -262,6 +263,8 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     if (saving()) return;
     setModalOpen(false);
   };
+
+  useMobileDismiss(modalOpen, closeModal);
 
   const applyBuiltInTemplate = (templateId: string) => {
     const tpl = builtInTemplates().find((item) => item.id === templateId);

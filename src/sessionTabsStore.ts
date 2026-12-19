@@ -2,7 +2,9 @@ import { createEffect, createMemo, createRoot, createSignal, untrack } from "sol
 import { api } from "./ipc";
 import { starlinkStatus } from "./starlink/bridge";
 import { isTauriRuntime } from "./starlink/env";
-import { hostWindowTabs, publishWindowTabs, type WindowTab } from "./starlink/windowTabs";
+import { confirm, message } from "@tauri-apps/plugin-dialog";
+import { editHostTab, hostTabSession, hostWindowTabs, listenForTabEdits, publishWindowTabs,
+  requestHostTabClose, requestHostTabOpen, type WindowTab } from "./starlink/windowTabs";
 import { holdPromptQueue, queuedPrompts } from "./promptQueue";
 import {
   closeThread,
@@ -1095,7 +1097,7 @@ export function ensureTabOpen(threadId: string, columnId?: string | null): strin
 
 export async function activateTab(
   threadId: string,
-  options?: { exactThread?: boolean; closeOverlay?: boolean; columnId?: string },
+  options?: { exactThread?: boolean; closeOverlay?: boolean; columnId?: string; viewOnly?: boolean },
 ): Promise<void> {
   pendingNewSessionColumnId = null;
   const visible = visibleThreadsList();
@@ -1160,16 +1162,34 @@ export async function activateTab(
   setView("home");
   reportThreadError(root.id, null);
   reportThreadError(threadId, null);
-  await openThread(resolved.id);
+  await openThread(resolved.id, { viewOnly: options?.viewOnly });
 }
 
 export async function closeTab(
   rootId: string,
-  options?: { force?: boolean; columnId?: string },
+  options?: { force?: boolean; columnId?: string; cancelled?: () => boolean },
 ): Promise<boolean> {
-  if (hostWindowTabs()) {
-    showToast("请在目标电脑上关闭窗口标签");
-    return false;
+  const snapshot = hostWindowTabs();
+  if (snapshot) {
+    if (!snapshot.canClose || isTabPinned(rootId) || !hostTabThread(rootId)) {
+      showToast("目标机不支持关闭此标签，请检查版本或取消固定");
+      return false;
+    }
+    if (activeTabRootId() === rootId && document.querySelector("[data-editing], .workspace-dirty:not(:empty)")) {
+      void message("请先处理当前未保存的编辑。", { title: "保留当前标签" });
+      return false;
+    }
+    const title = threadGraph().byId.get(rootId)?.title || "未命名会话";
+    try {
+      if (!await confirm(`在目标电脑上关闭「${title}」？会话记录会保留，终端进程不会因此停止。`,
+        { title: "关闭目标机标签", okLabel: "关闭标签", cancelLabel: "取消" })) return false;
+      if (options?.cancelled?.()) return false;
+      await requestHostTabClose(snapshot, rootId);
+      return true;
+    } catch (error) {
+      void message(String(error), { title: "未确认关闭", kind: "warning" });
+      return false;
+    }
   }
   if (!options?.force && isTabPinned(rootId)) {
     showToast("该标签已固定，右键或点击图钉取消固定后再关闭");
@@ -1281,7 +1301,13 @@ export async function closeTabsToRight(anchorRootId: string, columnId?: string |
 }
 
 export function togglePinTab(rootId: string): void {
-  if (hostWindowTabs()) return;
+  const snapshot = hostWindowTabs();
+  if (snapshot) {
+    const tab = remoteTabs()?.get(rootId);
+    if (tab) void editHostTab(snapshot, rootId, tab.threadId, { kind: "pin", pinned: !tab.pinned })
+      .catch(error => showToast(String(error)));
+    return;
+  }
   ensureTabOpen(rootId);
   setPinnedTabIds((prev) =>
     prev.includes(rootId) ? prev.filter((id) => id !== rootId) : [...prev, rootId],
@@ -1296,6 +1322,13 @@ export function reorderTabs(
   targetColumnId?: string | null,
 ): void {
   if (dragId === targetId) return;
+  const snapshot = hostWindowTabs();
+  if (snapshot) {
+    const tab = remoteTabs()?.get(dragId);
+    if (tab) void editHostTab(snapshot, dragId, tab.threadId, { kind: "move", anchor: targetId, after: placeAfter })
+      .catch(error => showToast(String(error)));
+    return;
+  }
   const srcCol = columnOfTab(dragId);
   const dstCol = targetColumnId ? columnById(targetColumnId) : columnOfTab(targetId);
   if (srcCol && dstCol && srcCol.id !== dstCol.id) {
@@ -1645,8 +1678,18 @@ export function formatElapsedDuration(sinceMs: number | null, nowMs: number): st
 
 // ===== Bridge newly created threads to their initiating split column =====
 registerCreatedThreadPaneBridge({
+  openOnHost(threadId) {
+    untrack(() => {
+      if (!hostWindowTabs()) return;
+      const rootId = resolveRootId(threadId) ?? threadId;
+      void requestHostTabOpen(rootId, threadId, hostTabSession()).catch(error => showToast(String(error)));
+    });
+  },
   captureTargetColumn(explicitColumnId, sourceThreadId) {
     return untrack(() => {
+      // A creation takes time. Bind the resulting real ID to this connection,
+      // never to the window that happens to be paired when the call returns.
+      if (hostWindowTabs()) return hostTabSession() ?? null;
       const ps = paneState();
       if (explicitColumnId && ps.columns.some((c) => c.id === explicitColumnId)) {
         pendingNewSessionColumnId = null;
@@ -1667,6 +1710,7 @@ registerCreatedThreadPaneBridge({
     });
   },
   onPendingThreadStarted(pendingId, targetColumnId) {
+    if (untrack(hostWindowTabs)) return;
     untrack(() => {
       const ps = paneState();
       const colId = resolveValidColumnId(ps, targetColumnId, ps.focusedColumnId);
@@ -1691,6 +1735,12 @@ registerCreatedThreadPaneBridge({
       const rootId = meta.parentThreadId
         ? (g.rootIdById.get(meta.parentThreadId) ?? g.rootIdById.get(meta.id) ?? meta.id)
         : meta.id;
+      if (hostWindowTabs()) {
+        if (isVisibleSessionThread(meta)) {
+          void requestHostTabOpen(rootId, meta.id, targetColumnId ?? undefined).catch(error => showToast(String(error)));
+        }
+        return;
+      }
       const ps = paneState();
       const existingOwner = ps.columns.find((c) => c.tabIds.includes(rootId));
       const resolvedColId =
@@ -1742,9 +1792,59 @@ registerCreatedThreadPaneBridge({
   },
 });
 
+function displayedThread(column: ReturnType<typeof paneColumns>[number], rootId: string) {
+  const selected = column.activeTabId === rootId ? column.activeThreadId : null;
+  return selected && resolveRootId(selected) === rootId ? selected : rootId;
+}
+
 // ===== Global reactive synchronizers =====
 createRoot(() => {
   if (isTauriRuntime() && !untrack(hostWindowTabs)) {
+    void listenForTabEdits(async ({ threadId, action }) => {
+      if (action.kind === "open" && !threadGraph().byId.has(threadId)) await refreshThreads();
+    }, async ({ rootId, threadId, action }) => {
+      const { active, host } = starlinkStatus();
+      const owner = columnOfTab(rootId);
+      if (active || !host.enabled || !host.connected || !restoreSettled() || !threadsLoaded() ||
+          resolveRootId(threadId) !== rootId || !threadGraph().byId.has(rootId)) return "目标标签已变化，请重新选择";
+      if (action.kind === "open") {
+        if (!owner) {
+          // Append to the focused pane in the background. Activating a
+          // restored terminal here would implicitly launch a new process.
+          ensureTabOpen(rootId);
+          expandTabGroup(projectKeyForThread(visibleThreadsList(), threadGraph().byId.get(rootId)!));
+        }
+        return null;
+      }
+      if (!owner || !orderedOpenTabIds(owner.id).includes(rootId) ||
+          displayedThread(owner, rootId) !== threadId) return "目标标签已变化，请重新选择";
+      if (action.kind === "pin") {
+        if (isTabPinned(rootId) !== action.pinned) togglePinTab(rootId);
+        return null;
+      }
+      if (action.kind === "move") {
+        if (columnOfTab(action.anchor)?.id !== owner.id || isTabPinned(rootId) !== isTabPinned(action.anchor))
+          return "只能在同一分屏的同一固定区域内移动标签";
+        reorderTabs(rootId, action.anchor, action.after, owner.id);
+        return null;
+      }
+      if (isTabPinned(rootId)) return "请先取消固定";
+      // A restored terminal may not have been started yet. Desktop close
+      // would implicitly select (and launch) it, which a phone must not do.
+      if (owner.activeTabId === rootId) {
+        const order = orderedOpenTabIds(owner.id);
+        const index = order.indexOf(rootId);
+        const next = order[index + 1] ?? order[index - 1];
+        if (next && threadGraph().byId.get(next)?.terminalThread && !getTerminalGroup(`thread:${next}`).tabs().length) {
+          return "关闭后会启动相邻终端，请先在目标电脑切换标签";
+        }
+      }
+      // Composers persist per-thread drafts on unmount. Inline edits do not.
+      if (owner.activeTabId === rootId && document.querySelector("[data-editing], .workspace-dirty:not(:empty)")) {
+        return "目标电脑有未保存的编辑，请先在电脑上处理";
+      }
+      return await closeTab(rootId, { columnId: owner.id }) ? null : "目标标签已关闭或切换";
+    }).catch(error => console.warn("无法监听目标标签操作", error));
     // Publish only the main window’s visible session/terminal IDs, ordered
     // exactly as the tab strips (including pinned tabs and project groups).
     createEffect(() => {
@@ -1753,8 +1853,7 @@ createRoot(() => {
       const tabs: WindowTab[] = [];
       for (const column of paneColumns()) {
         for (const rootId of orderedOpenTabIds(column.id)) {
-          const selected = column.activeTabId === rootId ? column.activeThreadId : null;
-          const threadId = selected && resolveRootId(selected) === rootId ? selected : rootId;
+          const threadId = displayedThread(column, rootId);
           tabs.push({ rootId, threadId, pinned: isTabPinned(rootId) });
         }
       }
@@ -1784,7 +1883,7 @@ createRoot(() => {
       // Enter at the Host's selection. After that a reorder or another person's
       // click must not interrupt reading, typing or a temporary history view.
       if ((first && !state.currentId) || removed) {
-        if (source.current) void openThread(source.current).catch(error => showToast(String(error)));
+        if (source.current) void openThread(source.current, { viewOnly: true }).catch(error => showToast(String(error)));
         else if (removed) closeThread();
       }
     });
