@@ -1,8 +1,9 @@
+import { hostStore, type Summary } from "./hostStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
-import { botIndex, changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
+import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
 import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, remoteSession } from "./viewer";
 import { expire, prepareBook } from "./memory";
 import { api } from "../ipc";
@@ -19,7 +20,7 @@ import { projectTerminal } from "./terminalStatus";
 import {
   active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText, selectedTask,
   sensitive, workInput, workUpdate, retireLegacyCoordination, taskMatter,
-  type Bot, type BotSettings, type Decision, type ReplyTarget, type Task, type WorkStatus,
+  type Bot, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
@@ -32,6 +33,7 @@ export const [collapsed, setCollapsed] = createSignal(false);
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean) {
   if (!open) {
+    trimHistory();
     setOpenBotIds([]);
     setCreatingPane(false);
     setCollapsed(false);
@@ -41,6 +43,7 @@ export function setPanel(open: boolean) {
   if (openBotIds().length > 0 || creatingPane()) return;
   const first = botId() || directory()[0]?.id || "";
   if (first) {
+    if(localBots()) void storage.read(first).catch(notifyError);
     setBotId(first);
     setOpenBotIds([first]);
   } else {
@@ -48,66 +51,63 @@ export function setPanel(open: boolean) {
   }
 }
 export const available = () => localBots() || !!remoteSession();
-export const directory = () => localBots() ? bots() : entries();
+const [hostIndex, setHostIndex] = createSignal<Summary[]>([]);
+const browsingHistory = new Set<string>();
+function trimHistory(id?: string) {
+  if (id) browsingHistory.delete(id); else browsingHistory.clear();
+  setBots(rows => rows.map(b => (!id || b.id === id) && b.lines.length > 32 ? {...b, lines:b.lines.slice(-32)} : b));
+}
+const [counts,setCounts] = createSignal<Record<string,number>>({});
+export const directory = () => localBots() ? hostIndex() : entries();
+export const localUnread = (id:string) => Math.max(0,(counts()[id] ?? 0) - (bots().find(b=>b.id===id)?.lines.length ?? 0));
 export const getBotView = (id: string): View | undefined => localBots()
   ? bots().find(b => b.id === id)
   : remoteSession() && detail()?.id === id ? detail() : undefined;
 export const current = (): View | undefined => getBotView(botId());
 export const notifyError = (e: unknown) => showToast(String(e));
 
-let database: Promise<IDBDatabase> | undefined;
-function open() {
-  if (!localBots()) throw Error("仅主窗口可访问本机 Bot");
-  return database ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open("nova-personal-bots", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore("bots", { keyPath: "id" });
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+let hostGeneration = 0;
+const storage = hostStore(async <T,>(op:Record<string,unknown>) => {
+  const generation=hostGeneration;
+  if(!localBots()) throw Error(stale);
+  const result=await invoke<T>("personal_bot_store",{op});
+  if(!localBots() || generation!==hostGeneration) throw Error(stale);
+  return result;
+}, ({bot,total})=>{
+  if (!localBots()) return;
+  const old=bots().find(b=>b.id===bot.id);
+  if (old && old.revision>bot.revision) return;
+  prepareBook(bot);
+  // Keep already opened pages at their existing positions across new tails.
+  const oldStart=(counts()[bot.id] ?? 0) - (old?.lines.length ?? 0);
+  const offset=total-bot.lines.length-oldStart;
+  const view = browsingHistory.has(bot.id) && old && offset>0 && offset<=old.lines.length
+    ? {...bot,lines:[...old.lines.slice(0,offset),...bot.lines]}
+    : bot.lines.length > 32 ? {...bot,lines:bot.lines.slice(-32)} : bot;
+  setCounts(prev=>({...prev,[bot.id]:total}));
+  setBots(prev=>prev.some(b=>b.id===bot.id)?prev.map(b=>b.id===bot.id?view:b):[...prev,view]);
+  const summary={id:bot.id,name:bot.name,wake:!!bot.pending || bot.tasks.some(t=>active(t)||t.phase==="waiting")};
+  setHostIndex(prev=>prev.some(b=>b.id===bot.id)?prev.map(b=>b.id===bot.id?summary:b):[...prev,summary]);
+}, id=>{
+  setHostIndex(prev=>prev.filter(b=>b.id!==id)); setBots(prev=>prev.filter(b=>b.id!==id));
+  setCounts(prev=>{const next={...prev}; delete next[id]; return next;});
+});
+function edit(id:string,change:(b:Bot)=>void|false,create?:Bot,remove=false) {
+  return storage.edit(id,b=>{prepareBook(b); return change(b)},create,remove);
 }
-
-// Each read/modify/write is one transaction against a single Bot ID. The model
-// and worker run outside the transaction, guarded by the committed request ID.
-async function edit(id: string, change: (bot: Bot) => void | false, create?: Bot, remove = false) {
-  const db = await open();
-  return new Promise<Bot | null>((resolve, reject) => {
-    const tx = db.transaction("bots", "readwrite");
-    const store = tx.objectStore("bots");
-    const request = store.get(id);
-    let saved: Bot | null = null;
-    request.onsuccess = () => {
-      try {
-        if (!localBots()) throw Error(stale);
-        // Replaying a create after a lost ACK must never replace the record.
-        if (create && request.result) {
-          if (request.result.name !== create.name) throw Error(stale);
-          saved = request.result;
-          return;
-        }
-        const bot: Bot = request.result ?? create;
-        if (!bot || bot.id !== id) return;
-        prepareBook(bot);
-        if (change(bot) === false) return;
-        bot.revision++;
-        if (remove) store.delete(id);
-        else store.put(bot);
-        saved = bot;
-      } catch (e) { tx.abort(); reject(e); }
-    };
-    tx.onabort = () => reject(tx.error ?? Error("本地保存失败"));
-    tx.oncomplete = () => {
-      if (saved && localBots()) setBots(list => {
-        const rest = list.filter(b => b.id !== id);
-        if (remove) return rest;
-        return rest.length === list.length ? [...list, saved!] : list.map(b => b.id === id ? saved! : b);
-      });
-      resolve(saved);
-    };
-  });
+export const storedUserLine = async (id:string,key:string) => (await storage.line(id,key))?.role==="user";
+export async function loadLocalHistory(id:string) {
+  const b=bots().find(b=>b.id===id), before=localUnread(id);
+  if (!b || !before) return;
+  const rows=await storage.page(id,b.revision,before);
+  if(bots().find(row=>row.id===id)?.revision!==b.revision || localUnread(id)!==before) return;
+  browsingHistory.add(id);
+  setBots(prev=>prev.map(current=>current.id===id ? {...current,lines:[...rows,...current.lines]} : current));
 }
+function visibleIndex() { return hostIndex().map(({id,name})=>({id,name})); }
 
 export function select(id: string) {
-  const resolved = id || (localBots() ? bots()[0]?.id : directory()[0]?.id) || "";
+  const resolved = id || directory()[0]?.id || "";
   const switching = panel() && resolved !== botId();
   setBotId(resolved);
   setCollapsed(false);
@@ -118,6 +118,7 @@ export function select(id: string) {
   }
   setCreatingPane(false);
   if (localBots()) {
+    void storage.read(resolved).catch(notifyError);
     setOpenBotIds(prev => (prev.includes(resolved) ? prev : [...prev, resolved]));
   } else {
     setOpenBotIds([resolved]);
@@ -138,6 +139,7 @@ export function toggleBotPane(id: string) {
 }
 
 export function closeBotPane(id: string) {
+  trimHistory(id);
   setOpenBotIds(prev => {
     const next = prev.filter(item => item !== id);
     if (botId() === id) setBotId(next.at(-1) ?? directory()[0]?.id ?? "");
@@ -207,7 +209,7 @@ async function removeLocal(id: string, revision?: number) {
   recent.delete(id);
   for (const [name, request] of creating) if (request === id) creating.delete(name);
   closeBotPane(id);
-  if (botId() === id) setBotId(bots()[0]?.id ?? "");
+  if (botId() === id) setBotId(directory()[0]?.id ?? "");
 }
 
 export function sessionProfile(bot: BotSettings): SessionProfile {
@@ -222,7 +224,7 @@ export function continuableSessions() {
   return state.threads.filter(t => !t.subagent && !t.experienceThread && !t.employeeThread);
 }
 
-function userReference(bot: Bot, reply?: ReplyTarget): ReplyTarget | undefined {
+function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null): ReplyTarget | undefined {
   if (!reply) return;
   if (typeof reply.id !== "string") throw Error(stale);
   if (reply.kind === "session") {
@@ -235,7 +237,7 @@ function userReference(bot: Bot, reply?: ReplyTarget): ReplyTarget | undefined {
     if (!task) throw Error(stale);
     return {kind: "task", id: task.id, title: publicText(task.title).slice(0, 100), phase: task.phase};
   }
-  const line = reply.kind === "message" && bot.lines.find(l => l.id === reply.id);
+  const line = reply.kind === "message" && (bot.lines.find(l => l.id === reply.id) ?? (historical?.id===reply.id ? historical : null));
   if (!line) throw Error(stale);
   return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task};
 }
@@ -488,7 +490,10 @@ async function sendLocal(
   }
   busy.add(id);
   let request = "";
+  let durable = false;
   try {
+    if(await storage.line(id,requestId)) return false;
+    const historical = replyTo?.kind==="message" ? await storage.line(id,replyTo.id) : null;
     // Keep the draft and all memory changes intact if the Host has no
     // usable lightweight scene. Native chat checks the selection again.
     const model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
@@ -497,10 +502,11 @@ async function sendLocal(
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
       if (bot.pending) return false;
-      request = appendInput(bot, input, requestId, { replyTo: userReference(bot, replyTo), attachmentCount: images.length });
+      request = appendInput(bot, input, requestId, { replyTo: userReference(bot, replyTo,historical), attachmentCount: images.length });
     });
     if (!snapshot) return false;
     // The request ID is durable now. A lost viewer ACK never restarts the model.
+    durable = true;
     accepted?.(true);
     recent.set(id, { input, at: Date.now() });
     if (snapshot.pending !== request) return true;
@@ -528,7 +534,7 @@ async function sendLocal(
 
     return await dispatchSingleTask(id, request, input, model, decision, override, images, reference);
   } catch (error) {
-    if (!request) throw error;
+    if (!durable) throw error;
     const message = publicText(String(error)).slice(0, 180);
     const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
     const observed = work && localBots() ? await status(id, work.id, work.after).catch(() => undefined) : undefined;
@@ -551,30 +557,35 @@ async function sendLocal(
 // Called only after the native one-shot claim, never from event contents.
 async function serve(a: Action) {
   if (!localBots()) throw Error(stale);
-  if (a.kind === "index") return botIndex(bots());
+  if (a.kind === "index") return visibleIndex();
   if (a.kind === "read") {
-    const result = snapshot(bots(), a.id, a.revision);
-    const owner = bots().find(b => b.id === (result.bot?.id ?? a.id));
-    // Reconnect may miss the original permission event. Only advertise the
-    // linked thread, never poll tool arguments or answer a permission here.
-    const waiting = state.permissions.filter(p => owner?.tasks.some(t => t.id === p.threadId && active(t)));
-    return { ...result, waiting: waiting.map(p => p.threadId) };
+    const index=visibleIndex(), id=(index.find(row=>row.id===a.id) ?? index[0])?.id;
+    if (!id) return {index,waiting:[]};
+    const owner=bots().find(b=>b.id===id) ?? await storage.read(id);
+    if(!owner) throw Error(stale);
+    const result=snapshot([owner],id,a.id===id?a.revision:undefined);
+    const waiting=state.permissions.filter(p=>owner.tasks.some(t=>t.id===p.threadId && active(t)));
+    return {...result,index,...(result.bot ? {lineCount:counts()[id]} : {}),waiting:waiting.map(p=>p.threadId)};
   }
   if (a.kind === "create") return createLocal(a.name, a.request);
   if (a.kind === "save") {
     if (!a.id) throw Error("请更新目标机并另开网页，再创建 Bot");
     return saveLocal(a.settings, a.id, a.revision);
   }
-  const b = bots().find(b => b.id === a.id);
+  const b = bots().find(b => b.id === a.id) ?? await storage.read(a.id);
   if (!b) throw Error(stale);
   if (a.kind === "approval") {
     if (!b.tasks.some(t => t.id === a.task && t.linked && active(t))) return [];
     return state.permissions.filter(p => p.threadId === a.task);
   }
-  if (a.kind === "send" && b.lines.some(l => l.id === a.request && l.role === "user")) return true;
+  if (a.kind === "send" && (await storage.line(a.id,a.request))?.role === "user") return true;
   checkRevision(b, a.revision);
   switch (a.kind) {
-    case "history": case "tasks": return earlier(b, a.kind, a.before);
+    case "history": {
+      const lines=await storage.page(b.id,a.revision,a.before);
+      return earlier({...b,lines},"history",lines.length);
+    }
+    case "tasks": return earlier(b, a.kind, a.before);
     case "memory": return memoryPage(b, a.search, a.offset);
     case "remove": return removeLocal(a.id, a.revision);
     case "cancel": throw Error("请打开原工作会话停止工作。");
@@ -751,18 +762,20 @@ export function watchBots() {
     }
     if (!disposed) timer = window.setTimeout(poll, 1200);
   };
-  void open().then(db => {
-    const request = db.transaction("bots").objectStore("bots").getAll();
-    request.onerror = () => notifyError(request.error);
-    request.onsuccess = async () => {
-      if (disposed) return;
-      for (const bot of request.result) prepareBook(bot);
-      setBots(request.result);
+  void storage.index().then(async index=>{
+      if(disposed || !localBots()) return;
+      setHostIndex(index);
       setLocalDirectoryReady(true);
       if (panel() && !botId()) {
-        const first = request.result[0]?.id ?? "";
+        const first = index[0]?.id ?? "";
         setBotId(first);
         if (first && !openBotIds().length) setOpenBotIds([first]);
+      }
+      // No history in the directory query. Only rehydrate open or active work.
+      const open = new Set(openBotIds());
+      for(const row of index) {
+        if(disposed || !localBots()) return;
+        if(row.wake || open.has(row.id)) await storage.read(row.id);
       }
       for (const bot of bots()) {
         await edit(bot.id, b => retireLegacyCoordination(b) ? undefined : false).catch(notifyError);
@@ -779,7 +792,6 @@ export function watchBots() {
       off = await hostListener().catch(() => undefined);
       if (disposed) { off?.(); return; }
       void poll();
-    };
   }).catch(notifyError);
-  return () => { disposed = true; off?.(); clearTimeout(timer); setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
+  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); off?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
 }

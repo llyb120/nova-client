@@ -1,0 +1,61 @@
+// The target computer owns this store. A paired viewer receives projections
+// through host_bot_request; it cannot pass in a writable Bot or database path.
+import type { Bot, ChatLine } from "./conversation";
+import { stale } from "./exchange";
+
+export type Summary = { id: string; name: string; wake: boolean };
+type Row = { bot: Bot; total: number };
+type Call = <T>(op: Record<string, unknown>) => Promise<T>;
+
+export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: string) => void) {
+  // Serialize callbacks in this renderer and check the revision again inside
+  // the SQL transaction. Never retry a callback against a changed record.
+  const pending = new Map<string, Promise<unknown>>();
+  function locked<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const result = (pending.get(id) ?? Promise.resolve()).catch(() => {}).then(operation);
+    pending.set(id, result);
+    const clear = () => { if (pending.get(id) === result) pending.delete(id); };
+    void result.then(clear, clear);
+    return result;
+  }
+  const record = (id: string) => call<Row | null>({ kind: "read", id });
+  return {
+    index: () => call<Summary[]>({ kind: "index" }),
+    line: (id: string, line: string) => call<ChatLine | null>({ kind: "line", id, line }),
+    page: (id: string, revision: number, before: number) =>
+      call<ChatLine[]>({ kind: "page", id, revision, before }),
+    read: (id: string) => locked(id, async () => {
+      const row = await record(id);
+      if (row) put(row);
+      return row?.bot;
+    }),
+    edit: (id: string, change: (bot: Bot) => void | false, create?: Bot, remove = false) => locked(id, async () => {
+      const row = await record(id);
+      if (create && row) {
+        if (row.bot.name !== create.name) throw Error(stale);
+        put(row);
+        return row.bot;
+      }
+      const bot = row?.bot ?? create;
+      if (!bot || bot.id !== id) return null;
+      const expected = row?.bot.revision ?? null, total = row?.total ?? 0;
+      const originals = bot.lines.map(line => ({ id: line.id, text: JSON.stringify(line) }));
+      if (change(bot) === false) return null;
+      if (remove) {
+        await call({ kind: "remove", id, expected });
+        deleted(id);
+        return bot;
+      }
+      bot.revision++;
+      const { lines, ...body } = bot;
+      const changes = originals.flatMap((old, i) => {
+        if (lines[i]?.id !== old.id) throw Error(stale);
+        return JSON.stringify(lines[i]) === old.text ? [] : [{ seq: total - originals.length + i, row: lines[i] }];
+      });
+      const wake = !!bot.pending || bot.tasks.some(t => ["starting", "running", "cancelling", "waiting"].includes(t.phase));
+      const count = await call<number>({ kind: "commit", id, expected, body, wake, changes, append: lines.slice(originals.length) });
+      put({bot, total: count});
+      return bot;
+    }),
+  };
+}

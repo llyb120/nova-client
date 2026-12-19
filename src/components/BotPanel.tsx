@@ -9,7 +9,7 @@ import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
   available, botId, bots, change, closeBotPane, collapsed, continuableSessions, createBot, creatingPane, directory, getBotView,
-  localBots, localDirectoryReady, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
+  localBots, localDirectoryReady, storedUserLine, localUnread, loadLocalHistory, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
   clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed,
   setCreatingPane, setPanel, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
@@ -447,6 +447,12 @@ function Conversation(props: { bot: View }) {
     if (v && !sensitive(v)) localStorage.setItem(draftKey, v);
     else localStorage.removeItem(draftKey);
   };
+  // An ACK-lost draft can predate the 32 loaded lines. Never resend it or
+  // clear a draft the user has since edited while this host lookup is pending.
+  const restoredRequest=requestId, restoredText=draft();
+  if(desktop && restoredText) void storedUserLine(id,restoredRequest).then(committed=>{
+    if(committed && requestId===restoredRequest && draft()===restoredText) update("");
+  }).catch(()=>{/* a storage error must not erase the draft */});
   const workDraft = () => {
     if (draft() || !props.bot.lines.at(-1)?.configureWork) return draft();
     const original = props.bot.lines.at(-2);
@@ -525,7 +531,7 @@ function Conversation(props: { bot: View }) {
     return found >= 0 ? found : Math.max(0, lines.length - pageSize);
   });
   const rows = createMemo(() => props.bot.lines.slice(startAt()));
-  const moreLines = () => !!(startAt() || (!desktop && unreadLines()));
+  const moreLines = () => !!(startAt() || (desktop ? localUnread(id) : unreadLines()));
   createEffect(() => props.bot.lines.at(-1)?.id, () => {
     if (stick) requestAnimationFrame(() => { if (history?.isConnected && stick && !pageBusy()) history.scrollTop = history.scrollHeight; });
   });
@@ -538,7 +544,10 @@ function Conversation(props: { bot: View }) {
     const top = anchor()?.getBoundingClientRect().top;
     try {
       if (first) setFromId(first);
-      if (!desktop && startAt() < pageSize && unreadLines()) await loadOlder("history");
+      if (startAt() < pageSize) {
+        if (desktop && localUnread(id)) await loadLocalHistory(id);
+        else if (!desktop && unreadLines()) await loadOlder("history");
+      }
       const ix = props.bot.lines.findIndex(l => l.id === first);
       const next = props.bot.lines[Math.max(0, ix - pageSize)]?.id;
       if (next) setFromId(next);

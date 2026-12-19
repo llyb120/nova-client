@@ -1963,7 +1963,7 @@ async fn dispatch_invoke(
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
     }
-    if matches!(cmd.as_str(), "personal_bot_lightweight" | "personal_bot_chat" | "claim_bot_input" | "bot_work_status" | "bot_list_sessions" | "bot_inspect_session" | "bot_quick_exec")
+    if matches!(cmd.as_str(), "personal_bot_store" | "personal_bot_lightweight" | "personal_bot_chat" | "claim_bot_input" | "bot_work_status" | "bot_list_sessions" | "bot_inspect_session" | "bot_quick_exec")
         || !frame["payload"]["botLink"].is_null()
     {
         return fail_text("请由目标机主窗口管理 Bot".into());

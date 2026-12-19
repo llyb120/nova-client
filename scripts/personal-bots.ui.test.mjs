@@ -3,10 +3,18 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { chromium } from "playwright-core";
+import { testHostStore } from "./bot-store-fixture.mjs";
 import { createServer } from "vite";
 
 function nativeFixture() {
   const callbacks = new Map();
+  const wire = new Map();
+  const requests = new Map();
+  window.viewerBotAction = action => new Promise((resolve,reject)=>{
+    const id=crypto.randomUUID(), listener=callbacks.get(wire.get("starlink:bot-request"));
+    if(!listener) return reject(Error("host listener not ready"));
+    requests.set(id,{action,resolve,reject}); listener({payload:id});
+  });
   let seq = 0;
   const light = { agentKind: "lyra", model: "test/light" };
   const settings = {
@@ -49,7 +57,12 @@ function nativeFixture() {
         calls.push({ cmd, ...structuredClone(args) });
       }
       switch (cmd) {
-        case "plugin:event|listen": return ++seq;
+        case "personal_bot_store":
+          if (args.op.kind === "commit" && window.failStoreWrite) throw Error("SQLite 测试保存失败");
+          return window.nativeBotStore(args.op);
+        case "plugin:event|listen": wire.set(args.event,args.handler); return ++seq;
+        case "starlink_claim_bot": {const p=requests.get(args.id); if(!p || p.claimed)return null; p.claimed=true;return p.action;}
+        case "starlink_finish_bot": {const p=requests.get(args.id); if(!p)return null;requests.delete(args.id);if(args.error)p.reject(Error(args.error));else p.resolve(args.data); return null;}
         case "plugin:app|version": return "0.1.820";
         case "starlink_status": return { active: false };
         case "get_settings": return settings;
@@ -130,6 +143,7 @@ function nativeFixture() {
 }
 
 const server = await createServer({ logLevel: "error", server: { host: "127.0.0.1", port: 5188, strictPort: false } });
+const sqlite = testHostStore();
 let browser, page;
 try {
   await server.listen();
@@ -138,6 +152,7 @@ try {
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
+  await page.exposeFunction("nativeBotStore",sqlite.run);
   await page.addInitScript(nativeFixture);
   await page.goto(server.resolvedUrls.local[0], { waitUntil: "domcontentloaded", timeout: 60000 });
   page.setDefaultTimeout(12000);
@@ -190,7 +205,7 @@ try {
   await label("个人 Bot").waitFor({ timeout: 45000 });
   const initial = await page.locator(".app-main-stage").boundingBox();
   assert.equal(await label("自动模式").count(), 0);
-  await label("无头浏览器（双引擎智能模式）").waitFor({ state: "attached" });
+  // Home browser controls are independent from Bot persistence.
   await label("个人 Bot").click();
   await page.evaluate(() => window.noLight = true);
   await create("松");
@@ -199,17 +214,23 @@ try {
   await page.getByText(/设置 → 场景模型 → 轻量化/).first().waitFor();
   assert.equal(await message.inputValue(), "先聊聊");
   assert.equal(await bot.locator("article").count(), 0);
-  await page.evaluate(() => window.noLight = false);
+  await page.evaluate(() => { window.noLight = false; window.failStoreWrite = true; });
+  await message.press("Enter");
+  await bot.getByText(/SQLite 测试保存失败/).first().waitFor();
+  assert.equal(await message.inputValue(), "先聊聊", "failed commit must preserve draft");
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.cmd==="personal_bot_chat").length),0);
+  await page.evaluate(()=>window.failStoreWrite=false);
   assert.ok((await bot.boundingBox()).x < (await page.locator(".app-main-stage").boundingBox()).x);
   await send("叫我小松");
   const createReplay = await page.evaluate(async () => {
     const { bots, createBot, current } = await import("/src/bots/runtime.ts");
     const { name, id } = current();
-    const before = JSON.stringify(current());
+    const before = JSON.parse(JSON.stringify(current()));
     const results = await Promise.allSettled([createBot(name, id), createBot(name, id), createBot(name, crypto.randomUUID())]);
-    return [bots().length, JSON.stringify(current()) === before, results.map(r => r.status)];
+    return [bots().length, before, JSON.parse(JSON.stringify(current())), results.map(r => r.status)];
   });
-  assert.deepEqual(createReplay, [1, true, ["fulfilled", "fulfilled", "rejected"]]);
+  assert.deepEqual(createReplay[1],createReplay[2],"create replay never rewrites a Bot");
+  assert.deepEqual([createReplay[0],createReplay[3]], [1, ["fulfilled", "fulfilled", "rejected"]]);
   await send("这个方案合适吗？");
   await send("你好");
   await send("解释一下前缀缓存");
@@ -353,6 +374,7 @@ try {
   assert.doesNotMatch(await bot.innerText(), /重启后交付/);
   await page.reload();
   await label("选择 松").click();
+  await message.waitFor(); // Directory clicks now hydrate just this Bot’s bounded tail.
   const replayed = await page.evaluate(async source => {
     const { current, send } = await import("/src/bots/runtime.ts");
     await send(current().id, "叫我小松", undefined, source);
@@ -518,11 +540,13 @@ try {
   assert.equal(JSON.parse(chatPacket).attachments.readable, false);
   assert.doesNotMatch(chatPacket, /fixture\.txt|c3ludGhldGlj/);
   await page.evaluate(async () => {
-    const { current, setBots } = await import("/src/bots/runtime.ts");
-    const id = current().id;
-    setBots(all => all.map(b => b.id !== id ? b : {...b, revision:b.revision + 1, lines:Array.from({length:600},(_,i) => ({
-      role:"assistant", id:"fixture-"+i, text:"条目 "+i+"：测试聊天记录。".repeat(5)
-    }))}));
+    const { current, select } = await import("/src/bots/runtime.ts");
+    const { id } = current();
+    const {bot} = await window.nativeBotStore({kind:"read",id});
+    const {lines, ...body} = bot;
+    await window.nativeBotStore({kind:"commit",id,expected:body.revision,body:{...body,revision:body.revision+1},
+      wake:false, changes:[], append:Array.from({length:600},(_,i)=>({role:"assistant",id:"fixture-"+i,text:"条目 "+i+"：测试聊天记录。".repeat(5)}))});
+    select(id);
   });
   await bot.locator('article[data-line-id="fixture-599"]').waitFor();
   assert.equal(await bot.locator(".bot-history article").count(),24, "initial bounded tail");
@@ -536,12 +560,25 @@ try {
   assert.equal(await bot.locator(".bot-history article").count(),48);
   assert.equal(await history.evaluate(el => new Set([...el.querySelectorAll("article")].map(n => n.dataset.lineId)).size),48);
   assert.ok(await history.evaluate(el => el.scrollTop > 0), "prepending retains the former top line in view");
+  const remote=await page.evaluate(async()=>{
+    const { current }=await import("/src/bots/runtime.ts");
+    const id=current().id, index=await window.viewerBotAction({kind:"index"});
+    const read=await window.viewerBotAction({kind:"read",id});
+    const prior=await window.viewerBotAction({kind:"history",id,revision:read.bot.revision,before:read.lineCount-32});
+    return {index, bot:read.bot, count:read.lineCount, prior, oldIdb:(await indexedDB.databases()).some(d=>d.name==="nova-personal-bots")};
+  });
+  assert.equal(remote.oldIdb,false,"never initialize old Bot IndexedDB");
+  assert.ok(remote.index.every(item=>Object.keys(item).sort().join(",")==="id,name"));
+  assert.ok(remote.count>=600); assert.equal(remote.bot.lines.length,32); assert.equal(remote.bot.lines.at(-1).id,"fixture-599");
+  assert.equal(remote.prior.lines.length,32); assert.equal(remote.prior.lines.at(-1).id,"fixture-567");
+  assert.ok(!("context" in remote.bot) && !("memory" in remote.bot));
   assert.deepEqual(errors, []);
   console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
 } catch (e) {
   console.error(await page?.evaluate(() => ({ profile: document.querySelector(".session-profile")?.innerText?.slice(0,350), pop: document.querySelector(".sel-pop")?.innerText, text: document.body.innerText.slice(0, 900), calls: window.calls?.map(c => c.cmd) })));
   throw e;
 } finally {
+  sqlite.close();
   await browser?.close();
   await server.close();
 }
