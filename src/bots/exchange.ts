@@ -14,6 +14,7 @@ export type Change =
   | { kind: "forget"; key: string; scope: string; version: number };
 type Scoped = { id: string; revision: number };
 export type Action =
+  | { kind: "index" }
   | { kind: "read"; id: string; revision?: number }
   | { kind: "create"; name: string; request: string }
   | (Scoped & { kind: "save"; settings: Pick<BotSettings, "name" | "remember" | "profile"> })
@@ -63,8 +64,10 @@ export function page<T>(items: T[], before: number) {
   return items.slice(Math.max(0, before - 32), before);
 }
 
+export const botIndex = (bots: Bot[]): Entry[] => bots.map(({id, name}) => ({id, name}));
+
 export function snapshot(bots: Bot[], id: string, revision?: number) {
-  const index = bots.map(({id, name}) => ({id, name}));
+  const index = botIndex(bots);
   const b = bots.find(b => b.id === id) ?? bots[0];
   if (!b || (b.id === id && b.revision === revision)) return { index };
   const { name, profile, worker, cwd, remember, pending, selected, lines, tasks } = b;

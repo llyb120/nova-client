@@ -2,8 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
-import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
-import { ask, detail, drafts, entries, pauseViewer, refresh, remoteSession } from "./viewer";
+import { botIndex, changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
+import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, remoteSession } from "./viewer";
 import { expire, prepareBook } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
@@ -1010,6 +1010,7 @@ async function cancelLocal(id: string, taskId: string, revision?: number) {
 // Called only after the native one-shot claim, never from event contents.
 async function serve(a: Action) {
   if (!localBots()) throw Error(stale);
+  if (a.kind === "index") return botIndex(bots());
   if (a.kind === "read") {
     const result = snapshot(bots(), a.id, a.revision);
     const owner = bots().find(b => b.id === (result.bot?.id ?? a.id));
@@ -1068,21 +1069,32 @@ function revisionOf(id: string) {
 }
 
 export async function sync(id = botId()) {
-  if (!panel() || !remoteSession()) return;
-  const next = await refresh(id);
-  if (next !== undefined && panel() && remoteSession() && id === botId()) {
-    setBotId(next);
+  const session = remoteSession();
+  if (!panel() || !session) return false;
+  const current = () => panel() && remoteSession() === session && botId() === id;
+  const next = await refresh(id, current);
+  if (next === undefined || !current()) return false;
+  if (next !== id) setBotId(next);
+  const open = openBotIds();
+  // Reassigning a fresh array at every poll used to restart the panel's
+  // watcher and clear the detail it had just received.
+  if (next ? open.length !== 1 || open[0] !== next : open.length !== 0) {
     setOpenBotIds(next ? [next] : []);
-    if (next && !id) setCreatingPane(false);
-    else if (!next) setCreatingPane(true);
   }
+  if (next && !id) setCreatingPane(false);
+  else if (!next) setCreatingPane(true);
+  return true;
 }
 
 async function remote<T>(action: Action) {
   const session = remoteSession();
   try { return await ask<T>(action); }
   finally {
-    if (session && session === remoteSession()) await sync();
+    if (session && session === remoteSession()) {
+      if (action.kind === "create" || action.kind === "remove" || action.kind === "save") void refreshDirectory(true);
+      // After creation select the returned ID, not the predecessor's detail.
+      if (action.kind !== "create") await sync();
+    }
     if (session !== remoteSession()) throw Error("目标机连接已变化，请重连并核对 Bot 列表后再试");
   }
 }
@@ -1150,9 +1162,13 @@ export async function restoreApproval(id: string, task: string) {
 
 export function watchRemote() {
   let disposed = false, timer: number;
+  let failures = 0;
   const poll = async () => {
-    await sync();
-    if (!disposed) timer = window.setTimeout(poll, document.hidden ? 8000 : 1800);
+    const ok = await sync();
+    if (disposed) return;
+    failures = ok ? 0 : Math.min(4, failures + 1);
+    const delay = Math.max(document.hidden ? 8000 : 1800, Math.min(30000, 1800 * 2 ** failures));
+    timer = window.setTimeout(poll, delay);
   };
   void poll();
   return () => { disposed = true; clearTimeout(timer); pauseViewer(); };

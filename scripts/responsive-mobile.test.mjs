@@ -131,22 +131,44 @@ const threadItems = id => id === "progress" ? progressItems
   ? [{ id: 1, type: "user", text: "仅出现在目标机子阶段的内容" }]
   : id === restoredThreads[1].id ? longHistory : demoThreadFull.items;
 let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ title, tag: "tab-" + (i + 1) }));
-function handleMockCommand(cmd, payload) {
+let legacyBots = [{ id: "host-bot", name: "配对助手", body: "目标机历史" },
+  { id: "second-bot", name: "第二助手", body: "第二段聊天" }];
+let otherBots = [{ id: "host-bot", name: "另一目标机助手", body: "另一目标机正文" }];
+let rejectedBotRead = "";
+let rejectedBotIndex = false;
+let holdBotReply;
+function handleMockCommand(cmd, payload, device) {
   switch (cmd) {
     case "get_host_window_tabs":
+      if (device === "B" && windowTabs?.personalBotIndex) {
+        return { ...windowTabs, source: "bot-host-B", editSession: "phone-B" };
+      }
       if (failWindowRead) throw new Error("Host read failed");
       return windowTabs;
     case "host_bot_request": {
-      assert.equal(payload.session, windowTabs.editSession);
+      assert.equal(payload.session, device === "B" ? "phone-B" : windowTabs.editSession);
       const { kind, revision } = payload.action;
+      const list = device === "B" ? otherBots : legacyBots;
+      const index = list.map(({ id, name }) => ({ id, name }));
+      if (kind === "index") {
+        assert.equal(windowTabs.personalBotIndex, true);
+        if (rejectedBotIndex) throw Error("Synthetic directory error");
+        return index;
+      }
+      if (kind === "create") {
+        const { name, request } = payload.action;
+        assert.ok(!list.some(b => b.id === request));
+        list.push({ id: request, name, body: "网页新建正文" });
+        return request;
+      }
       if (kind === "memory") return { items: [{key:"时区", value:"测试地区", scope:"", kind:"fact", version:1}], more:false };
       assert.equal(kind, "read");
-      const index = [{ id:"host-bot", name:"配对助手" }, { id:"second-bot", name:"第二助手" }];
-      const entry = index.find(b => b.id === payload.action.id) ?? index[0];
-      if (revision === 1) return { index };
+      if (rejectedBotRead && rejectedBotRead === payload.action.id) throw Error("Synthetic read error");
+      const entry = list.find(b => b.id === payload.action.id) ?? list[0];
+      if (!entry || (revision === 1 && entry.id === payload.action.id)) return { index };
       return { index, lineCount:1, taskCursor:0, bot: {
-        ...entry, revision:1, model:"offline/chat", remember:true, tasks:[],
-        lines:[{id:"host-line",role:"assistant",text:entry === index[0] ? "目标机历史" : "第二段聊天"}],
+        id:entry.id, name:entry.name, revision:1, remember:true, tasks:[],
+        lines:[{id:"host-line",role:"assistant",text:entry.body}],
       }};
     }
     case "edit_host_window_tab": {
@@ -337,8 +359,8 @@ const clients = new Set();
 const baseUrl = `http://127.0.0.1:${relayPort}`;
 
 // 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
-const connectHost = (device = "A", code = pairingCode, version = buildVersion) => new Promise((resolve, reject) => {
-  const socket = net.connect({ host: "127.0.0.1", port: relayPort });
+const connectHost = (device = "A", code = pairingCode, version = buildVersion, port = relayPort) => new Promise((resolve, reject) => {
+  const socket = net.connect({ host: "127.0.0.1", port });
   const wsKey = crypto.randomBytes(16).toString("base64");
   let headerBuf = Buffer.alloc(0);
   socket.on("error", reject);
@@ -346,7 +368,7 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
   socket.on("connect", () => {
     socket.write([
       `GET /v2/starlink/host HTTP/1.1`,
-      `Host: 127.0.0.1:${relayPort}`,
+      `Host: 127.0.0.1:${port}`,
       `Upgrade: websocket`,
       `Connection: Upgrade`,
       `Sec-WebSocket-Key: ${wsKey}`,
@@ -421,7 +443,7 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
               ? { ...mockSettings, theme: "ink-light" }
               : device === "B" && frame.cmd === "list_threads"
               ? [{ ...demoThreadMeta, title: "Only on machine B" }]
-              : handleMockCommand(frame.cmd, frame.payload);
+              : handleMockCommand(frame.cmd, frame.payload, device);
             const reply = () => ws.send({
               op: "invoke.res",
               clientId: frame.clientId,
@@ -430,7 +452,8 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
               kind: "json",
               data: JSON.stringify(result),
             });
-            if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
+            if (frame.cmd === "host_bot_request" && holdBotReply?.(device, frame.payload.action, reply)) { /* released by the fixture */ }
+            else if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
             else if (frame.cmd === "headless_browser_view" && frame.payload.tabTag === "tab-1") setTimeout(reply, 250);
             else reply();
             if (frame.cmd === "terminal_create" || frame.cmd === "terminal_attach") {
@@ -1157,6 +1180,168 @@ async function testPairedBot(page) {
   console.log("PASS paired phone Bot demand reads, tab updates and connection cleanup");
 }
 
+async function testBotSidebarAndRecovery(page) {
+  const [a] = restoredThreads;
+  const button = name => page.getByRole("button", { name, exact: true });
+  const panes = page.locator(".bot-panel");
+  const chat = page.locator(".bot-history");
+  const menu = () => button("打开导航").tap();
+  const dismissMenu = () => button("收起导航").tap({ position: { x: page.viewportSize().width - 10, y: 100 } });
+  const choose = page.getByLabel("选择 Bot", { exact: true });
+  const count = calls.length;
+  const actions = (kind, session) => calls.slice(count).filter(([cmd, p]) =>
+    cmd === "host_bot_request" && p.action.kind === kind && (!session || p.session === session));
+  const until = async condition => {
+    for (let n = 0; n < 100; n++) {
+      if (condition()) return;
+      await page.waitForTimeout(30);
+    }
+    assert.fail("Host did not receive the expected request");
+  };
+  const previous = windowTabs;
+  const previousBots = legacyBots;
+  legacyBots = [];
+  windowTabs = { ...hostLayout("bot-index", 1, [a], a), editSession: "phone-A", personalBots: 2, personalBotIndex: true };
+  let second, secondRelay;
+  try {
+    await page.reload();
+    await menu();
+    await button("个人 Bot").tap();
+    await page.getByLabel("Bot 名称", { exact: true }).waitFor();
+    assert.equal(actions("read").length, 0, "an empty new host can create without a detail read");
+    await button("退出 Bot 模式").tap();
+    legacyBots = [
+      { id: "host-bot", name: "目标机助手", body: "目标机独有对话" },
+      { id: "second-bot", name: "第二台位", body: "第二助手独有对话" },
+    ];
+    await menu();
+    await button("选择 目标机助手").waitFor();
+    assert.deepEqual(actions("index")[0][1].action, { kind: "index" });
+    assert.equal(actions("read").length, 0, "cold drawer must not pull any conversations");
+
+    let releaseOld;
+    holdBotReply = (device, action, reply) => {
+      if (device === "A" && action.kind === "read" && action.id === "host-bot" && !releaseOld) {
+        releaseOld = reply;
+        return true;
+      }
+      return false;
+    };
+    await button("选择 目标机助手").tap();
+    await until(() => releaseOld);
+    await choose.selectOption("second-bot");
+    await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+    releaseOld();
+    holdBotReply = undefined;
+    const afterSwitch = actions("read").length;
+    await page.waitForTimeout(4200);
+    assert.ok(await chat.getByText("第二助手独有对话", { exact: true }).isVisible());
+    assert.equal(await chat.getByText("目标机独有对话", { exact: true }).count(), 0);
+    assert.ok(actions("read").length - afterSwitch <= 3, "stable selection must reuse detail, not restart reads");
+
+    await button("退出 Bot 模式").tap();
+    const stopped = actions("read").length;
+    legacyBots.push({ id: "new-on-host", name: "电脑新 Bot", body: "电脑正文" });
+    await menu();
+    await button("选择 电脑新 Bot").waitFor();
+    assert.equal(actions("read").length, stopped, "closed panel must not poll details");
+    await button("选择 电脑新 Bot").tap();
+    await chat.getByText("电脑正文", { exact: true }).waitFor();
+
+    rejectedBotRead = "second-bot";
+    await choose.selectOption("second-bot");
+    const error = panes.getByRole("alert");
+    await error.getByText(/无法读取目标机 Bot/).waitFor();
+    assert.equal(await panes.locator(".bot-loading").count(), 0);
+    const failed = actions("read").length;
+    await page.waitForTimeout(700);
+    assert.ok(actions("read").length - failed <= 1, "failure may not spin in a tight loop");
+    rejectedBotRead = "";
+    await error.getByRole("button", { name: "重试" }).tap();
+    await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+
+    await button("创建 Bot").tap();
+    await page.getByLabel("Bot 名称", { exact: true }).fill("网页新 Bot");
+    await panes.getByRole("button", { name: "创建", exact: true }).tap();
+    await chat.getByText("网页新建正文", { exact: true }).waitFor();
+    assert.equal(legacyBots.filter(b => b.name === "网页新 Bot").length, 1);
+    await menu();
+    await button("选择 网页新 Bot").waitFor();
+    await dismissMenu();
+    await button("退出 Bot 模式").tap();
+
+    rejectedBotIndex = true;
+    await menu();
+    await button("重读 Bot 列表").waitFor();
+    assert.ok(await button("选择 网页新 Bot").isVisible(), "same-connection failure retains its last known directory");
+    rejectedBotIndex = false;
+    await button("重读 Bot 列表").tap();
+    await button("重读 Bot 列表").waitFor({ state: "detached" });
+    await dismissMenu();
+
+    // Drop any response from the previous connection, including a menu
+    // update. The new connection owns every row, even for a reused Bot ID.
+    let lateIndex;
+    holdBotReply = (device, action, reply) => {
+      if (device === "A" && action.kind === "index" && !lateIndex) { lateIndex = reply; return true; }
+      return false;
+    };
+    await menu();
+    await until(() => lateIndex);
+    legacyBots = [{ id: "host-bot", name: "重连后助手", body: "重连后正文" }];
+    windowTabs = { ...windowTabs, editSession: "phone-A-reconnected", revision: 2 };
+    invalidateWindowTabs();
+    await button("选择 重连后助手").waitFor();
+    lateIndex();
+    holdBotReply = undefined;
+    await page.waitForTimeout(200);
+    assert.equal(await button("选择 网页新 Bot").count(), 0);
+    assert.equal(await button("选择 目标机助手").count(), 0);
+    await button("选择 重连后助手").tap();
+    await chat.getByText("重连后正文", { exact: true }).waitFor();
+
+    const otherCode = "sl1_" + crypto.randomBytes(16).toString("hex");
+    // The development relay intentionally accepts only one device.
+    secondRelay = createStarlinkRelayServer({ hostToken: "mobile-test-token" });
+    await new Promise(resolve => secondRelay.listen(0, "127.0.0.1", resolve));
+    const otherPort = secondRelay.address().port;
+    second = await connectHost("B", otherCode, buildVersion, otherPort);
+    await page.goto(`http://127.0.0.1:${otherPort}/starlink/#token=${otherCode}`, { waitUntil: "commit" });
+    await page.locator('meta[name="test-host"][content="B"]').waitFor({ state: "attached" });
+    await menu();
+    await button("选择 另一目标机助手").waitFor();
+    assert.equal(await button("选择 重连后助手").count(), 0);
+    assert.equal(actions("read", "phone-B").length, 0);
+    await button("选择 另一目标机助手").tap();
+    await chat.getByText("另一目标机正文", { exact: true }).waitFor();
+    assert.equal(await chat.getByText("重连后正文", { exact: true }).count(), 0);
+    assert.equal(await page.evaluate(async () =>
+      (await indexedDB.databases()).some(d => d.name === "nova-personal-bots") ||
+      JSON.stringify([localStorage, sessionStorage]).includes("另一目标机助手")), false);
+  } finally {
+    holdBotReply = undefined;
+    rejectedBotRead = "";
+    rejectedBotIndex = false;
+    legacyBots = previousBots;
+    windowTabs = previous;
+    try {
+      if (second) {
+        await page.goto("about:blank");
+        await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+        // The initial commit can be the pairing page. Wait for its redirect
+        // and for Host A's interface before the next test reloads this page.
+        await page.locator('meta[name="test-host"][content="A"]').waitFor({ state: "attached" });
+        await button("打开导航").waitFor();
+      }
+    } finally {
+      second?.destroy();
+      secondRelay?.closeAllConnections();
+      secondRelay?.close();
+    }
+  }
+  console.log("PASS Bot cold index, new on Host/web, selected details, stable reads, errors, reconnect and target switch");
+}
+
 async function testMirroredTerminal(page) {
   const [a] = restoredThreads;
   const shell = { ...a, id: "desktop-shell", title: "桌面 Bash", terminalThread: true, terminalConfig: {} };
@@ -1605,6 +1790,14 @@ try {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
+  if (process.argv.includes("--bot-only")) {
+    page.setDefaultTimeout(12000);
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await testPairedBot(page);
+    await testBotSidebarAndRecovery(page);
+    assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
+  } else {
   // 1) 未带 Cookie 访问 `/starlink/`：直接返回中转站内置 20 行 Token 登录壳，无横向溢出。
   await page.goto(`${baseUrl}/starlink/`, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.locator('form[action="./login"] input[name="token"]').waitFor({ state: "visible", timeout: 10_000 });
@@ -1734,6 +1927,7 @@ try {
       await testCloseHostTab(page);
       await testWritableHostTabs(page);
       await testPairedBot(page);
+      await testBotSidebarAndRecovery(page);
       await testMirroredTerminal(page);
       await testResumeHostTerminal(page);
       await testCompactCli(page);
@@ -1764,6 +1958,7 @@ try {
     console.error({ pageErrors, failedUrls, commands: calls.map(([cmd]) => cmd).slice(-40) });
     console.error((await page.locator("body").innerText()).slice(0, 600));
     throw error;
+  }
   }
 } finally {
   await browser.close();

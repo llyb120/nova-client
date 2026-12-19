@@ -11,9 +11,10 @@ import {
   available, botId, bots, cancel, change, closeBotPane, collapsed, createBot, creatingPane, directory, getBotView,
   localBots, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
   clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed,
-  setCreatingPane, setPanel, toggleBotPane, watchBots, watchRemote,
+  setCreatingPane, setPanel, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
-import { ask, clearViewer, detail, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, remoteSession, unreadLines, waiting } from "../bots/viewer";
+import { ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, refreshDirectory, remoteIndexSession, remoteSession, unreadLines, waiting } from "../bots/viewer";
+import { mobileNavOpen } from "../responsive";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import { active, phases, selectedTask, sensitive, type AskForm, type ReplyTarget, type Task } from "../bots/conversation";
 import { IconChat, IconPlus, IconSend, IconX } from "./icons";
@@ -39,13 +40,16 @@ export function BotRail() {
   const attention = () => localBots()
     ? bots().some(b => botNeedsAttention(b.id))
     : (waiting().length > 0 || (!!detail() && botNeedsAttention(detail()!.id)));
+  // The desktop rail is always on screen; on a phone refresh when its
+  // hamburger drawer opens rather than waiting for the background interval.
+  createEffect(mobileNavOpen, open => { if (open) void refreshDirectory(); });
   return <Show when={available()} fallback={
     <Show when={outdatedHost()}>
       <button class="rail-btn" aria-label="个人 Bot" title="目标机版本较旧"
         onClick={() => notifyError("请升级目标机 Nova，再从版本提示另开网页创建 Bot。")}><IconChat size={18} /></button>
     </Show>
   }>
-    <div class="sidebar-rail-group bot-rail">
+    <div class="sidebar-rail-group bot-rail" role="group" aria-label="Bot 快捷入口">
       <button class={["rail-btn", { active: panel() && !collapsed() }]} aria-label="个人 Bot" title="个人 Bot"
         onClick={() => {
           if (collapsed()) { setCollapsed(false); return; }
@@ -70,6 +74,10 @@ export function BotRail() {
           </Show>
         </button>
       }</For>
+      <Show when={indexNotice()}>
+        <button type="button" class="rail-btn" title={indexNotice()} aria-label="重读 Bot 列表"
+          onClick={e => { e.stopPropagation(); void refreshDirectory(); }}>↻</button>
+      </Show>
     </div>
   </Show>;
 }
@@ -602,6 +610,15 @@ function readSavedWidth(key: string): number | null {
   }
 }
 
+function RemoteReadError() {
+  return <Show when={notice()}>
+    <div class="bot-read-error" role="alert">
+      <span>{notice()}</span>
+      <button type="button" onClick={() => void sync()}>重试</button>
+    </div>
+  </Show>;
+}
+
 function BotPane(props: { id: string; single: boolean }) {
   const [view, setView] = createSignal<"chat" | "settings" | "memory">("chat");
   const widthKey = () => "nova.bot.paneWidth." + props.id;
@@ -663,8 +680,8 @@ function BotPane(props: { id: string; single: boolean }) {
           onClick={() => closeBotPane(props.id)}
         ><IconX size={16} /></button>
       </header>
-      <Show when={notice()}><p role="alert">{notice()}</p></Show>
-      <Show when={bot()?.id} keyed fallback={<p class="bot-loading">正在读取目标机 Bot…</p>}>
+      <RemoteReadError />
+      <Show when={bot()?.id} keyed fallback={<Show when={!notice()}><p class="bot-loading">正在读取目标机 Bot…</p></Show>}>
         {id => <>
           <div class="bot-row bot-nav">
             <button class={{ active: view() === "chat" }} onClick={() => setView("chat")}>聊天</button>
@@ -706,7 +723,23 @@ export function BotPanel() {
       clear();
     };
   });
-  createEffect(() => panel() && sessionId(), active => active ? watchRemote() : undefined);
+  const readingSession = createMemo(() =>
+    (remoteIndexSession() ? openBotIds().length > 0 : panel()) ? sessionId() : undefined);
+  const loadingIndex = () => !!remoteIndexSession() && !loaded();
+  createEffect(readingSession, active => active ? watchRemote() : undefined);
+  createEffect(createMemo(remoteIndexSession), session => {
+    if (!session) return;
+    let stopped = false;
+    let timer: number;
+    // Only names and IDs are read while no Bot is open. A content
+    // subscription is still limited to the selected pane above.
+    const poll = async () => {
+      await refreshDirectory();
+      if (!stopped) timer = window.setTimeout(poll, document.hidden ? 15000 : 5000);
+    };
+    void poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  });
   createEffect(() => panel() && available() ? enabledAgentKinds() : [], kinds => {
     for (const k of kinds) void ensureModelOptions(k);
   });
@@ -725,8 +758,16 @@ export function BotPanel() {
               onClick={() => setCreatingPane(false)}
             ><IconX size={16} /></button>
           </header>
-          <Show when={notice()}><p role="alert">{notice()}</p></Show>
-          <Show when={localBots() || loaded()} fallback={<Show when={!notice()}><p class="bot-loading">正在读取目标机 Bot…</p></Show>}>
+          <RemoteReadError />
+          <Show when={loadingIndex() && indexNotice()}>
+            <div class="bot-read-error" role="alert">
+              <span>{indexNotice()}</span>
+              <button type="button" onClick={() => void refreshDirectory()}>重试</button>
+            </div>
+          </Show>
+          <Show when={localBots() || loaded()} fallback={
+            <Show when={!notice() && !(loadingIndex() && indexNotice())}><p class="bot-loading">正在读取目标机 Bot…</p></Show>
+          }>
             <Settings close={() => setCreatingPane(false)} />
           </Show>
         </aside>
