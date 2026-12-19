@@ -647,8 +647,10 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   const newlyCreated = newRemoteTerminal?.threadId === threadId && newRemoteTerminal?.target === target;
   if (newlyCreated) newRemoteTerminal = undefined;
   const confirmed = !!options?.confirmedStart && !!threadId && untrack(() => canStartHistoryTerminal(threadId));
-  const mirror = !!options?.attachOnly || (!!threadId && (untrack(() => isHostWindowThread(threadId)) ||
-    ((!!target || untrack(isStarlinkActive)) && !newlyCreated && !confirmed)));
+  // Publishing a freshly created tab may finish before the first mount.
+  // Only the creating viewer consumes this one-time launch intent.
+  const mirror = !!options?.attachOnly || (!!threadId && !newlyCreated && !confirmed &&
+    (untrack(() => isHostWindowThread(threadId)) || !!target || untrack(isStarlinkActive)));
   const [mirrorState, setMirrorState] = createSignal<MirrorState | null>(null);
   // A stable label keeps shell OSC title/progress updates out of the tab bar.
   const title = () => name;

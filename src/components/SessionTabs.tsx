@@ -1,7 +1,7 @@
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { hostWindowTabs, hostWindowTabsNotice } from "../starlink/windowTabs";
+import { hostTabSession, hostWindowTabs, hostWindowTabsNotice } from "../starlink/windowTabs";
 import { isMobileViewport, mobileTabMenu, setMobileTabMenu } from "../responsive";
 import { api } from "../ipc";
 import {
@@ -389,7 +389,7 @@ export function GlobalTitlebarTools() {
                                 <IconSplitRight size={12} />
                               </button>
                             </Show>
-                            <Show when={opened() && !pinned() && !hostWindowTabs()}>
+                            <Show when={opened() && !pinned() && (!hostWindowTabs() || hostWindowTabs()?.canClose)}>
                               <button
                                 type="button"
                                 class="all-tabs-row-close"
@@ -700,6 +700,8 @@ export function SessionTabs(props: SessionTabsProps) {
       projectColor: projectColor(pKey),
       badge: threadBadgeInfo(root),
       pinned,
+      previous: tabIndex > 0 ? ordered[tabIndex - 1] : undefined,
+      next: tabIndex >= 0 ? ordered[tabIndex + 1] : undefined,
       hasRightUnpinned,
       hasOtherUnpinned,
       hasClosed: closedTabs().length > 0,
@@ -806,7 +808,7 @@ export function SessionTabs(props: SessionTabsProps) {
             role="tab"
             aria-selected={active() ? "true" : "false"}
             tabindex={active() ? 0 : -1}
-            draggable={!hostWindowTabs() && !isRenaming() ? "true" : "false"}
+            draggable={(!hostWindowTabs() || hostTabSession()) && !isRenaming() ? "true" : "false"}
             title={hoverTitle() ?? (t().title || "未命名会话")}
             onMouseEnter={() => setHoverTitle(buildTooltip())}
             onMouseDown={(e) => {
@@ -1014,7 +1016,7 @@ export function SessionTabs(props: SessionTabsProps) {
               </span>
             </Show>
 
-            <Show when={!hostWindowTabs()}>
+            <Show when={!hostWindowTabs() || hostTabSession()}>
               <Show
                 when={pinned()}
                 fallback={
@@ -1616,7 +1618,7 @@ export function SessionTabs(props: SessionTabsProps) {
                 <IconPencil size={13} />
                 重命名会话
               </button>
-              <Show when={!hostWindowTabs()}>
+              <Show when={!hostWindowTabs() || hostTabSession()}>
                 <button
                   type="button"
                   class="ctx-item"
@@ -1629,6 +1631,22 @@ export function SessionTabs(props: SessionTabsProps) {
                   <IconPin size={13} filled={m().pinned} />
                   {m().pinned ? "取消固定标签" : "固定标签"}
                 </button>
+              </Show>
+              <Show when={hostTabSession()}>
+                <For each={[-1, 1]}>
+                  {step => {
+                    const anchor = () => step < 0 ? m().previous : m().next;
+                    return (
+                      <button type="button" class="ctx-item"
+                        disabled={!anchor() || isTabPinned(anchor()!) !== m().pinned}
+                        onClick={() => {
+                          const target = anchor();
+                          if (target) reorderTabs(m().root.id, target, step > 0);
+                          setCtxMenu(null);
+                        }}>{step < 0 ? "向前移动标签" : "向后移动标签"}</button>
+                    );
+                  }}
+                </For>
               </Show>
               <Show when={!m().root.roamingRole}>
                 <button

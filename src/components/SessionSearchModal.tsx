@@ -3,7 +3,7 @@ import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
-import { hostWindowTabs, hostWindowTabsNotice, refreshHostWindowTabs, requestHostTabClose } from "../starlink/windowTabs";
+import { hostWindowTabs, hostWindowTabsNotice, refreshHostWindowTabs, hostTabSession } from "../starlink/windowTabs";
 import {
   activeTabRootId,
   allSessionsFocusAt,
@@ -457,22 +457,11 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     if (ok) await deleteThread(thread.id);
   };
 
-  const closeMobileTab = async (id: string, title: string) => {
-    const snapshot = hostWindowTabs();
-    if (!snapshot) return closeTab(id, { force: true });
+  const closeMobileTab = async (id: string) => {
     if (closing()) return;
-    if (state.currentId === hostTabThread(id) && document.querySelector("[data-editing], .workspace-dirty:not(:empty)")) {
-      void message("请先处理当前未保存的编辑。", { title: "保留当前标签" });
-      return;
-    }
     setClosing(true);
     try {
-      if (await confirm(`在目标电脑上关闭「${title}」？会话记录会保留，终端进程不会因此停止。`,
-        { title: "关闭目标机标签", okLabel: "关闭标签", cancelLabel: "取消" })) {
-        if (!disposed) await requestHostTabClose(snapshot, id);
-      }
-    } catch (error) {
-      void message(String(error), { title: "未确认关闭", kind: "warning" });
+      await closeTab(id, { force: true, cancelled: () => disposed });
     } finally {
       setClosing(false);
     }
@@ -508,7 +497,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
         <Show when={!hostWindowTabs() || hostWindowTabs()?.canClose === true}>
           <button type="button" class="mobile-tab-action mobile-tab-close" aria-label={`关闭标签 ${title()}`}
             disabled={closing() || (!!hostWindowTabs() && isTabPinned(t.id))}
-            onClick={() => void closeMobileTab(t.id, title())}><IconX size={18} /></button>
+            onClick={() => void closeMobileTab(t.id)}><IconX size={18} /></button>
         </Show>
       </div>
     );
@@ -624,7 +613,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               <IconStar size={12} filled={starred()} />
             </button>
           </Show>
-          <Show when={!hostWindowTabs()}>
+          <Show when={!hostWindowTabs() || (hostTabSession() && opened())}>
             <button
               type="button"
               class={["session-manager-act", { active: pinned() }]}
@@ -634,7 +623,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               <IconPin size={12} filled={pinned()} />
             </button>
           </Show>
-          <Show when={opened() && !hostWindowTabs()}>
+          <Show when={opened() && (!hostWindowTabs() || (hostWindowTabs()?.canClose && !pinned()))}>
             <button
               type="button"
               class="session-manager-act"
@@ -845,7 +834,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
 
             <Show when={activeTab() === "open"}>
               <Show when={isMobileViewport() && hostWindowTabs() && state.currentId &&
-                !hostWindowTabs()?.tabs.some(t => t.threadId === state.currentId)}>
+                !hostWindowTabs()?.tabs.some(t => t.rootId === activeTabRootId())}>
                 <div class="mobile-history-view">
                   <span>仅查看 · {threadById().get(state.currentId!)?.title || "未命名会话"}</span>
                   <button type="button" class="btn secondary" onClick={() => {
@@ -855,8 +844,8 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                   }}>结束查看</button>
                 </div>
               </Show>
-              <Show when={isMobileViewport() && hostWindowTabs()?.revision && !hostWindowTabs()?.canClose}>
-                <div class="mobile-tab-note">当前版本仅支持在目标电脑上关闭标签</div>
+              <Show when={hostWindowTabs()?.revision && !hostTabSession()}>
+                <div class="mobile-tab-note">当前目标机不支持从这里添加或移动标签，仅可查看会话</div>
               </Show>
               <For
                 each={openList()}

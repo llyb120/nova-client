@@ -329,7 +329,7 @@ export default function App() {
       return !!thread && (!(route.mirrored || thread.terminalThread) || isHostWindowThread(route.id));
     },
     route => {
-      if (route.id) void activateTab(route.id, { exactThread: true }).catch(error => showToast(String(error)));
+      if (route.id) void activateTab(route.id, { exactThread: true, viewOnly: true }).catch(error => showToast(String(error)));
       else {
         setView(route.view);
         if (route.view === "home" && state.currentId) closeThread();

@@ -66,8 +66,8 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "starlink_connect",
     "starlink_disconnect",
     "starlink_publish_window_tabs",
-    "starlink_claim_tab_close",
-    "starlink_finish_tab_close",
+    "starlink_claim_tab_edit",
+    "starlink_finish_tab_edit",
     "starlink_set_host_enabled",
     "starlink_pairing_code",
     "starlink_subscribe",
@@ -791,6 +791,7 @@ enum HostOutMsg {
 
 #[derive(Default, Clone, Copy)]
 struct ClientCaps {
+    tabs: TabSession,
     binary: bool,
     batch: bool,
 }
@@ -952,99 +953,148 @@ impl WindowTabs {
     }
 }
 
-/// A remote event is never authority to close a tab. Only dispatch_invoke can
-/// enqueue a request, and only the local main WebView can claim it once.
+// Unique to a single authenticated relay connection. Sequence numbers are
+// consumed before dispatch, including when the client never receives the ACK.
+#[derive(Default, Clone, Copy)]
+struct TabSession {
+    id: uuid::Uuid,
+    last: u64,
+}
+
+impl TabSession {
+    fn new() -> Self {
+        Self { id: uuid::Uuid::new_v4(), last: 0 }
+    }
+
+    fn check(&mut self, tab: &TabEdit, reserve: bool) -> Result<(), String> {
+        if self.id.is_nil() || tab.session != self.id.to_string() || tab.sequence == 0
+            || (reserve && tab.sequence <= self.last) || (!reserve && tab.sequence != self.last)
+        {
+            return Err("标签操作已过期，请重新选择".into());
+        }
+        if reserve {
+            self.last = tab.sequence;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum TabAction {
+    Open,
+    Close,
+    Pin { pinned: bool },
+    Move { anchor: String, after: bool },
+}
+
+// Only dispatch_invoke can enqueue edits. The main WebView resolves open
+// requests against its visible thread graph, never against client metadata.
 #[derive(Clone, serde::Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TabClose {
+pub struct TabEdit {
+    session: String,
+    sequence: u64,
     source: String,
     window: String,
     revision: u64,
     root_id: String,
     thread_id: String,
+    action: TabAction,
 }
 
-impl TabClose {
+impl TabEdit {
     fn validate(&self, current: &WindowTabs) -> Result<(), String> {
         if self.source != current.source || self.window != current.window
             || self.revision == 0 || self.revision != current.revision
         {
             return Err("目标窗口已变化，请刷新标签后重试".into());
         }
-        match current.tabs.iter().find(|tab| tab.root_id == self.root_id) {
-            Some(tab) if tab.pinned => Err("请先在目标电脑取消固定".into()),
-            Some(tab) if tab.thread_id == self.thread_id => Ok(()),
+        let tab = current.tabs.iter().find(|tab| tab.root_id == self.root_id);
+        match (&self.action, tab) {
+            (TabAction::Open, None) if !self.root_id.is_empty() && !self.thread_id.is_empty() => Ok(()),
+            (_, Some(tab)) if tab.thread_id == self.thread_id => match &self.action {
+                TabAction::Close if tab.pinned => Err("请先取消固定".into()),
+                TabAction::Move { anchor, .. } if *anchor == tab.root_id ||
+                    !current.tabs.iter().any(|t| t.root_id == *anchor && t.pinned == tab.pinned) =>
+                    Err("只能在同一固定区域内移动标签".into()),
+                _ => Ok(()),
+            },
             _ => Err("目标标签已关闭或切换".into()),
         }
     }
 }
 
-struct PendingTabClose {
+struct PendingTabEdit {
     id: String,
     client: String,
-    tab: TabClose,
+    tab: TabEdit,
     claimed: bool,
     reply: oneshot::Sender<Result<(), String>>,
 }
 
-async fn request_tab_close(
+async fn request_tab_edit(
     host: &StarlinkHost, app: &AppHandle, client: &str, payload: Value,
 ) -> Result<(), String> {
-    let tab: TabClose = serde_json::from_value(payload).map_err(|_| "无效的目标标签")?;
+    let tab: TabEdit = serde_json::from_value(payload).map_err(|_| "无效的目标标签")?;
     let id = uuid::Uuid::new_v4().to_string();
     let (reply, rx) = oneshot::channel();
     {
-        let mut slot = host.pending_close.lock().unwrap();
+        let mut slot = host.pending_edit.lock().unwrap();
         if slot.is_some() {
-            return Err("目标窗口正在处理关闭请求，请稍后重试".into());
+            return Err("目标窗口正在处理标签请求，请稍后重试".into());
         }
-        host.check_tab_close(app, client, &tab)?;
-        *slot = Some(PendingTabClose {
+        host.check_tab_edit(app, client, &tab, true)?;
+        *slot = Some(PendingTabEdit {
             id: id.clone(), client: client.to_owned(), tab, claimed: false, reply,
         });
     }
-    let result = if app.emit_to("main", "window-tabs:close-request", &id).is_ok() {
+    let result = if app.emit_to("main", "window-tabs:edit-request", &id).is_ok() {
         timeout(Duration::from_secs(5), rx).await.ok().and_then(Result::ok)
     } else {
         None
     };
-    let mut slot = host.pending_close.lock().unwrap();
+    let mut slot = host.pending_edit.lock().unwrap();
     if slot.as_ref().is_some_and(|pending| pending.id == id) {
         *slot = None;
     }
-    result.unwrap_or_else(|| Err("目标窗口未确认关闭，请检查标签列表".into()))
+    result.unwrap_or_else(|| Err("目标窗口未确认操作，请检查标签列表".into()))
 }
 
 impl StarlinkHost {
-    fn check_tab_close(&self, app: &AppHandle, client: &str, tab: &TabClose) -> Result<(), String> {
+    fn check_tab_edit(&self, app: &AppHandle, client: &str, tab: &TabEdit, reserve: bool) -> Result<(), String> {
         let status = self.status(app);
         if crate::server::is_headless() || app.state::<StarlinkState>().client.is_active()
-            || !status.enabled || !status.connected || !self.clients.lock().unwrap().contains_key(client)
+            || !status.enabled || !status.connected
         {
             return Err("目标窗口未连接".into());
         }
-        tab.validate(&self.window_tabs.lock().unwrap())
+        tab.validate(&self.window_tabs.lock().unwrap())?;
+        let mut clients = self.clients.lock().unwrap();
+        clients.get_mut(client).ok_or("目标窗口未连接")?.tabs.check(tab, reserve)
     }
 }
 
 #[tauri::command]
-pub fn starlink_claim_tab_close(app: AppHandle, webview: Webview, id: String) -> Result<TabClose, String> {
+pub fn starlink_claim_tab_edit(app: AppHandle, webview: Webview, id: String, inspect: bool) -> Result<TabEdit, String> {
     crate::workspace_terminal::require_main(&webview)?;
     let host = &app.state::<StarlinkState>().host;
-    let mut slot = host.pending_close.lock().unwrap();
-    let pending = slot.as_mut().filter(|p| p.id == id && !p.claimed).ok_or("关闭请求已失效")?;
-    host.check_tab_close(&app, &pending.client, &pending.tab)?;
-    pending.claimed = true;
+    let mut slot = host.pending_edit.lock().unwrap();
+    let pending = slot.as_mut().filter(|p| p.id == id && !p.claimed).ok_or("标签请求已失效")?;
+    // A list refresh may await IPC. Recheck both the connection and the
+    // revision after it completes, immediately before the one-shot claim.
+    host.check_tab_edit(&app, &pending.client, &pending.tab, false)?;
+    pending.claimed = !inspect;
     Ok(pending.tab.clone())
 }
 
 #[tauri::command]
-pub fn starlink_finish_tab_close(
+pub fn starlink_finish_tab_edit(
     app: AppHandle, webview: Webview, id: String, error: Option<String>,
 ) -> Result<(), String> {
     crate::workspace_terminal::require_main(&webview)?;
     let host = &app.state::<StarlinkState>().host;
-    let mut slot = host.pending_close.lock().unwrap();
+    let mut slot = host.pending_edit.lock().unwrap();
     if slot.as_ref().is_some_and(|p| p.id == id && p.claimed) {
         if let Some(pending) = slot.take() {
             let _ = pending.reply.send(error.map_or(Ok(()), Err));
@@ -1054,7 +1104,7 @@ pub fn starlink_finish_tab_close(
 }
 
 pub struct StarlinkHost {
-    pending_close: Mutex<Option<PendingTabClose>>,
+    pending_edit: Mutex<Option<PendingTabEdit>>,
     window_tabs: Mutex<WindowTabs>,
     conn: Mutex<Option<HostConn>>,
     pairing: Mutex<Option<String>>,
@@ -1076,7 +1126,7 @@ impl StarlinkHost {
     fn new() -> Self {
         Self {
             window_tabs: Mutex::new(WindowTabs::new()),
-            pending_close: Mutex::new(None),
+            pending_edit: Mutex::new(None),
             conn: Mutex::new(None),
             pairing: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
@@ -1359,7 +1409,9 @@ impl StarlinkHost {
     fn add_client(&self, app: &AppHandle, client_id: &str, caps: ClientCaps) {
         let count = {
             let mut clients = self.clients.lock().unwrap();
-            clients.insert(client_id.to_string(), caps);
+            clients.insert(client_id.to_string(), ClientCaps {
+                tabs: TabSession::new(), ..caps
+            });
             clients.len()
         };
         {
@@ -1376,7 +1428,7 @@ impl StarlinkHost {
             clients.len()
         };
         {
-            let mut slot = self.pending_close.lock().unwrap();
+            let mut slot = self.pending_edit.lock().unwrap();
             if slot.as_ref().is_some_and(|p| p.client == client_id) {
                 *slot = None;
             }
@@ -1526,7 +1578,7 @@ impl StarlinkHost {
             result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx) => result,
         };
         *self.conn.lock().unwrap() = None;
-        *self.pending_close.lock().unwrap() = None;
+        *self.pending_edit.lock().unwrap() = None;
         *self.window_tabs.lock().unwrap() = WindowTabs::new();
         self.relay_binary.store(false, Ordering::Relaxed);
         self.clients.lock().unwrap().clear();
@@ -1881,8 +1933,19 @@ async fn dispatch_invoke(
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
     }
-    if cmd == "close_host_window_tab" {
-        return match request_tab_close(&host, &app, client_id, frame["payload"].clone()).await {
+    if cmd == "get_host_window_tabs" {
+        let mut snapshot = json!(get_host_window_tabs(app));
+        if snapshot.is_object() {
+            let session = host.client_caps(client_id).tabs.id;
+            if session.is_nil() {
+                return fail_text("目标窗口未连接".into());
+            }
+            snapshot["editSession"] = Value::String(session.to_string());
+        }
+        return InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": snapshot.to_string()}));
+    }
+    if cmd == "edit_host_window_tab" {
+        return match request_tab_edit(&host, &app, client_id, frame["payload"].clone()).await {
             Ok(()) => InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": "null"})),
             Err(error) => fail_text(error),
         };
@@ -2946,26 +3009,37 @@ mod tests {
         snapshot.update(vec![WindowTab {
             root_id: "root".into(), thread_id: "stage".into(), pinned: false,
         }], None);
-        let req = TabClose {
+        let mut client = TabSession::new();
+        let req = TabEdit {
+            session: client.id.to_string(), sequence: 1, action: TabAction::Close,
             source: snapshot.source.clone(), window: "main".into(), revision: snapshot.revision,
             root_id: "root".into(), thread_id: "stage".into(),
         };
         assert!(req.validate(&snapshot).is_ok());
         for invalid in [
-            TabClose { source: "other".into(), ..req.clone() },
-            TabClose { window: "other".into(), ..req.clone() },
-            TabClose { root_id: "stage".into(), ..req.clone() },
-            TabClose { thread_id: "root".into(), ..req.clone() },
-            TabClose { revision: 0, ..req.clone() },
+            TabEdit { source: "other".into(), ..req.clone() },
+            TabEdit { window: "other".into(), ..req.clone() },
+            TabEdit { root_id: "stage".into(), ..req.clone() },
+            TabEdit { thread_id: "root".into(), ..req.clone() },
+            TabEdit { revision: 0, ..req.clone() },
         ] {
             assert!(invalid.validate(&snapshot).is_err());
         }
+        assert!(client.check(&req, true).is_ok());
+        assert!(client.check(&req, false).is_ok());
+        assert!(client.check(&req, true).is_err());
+        assert!(TabSession::new().check(&req, true).is_err());
+        let open = TabEdit { root_id: "new".into(), thread_id: "new".into(), action: TabAction::Open, ..req.clone() };
+        assert!(open.validate(&snapshot).is_ok());
+        assert!(TabEdit { revision: 0, ..open }.validate(&snapshot).is_err());
+        assert!(TabEdit { action: TabAction::Move { anchor: "unknown".into(), after: true }, ..req.clone() }.validate(&snapshot).is_err());
         snapshot.tabs[0].pinned = true;
+        assert!(TabEdit { action: TabAction::Pin { pinned: false }, ..req.clone() }.validate(&snapshot).is_ok());
         assert!(req.validate(&snapshot).is_err());
         snapshot.update(vec![], None);
         assert!(req.validate(&snapshot).is_err());
-        assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_claim_tab_close"));
-        assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_finish_tab_close"));
+        assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_claim_tab_edit"));
+        assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_finish_tab_edit"));
     }
 
     #[test]
@@ -3186,6 +3260,7 @@ mod tests {
             ClientCaps {
                 binary: true,
                 batch: true,
+                ..ClientCaps::default()
             },
         );
         host.clients.lock().unwrap().insert("c-old".into(), ClientCaps::default());

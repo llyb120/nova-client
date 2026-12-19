@@ -113,6 +113,7 @@ let workbookData;
 let listedThreads = [demoThreadMeta];
 let windowTabs = null;
 let failWindowRead = false;
+let dropEditAck = false;
 let liveTerminals = [];
 let snapshotDelay = 0;
 let exitPty;
@@ -134,6 +135,33 @@ function handleMockCommand(cmd, payload) {
     case "get_host_window_tabs":
       if (failWindowRead) throw new Error("Host read failed");
       return windowTabs;
+    case "edit_host_window_tab": {
+      const { action, rootId, threadId, window, session, revision, source } = payload;
+      assert.deepEqual([window, session, revision, source],
+        ["main", windowTabs.editSession, windowTabs.revision, windowTabs.source]);
+      const tabs = windowTabs.tabs.slice();
+      const tab = tabs.find(t => t.rootId === rootId);
+      if (action.kind === "open") {
+        assert.ok(!tab);
+        tabs.push({ rootId, threadId, pinned: false });
+      } else if (action.kind === "move") {
+        tabs.splice(tabs.indexOf(tab), 1);
+        tabs.splice(tabs.findIndex(t => t.rootId === action.anchor) + Number(action.after), 0, tab);
+      } else if (action.kind === "pin") {
+        tab.pinned = action.pinned;
+        tabs.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+      } else {
+        assert.equal(action.kind, "close");
+        assert.ok(!tab.pinned);
+        tabs.splice(tabs.indexOf(tab), 1);
+      }
+      windowTabs = { ...windowTabs, revision: revision + 1, tabs };
+      if (dropEditAck) {
+        dropEditAck = false;
+        throw new Error("Synthetic lost acknowledgement");
+      }
+      return null;
+    }
     case "close_host_window_tab": {
       const tab = windowTabs.tabs.find(t => t.rootId === payload.rootId);
       if (!tab || tab.pinned || !windowTabs.canClose) throw new Error("protected tab");
@@ -983,6 +1011,57 @@ async function testCloseHostTab(page) {
   console.log("PASS confirmed close of inactive and active target tabs, stale/cancel/pin safeguards, draft and history");
 }
 
+async function testWritableHostTabs(page) {
+  const [a, b, c] = restoredThreads;
+  const before = calls.length;
+  listedThreads = [a, b, c];
+  windowTabs = { ...hostLayout("write-test", 1, [a], a), canClose: true, editSession: "viewer-1" };
+  await page.reload();
+  const button = name => page.getByRole("button", { name, exact: true });
+  const current = t => page.locator(`[data-pane-thread-id="${t.id}"]`).waitFor();
+  await current(a);
+  dropEditAck = true;
+  await button("搜索会话").tap();
+  await page.locator(".session-manager-row").filter({ hasText: c.title }).locator(".session-search-recent-main").tap();
+  await current(c);
+  await button("已打开标签").tap();
+  const row = page.locator(".mobile-tab-main").filter({ hasText: c.title });
+  await row.waitFor();
+  assert.equal(await row.count(), 1);
+  assert.equal(windowTabs.current, a.id);
+  await button("当前标签操作").tap();
+  await button("向前移动标签").tap();
+  await button("已打开标签").tap();
+  await page.locator(".mobile-tab-main").first().filter({ hasText: c.title }).waitFor();
+  await button("当前标签操作").tap();
+  await button("固定标签").tap();
+  await button("已打开标签").tap();
+  await row.filter({ hasText: "已固定" }).waitFor();
+  assert.ok(await button("关闭标签 " + c.title).isDisabled());
+  await button("当前标签操作").tap();
+  await button("取消固定标签").tap();
+  await button("已打开标签").tap();
+  await button("关闭标签 " + c.title).tap();
+  await button("关闭标签").tap();
+  await current(a);
+  await row.waitFor({ state: "detached" });
+  await page.goBack();
+  await page.locator(".session-search-modal").waitFor({ state: "hidden" });
+  const edits = () => calls.slice(before).filter(([cmd]) => cmd === "edit_host_window_tab").map(([,p]) => p);
+  assert.deepEqual(edits().map(p => p.action.kind), ["open", "move", "pin", "pin", "close"]);
+  assert.deepEqual(edits().map(p => p.sequence), [1, 2, 3, 4, 5]);
+  assert.deepEqual(windowTabs.tabs.map(t => t.rootId), [a.id]);
+  await button("新建会话").tap();
+  await page.locator(".home-composer textarea.composer-input").first().fill("合成会话");
+  assert.equal(edits().length, 5, "an unsent draft is private");
+  await page.locator(".home-composer .composer-btn.send").first().tap();
+  for (let n = 0; n < 100 && edits().length < 6; n++) await page.waitForTimeout(50);
+  assert.deepEqual(edits().slice(5).map(t => [t.action.kind, t.rootId, t.threadId]), [["open", "http-new", "http-new"]]);
+  assert.equal(windowTabs.current, a.id);
+  assert.ok(!calls.slice(before).some(([cmd]) => ["delete_thread", "terminal_create", "terminal_close"].includes(cmd)));
+  console.log("PASS target tab opens, lost ACK, order, pin, close and newly created chat");
+}
+
 async function testMirroredTerminal(page) {
   const [a] = restoredThreads;
   const shell = { ...a, id: "desktop-shell", title: "桌面 Bash", terminalThread: true, terminalConfig: {} };
@@ -1399,6 +1478,7 @@ try {
       await testMobileProgress(page);
       await testMobileHistory(page);
       await testCloseHostTab(page);
+      await testWritableHostTabs(page);
       await testMirroredTerminal(page);
       await testHttpTerminal(page);
       await testHttpContent(page);
