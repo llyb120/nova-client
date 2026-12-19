@@ -386,3 +386,5 @@
 .bot-work-options { margin: 0 12px 4px; font-size: 12px; color: var(--text-dim); }
 .bot-work-options > summary { cursor: pointer; }
 .bot-composer > .bot-row { justify-content: space-between; }
+.bot-route-options { flex-wrap: wrap; margin-top: 6px; }
+.bot-route-options button { max-width: 100%; overflow-wrap: anywhere; background: var(--bg-hover); }

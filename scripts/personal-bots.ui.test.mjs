@@ -115,7 +115,7 @@ function nativeFixture() {
           return;
         case "send_prompt": run(t, args.text); return;
         case "bot_work_status": {
-          if (!t || t.owner !== args.botId) return null;
+          if (!t || t.owner !== args.botId || t.id === window.routeUnavailable) return null;
           const turn = t.items.find(i => i.type === "turn" && i.id > args.after);
           return {
             confirmed: "test/resolved/variant/high", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
@@ -190,7 +190,7 @@ try {
   await label("个人 Bot").waitFor({ timeout: 45000 });
   const initial = await page.locator(".app-main-stage").boundingBox();
   assert.equal(await label("自动模式").count(), 0);
-  await label("无头浏览器（双引擎智能模式）").waitFor({ state: "attached" });
+  assert.equal(await label("无头浏览器（双引擎智能模式）").count(), 0);
   await label("个人 Bot").click();
   await page.evaluate(() => window.noLight = true);
   await create("松");
@@ -507,6 +507,32 @@ try {
   await message.waitFor();
   assert.deepEqual(await ledger("manual", onlyNew), afterSupplement);
   assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 0);
+  const prompts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt"));
+  await send("手动会话的状态？");
+  await pasteAttachment(bot.locator(".bot-composer"));
+  await send("刚才那个补充回归检查");
+  await bot.locator(".bot-composer .image-chip").waitFor({state:"detached"});
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "send_prompt" && c.threadId === "manual"));
+  assert.deepEqual((await prompts()).map(c=>c.threadId), ["manual"]);
+  assert.equal((await prompts())[0].images[0].name, "fixture.txt",
+    "contextual routing sends the attachment to the resolved work session");
+  const routedPacket = await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat").at(-1).messages.at(-1).content);
+  assert.deepEqual(JSON.parse(routedPacket).attachments, {count:1, readable:false});
+  assert.doesNotMatch(routedPacket, /fixture\.txt|c3ludGhldGlj/);
+  assert.equal((await ledger("manual", onlyNew)).phaseB,"running");
+  await send("我只是闲聊？");
+  await send("继续补测一项");
+  await bot.getByText("这条要追加到哪项工作？我还没发出去。",{exact:true}).waitFor();
+  await bot.locator(".bot-route-options").getByRole("button",{name:"手动会话",exact:true}).waitFor();
+  assert.equal((await prompts()).length,1);
+  await page.evaluate(() => { window.routeUnavailable = "manual"; });
+  await send("在「手动会话」会话里继续复查");
+  await bot.getByText("原工作会话不可用，未重复派发。请确认是否另开工作。",{exact:true}).waitFor();
+  assert.equal((await prompts()).length,1);
+  await page.evaluate(() => { window.routeUnavailable = undefined; });
+  await send("另开一个独立会话生成新验收单");
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "create_thread" && c.botLink));
+  assert.equal((await starts()).length,1);
   // A pasted local file must not fall out of the draft on a chat-only reply.
   await pasteAttachment(bot.locator(".bot-composer"));
   await message.fill("随便聊聊？");

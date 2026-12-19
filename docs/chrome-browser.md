@@ -2,6 +2,8 @@
 
 Nova 使用全新的**统一虚拟鼠标指针驱动引擎**（[src-tauri/src/browser/](file:///D:/code/nova-client-master/src-tauri/src/browser/mod.rs)），同时驱动**无头 Chrome（原生 CDP WebSocket 直连）**和**真实 Chrome（持久化 WebSocket 扩展）**。
 
+浏览器模式统一在「设置 → 浏览器 / 电脑」选择并保存。选择「仅有头」只使用真实 Chrome；「双引擎智能」同时支持后台无头预览，预览中的「切到有头」只切换当前页面。新会话不再单独显示全局开关。
+
 ## 核心特性
 
 1. **页面内 Top-Layer 虚拟鼠标指针（观赏性 + 视觉闭环）**

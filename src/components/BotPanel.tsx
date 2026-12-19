@@ -639,6 +639,19 @@ function Conversation(props: { bot: View }) {
             </div>
           }</Show>
           <div class="bot-msg-body">{l.text}</div>
+          <Show when={l.routeChoices}>{choice =>
+            <div class="bot-row bot-route-options" aria-label="选择要追加的工作">
+              <For each={choice().candidates}>{target =>
+                <button type="button" onClick={() => {
+                  const original = props.bot.lines.find(m => m.id === choice().request && m.role === "user");
+                  if (!draft() && original) update(original.text);
+                  if (choice().hasAttachments) setSendError(attachments().length
+                    ? "" : "如需包含原附件，请重新添加后发送。");
+                  pickReply(target);
+                }}>{target.title}</button>
+              }</For>
+            </div>
+          }</Show>
           <Show when={l.askForm}>{form =>
             <AskFormCard
               form={form()}
@@ -662,7 +675,7 @@ function Conversation(props: { bot: View }) {
             <button
               class="bot-reply-btn"
               title="回复此消息"
-              onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task })}
+              onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
             >回复</button>
           </div>
         </article>
