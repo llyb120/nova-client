@@ -45,7 +45,7 @@ function nativeFixture() {
     convertFileSrc: path => path,
     invoke: async (cmd, args = {}) => {
       const t = threads.find(x => x.id === args.threadId);
-      if (["claim_bot_input", "create_terminal_thread", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn"].includes(cmd)) {
+      if (["claim_bot_input", "create_terminal_thread", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn", "bot_inspect_session", "bot_quick_exec"].includes(cmd)) {
         calls.push({ cmd, ...structuredClone(args) });
       }
       switch (cmd) {
@@ -75,11 +75,17 @@ function nativeFixture() {
           // retrieval, revocation and rendering, not model understanding.
           if (/周报|每周报告/.test(input)) return JSON.stringify({ action: "chat",
             reply: "测试读回 " + (memory.find(m => m.key === "每周报告")?.value ?? "没有记录") });
+          if (input === "冒充直接执行检查") return JSON.stringify({action:"direct",title:"测试替身"});
+          if (input === "冒充自动任务链") return JSON.stringify({action:"chain",title:"测试替身"});
           const chat = input.includes("？") || input.startsWith("叫我");
           const action = chat ? "chat" : input.startsWith("用 CSV") ? "continue" : "start";
           return JSON.stringify({ action, title: input.slice(0, 20), reply: chat ? "这是讨论回复。" + "示例\n".repeat(20) : "" });
         }
+        case "bot_inspect_session": {
+          return t ? { cursor: t.items.length, running: t.running, target: {agentKind:t.agentKind,model:t.model}, report:null } : null;
+        }
         case "claim_bot_input": {
+          if (t && args.adopt && !t.owner) { t.owner = args.botId; t.personalWork = true; }
           if (!t || args.botId !== t.owner) throw Error("cross-bot work");
           if (t.requests.includes(args.requestId)) return false;
           t.requests.push(args.requestId);
@@ -136,9 +142,9 @@ try {
   await page.goto(server.resolvedUrls.local[0], { waitUntil: "domcontentloaded", timeout: 60000 });
   page.setDefaultTimeout(12000);
   const label = name => page.getByLabel(name, { exact: true });
-  const bot = page.locator(".bot-panel");
-  const button = name => bot.getByRole("button", { name, exact: true });
-  const message = label("Bot 消息");
+  const bot = page.locator(".bot-panel.bot-focused");
+  const button = name => page.locator(".bot-panel.bot-focused, .bot-panel-create").getByRole("button", { name, exact: true });
+  const message = bot.getByLabel("Bot 消息", {exact: true});
   const starts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink)
     .map(c => ({ ...c.botLink, threadId: c.botLink.requestId, model: c.model, cwd: c.cwd,
       text: window.calls.find(p => p.cmd === "send_prompt" && p.threadId === c.botLink.requestId)?.text ?? "" })));
@@ -166,7 +172,7 @@ try {
   const send = async input => {
     await message.fill(input);
     await message.press("Enter");
-    await page.waitForFunction(() => document.querySelector(".bot-composer textarea")?.value === "");
+    await page.waitForFunction(() => document.querySelector(".bot-panel.bot-focused .bot-composer textarea")?.value === "");
   };
   const create = async name => {
     await label("Bot 名称").fill(name);
@@ -264,7 +270,10 @@ try {
   await send("独立模拟失败");
   await bot.getByText("失败", { exact: true }).waitFor();
   await send("独立持续运行");
-  await button("取消").click();
+  assert.equal(await button("取消").count(), 0);
+  await bot.locator(".bot-work").first().click();
+  const workPane = page.locator(".app-main-stage [data-pane-thread-id=\"" + (await starts())[3].threadId + "\"]");
+  await workPane.locator("button[title='停止']").click();
   await bot.getByText("已取消", { exact: true }).waitFor();
   assert.equal((await starts()).length, 4);
   await message.fill("松的草稿");
@@ -279,7 +288,7 @@ try {
   await page.locator(".app-main-stage [data-pane-thread-id='" + (await starts())[3].threadId + "']").waitFor();
   assert.equal(await scroll(), 37);
   assert.equal(await message.inputValue(), "松的草稿");
-  await bot.locator("summary").click();
+  await bot.locator(".bot-tasks > summary").click();
   assert.equal(await bot.locator(".bot-work").first().isVisible(), false);
   // Desktop / half-screen (780px) stays side-by-side split-screen without covering .app-main-stage.
   await page.setViewportSize({ width: 780, height: 800 });
@@ -295,7 +304,7 @@ try {
   await label("个人 Bot").click();
   assert.equal(await message.inputValue(), "松的草稿");
   assert.equal(await scroll(), 37);
-  await label("创建 Bot").click();
+  await button("创建 Bot").click();
   await create("竹");
   assert.equal(await message.inputValue(), "");
   await send("我叫什么？");
@@ -305,10 +314,13 @@ try {
   await send("叫我小竹");
   await page.evaluate(() => window.altLight = "test/other-light");
   await send("新目标持续运行");
+  await bot.getByText(/还没派发/).waitFor();
+  assert.equal((await starts()).length, 4);
+  await setWorkDefault();
+  await send("新目标持续运行");
   await page.waitForFunction(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink).length === 5);
   assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat").at(-1).model), "test/other-light");
   await page.evaluate(() => window.altLight = "");
-  await setWorkDefault();
   assert.equal((await starts()).length, 5);
   await page.evaluate(() => {
     const threads = JSON.parse(sessionStorage.getItem("mock-work"));
@@ -346,7 +358,7 @@ try {
   }, memorySource);
   assert.deepEqual(replayed, [0, 1, 0]);
   await label("选择 竹").click();
-  await bot.getByText(/重启后交付/).waitFor();
+  await bot.locator(".bot-history").getByText(/重启后交付/).waitFor();
   assert.equal(await message.inputValue(), "");
   await message.press("Enter");
   assert.equal(await bot.locator(".bot-work").count(), 1);
@@ -381,16 +393,17 @@ try {
   assert.equal((await chatCalls()).length - beforeLocal, 2);
   assert.equal((await starts()).length, 0);
   await send("另开工作待审批");
-  await bot.getByText(/需要审批，请打开工作会话确认/).waitFor();
+  await bot.locator(".bot-history").getByText(/需要审批，请打开工作会话确认/).waitFor();
   await send("补充无需等待审批");
   await bot.getByText(/Bot 不会代为确认/).waitFor();
   assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 1);
   await page.evaluate(() => { window.invalidModel = true; });
   await send("独立目标模型不可用");
-  await bot.getByText(/模型配置不可用/).waitFor();
+  await bot.locator(".bot-history").getByText(/模型配置不可用/).waitFor();
   assert.equal((await starts()).length, 2);
   assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-work")).length), 6);
   await page.setViewportSize({ width: 1380, height: 840 });
+  if (await page.locator(".bot-panel").count() > 1) await label("关闭 松 分屏").click();
   await label("退出 Bot 模式").click();
   assert.equal(await bot.count(), 0);
   assert.equal((await page.locator(".app-main-stage").boundingBox()).width, initial.width);
@@ -424,7 +437,7 @@ try {
     const packet = tail(outbound);
     assert.equal(packet.input, question);
     assert.equal(packet.memory.find(m => m.key === "每周报告")?.value, expected);
-    assert.equal(await bot.locator(".bot-assistant").last().innerText(), "测试读回 " + (expected ?? "没有记录"));
+    assert.equal(await bot.locator(".bot-assistant .bot-msg-body").last().innerText(), "测试读回 " + (expected ?? "没有记录"));
     return outbound;
   };
   await send("记住 偏好：每周报告：紫藤体");
@@ -448,6 +461,49 @@ try {
   const separate = await askPreference("周报用什么字体？", undefined);
   assert.doesNotMatch(JSON.stringify(separate), /紫藤体|橙月体/);
   assert.equal((await starts()).length, 0);
+  await send("冒充直接执行检查");
+  await send("冒充自动任务链");
+  await bot.getByText(/没有派发工作/).first().waitFor();
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "bot_quick_exec").length), 0);
+  assert.equal((await starts()).length, 0);
+  await button("选择已有会话").click();
+  await label("选择要追加的 Nova 会话").selectOption("manual");
+  await send("给这个会话补充测试要求");
+  await bot.getByText(/已把补充交给原会话/).last().waitFor();
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt" && c.threadId === "manual").length), 1);
+  assert.equal((await starts()).length, 0);
+  const manualMatter = bot.locator(".bot-matter").filter({hasText:"手动会话"});
+  await manualMatter.getByRole("button",{name:"回复",exact:true}).click();
+  await send("另开一个会话验证这项工作并持续运行");
+  await page.waitForFunction(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink).length === 1);
+  assert.equal(await manualMatter.locator(".bot-work").count(), 2);
+  const onlyNew = (await starts())[0].threadId;
+  const ledger = (a,b) => page.evaluate(async ({a,b}) => {
+    const {current} = await import("/src/bots/runtime.ts");
+    const bot = current();
+    return {
+      a: bot.lines.filter(l => l.task === a && l.workUpdate).map(l => [l.id,l.workUpdate]),
+      b: bot.lines.filter(l => l.task === b && l.workUpdate).map(l => [l.id,l.workUpdate]),
+      phaseB: bot.tasks.find(t => t.id === b)?.phase,
+    };
+  },{a,b});
+  const beforeSupplement = await ledger("manual", onlyNew);
+  assert.deepEqual(beforeSupplement.a.map(r=>r[1]), ["dispatch","done"]);
+  assert.equal(beforeSupplement.phaseB, "running");
+  await manualMatter.locator(".bot-matter-step").filter({hasText:"手动会话"}).getByRole("button",{name:"回复",exact:true}).click();
+  await send("补充到旧会话：确认原结果");
+  await page.waitForFunction(() => window.calls.filter(c => c.cmd === "send_prompt" && c.threadId === "manual").length === 2);
+  const afterSupplement = await ledger("manual", onlyNew);
+  assert.deepEqual(afterSupplement.a.slice(0,2), beforeSupplement.a);
+  assert.deepEqual(afterSupplement.a.map(r=>r[1]), ["dispatch","done","dispatch","done"]);
+  assert.deepEqual(afterSupplement.b, beforeSupplement.b);
+  assert.equal(afterSupplement.phaseB, "running");
+  assert.equal((await starts()).length, 1);
+  await page.reload();
+  await label("选择 松").click();
+  await message.waitFor();
+  assert.deepEqual(await ledger("manual", onlyNew), afterSupplement);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 0);
   assert.deepEqual(errors, []);
   console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
 } catch (e) {
