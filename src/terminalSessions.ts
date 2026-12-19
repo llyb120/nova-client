@@ -103,8 +103,10 @@ export const terminalApi = {
       allowResume: !!allowResume,
     }),
   /** 接上目标机上已在运行的 PTY（不重新拉起 CLI）；后端回放最近历史输出。 */
-  attach: (id: string, onEvent: Channel<TerminalEvent>) =>
-    invoke<TerminalAttachInfo>("terminal_attach", { id, onEvent }),
+  attach: (id: string, onEvent: Channel<TerminalEvent>, expectedThreadId?: string, cli?: TerminalCliKind | null) =>
+    invoke<TerminalAttachInfo>("terminal_attach", {
+      id, onEvent, expectedThreadId, expectedMode: cli === null ? "command" : cli,
+    }),
   /** 只解除本视图订阅，保留对端进程。 */
   detach: (id: string, viewerId: number) => invoke<void>("terminal_detach", { id, viewerId }),
   /** 同尺寸重附着时一次性 nudge，让 TUI 立刻全屏重绘。 */
@@ -630,7 +632,7 @@ async function attachExisting(
       continue;
     }
     try {
-      return await terminalApi.attach(candidate.id, channel);
+      return await terminalApi.attach(candidate.id, channel, threadId, expected);
     } catch (error) {
       // The process exited between snapshot and attach. Never retry writes.
       if (!isTerminalGoneError(error)) throw error;
@@ -649,7 +651,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   const confirmed = !!options?.confirmedStart && !!threadId && untrack(() => canStartHistoryTerminal(threadId));
   // Publishing a freshly created tab may finish before the first mount.
   // Only the creating viewer consumes this one-time launch intent.
-  const mirror = !!options?.attachOnly || (!!threadId && !newlyCreated && !confirmed &&
+  let mirror = !!options?.attachOnly || (!!threadId && !newlyCreated && !confirmed &&
     (untrack(() => isHostWindowThread(threadId)) || !!target || untrack(isStarlinkActive)));
   const [mirrorState, setMirrorState] = createSignal<MirrorState | null>(null);
   // A stable label keeps shell OSC title/progress updates out of the tab bar.
@@ -932,6 +934,9 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         created = await terminalApi.create(
           tab.id, threadId, cwd, cols, rows, channel, tab.initCommand || null, tab.allowResume,
         );
+        // Creation was a one-time explicit action. Once it succeeds, the
+        // original web viewer has exactly the same reconnect/exit semantics.
+        if (target && threadId) tab.mirror = mirror = true;
       }
       if (tab.disposed || terminal.options.disableStdin) return;
       if (created?.sessionId) {
@@ -2240,6 +2245,22 @@ function isTerminalGoneError(error: unknown): boolean {
 if (typeof window !== "undefined") {
   const settlingCliReadyIds = new Set<string>();
   try {
+    // A slow desktop launch can finish after the bounded snapshot probes.
+    // Treat this event only as a hint. Re-read the current Host and attach
+    // by exact thread/kind, never by an event-supplied process ID.
+    void listen<string>("terminal:available", ({ payload: threadId }) => {
+      const group = groups.get(`thread:${threadId}`);
+      if (!group) return;
+      for (const tab of untrack(group.tabs)) {
+        if (!tab.mirror || tab.disposed || tab.threadId !== threadId || !tab.ready ||
+            (!tab.attached && !isThreadGuardedFromReclaim(threadId))) continue;
+        const ready = tab.ready;
+        const retry = () => {
+          if (tab.ready === ready && untrack(tab.mirrorState) === "missing") retryMirroredTerminal(tab);
+        };
+        void ready.then(retry, retry);
+      }
+    }).catch(() => {});
     void listen<{ threadId: string; sessionId: string; state: string }>("terminal:agy-state", (event) => {
       const tab = findTerminalTabById(event.payload.sessionId);
       if (!tab || tab.disposed || untrack(tab.cliReady)) return;

@@ -986,6 +986,7 @@ enum TabAction {
     Close,
     Pin { pinned: bool },
     Move { anchor: String, after: bool },
+    ResumeTerminal { mode: crate::settings::TerminalMenuMode, binding: Option<String> },
 }
 
 // Only dispatch_invoke can enqueue edits. The main WebView resolves open
@@ -1037,6 +1038,17 @@ async fn request_tab_edit(
     host: &StarlinkHost, app: &AppHandle, client: &str, payload: Value,
 ) -> Result<(), String> {
     let tab: TabEdit = serde_json::from_value(payload).map_err(|_| "无效的目标标签")?;
+    if let TabAction::ResumeTerminal { mode, binding } = &tab.action {
+        // Consume this connection's sequence before waiting for the PTY lock.
+        // No command, cwd, account or process ID is accepted from the viewer.
+        let window = app.get_webview("main").ok_or("目标机主窗口未就绪")?;
+        crate::workspace_terminal::require_main(&window)?;
+        host.check_tab_edit(app, client, &tab, true)?;
+        return crate::workspace_terminal::resume_starlink_pty(
+            app, &tab.thread_id, *mode, binding.as_deref(),
+            &|| host.check_tab_edit(app, client, &tab, false),
+        ).await;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let (reply, rx) = oneshot::channel();
     {
@@ -1941,6 +1953,7 @@ async fn dispatch_invoke(
                 return fail_text("目标窗口未连接".into());
             }
             snapshot["editSession"] = Value::String(session.to_string());
+            snapshot["canResumeTerminal"] = Value::Bool(true);
         }
         return InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": snapshot.to_string()}));
     }
@@ -3001,6 +3014,34 @@ mod tests {
         assert!(serde_json::from_value::<WindowTab>(json!({
             "rootId":"a", "threadId":"a", "pinned":false, "draft":"private"
         })).is_err());
+    }
+
+    #[test]
+    fn terminal_resume_is_scoped_to_the_exact_window_and_connection() {
+        let mut snapshot = WindowTabs::new();
+        snapshot.update(vec![WindowTab {
+            root_id: "root".into(), thread_id: "stage".into(), pinned: true,
+        }], None);
+        let mut client = TabSession::new();
+        let action = json!({"kind": "resumeTerminal", "mode": "antigravity", "binding": "saved"});
+        let req = TabEdit {
+            session: client.id.to_string(), sequence: 1, action: serde_json::from_value(action.clone()).unwrap(),
+            source: snapshot.source.clone(), window: "main".into(), revision: snapshot.revision,
+            root_id: "root".into(), thread_id: "stage".into(),
+        };
+        assert!(req.validate(&snapshot).is_ok());
+        for field in ["command", "args", "cwd", "account", "ptyId"] {
+            let mut invalid = action.clone();
+            invalid[field] = json!("client-controlled");
+            assert!(serde_json::from_value::<TabAction>(invalid).is_err());
+        }
+        assert!(TabEdit { thread_id: "root".into(), ..req.clone() }.validate(&snapshot).is_err());
+        assert!(TabEdit { source: "other".into(), ..req.clone() }.validate(&snapshot).is_err());
+        assert!(client.check(&req, true).is_ok());
+        assert!(client.check(&req, true).is_err());
+        assert!(TabSession::new().check(&req, false).is_err());
+        snapshot.update(vec![], None);
+        assert!(req.validate(&snapshot).is_err());
     }
 
     #[test]

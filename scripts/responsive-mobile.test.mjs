@@ -142,6 +142,11 @@ function handleMockCommand(cmd, payload) {
         ["main", windowTabs.editSession, windowTabs.revision, windowTabs.source]);
       const tabs = windowTabs.tabs.slice();
       const tab = tabs.find(t => t.rootId === rootId);
+      if (action.kind === "resumeTerminal") {
+        assert.equal(tab.threadId, threadId);
+        liveTerminals = [{ id: "restored-pty", threadId, cliKind: action.mode, running: false }];
+        return null;
+      }
       if (action.kind === "open") {
         assert.ok(!tab);
         tabs.push({ rootId, threadId, pinned: false });
@@ -1302,6 +1307,68 @@ async function testHttpContent(page) {
   console.log("PASS HTTP creates a chat and imports an XLSX without randomUUID");
 }
 
+async function testResumeHostTerminal(page) {
+  const cli = {
+    ...demoThreadMeta, id: "saved-terminal", title: "反重力历史", terminalThread: true,
+    terminalConfig: { mode: "antigravity", agyAccountId: "isolated" }, agyConversationId: "saved-conversation",
+  };
+  const shell = { ...cli, id: "custom-shell", agyConversationId: null, terminalConfig: { mode: "command", initCommand: "never replay" } };
+  const before = calls.length;
+  listedThreads = [cli, shell];
+  windowTabs = { ...hostLayout("resume", 1, listedThreads, cli), editSession: "viewer", canResumeTerminal: true };
+  const button = name => page.getByRole("button", { name, exact: true });
+  const notice = page.locator(".remote-terminal-notice");
+  const resume = button("恢复目标机 CLI");
+  const commands = cmd => calls.slice(before).filter(([c]) => c === cmd).map(([, p]) => p);
+  await page.reload();
+  await resume.waitFor();
+  await page.locator(".html-turn").filter({ hasText: "保留下来的回答" }).waitFor();
+  await button("重连终端").tap();
+  await resume.waitFor();
+  await resume.tap();
+  await page.locator(".web-dialog-modal .secondary").tap();
+  assert.equal(commands("edit_host_window_tab").length, 0);
+  // The viewer must never carry an open confirmation across snapshot changes.
+  await resume.tap();
+  windowTabs = { ...windowTabs, revision: 2, editSession: "new-viewer" };
+  const reads = commands("get_host_window_tabs").length;
+  invalidateWindowTabs();
+  await page.waitForFunction(() => !!document.querySelector(".web-dialog-modal"));
+  for (let n = 0; n < 50 && commands("get_host_window_tabs").length === reads; n++) await page.waitForTimeout(25);
+  await button("确认启动").tap();
+  await notice.filter({ hasText: "已变化" }).waitFor();
+  assert.equal(commands("edit_host_window_tab").length, 0);
+  await resume.tap();
+  await button("确认启动").tap();
+  await button("放大终端").tap();
+  await page.locator(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
+  const [request] = commands("edit_host_window_tab");
+  assert.deepEqual(request.action, { kind: "resumeTerminal", mode: "antigravity", binding: cli.agyConversationId });
+  assert.equal(request.threadId, cli.id);
+  assert.equal(request.session, "new-viewer");
+  assert.deepEqual(commands("terminal_attach").map(p => [p.id, p.expectedThreadId, p.expectedMode]),
+    [["restored-pty", cli.id, "antigravity"]]);
+  liveTerminals = [];
+  exitPty();
+  await resume.waitFor();
+  liveTerminals = [{ id: "late", threadId: cli.id, cliKind: "antigravity", running: false }];
+  emitProgress("terminal:available", cli.id);
+  await notice.waitFor({ state: "hidden" });
+  for (let n = 0; n < 50 && commands("terminal_attach").length < 2; n++) await page.waitForTimeout(30);
+  assert.deepEqual(commands("terminal_attach").map(p => p.id), ["restored-pty", "late"]);
+  assert.equal(commands("edit_host_window_tab").length, 1);
+  windowTabs = { ...windowTabs, current: shell.id, revision: 3 };
+  await page.reload();
+  await notice.filter({ hasText: "自定义启动命令" }).waitFor();
+  assert.equal(await button("启动目标机终端").count(), 0);
+  for (const cmd of ["terminal_create", "terminal_close", "terminal_write", "terminal_write_prompt", "create_thread"]) {
+    assert.equal(commands(cmd).length, 0, cmd);
+  }
+  liveTerminals = [];
+  windowTabs = null;
+  console.log("PASS target CLI resume, stale confirmation, late PTY, custom command and no replay");
+}
+
 async function testCompactCli(page) {
   const cli = { ...demoThreadMeta, id: "active-cli", title: "反重力 CLI · 工作区 · " + "长会话标题".repeat(6),
     terminalThread: true, terminalConfig: { mode: "antigravity" }, agyConversationId: "fixture", running: true };
@@ -1600,6 +1667,7 @@ try {
       await testCloseHostTab(page);
       await testWritableHostTabs(page);
       await testMirroredTerminal(page);
+      await testResumeHostTerminal(page);
       await testCompactCli(page);
       await testHttpTerminal(page);
       await testHttpContent(page);
