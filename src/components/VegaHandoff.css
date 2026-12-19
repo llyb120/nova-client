@@ -1,0 +1,78 @@
+.vega-trigger {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 5px 10px;
+  margin: 5px 0;
+  font: inherit;
+  font-size: 12px;
+}
+.vega-trigger:hover {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.modal.vega-dialog {
+  width: min(680px, 94vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.vega-dialog .modal-body {
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.vega-dialog fieldset {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.vega-dialog .field {
+  display: grid;
+  gap: 5px;
+  margin-block: 10px;
+  min-width: 0;
+}
+.vega-dialog .field-input {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.vega-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin: 10px 0;
+}
+.vega-dialog pre {
+  white-space: pre-wrap;
+  max-height: 210px;
+  overflow: auto;
+  font-size: 12px;
+}
+.vega-file,
+.vega-note {
+  border: 1px solid var(--border);
+  padding: 9px 12px;
+  border-radius: 8px;
+  margin-block: 7px;
+}
+.vega-dialog summary {
+  cursor: pointer;
+}
+.vega-dialog label {
+  cursor: pointer;
+}
+.vega-dialog input[type="checkbox"],
+.vega-dialog input[type="radio"] {
+  margin-right: 4px;
+}
+.vega-error {
+  color: var(--danger, #d96550);
+  white-space: pre-wrap;
+}

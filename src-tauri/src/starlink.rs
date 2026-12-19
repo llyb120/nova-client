@@ -1933,6 +1933,9 @@ async fn dispatch_invoke(
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
     }
+    if cmd == "vega_action" {
+        return fail_text("Vega 交接仅允许在本机桌面操作".into());
+    }
     if cmd == "get_host_window_tabs" {
         let mut snapshot = json!(get_host_window_tabs(app));
         if snapshot.is_object() {
