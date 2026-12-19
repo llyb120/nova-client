@@ -2098,3 +2098,22 @@ mod http_tests;
 #[cfg(test)]
 #[path = "mcp/tests.rs"]
 mod tests;
+
+// Only the desktop controller consumes these structured results. Never publish the raw
+// envelope (which can include a patch) in model context, tool logs or archives.
+impl McpSession {
+    pub(crate) async fn desktop_call(&mut self, server: &str, tool: &str, arguments: Value) -> std::result::Result<Value, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dispatch(Request::Describe { server: server.into(), tool: tool.into() }, &cancel)
+            .await.map_err(|e| format!("MCP {tool} 不可用，请检查版本和授权。{}", e.code))?;
+        let mut data = self.dispatch(Request::Call {server: server.into(), tool: tool.into(), arguments, auto_describe: false}, &cancel)
+            .await.map_err(|e| format!("MCP {tool} 未确认，请先查询状态。{}", e.code))?;
+        redact(&mut data, &self.secrets);
+        let body = data["content"][0]["text"].as_str().ok_or("Vega 未返回结构化回执")?;
+        let result: Value = serde_json::from_str(body).map_err(|_|"Vega 回执格式错误")?;
+        if data["isError"] == true {
+            return Err(result["error"].as_str().unwrap_or("Vega 操作失败").chars().take(240).collect());
+        }
+        Ok(result)
+    }
+}

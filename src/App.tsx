@@ -1,3 +1,5 @@
+import { localDesktop } from "./components/VegaHandoff";
+import { api as desktopApi } from "./ipc";
 import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { listen } from "@tauri-apps/api/event";
@@ -361,6 +363,9 @@ export default function App() {
     void initStore();
     initLayoutEvents();
     const disposeWindowResizeGuard = initWindowResizeGuard();
+    const readVega = () => { if (localDesktop()) void desktopApi.vega("poll").catch(() => {}); };
+    const vegaTimer = window.setInterval(readVega, 25000);
+    readVega();
 
     let disposed = false;
     const unlistens: Array<() => void> = [];
@@ -384,6 +389,7 @@ export default function App() {
       openAllSessionsModal("all");
     });
     return () => {
+      clearInterval(vegaTimer);
       disposeWindowResizeGuard();
       disposed = true;
       for (const unlisten of unlistens) unlisten();

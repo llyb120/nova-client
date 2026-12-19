@@ -1,3 +1,4 @@
+import { VegaHandoff } from "./VegaHandoff";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { FateHome, Shinjuku } from "./ThemeScenes";
 import { effectsReady } from "../themeEffects";
@@ -1021,6 +1022,7 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
         </header>
         </Show>
 
+        <Show when={!editor && !roaming()}><VegaHandoff project={cwd()} /></Show>
         <div class="home-composer-shell">
           <div
             class={["home-composer", { "is-dragging": attach.dragging() }]}

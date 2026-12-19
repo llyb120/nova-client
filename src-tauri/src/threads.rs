@@ -715,6 +715,9 @@ pub struct Thread {
     /// Stage 会话引用的源会话。每次发送前都会从源会话最新时间线重建上下文。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_source_thread_id: Option<String>,
+    /// Vega 验收 Stage 只保留父子关系，不自动读入源会话历史。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vega_verification: bool,
     /// 自动模式会话的场景 key；None = 普通会话，场景切换与失效切换不生效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_scene: Option<String>,
@@ -880,6 +883,7 @@ impl Thread {
             title_locked: false,
             parent_thread_id: None,
             stage_source_thread_id: None,
+            vega_verification: false,
             auto_scene: None,
             bot_work: None,
             automation_scope: None,
