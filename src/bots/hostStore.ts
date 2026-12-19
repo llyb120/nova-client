@@ -2,6 +2,7 @@
 // through host_bot_request; it cannot pass in a writable Bot or database path.
 import type { Bot, ChatLine } from "./conversation";
 import { stale } from "./exchange";
+import { latestVisibleHumanTurn } from "./routing";
 
 export type Summary = { id: string; name: string; wake: boolean };
 type Row = { bot: Bot; total: number };
@@ -46,6 +47,9 @@ export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: str
         deleted(id);
         return bot;
       }
+      // Persist just IDs in the same transaction, not the human message.
+      // Bot/worker receipts never move focus; they can push it past the tail.
+      bot.lastHumanTurn = latestVisibleHumanTurn(bot) ?? bot.lastHumanTurn;
       bot.revision++;
       const { lines, ...body } = bot;
       const changes = originals.flatMap((old, i) => {

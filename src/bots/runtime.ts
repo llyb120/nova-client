@@ -17,8 +17,9 @@ import { enqueueTerminalPrompt, terminalQueueFailedIds, terminalQueuedPrompts } 
 import { getTerminalGroup } from "../terminalSessions";
 import type { AgentKind, PromptImage, PermissionRequest } from "../types";
 import { projectTerminal } from "./terminalStatus";
+import { buildRouting, referencedId, routePacket, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
-  active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText, selectedTask,
+  active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText,
   sensitive, workInput, workUpdate, retireLegacyCoordination, taskMatter,
   type Bot, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
@@ -229,7 +230,9 @@ function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null
   if (typeof reply.id !== "string") throw Error(stale);
   if (reply.kind === "session") {
     const target = continuableSessions().find(t => t.id === reply.id);
-    if (!target) throw Error("原会话不可用，未派发。请选择当前存在的 Nova 会话。");
+    if (!target || target.personalWork && !bot.tasks.some(task => task.id === target.id && task.linked)) {
+      throw Error("原会话不可用，未派发。请选择本 Bot 可以继续的 Nova 会话。");
+    }
     return {kind: "session", id: target.id, title: publicText(target.title).slice(0, 100)};
   }
   if (reply.kind === "task") {
@@ -239,7 +242,7 @@ function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null
   }
   const line = reply.kind === "message" && (bot.lines.find(l => l.id === reply.id) ?? (historical?.id===reply.id ? historical : null));
   if (!line) throw Error(stale);
-  return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task};
+  return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
 }
 
 function startProfile(bot: Bot, override?: SessionProfile): SessionProfile | undefined {
@@ -397,6 +400,8 @@ async function dispatchSingleTask(
       bot.tasks.push(task);
     }
     bot.selected = task.id;
+    const entry = bot.lines.find(item => item.id === request && item.role === "user");
+    if (entry) entry.topicTask = task.id;
     task.request = request;
     task.dispatchedText = workText;
     task.phase = "starting";
@@ -481,8 +486,9 @@ async function sendLocal(
   const input = text.trim();
   if (!input || busy.has(id) || !localBots()) return false;
   if (sensitive(input) || publicText(input) !== input) throw Error("请移除密钥或私有推理后再发送");
+  const key = JSON.stringify([input, replyTo?.kind, replyTo?.id]);
   const last = recent.get(id);
-  if (last?.input === input && Date.now() - last.at < 2000) {
+  if (last?.input === key && Date.now() - last.at < 2000) {
     // A newly confirmed profile can immediately complete the blocked request.
     // The durable request ID, revision and per-Bot lock still reject replays.
     const bot = bots().find(b => b.id === id);
@@ -491,6 +497,7 @@ async function sendLocal(
   busy.add(id);
   let request = "";
   let durable = false;
+  const initial: { route?: RoutingContext } = {};
   try {
     if(await storage.line(id,requestId)) return false;
     const historical = replyTo?.kind==="message" ? await storage.line(id,replyTo.id) : null;
@@ -502,22 +509,35 @@ async function sendLocal(
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
       if (bot.pending) return false;
-      request = appendInput(bot, input, requestId, { replyTo: userReference(bot, replyTo,historical), attachmentCount: images.length });
+      const reference = userReference(bot, replyTo, historical);
+      const title = !reference && sessionNameInInput(input);
+      const named: RouteChoice[] = title ? continuableSessions()
+        .filter(t => !t.personalWork && sessionTitleMatches(t.title, title))
+        .map(t => ({ kind: "session", id: t.id, title: publicText(t.title).slice(0, 100) })) : [];
+      const route = initial.route = buildRouting(bot, input, named);
+      request = appendInput(bot, input, requestId, { replyTo: reference, focus: route.target, attachmentCount: images.length });
     });
     if (!snapshot) return false;
     // The request ID is durable now. A lost viewer ACK never restarts the model.
     durable = true;
     accepted?.(true);
-    recent.set(id, { input, at: Date.now() });
+    recent.set(id, { input: key, at: Date.now() });
     if (snapshot.pending !== request) return true;
     if (!localBots()) throw Error("请返回本机");
 
-    const previous = selectedTask(snapshot);
+    const route = initial.route!;
     const userLine = snapshot.lines.find(l => l.id === request);
     const reference = userLine?.replyTo;
+    let messages = snapshot.context;
+    if (!referencedId(reference) && (route.named || route.matches.length || route.follows || route.shortAnswer)) {
+      const tail = messages.at(-1);
+      if (tail?.role === "user") messages = [...messages.slice(0, -1), {
+        ...tail, content: JSON.stringify({ ...JSON.parse(tail.content), candidateSessions: routePacket(route) }),
+      }];
+    }
     const decision: Decision = userLine?.preference
       ? { action: "chat", reply: "已更新私人记忆。", title: "" }
-      : decide(await invoke<string>("personal_bot_chat", { botId: id, model, messages: snapshot.context }), input, previous, reference);
+      : decide(await invoke<string>("personal_bot_chat", { botId: id, model, messages }), input, undefined, reference, route);
 
     if (decision.action === "chat") {
       await edit(id, bot => {
@@ -527,12 +547,21 @@ async function sendLocal(
         const lastLine = bot.lines[bot.lines.length - 1];
         lastLine.chatModel = model;
         if (decision.form) lastLine.askForm = decision.form;
+        if (decision.choices?.length) lastLine.routeChoices = { request, candidates: decision.choices, hasAttachments: images.length > 0 };
+        const entry = bot.lines.find(item => item.id === request && item.role === "user");
+        // Topic references only ground later supplements for this Bot's work.
+        if (entry && !decision.choices && !entry.preference) {
+          const topic = referencedId(reference) ?? (route.matches.length === 1 ? route.matches[0].id : undefined);
+          if (topic && bot.tasks.some(task => task.id === topic && task.linked)) entry.topicTask = topic;
+        }
         bot.context.push({ role: "assistant", content: decision.reply });
       });
       return true;
     }
 
-    return await dispatchSingleTask(id, request, input, model, decision, override, images, reference);
+    const dispatchReference = decision.action === "continue" && decision.resolved?.kind === "session"
+      ? userReference(snapshot, decision.resolved) : reference;
+    return await dispatchSingleTask(id, request, input, model, decision, override, images, dispatchReference);
   } catch (error) {
     if (!durable) throw error;
     const message = publicText(String(error)).slice(0, 180);

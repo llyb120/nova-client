@@ -77,7 +77,7 @@ export function isStarlinkActive(): boolean {
   return starlinkStatus().active;
 }
 
-const reconnectHandlers = new Set<() => void>();
+const reconnectHandlers = new Set<(sameTarget: boolean) => void>();
 
 let starlinkReloading = false;
 
@@ -85,7 +85,7 @@ let starlinkReloading = false;
  * 断线重连恢复后回调：重连期间漏掉的事件（事件订阅、文件列表、会话增量）需要主动补。
  * 只在「之前不是 connected、现在变成 connected」时触发，首次连接不算。
  */
-export function onStarlinkReconnected(cb: () => void): () => void {
+export function onStarlinkReconnected(cb: (sameTarget: boolean) => void): () => void {
   reconnectHandlers.add(cb);
   return () => reconnectHandlers.delete(cb);
 }
@@ -128,7 +128,7 @@ function mergeStatus(payload: Partial<StarlinkStatus> | null | undefined): Starl
   if (prev.active && prev.state !== "connected" && next.active && next.state === "connected") {
     for (const handler of [...reconnectHandlers]) {
       try {
-        handler();
+        handler(!!prev.targetId && prev.targetId === next.targetId && prev.server === next.server);
       } catch (error) {
         console.error("[starlink] 重连回调失败", error);
       }

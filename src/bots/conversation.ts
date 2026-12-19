@@ -3,6 +3,7 @@ import type { SessionProfile } from "../newSession";
 import type { TerminalMenuMode, ModelTarget } from "../types";
 import { capture, expire, recall, takeChanges, type MemoryBook } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
+import { type RouteChoice, type RoutingContext } from "./routing.ts";
 export { sensitive, publicText } from "./privacy.ts";
 export { remember, forget } from "./memory.ts";
 
@@ -67,6 +68,8 @@ export type ChatLine = {
   preference?: boolean;
   privateContext?: boolean;
   workUpdate?: WorkUpdate;
+  topicTask?: string;
+  routeChoices?: { request: string; candidates: RouteChoice[]; hasAttachments?: boolean };
 };
 
 export const phases = {
@@ -92,6 +95,8 @@ export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
   selected?: string; pending?: string; context: Packet[];
   conciergeContextStart?: number;
+  /** Internal routing only: keep the latest human focus when older lines page out. */
+  lastHumanTurn?: { id: string; task?: string };
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
@@ -168,7 +173,7 @@ export function appendInput(
   bot: Bot,
   input: string,
   requestId = uuid(),
-  options?: { replyTo?: ReplyTarget; attachmentCount?: number },
+  options?: { replyTo?: ReplyTarget; focus?: { title: string; phase?: Task["phase"] }; attachmentCount?: number },
 ) {
   if (bot.lines.some(l => l.id === requestId)) throw Error("此消息已处理");
   retireLegacyCoordination(bot);
@@ -183,7 +188,7 @@ export function appendInput(
     line(bot, "assistant", captured.local);
     return source;
   }
-  const selected = selectedTask(bot);
+  const selected = options && "focus" in options ? options.focus : selectedTask(bot);
   const size = bot.context.reduce((sum, m) => sum + m.content.length, 0);
   let recap: string[] | undefined;
   if (size + input.length > 48000 || bot.context.length >= 128 || bot.changes.length > 8) {
@@ -200,7 +205,7 @@ export function appendInput(
   if (memory.length || corrections.length) bot.lines[bot.lines.length - 1].privateContext = true;
   const payload: Record<string, unknown> = {
     recap,
-    selected: selected && { title: selected.title, status: phases[selected.phase] },
+    selected: selected && { title: selected.title, status: selected.phase ? phases[selected.phase] : undefined },
     memory,
     corrections,
     input,
@@ -217,8 +222,8 @@ export function appendInput(
 }
 
 export type Decision =
-  | { action: "chat"; reply: string; title: ""; form?: AskForm }
-  | { action: "continue"; title: string; threadId: string }
+  | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[] }
+  | { action: "continue"; title: string; threadId: string; resolved?: RouteChoice }
   | { action: "start"; title: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
@@ -293,7 +298,7 @@ const discussionOnly = (input: string) => {
     /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )|先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only/i.test(input);
 };
 
-export function decide(raw: string, input: string, selected?: Task, replyTo?: ReplyTarget): Decision {
+export function decide(raw: string, input: string, selected?: Task, replyTo?: ReplyTarget, route?: RoutingContext): Decision {
   const chat = (reply: string, form?: AskForm): Decision => (form ? { action: "chat", reply, title: "", form } : { action: "chat", reply, title: "" });
   let output: Record<string, unknown>;
   const text = publicText(raw).replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, "");
@@ -311,7 +316,9 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
     return chat("请打开原工作会话停止任务；我不会替你中止运行。");
   }
   if (action === "chat") return chat(reply || (form ? "请补充以下信息：" : "请说明想讨论或交付的内容。"), form);
-  if (discussionOnly(input)) return chat("先只讨论，没有派发工作。");
+  if (discussionOnly(input) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) {
+    return chat("这次没有派发工作。");
+  }
   if (action !== "start" && action !== "continue") {
     return chat("没有派发工作。可以让我把这项工作交给一个 Nova 会话，或明确指定要追加的会话。");
   }
@@ -319,9 +326,27 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
   const title = cleanStr(output.title, 56);
   const reference = replyTo?.kind === "message" ? replyTo.task : replyTo?.id;
   if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56) };
-  const followUp = supplement.test(input);
-  const answersSelected = action === "continue" && selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input);
+  const followUp = supplement.test(input) || route?.follows;
+  const answersSelected = action === "continue" && (route?.shortAnswer || selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input));
   if (!followUp && !answersSelected && !workWords.test(input) && !reference) return chat("这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
+
+  if (route) {
+    if (reference) {
+      const name = replyTo && replyTo.kind !== "message" ? replyTo.title : undefined;
+      return { action: "continue", title: name || title || "补充工作", threadId: reference };
+    }
+    if (route.named || route.matches.length || followUp || action === "continue") {
+      const target = route.target ?? (!route.named && !route.matches.length && (followUp || answersSelected) ? route.uniqueWork : undefined);
+      if (target) return { action: "continue", title: target.title, threadId: target.id, resolved: target };
+      return {
+        action: "chat", title: "",
+        reply: route.choices.length ? "这条要追加到哪项工作？我还没发出去。"
+          : "没找到可以确定的原会话。你想继续哪一项，还是另开工作？",
+        choices: route.choices.length ? route.choices : undefined,
+      };
+    }
+    return title ? { action: "start", title } : chat("请说明要交付的目标。");
+  }
 
   // Never use a model's thread ID. An explicit reply/selection is authority,
   // and a new conversation is a separate receipt, not an accidental follow-up.

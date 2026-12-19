@@ -1,9 +1,9 @@
 import { createEffect, createMemo, createRoot, createSignal, untrack } from "solid-js";
 import { api } from "./ipc";
 import { starlinkStatus } from "./starlink/bridge";
-import { isTauriRuntime } from "./starlink/env";
+import { isTauriRuntime, isWebStarlinkMode } from "./starlink/env";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
-import { editHostTab, hostTabSession, hostWindowTabs, listenForTabEdits, publishWindowTabs,
+import { editHostTab, hostTabSession, hostWindowTarget, hostWindowTabs, savedCli, listenForTabEdits, publishWindowTabs,
   requestHostTabClose, requestHostTabOpen, type WindowTab } from "./starlink/windowTabs";
 import { holdPromptQueue, queuedPrompts } from "./promptQueue";
 import {
@@ -41,7 +41,7 @@ import {
 import { holdTerminalPromptQueue, terminalQueuedPrompts } from "./terminalPromptQueue";
 import {
   dispatchRemoteTerminalCancel,
-  getTerminalGroup,
+  getTerminalGroup, retryMirroredTerminal, terminalApi,
   sendTerminalCancel,
 } from "./terminalSessions";
 import { chainGroupAnchor, latestFireStage } from "./threadDisplay";
@@ -1095,10 +1095,60 @@ export function ensureTabOpen(threadId: string, columnId?: string | null): strin
   return rootId;
 }
 
+// Only a user's selection arms one resume. Background mount, history navigation,
+// window snapshots and reconnects never mint one. A slow intent cannot follow
+// a changed selection, account or paired connection.
+let selection = 0;
+const resuming = new Set<string>();
+function selectedCliResume(rootId: string, meta: ThreadMeta, turn: number) {
+  if (!isWebStarlinkMode()) return;
+  const snapshot = hostWindowTabs(), session = hostTabSession(), target = hostWindowTarget();
+  const cli = savedCli(meta);
+  if (!snapshot?.canResumeTerminal || !session || !target || !cli ||
+      meta.terminalConfig?.initCommand?.trim() || meta.terminalConfig?.args?.length) return;
+  const id = meta.id, key = JSON.stringify([session, target, id]);
+  const current = () => {
+    const actual = savedCli(state.threads.find(t => t.id === id));
+    return selection === turn && state.view === "home" && state.currentId === id &&
+      hostTabSession() === session && hostWindowTarget() === target && hostWindowTabs()?.source === snapshot.source &&
+      actual?.mode === cli.mode && actual.binding === cli.binding && actual.account === cli.account;
+  };
+  return async () => {
+    if (!current()) return;
+    try {
+      // A history item need not be in the target's tab strip yet. Share the
+      // normal open request; never start until the Host confirms that exact tab.
+      await requestHostTabOpen(rootId, id, session);
+      if (!current()) return;
+      const rows = await terminalApi.snapshot();
+      if (!current()) return;
+      const tab = getTerminalGroup("thread:" + id).tabs().find(t => t.mirror && t.target === target && !t.disposed);
+      if (rows.some(r => r.threadId === id)) {
+        // The regular mirror validates mode and ambiguity; never replace a live PTY.
+        if (tab?.mirrorState() === "missing") retryMirroredTerminal(tab);
+        return;
+      }
+      const now = hostWindowTabs();
+      if (!now?.canResumeTerminal || !now.tabs.some(t => t.rootId === rootId && t.threadId === id) || resuming.has(key)) return;
+      resuming.add(key);
+      try {
+        holdTerminalPromptQueue(id);
+        await editHostTab(now, rootId, id, {kind: "resumeTerminal", mode: cli.mode, binding: cli.binding}, current);
+        if (current() && tab?.mirrorState() === "missing") retryMirroredTerminal(tab);
+      } finally { resuming.delete(key); }
+    } catch (e) {
+      // A lost acknowledgment is not authority to launch again. The user can
+      // still view history / retry attach; the Host's one-shot action is final.
+      if (current()) showToast(`无法自动续接原 CLI：${String(e)}`);
+    }
+  };
+}
+
 export async function activateTab(
   threadId: string,
-  options?: { exactThread?: boolean; closeOverlay?: boolean; columnId?: string; viewOnly?: boolean },
+  options?: { exactThread?: boolean; closeOverlay?: boolean; columnId?: string; viewOnly?: boolean; userSelection?: boolean },
 ): Promise<void> {
+  const turn = ++selection;
   pendingNewSessionColumnId = null;
   const visible = visibleThreadsList();
   const targetMeta = visible.find((t) => t.id === threadId);
@@ -1162,7 +1212,9 @@ export async function activateTab(
   setView("home");
   reportThreadError(root.id, null);
   reportThreadError(threadId, null);
+  const resume = options?.userSelection && !options.viewOnly ? selectedCliResume(root.id, resolved, turn) : undefined;
   await openThread(resolved.id, { viewOnly: options?.viewOnly });
+  if (resume) void resume();
 }
 
 export async function closeTab(

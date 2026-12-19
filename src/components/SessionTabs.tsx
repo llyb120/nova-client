@@ -1,7 +1,7 @@
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { hostTabSession, hostWindowTabs, hostWindowTabsNotice } from "../starlink/windowTabs";
+import { hostTabSession, hostWindowTabs, hostWindowTabsNotice, savedCli } from "../starlink/windowTabs";
 import { isMobileViewport, mobileTabMenu, setMobileTabMenu } from "../responsive";
 import { api } from "../ipc";
 import {
@@ -20,6 +20,7 @@ import {
   columnOfTab,
   currentSessionBridge,
   focusedColumnId,
+  hostTabThread,
   isTabGroupCollapsed,
   isTabOpen,
   isTabPinned,
@@ -304,7 +305,7 @@ export function GlobalTitlebarTools() {
                           class="all-tabs-row closed"
                           onClick={() => {
                             setAllMenuOpen(false);
-                            void activateTab(t.id);
+                            void activateTab(t.id, { userSelection: true });
                           }}
                         >
                           <ThreadKindIcon thread={t} size={13} />
@@ -341,7 +342,7 @@ export function GlobalTitlebarTools() {
                             class={["all-tabs-row", { active: active(), opened: opened() }]}
                             onClick={() => {
                               setAllMenuOpen(false);
-                              void activateTab(t.id);
+                              void activateTab(t.id, { userSelection: true });
                             }}
                           >
                             <ThreadKindIcon thread={t} size={13} />
@@ -744,6 +745,8 @@ export function SessionTabs(props: SessionTabsProps) {
     const pColor = createMemo(() => projectColor(pKey()));
     const status = createMemo(() => threadChainStatus(tabId));
     const pinned = createMemo(() => isTabPinned(tabId));
+    // Delay only managed remote CLIs to the committed click (not drag/mousedown).
+    const selectableCli = () => !!hostTabSession() && !!savedCli(threadById().get(hostTabThread(tabId) ?? tabId));
     const active = createMemo(() => colActiveTabId() === tabId);
     const subCount = createMemo(() => {
       const s = status();
@@ -823,7 +826,7 @@ export function SessionTabs(props: SessionTabsProps) {
               if (e.button !== 0 || isRenaming()) return;
               if ((e.target as HTMLElement).closest("button, input")) return;
               markThreadSwitchPointerDown();
-              if (!active() || !props.focused || props.allColumns) {
+              if (!selectableCli() && (!active() || !props.focused || props.allColumns)) {
                 void activateTab(tabId, { columnId: ownerColOf(tabId) });
               }
             }}
@@ -839,8 +842,8 @@ export function SessionTabs(props: SessionTabsProps) {
             onClick={(e) => {
               if (isRenaming()) return;
               if ((e.target as HTMLElement).closest("button, input")) return;
-              if (!active() || !props.focused || props.allColumns) {
-                void activateTab(tabId, { columnId: ownerColOf(tabId) });
+              if (selectableCli() || !active() || !props.focused || props.allColumns) {
+                void activateTab(tabId, { columnId: ownerColOf(tabId), userSelection: true });
               }
             }}
             onAuxClick={(e) => {
@@ -864,7 +867,7 @@ export function SessionTabs(props: SessionTabsProps) {
               if (isRenaming()) return;
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
-                void activateTab(tabId, { columnId: ownerColOf(tabId) });
+                void activateTab(tabId, { columnId: ownerColOf(tabId), userSelection: true });
               } else if (e.key === "Delete") {
                 e.preventDefault();
                 void closeTab(tabId, { columnId: ownerColOf(tabId) });
