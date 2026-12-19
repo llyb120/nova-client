@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { newBot, appendInput } from "../src/bots/conversation.ts";
+import { newBot, appendInput, hasWorkTarget } from "../src/bots/conversation.ts";
 import { changeBot, checkRevision, earlier, memoryPage, snapshot } from "../src/bots/exchange.ts";
 
 const fixture = name => newBot({ name, model: "local/chat", remember: true });
@@ -68,4 +68,21 @@ test("Repeated reads never migrate, replay or clear a durable in-flight request"
   assert.deepEqual(a,before);
   assert.throws(()=>appendInput(a,"实施独立任务",a.pending));
   assert.equal(a.lines.length,1);
+});
+
+test("A name creates an unbound Bot. Historical chat labels never supply an executor", () => {
+  const b = newBot({ name: "松", remember: true });
+  assert.ok(!("model" in b) && !("profile" in b));
+  b.model = "retired/chat";
+  assert.equal(hasWorkTarget(b), false);
+  assert.equal("model" in snapshot([b], b.id).bot, false);
+  b.worker = { agentKind: "lyra", model: "local/work" };
+  b.cwd = "/fixture";
+  assert.equal(hasWorkTarget(b), true);
+  assert.deepEqual(snapshot([b], b.id).bot.worker, b.worker);
+  b.profile = { cwd: b.cwd, terminalMenuId: "preset", model: "", menuRevision: "v1" };
+  assert.equal(hasWorkTarget(b), true);
+  assert.deepEqual(snapshot([b], b.id).bot.profile, b.profile);
+  b.profile = { ...b.profile, terminalMenuId: undefined };
+  assert.equal(hasWorkTarget(b), false, "an empty saved profile cannot revive an old worker");
 });

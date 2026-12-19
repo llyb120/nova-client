@@ -6081,6 +6081,7 @@ pub fn run() {
             export_codex_accounts,
             import_codex_accounts,
             create_thread,
+            personal_bot::personal_bot_lightweight,
             personal_bot::personal_bot_chat,
             personal_bot::claim_bot_input,
             personal_bot::bot_work_status,

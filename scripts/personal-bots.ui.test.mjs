@@ -65,6 +65,10 @@ function nativeFixture() {
         case "load_threads": return [structuredClone(threads), []];
         case "list_threads": return structuredClone(threads);
         case "get_thread": case "get_thread_view": return structuredClone(t);
+        case "personal_bot_lightweight": {
+          if (window.noLight) throw Error("请在目标机「设置 → 场景模型 → 轻量化」配置可用的 Lyra 模型");
+          return window.altLight || light.model;
+        }
         case "personal_bot_chat": {
           const { input, memory } = JSON.parse(args.messages.at(-1).content);
           // A deterministic readback of the current packet. This verifies
@@ -166,10 +170,15 @@ try {
   };
   const create = async name => {
     await label("Bot 名称").fill(name);
-    await label("常驻对话模型").selectOption("test/light");
-    await chooseProfile("默认新建会话", "test/worker");
-    assert.equal(await label("常驻对话模型").locator("option[value*=bad]").count(), 0);
+    assert.equal(await label("常驻对话模型").count(), 0);
+    assert.equal(await label("默认新建会话").count(), 0);
     await button("创建").click();
+    await message.waitFor();
+  };
+  const setWorkDefault = async () => {
+    await button("管理").click();
+    await chooseProfile("默认新建会话", "test/worker");
+    await button("保存").click();
     await message.waitFor();
   };
   await label("个人 Bot").waitFor({ timeout: 45000 });
@@ -177,9 +186,24 @@ try {
   assert.equal(await label("自动模式").count(), 0);
   await label("无头浏览器（双引擎智能模式）").waitFor({ state: "attached" });
   await label("个人 Bot").click();
+  await page.evaluate(() => window.noLight = true);
   await create("松");
+  await message.fill("先聊聊");
+  await message.press("Enter");
+  await page.getByText(/设置 → 场景模型 → 轻量化/).first().waitFor();
+  assert.equal(await message.inputValue(), "先聊聊");
+  assert.equal(await bot.locator("article").count(), 0);
+  await page.evaluate(() => window.noLight = false);
   assert.ok((await bot.boundingBox()).x < (await page.locator(".app-main-stage").boundingBox()).x);
   await send("叫我小松");
+  const createReplay = await page.evaluate(async () => {
+    const { bots, createBot, current } = await import("/src/bots/runtime.ts");
+    const { name, id } = current();
+    const before = JSON.stringify(current());
+    const results = await Promise.allSettled([createBot(name, id), createBot(name, id), createBot(name, crypto.randomUUID())]);
+    return [bots().length, JSON.stringify(current()) === before, results.map(r => r.status)];
+  });
+  assert.deepEqual(createReplay, [1, true, ["fulfilled", "fulfilled", "rejected"]]);
   await send("这个方案合适吗？");
   await send("你好");
   await send("解释一下前缀缓存");
@@ -198,6 +222,7 @@ try {
   await button("保存记忆").click();
   await bot.getByText("松果", { exact: true }).waitFor();
   await button("返回聊天").click();
+  await setWorkDefault();
   await chooseProfile("本次新建会话", "test/override/variant/high");
   await message.fill("请实施导出功能");
   await message.press("Enter");
@@ -274,7 +299,20 @@ try {
   assert.doesNotMatch(JSON.stringify(second.messages), /松果|小松|导出/);
   assert.equal(await bot.locator(".bot-work").count(), 0);
   await send("叫我小竹");
+  await page.evaluate(() => window.altLight = "test/other-light");
   await send("新目标持续运行");
+  await bot.getByText(/尚未派发/).first().waitFor();
+  assert.equal(await bot.locator(".bot-work").count(), 0);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat").at(-1).model), "test/other-light");
+  await label("本次新建会话").click();
+  assert.equal(await page.locator(".session-profile textarea").inputValue(), "新目标持续运行");
+  await page.getByRole("button", { name: "取消配置" }).click();
+  await page.evaluate(() => window.altLight = "");
+  await chooseProfile("本次新建会话", "test/worker");
+  assert.equal(await message.inputValue(), "新目标持续运行");
+  await message.press("Enter");
+  await page.waitForFunction(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink).length === 5);
+  await setWorkDefault();
   assert.equal((await starts()).length, 5);
   await page.evaluate(() => {
     const threads = JSON.parse(sessionStorage.getItem("mock-work"));

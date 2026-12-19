@@ -9,7 +9,7 @@ export { remember, forget } from "./memory.ts";
 export type WorkTarget = ModelTarget & { reasoningEffort?: string };
 export type Role = "user" | "assistant";
 export type Packet = { role: Role; content: string };
-export type ChatLine = { id: string; role: Role; text: string; task?: string; preference?: boolean; privateContext?: boolean };
+export type ChatLine = { id: string; role: Role; text: string; task?: string; chatModel?: string; configureWork?: boolean; preference?: boolean; privateContext?: boolean };
 
 export const phases = {
   starting: "派发中", running: "执行中", waiting: "待补充", cancelling: "取消中",
@@ -22,7 +22,9 @@ export type Task = {
 };
 export type BotSettings = {
   profile?: SessionProfile;
-  name: string; model: string; remember: boolean;
+  name: string; remember: boolean;
+  /** Historical chat selection only. Never send it to the provider. */
+  model?: string;
   /** Read legacy Bot settings on upgrade. New profiles use the Home composer. */
   worker?: WorkTarget; cwd?: string;
 };
@@ -36,8 +38,12 @@ export type WorkStatus = {
   report: { id: number; reason: string; answer: string } | null;
 };
 
-export function newBot(settings: BotSettings): Bot {
-  return { ...settings, id: uuid(), revision: 0, lines: [], memory: [], memoryVersion: 0, removed: {}, tasks: [], context: [], changes: [] };
+export function newBot(settings: BotSettings, id = uuid()): Bot {
+  return { ...settings, id, revision: 0, lines: [], memory: [], memoryVersion: 0, removed: {}, tasks: [], context: [], changes: [] };
+}
+
+export function hasWorkTarget(bot: Pick<BotSettings, "profile" | "worker">) {
+  return bot.profile ? !!(bot.profile.terminalMenuId || bot.profile.model?.trim()) : !!bot.worker?.model?.trim();
 }
 
 export function line(bot: Bot, role: Role, text: string, task?: string, id = uuid()) {

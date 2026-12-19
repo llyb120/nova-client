@@ -49,6 +49,25 @@ pub(crate) fn verify_effort(selection: &str, target: &config::Resolved) -> Resul
     Ok(())
 }
 
+// Use the same explicit Lyra lightweight scene as Nova's other tool-free
+// helpers. An empty scene must never select the provider's default model.
+fn lightweight(state: &AppState) -> Result<(String, config::Resolved), String> {
+    let guide = if state.settings.lock().unwrap().simple_mode {
+        "目标机的受管轻量化场景不可用，请检查中转站连接和模型配置"
+    } else {
+        "请在目标机「设置 → 场景模型 → 轻量化」配置可用的 Lyra 模型"
+    };
+    let model = state.lyra_lightweight_model().ok_or(guide)?;
+    let target = resolve(state, &model).map_err(|_| guide)?;
+    Ok((model, target))
+}
+
+// Check before committing the user's input, including on a paired device.
+#[tauri::command]
+pub fn personal_bot_lightweight(state: State<'_, AppState>) -> Result<String, String> {
+    lightweight(&state).map(|(model, _)| model)
+}
+
 #[tauri::command]
 pub async fn personal_bot_chat(
     state: State<'_, AppState>,
@@ -60,7 +79,10 @@ pub async fn personal_bot_chat(
         "bot-{}",
         uuid::Uuid::parse_str(&bot_id).map_err(|_| "Bot ID 无效")?
     );
-    let target = resolve(&state, &model)?;
+    let (current, target) = lightweight(&state)?;
+    if current != model {
+        return Err("轻量化场景已更改，请确认后重新发送".into());
+    }
     chat(&target, &key, &packets(messages)?).await
 }
 
@@ -104,7 +126,7 @@ async fn chat(target: &config::Resolved, key: &str, input: &[Value]) -> Result<S
     )
     .await
     .map_err(|_| "Bot 请求超时")?
-    .map_err(|_| "Bot 模型请求失败，请检查连接和配置")?;
+    .map_err(|_| "轻量化模型请求失败，请检查目标机连接和「设置 → 场景模型」")?;
     if result.error_message.is_some() || text.trim().is_empty() {
         return Err("Bot 未返回可用的回答".into());
     }

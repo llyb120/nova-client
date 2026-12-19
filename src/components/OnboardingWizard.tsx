@@ -21,6 +21,7 @@ export function OnboardingWizard(props: {
   step: OnboardingStep;
   onStepChange: (step: OnboardingStep) => void;
   onSelectManual: () => void;
+  onOpenBots?: () => void;
   onFinish: () => void;
 }) {
   const initialSettings = untrack(() => snapshot(state.settings));
@@ -324,6 +325,9 @@ export function OnboardingWizard(props: {
         <div class="modal-foot">
           <Show when={props.step === "choose"}>
             <span class="field-hint">选择任一模式继续</span>
+            <Show when={props.onOpenBots}>
+              <button type="button" class="btn secondary" onClick={() => props.onOpenBots?.()}>先打开个人 Bot</button>
+            </Show>
           </Show>
           <Show when={props.step === "simple"}>
             <button

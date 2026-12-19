@@ -1112,6 +1112,12 @@ async function testPairedBot(page) {
   windowTabs = { ...hostLayout("bots",1,[a],a), editSession:"phone", personalBots:1 };
   await page.reload();
   await button("打开导航").tap();
+  await button("个人 Bot").tap();
+  await page.getByText(/请升级目标机 Nova/).first().waitFor();
+  assert.deepEqual(actions(), [], "old Bot host requires upgrade before creating");
+  windowTabs = { ...windowTabs, personalBots:2 };
+  await page.reload();
+  await button("打开导航").tap();
   await button("个人 Bot").waitFor();
   assert.deepEqual(actions(), [], "no eager Bot transfer");
   await button("个人 Bot").tap();
