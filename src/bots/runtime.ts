@@ -24,6 +24,7 @@ import {
 } from "./conversation";
 
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
+export const [localDirectoryReady, setLocalDirectoryReady] = createSignal(false);
 export const [bots, setBots] = createSignal<Bot[]>([]);
 export const [openBotIds, setOpenBotIds] = createSignal<string[]>([]);
 export const [creatingPane, setCreatingPane] = createSignal(false);
@@ -441,6 +442,8 @@ async function dispatchSingleTask(
       const work = bot.tasks.find(t => t.request === request);
       if (!work || work.phase !== "starting") return false;
       work.linked = true;
+      const source = images.length && bot.lines.find(l => l.role === "user" && l.id === request);
+      if (source) source.filesForwarded = true;
       work.confirmed = receipt?.confirmed;
       work.attention = receipt?.attention;
       workUpdate(bot, work, "dispatch", continuing
@@ -507,7 +510,7 @@ async function sendLocal(
         .filter(t => !t.personalWork && sessionTitleMatches(t.title, title))
         .map(t => ({ kind: "session", id: t.id, title: publicText(t.title).slice(0, 100) })) : [];
       const route = initial.route = buildRouting(bot, input, named);
-      request = appendInput(bot, input, requestId, { replyTo: reference, focus: route.target });
+      request = appendInput(bot, input, requestId, { replyTo: reference, focus: route.target, attachmentCount: images.length });
     });
     if (!snapshot) return false;
     // The request ID is durable now. A lost viewer ACK never restarts the model.
@@ -784,6 +787,7 @@ export function watchBots() {
       if (disposed) return;
       for (const bot of request.result) prepareBook(bot);
       setBots(request.result);
+      setLocalDirectoryReady(true);
       if (panel() && !botId()) {
         const first = request.result[0]?.id ?? "";
         setBotId(first);
@@ -806,5 +810,5 @@ export function watchBots() {
       void poll();
     };
   }).catch(notifyError);
-  return () => { disposed = true; off?.(); clearTimeout(timer); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
+  return () => { disposed = true; off?.(); clearTimeout(timer); setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
 }

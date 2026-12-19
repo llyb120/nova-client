@@ -9,7 +9,7 @@ import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
   available, botId, bots, change, closeBotPane, collapsed, continuableSessions, createBot, creatingPane, directory, getBotView,
-  localBots, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
+  localBots, localDirectoryReady, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
   clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed,
   setCreatingPane, setPanel, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
@@ -17,7 +17,8 @@ import { ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notic
 import { mobileNavOpen } from "../responsive";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import { active, phases, selectedTask, sensitive, workMatters, type AskForm, type ReplyTarget, type Task } from "../bots/conversation";
-import { IconChat, IconPlus, IconSend, IconX } from "./icons";
+import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
+import { IconChat, IconPaperclip, IconPlus, IconSend, IconX } from "./icons";
 import "./BotPanel.css";
 
 function botNeedsAttention(id: string) {
@@ -48,7 +49,9 @@ export function BotRail() {
         onClick={() => notifyError("请升级目标机 Nova，再从版本提示另开网页创建 Bot。")}><IconChat size={18} /></button>
     </Show>
   }>
+    <div class="sidebar-rail-divider bot-rail-divider" aria-hidden="true" />
     <div class="sidebar-rail-group bot-rail" role="group" aria-label="Bot 快捷入口">
+      <Show when={!directory().length && (localBots() ? localDirectoryReady() : loaded() || !remoteIndexSession())}>
       <button class={["rail-btn", { active: panel() && !collapsed() }]} aria-label="个人 Bot" title="个人 Bot"
         onClick={() => {
           if (collapsed()) { setCollapsed(false); return; }
@@ -57,6 +60,7 @@ export function BotRail() {
         <IconChat size={18} />
         <Show when={attention()}><span class="sidebar-rail-dot" /></Show>
       </button>
+      </Show>
       <For each={directory()}>{bot =>
         <button
           class={["rail-btn", "bot-rail-avatar", { active: openBotIds().includes(bot.id) && !collapsed() }]}
@@ -73,6 +77,9 @@ export function BotRail() {
           </Show>
         </button>
       }</For>
+      <Show when={directory().length}>
+        <button type="button" class="rail-btn" aria-label="新建个人 Bot" title="新建个人 Bot" onClick={openCreateBotPane}><IconPlus size={16} /></button>
+      </Show>
       <Show when={indexNotice()}>
         <button type="button" class="rail-btn" title={indexNotice()} aria-label="重读 Bot 列表"
           onClick={e => { e.stopPropagation(); void refreshDirectory(); }}>↻</button>
@@ -416,7 +423,11 @@ function Conversation(props: { bot: View }) {
   }
   const [draft, setDraft] = createSignal((desktop ? localStorage.getItem(draftKey) : drafts.get(id)?.text) ?? "");
   const [override, setOverride] = createSignal<SessionProfile>();
-  const [attachments, setAttachments] = createSignal<SessionInput["images"]>([]);
+  const attach = createImageAttachments();
+  const attachments = attach.images, setAttachments = attach.set;
+  const [replyMenu, setReplyMenu] = createSignal("");
+  const [sent, setSent] = createSignal<{key: string; text: string; files: SessionInput["images"]; model?: SessionProfile; target?: ReplyTarget}>();
+  const [showWork, setShowWork] = createSignal(false);
   const [replyTo, setReplyTo] = createSignal<ReplyTarget | undefined>(undefined);
   const [sessionPicker, setSessionPicker] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
@@ -442,17 +453,23 @@ function Conversation(props: { bot: View }) {
     return original?.role === "user" ? original.text : "";
   };
   const pickReply = (target: ReplyTarget) => {
+    setReplyMenu("");
+    setShowWork(false);
     setReplyTo(target);
     setSessionPicker(false);
     composerInput?.focus();
   };
   const submit = async () => {
-    const input = draft(), model = override(), key = requestId, target = replyTo();
-    if (submitting() || props.bot.pending || !input.trim()) return;
+    const input = draft(), model = override(), key = requestId, target = replyTo(), files = attachments();
+    if (submitting() || sent() || props.bot.pending || (!input.trim() && !files.length)) return;
     setSubmitting(true);
     setSendError("");
     try {
-      if (await send(id, input, model, key, attachments(), target)) {
+      if (await send(id, input.trim() || "请在工作会话中处理这些附件。", model, key, files, target)) {
+        if (files.length) {
+          setSent({key, text:input, model, files, target});
+          return;
+        }
         if (requestId === key && draft() === input && session === remoteSession()) update("");
         if (override() === model) { setOverride(undefined); setAttachments([]); }
         if (replyTo() === target) setReplyTo(undefined);
@@ -461,6 +478,30 @@ function Conversation(props: { bot: View }) {
       if (session === remoteSession()) setSendError(e instanceof Error ? e.message : String(e));
     } finally { setSubmitting(false); }
   };
+  // A remote acknowledgement only means that the Host saved the message.
+  // Drop the attachment draft only after the work session acknowledges handoff.
+  createEffect(() => {
+    const info = sent();
+    if (!info || session !== remoteSession()) return;
+    const turn = props.bot.lines.find(l => l.id === info.key);
+    if (!turn || props.bot.pending === info.key) return;
+    if (!turn.filesForwarded && props.bot.tasks.some(t => t.request === info.key && t.phase === "starting")) return;
+    return { info, forwarded: !!turn.filesForwarded };
+  }, result => {
+    if (!result) return;
+    const {info, forwarded} = result;
+    setSent(undefined);
+    if (!forwarded) {
+      requestId = uuid();
+      if (draft()) update(draft());
+      setSendError("附件仍在草稿中，尚未确认交给工作会话。");
+      return;
+    }
+    if (requestId === info.key && draft() === info.text && attachments() === info.files) {
+      update(""); setAttachments([]); if (override() === info.model) setOverride(undefined);
+      if (replyTo() === info.target) setReplyTo(undefined);
+    }
+  });
   const choose = async (task: Task, open = true) => {
     if (props.bot.selected !== task.id) await change(id, {kind: "select", task: task.id});
     if (waiting().includes(task.id)) await restoreApproval(id, task.id);
@@ -475,15 +516,38 @@ function Conversation(props: { bot: View }) {
   let stick = !scrollPositions.has(id);
   onSettled(() => { history.scrollTop = scrollPositions.get(id) ?? history.scrollHeight; });
   onCleanup(() => { if (stick) scrollPositions.delete(id); else scrollPositions.set(id, history.scrollTop); });
-  createEffect(() => props.bot.lines.length, () => {
-    if (stick) requestAnimationFrame(() => { if (history?.isConnected && stick) history.scrollTop = history.scrollHeight; });
+  const pageSize = 24;
+  const [fromId, setFromId] = createSignal("");
+  const [pageBusy, setPageBusy] = createSignal(false);
+  const startAt = createMemo(() => {
+    const lines = props.bot.lines;
+    const anchor = fromId(), found = anchor ? lines.findIndex(l => l.id === anchor) : -1;
+    return found >= 0 ? found : Math.max(0, lines.length - pageSize);
   });
-  const [visible, setVisible] = createSignal(80);
+  const rows = createMemo(() => props.bot.lines.slice(startAt()));
+  const moreLines = () => !!(startAt() || (!desktop && unreadLines()));
+  createEffect(() => props.bot.lines.at(-1)?.id, () => {
+    if (stick) requestAnimationFrame(() => { if (history?.isConnected && stick && !pageBusy()) history.scrollTop = history.scrollHeight; });
+  });
   const older = async () => {
-    const before = history.scrollHeight;
-    if (unreadLines() && visible() >= props.bot.lines.length) await loadOlder("history");
-    setVisible(n => n + 80);
-    requestAnimationFrame(() => { history.scrollTop += history.scrollHeight - before; });
+    if (pageBusy() || !moreLines() || !history) return;
+    setPageBusy(true);
+    stick = false;
+    const first = rows()[0]?.id;
+    const anchor = () => Array.from(history.querySelectorAll<HTMLElement>("[data-line-id]")).find(n => n.dataset.lineId === first);
+    const top = anchor()?.getBoundingClientRect().top;
+    try {
+      if (first) setFromId(first);
+      if (!desktop && startAt() < pageSize && unreadLines()) await loadOlder("history");
+      const ix = props.bot.lines.findIndex(l => l.id === first);
+      const next = props.bot.lines[Math.max(0, ix - pageSize)]?.id;
+      if (next) setFromId(next);
+      await new Promise<void>(resolve => requestAnimationFrame(() => {
+        const after = anchor()?.getBoundingClientRect().top;
+        if (history.isConnected && top !== undefined && after !== undefined) history.scrollTop += after - top;
+        resolve();
+      }));
+    } finally { setPageBusy(false); }
   };
   const matters = createMemo(() => workMatters(props.bot.tasks));
   const receipts = createMemo(() => {
@@ -499,6 +563,34 @@ function Conversation(props: { bot: View }) {
   });
   const requests = () => state.permissions.filter(p => props.bot.tasks.some(t => t.id === p.threadId && active(t)));
   return <>
+    <details class="bot-work-options" open={showWork()} onToggle={e => setShowWork(e.currentTarget.open)}>
+      <summary>会话选项</summary>
+      <div class="bot-row">
+        <SessionChoice label="本次新建会话" profile={override() ?? sessionProfile(props.bot)} input={{text:workDraft(), images:attachments()}}
+          change={(p, input) => { setOverride(p); update(input.text); setAttachments(input.images); setShowWork(false); }} />
+        <button type="button" onClick={() => { const next = !sessionPicker(); setSessionPicker(next); if (next) void refreshThreads().catch(notifyError); }}>选择已有会话</button>
+        <Show when={override()}><button aria-label="恢复默认会话配置" onClick={() => setOverride(undefined)}>重置</button></Show>
+      </div>
+            <Show when={selectedTask(props.bot)}>{t =>
+        <div class="bot-row"><small>当前工作 · {t().title}</small>
+          <button onClick={() => void change(id, {kind: "select"}).catch(notifyError)}>取消选中</button></div>
+      }</Show>
+      <Show when={selectedTask(props.bot)}>{t =>
+        <small class="bot-model">请求 · {requestedModel(t())}　执行器确认 · {t().confirmed || "尚未确认"}</small>
+      }</Show>
+      <Show when={sessionPicker()}>
+        <select aria-label="选择要追加的 Nova 会话" value="" onChange={e => {
+          const existing = continuableSessions().find(t => t.id === e.currentTarget.value);
+          if (existing) pickReply({kind: "session", id: existing.id, title: existing.title || "无标题会话"});
+        }}>
+          <option value="">选择已有 Nova 会话</option>
+          <For each={continuableSessions()}>{t =>
+            <option value={t.id}>{t.title || "无标题会话"}{t.cwd ? " · " + t.cwd : ""}</option>
+          }</For>
+        </select>
+      </Show>
+
+    </details>
     <Show when={props.bot.tasks.length > 0}>
       <details class="bot-tasks" open>
         <summary>事项 · {matters().length}</summary>
@@ -527,14 +619,20 @@ function Conversation(props: { bot: View }) {
       </details>
     </Show>
     <div class="bot-history" role="log" ref={history} onScroll={() => {
-      if (history.clientHeight) stick = history.scrollHeight - history.scrollTop - history.clientHeight < 36;
+      if (!history.clientHeight || pageBusy()) return;
+      stick = history.scrollHeight - history.scrollTop - history.clientHeight < 36;
+      if (!stick && !fromId() && rows().length) setFromId(rows()[0].id);
+      if (history.scrollTop < 12 && !stick && moreLines()) void older().catch(notifyError);
     }}>
       <Show when={!props.bot.lines.length}>
         <div class="bot-empty"><IconChat size={24} /><h3>和 {props.bot.name} 聊聊</h3><p>可以直接聊天，也可以让我另开 Nova 会话交付，或把补充发到原会话。这里记录每个事项的进度，执行和审批留在工作会话。</p></div>
       </Show>
-      <Show when={props.bot.lines.length > visible() || unreadLines()}><button onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
-      <For each={props.bot.lines.slice(-visible())}>{l =>
-        <article class={"bot-" + l.role} title={l.chatModel ? "该轮轻量化模型 · " + l.chatModel : undefined}>
+      <Show when={moreLines()}><button onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
+      <For each={rows()}>{l =>
+        <article tabindex={0} data-line-id={l.id}
+          onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") {e.preventDefault(); setReplyMenu(l.id);} if (e.key === "Escape") setReplyMenu(""); }} class={["bot-" + l.role, {"bot-show-actions": replyMenu() === l.id}]}
+          onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
+          onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }} title={l.chatModel ? "该轮轻量化模型 · " + l.chatModel : undefined}>
           <Show when={l.replyTo}>{ref =>
             <div class="bot-quote-ref">
               {replyLabel(ref(), props.bot.name)}
@@ -547,7 +645,8 @@ function Conversation(props: { bot: View }) {
                 <button type="button" onClick={() => {
                   const original = props.bot.lines.find(m => m.id === choice().request && m.role === "user");
                   if (!draft() && original) update(original.text);
-                  if (choice().hasAttachments) setSendError("如需包含原附件，请重新添加后发送。");
+                  if (choice().hasAttachments) setSendError(attachments().length
+                    ? "" : "如需包含原附件，请重新添加后发送。");
                   pickReply(target);
                 }}>{target.title}</button>
               }</For>
@@ -599,26 +698,9 @@ function Conversation(props: { bot: View }) {
           <button aria-label="取消回复引用" onClick={() => setReplyTo(undefined)}><IconX size={12} /></button>
         </div>
       }</Show>
-      <Show when={selectedTask(props.bot)}>{t =>
-        <div class="bot-row"><small>当前工作 · {t().title}</small>
-          <button onClick={() => void change(id, {kind: "select"}).catch(notifyError)}>取消选中</button></div>
-      }</Show>
-      <Show when={selectedTask(props.bot)}>{t =>
-        <small class="bot-model">请求 · {requestedModel(t())}　执行器确认 · {t().confirmed || "尚未确认"}</small>
-      }</Show>
-      <Show when={sessionPicker()}>
-        <select aria-label="选择要追加的 Nova 会话" value="" onChange={e => {
-          const existing = continuableSessions().find(t => t.id === e.currentTarget.value);
-          if (existing) pickReply({kind: "session", id: existing.id, title: existing.title || "无标题会话"});
-        }}>
-          <option value="">选择已有 Nova 会话</option>
-          <For each={continuableSessions()}>{t =>
-            <option value={t.id}>{t.title || "无标题会话"}{t.cwd ? " · " + t.cwd : ""}</option>
-          }</For>
-        </select>
-      </Show>
-      <textarea ref={composerInput} aria-label="Bot 消息" value={draft()} rows={3} maxlength={12000} placeholder="给 Bot 发消息…"
-        onInput={e => update(e.currentTarget.value)}
+      <ImageAttachmentStrip images={attachments()} onRemove={attach.remove} />
+      <textarea ref={composerInput} aria-label="Bot 消息" value={draft()} rows={2} maxlength={12000} placeholder="给 Bot 发消息…"
+        onPaste={attach.onPaste} onInput={e => update(e.currentTarget.value)}
         onKeyDown={e => {
           if (e.key === "Enter" && !e.isComposing && !e.shiftKey) {
             e.preventDefault(); e.stopPropagation();
@@ -626,16 +708,8 @@ function Conversation(props: { bot: View }) {
           }
         }} />
       <div class="bot-row">
-        <SessionChoice label="本次新建会话" profile={override() ?? sessionProfile(props.bot)}
-          input={{ text: workDraft(), images: attachments() }}
-          change={(p, input) => { setOverride(p); update(input.text); setAttachments(input.images); }} />
-        <button type="button" onClick={() => {
-          const open = !sessionPicker();
-          setSessionPicker(open);
-          if (open) void refreshThreads().catch(notifyError);
-        }}>选择已有会话</button>
-        <Show when={override()}><button aria-label="恢复默认会话配置" onClick={() => { setOverride(undefined); setAttachments([]); }}>重置</button></Show>
-        <button class="bot-primary" aria-label="发送给 Bot" disabled={!draft().trim() || submitting() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
+        <button type="button" aria-label="添加附件" title="添加图片或文件" onClick={() => void attach.pickFiles().catch(notifyError)}><IconPaperclip size={16} /></button>
+        <button class="bot-primary" aria-label="发送给 Bot" disabled={(!draft().trim() && !attachments().length) || submitting() || !!sent() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
       </div>
     </div>
   </>;

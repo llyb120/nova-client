@@ -287,7 +287,9 @@
   .bot-panel.bot-collapsed { visibility: hidden; pointer-events: none; }
   .bot-split-resizer { display: none; }
   .bot-back { display: block; }
-  .bot-reply-btn { opacity: .75; }
+  .bot-msg-footer:not(:has(.bot-link)) { margin-top: 0; }
+  .bot-history article:not(.bot-show-actions):not(:focus-within) .bot-reply-btn { display: none; }
+  .bot-show-actions .bot-reply-btn { opacity: 1; }
 }
 
 .bot-panel .bot-model { display: block; white-space: normal; overflow-wrap: anywhere; padding: 0 4px; }
@@ -380,5 +382,9 @@
   border-radius: 6px;
 }
 
+.bot-history { overflow-anchor: none; }
+.bot-work-options { margin: 0 12px 4px; font-size: 12px; color: var(--text-dim); }
+.bot-work-options > summary { cursor: pointer; }
+.bot-composer > .bot-row { justify-content: space-between; }
 .bot-route-options { flex-wrap: wrap; margin-top: 6px; }
 .bot-route-options button { max-width: 100%; overflow-wrap: anywhere; background: var(--bg-hover); }

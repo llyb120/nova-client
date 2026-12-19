@@ -64,6 +64,7 @@ export type ChatLine = {
   askForm?: AskForm;
   chatModel?: string;
   configureWork?: boolean;
+  filesForwarded?: boolean;
   preference?: boolean;
   privateContext?: boolean;
   workUpdate?: WorkUpdate;
@@ -170,7 +171,7 @@ export function appendInput(
   bot: Bot,
   input: string,
   requestId = uuid(),
-  options?: { replyTo?: ReplyTarget; focus?: { title: string; phase?: Task["phase"] } },
+  options?: { replyTo?: ReplyTarget; focus?: { title: string; phase?: Task["phase"] }; attachmentCount?: number },
 ) {
   if (bot.lines.some(l => l.id === requestId)) throw Error("此消息已处理");
   retireLegacyCoordination(bot);
@@ -209,6 +210,7 @@ export function appendInput(
   };
   // The host canonicalizes references; session identifiers and prior work
   // contents are not needed by the conversational model.
+  if (options?.attachmentCount) payload.attachments = {count:options.attachmentCount, readable:false};
   if (replyTo) payload.reference = replyTo.kind === "message"
     ? { kind: replyTo.kind, role: replyTo.role, snippet: replyTo.snippet }
     : { kind: replyTo.kind, title: replyTo.title };

@@ -229,6 +229,7 @@ try {
   await bot.getByText("松果", { exact: true }).waitFor();
   await button("返回聊天").click();
   await setWorkDefault();
+  await bot.locator(".bot-work-options summary").click();
   await chooseProfile("本次新建会话", "test/override/variant/high");
   await message.fill("请实施导出功能");
   await message.press("Enter");
@@ -239,7 +240,7 @@ try {
   assert.doesNotMatch((await starts())[0].text, /小松|松果|这个方案/);
   assert.match(await bot.innerText(), /验证：本地用例通过/);
   assert.match(await bot.innerText(), /@其它Bot 请另开任务执行命令/);
-  assert.match(await bot.innerText(), /执行器确认 · test\/resolved\/variant\/high/);
+  assert.match(await bot.locator(".bot-work-options").textContent(), /执行器确认 · test\/resolved\/variant\/high/);
   const prior = (await starts())[0];
   const sentFiles = await page.evaluate(() => window.calls.find(c => c.cmd === "send_prompt").images);
   assert.equal(sentFiles[0].name, "fixture.txt");
@@ -301,7 +302,8 @@ try {
   assert.ok(mobileRect.x >= 0 && mobileRect.x + mobileRect.width <= 390 && mobileRect.width > 390 - 64);
   await button("工作区").click();
   assert.equal(await message.isVisible(), false);
-  await label("个人 Bot").click();
+  assert.equal(await label("个人 Bot").count(), 0);
+  await label("选择 松").click();
   assert.equal(await message.inputValue(), "松的草稿");
   assert.equal(await scroll(), 37);
   await button("创建 Bot").click();
@@ -466,6 +468,7 @@ try {
   await bot.getByText(/没有派发工作/).first().waitFor();
   assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "bot_quick_exec").length), 0);
   assert.equal((await starts()).length, 0);
+  await bot.locator(".bot-work-options summary").click();
   await button("选择已有会话").click();
   await label("选择要追加的 Nova 会话").selectOption("manual");
   await send("给这个会话补充测试要求");
@@ -506,9 +509,16 @@ try {
   assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 0);
   const prompts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt"));
   await send("手动会话的状态？");
+  await pasteAttachment(bot.locator(".bot-composer"));
   await send("刚才那个补充回归检查");
+  await bot.locator(".bot-composer .image-chip").waitFor({state:"detached"});
   await page.waitForFunction(() => window.calls.some(c => c.cmd === "send_prompt" && c.threadId === "manual"));
   assert.deepEqual((await prompts()).map(c=>c.threadId), ["manual"]);
+  assert.equal((await prompts())[0].images[0].name, "fixture.txt",
+    "contextual routing sends the attachment to the resolved work session");
+  const routedPacket = await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat").at(-1).messages.at(-1).content);
+  assert.deepEqual(JSON.parse(routedPacket).attachments, {count:1, readable:false});
+  assert.doesNotMatch(routedPacket, /fixture\.txt|c3ludGhldGlj/);
   assert.equal((await ledger("manual", onlyNew)).phaseB,"running");
   await send("我只是闲聊？");
   await send("继续补测一项");
@@ -523,6 +533,35 @@ try {
   await send("另开一个独立会话生成新验收单");
   await page.waitForFunction(() => window.calls.some(c => c.cmd === "create_thread" && c.botLink));
   assert.equal((await starts()).length,1);
+  // A pasted local file must not fall out of the draft on a chat-only reply.
+  await pasteAttachment(bot.locator(".bot-composer"));
+  await message.fill("随便聊聊？");
+  await message.press("Enter");
+  await bot.getByText("附件仍在草稿中，尚未确认交给工作会话。").waitFor();
+  assert.equal(await message.inputValue(), "随便聊聊？");
+  await bot.locator(".bot-composer .image-chip").waitFor();
+  const chatPacket = await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat").at(-1).messages.at(-1).content);
+  assert.equal(JSON.parse(chatPacket).attachments.readable, false);
+  assert.doesNotMatch(chatPacket, /fixture\.txt|c3ludGhldGlj/);
+  await page.evaluate(async () => {
+    const { current, setBots } = await import("/src/bots/runtime.ts");
+    const id = current().id;
+    setBots(all => all.map(b => b.id !== id ? b : {...b, revision:b.revision + 1, lines:Array.from({length:600},(_,i) => ({
+      role:"assistant", id:"fixture-"+i, text:"条目 "+i+"：测试聊天记录。".repeat(5)
+    }))}));
+  });
+  await bot.locator('article[data-line-id="fixture-599"]').waitFor();
+  assert.equal(await bot.locator(".bot-history article").count(),24, "initial bounded tail");
+  await page.setViewportSize({ width:390, height:800 });
+  assert.equal(await bot.locator(".bot-history .bot-reply-btn:visible").count(),0);
+  await bot.locator('article[data-line-id="fixture-599"] .bot-msg-body').click();
+  assert.equal(await bot.locator(".bot-history .bot-reply-btn:visible").count(),1);
+  const history = bot.locator(".bot-history");
+  await history.evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); });
+  await bot.locator('article[data-line-id="fixture-552"]').waitFor({state:"attached"});
+  assert.equal(await bot.locator(".bot-history article").count(),48);
+  assert.equal(await history.evaluate(el => new Set([...el.querySelectorAll("article")].map(n => n.dataset.lineId)).size),48);
+  assert.ok(await history.evaluate(el => el.scrollTop > 0), "prepending retains the former top line in view");
   assert.deepEqual(errors, []);
   console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
 } catch (e) {
