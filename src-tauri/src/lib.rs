@@ -4556,8 +4556,9 @@ fn dispatch_scene_prompt(
     {
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(&thread_id) {
-            thread.pending_stage_context = [stage_context, vega::context(thread)]
+            let stage_context = [stage_context, vega::context(thread)]
                 .into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"));
+            thread.pending_stage_context = stage_context;
         }
     }
     // 漫游 guest：本机不执行，转发到对端 host
