@@ -379,3 +379,6 @@
   border: 1px solid var(--border);
   border-radius: 6px;
 }
+
+.bot-route-options { flex-wrap: wrap; margin-top: 6px; }
+.bot-route-options button { max-width: 100%; overflow-wrap: anywhere; background: var(--bg-hover); }
