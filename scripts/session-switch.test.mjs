@@ -314,16 +314,62 @@ test("空闲子 Agent 重新打开时校准快照，显示后台追加的排队�
   assert.equal(skipRefresh({ subagent: false }, true, true, new Set(), "ordinary"), false);
 });
 
-test("过期缓存不先上屏：等一次权威快照，旧尾巴不会在切过去后原地跳一下", () => {
-  const expression = store.match(/const staleCache = ([^\n]+);/)[1];
-  const staleCache = new Function("cached", "staleThreadSnapshots", "id", `return ${expression};`);
-  assert.equal(staleCache(undefined, new Set(), "x"), false, "缓存未命中走冷启动");
-  assert.equal(staleCache({ subagent: true }, new Set(), "x"), true, "分身每次都校准快照");
-  assert.equal(staleCache({ subagent: false }, new Set(["x"]), "x"), true, "后台跑过的会话缓存已过期");
-  assert.equal(staleCache({ subagent: false }, new Set(["y"]), "x"), false, "未过期缓存仍然立即上屏");
-  // 过期缓存必须同时跳过“清屏”和“立即上屏”，否则会先画旧尾巴再被替换。
-  assert.match(store, /if \(switching && \(!cached \|\| staleCache\)\) \{/);
-  assert.match(store, /if \(cached && !staleCache\) \{/);
+test("切换时不画过期缓存，同会话静默校准保留内容和折叠", async () => {
+  const source = store.slice(store.indexOf("export async function openThread("), store.indexOf("export function closeThread("));
+  const noop = () => {};
+  const oldItem = { id: 1, text: "原来正在阅读的消息" };
+  const cacheItem = { id: 2, text: "缓存消息" };
+  const hostItem = { id: 3, text: "权威消息" };
+
+  for (const [label, currentId, cacheState, options, before, resetBefore, final, resetFinal] of [
+    ["冷切换", "old", "none", undefined, [], true, [hostItem], true],
+    ["过期", "old", "stale", undefined, [], true, [hostItem], true],
+    ["分身", "old", "subagent", undefined, [], true, [hostItem], true],
+    ["仍在运行", "old", "running", undefined, [], true, [hostItem], true],
+    ["新鲜缓存", "old", "fresh", undefined, [cacheItem], true, [cacheItem], true],
+    ["普通重开", "target", "fresh", undefined, [cacheItem], true, [hostItem], true],
+    ["重连有缓存", "target", "fresh", { viewOnly: true, refreshVisible: true }, [oldItem], false, [hostItem], false],
+    ["重连无缓存", "target", "none", { viewOnly: true, refreshVisible: true }, [oldItem], false, [hostItem], false],
+    ["刷新不可串会话", "old", "fresh", { viewOnly: true, refreshVisible: true }, [cacheItem], true, [cacheItem], true],
+  ]) {
+    const target = { id: "target", agentKind: "lyra", items: [hostItem] };
+    const cached = cacheState === "none" ? undefined : { ...target, subagent: cacheState === "subagent", items: [cacheItem] };
+    const state = {
+      currentId, items: [oldItem], expanded: { "thought-1": true }, loadingThread: false, threadLoadError: null,
+      unreadTurns: {}, running: { target: cacheState === "running" }, threads: [target],
+    };
+    let finish;
+    let reads = 0;
+    const heldReply = new Promise(resolve => { finish = resolve; });
+    const deps = {
+      state, hostWindowTabs: () => false, markThreadSwitchStart: noop, setUnreadTurns: noop,
+      flushPendingStreamUpdates: noop, flushPendingPaneDeltas: noop, rememberCurrentThreadSnapshot: noop,
+      discardPendingStreamUpdates: noop, traceThreadSwitch: noop, visibleThreadIdsForReport: noop,
+      paneThreads: {}, isPendingThreadId: () => false, visiblePaneThreadIds: new Set(), staleThreadSnapshots: new Set(cacheState === "stale" ? ["target"] : []),
+      threadSnapshots: new Map(), liveUsageByThread: new Map(),
+      getThreadSnapshot: () => cached, setState: fn => fn(state), flush: fn => fn(), resetExpanded: () => { state.expanded = {}; },
+      showThreadSnapshot: (thread, loading) => { state.currentId = thread.id; state.items = thread.items; state.loadingThread = loading; },
+      api: { reportActivity: async () => {}, getThreadView: () => { reads++; return heldReply; } },
+      rememberThreadSnapshot: noop, ensureModelOptions: noop, applyOp: noop,
+      showToast: label => assert.fail(label),
+    };
+    const open = new Function(...Object.keys(deps), `let openThreadRequest = 0, switchTraceStart = 0, lastActivityReport = 0, snapshotToolUpdates;
+${js(source.replace("export ", ""))}
+return openThread;`)(...Object.values(deps));
+    const pending = open("target", options);
+    assert.equal(state.currentId, "target", label);
+    assert.deepEqual(state.items, before, label);
+    assert.equal(state.loadingThread, before.length === 0, label);
+    assert.deepEqual(state.expanded, resetBefore ? {} : { "thought-1": true }, label);
+    await new Promise(setImmediate);
+    assert.equal(reads, final[0] === cacheItem ? 0 : 1, label);
+    assert.deepEqual(state.items, before, `${label}：等待权威快照期间不得显示旧缓存`);
+    finish(target);
+    await pending;
+    assert.deepEqual(state.items, final, label);
+    assert.deepEqual(state.expanded, resetFinal ? {} : { "thought-1": true }, label);
+    assert.equal(state.loadingThread, false, label);
+  }
 });
 
 test("多 stage 同链反复切换复用导航列表，新增阶段后更新，断链和成环不挂起", () => {
