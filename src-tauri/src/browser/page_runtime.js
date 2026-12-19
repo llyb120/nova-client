@@ -4720,7 +4720,7 @@
 
     // Virtualizers may coalesce two scrolls if the second arrives before the
     // first render. Only wait on the slow path, while we still see old rows.
-    const waitForRows = () => new Promise((resolve, reject) => {
+    const waitForRows = (timeout = 350) => new Promise((resolve, reject) => {
       let scanTimer;
       const stop = () => {
         observer.disconnect();
@@ -4741,12 +4741,13 @@
         if (!scanTimer) scanTimer = setTimeout(() => scan(false), 12);
       });
       observer.observe(searchRoot, { childList: true, subtree: true, characterData: true, attributes: true });
-      const deadline = setTimeout(() => scan(true), 350);
+      const deadline = setTimeout(() => scan(true), timeout);
     });
 
     harvest();
     let scrollsDone = 0;
     let emptyStreak = 0;
+    let latePaintChecksLeft = 4;
     let lastHarvestTop = isDoc ? scrollY : container.scrollTop;
     let reachedEnd = false;
     for (; scrollsDone < maxScrolls && seen.size < maxItems; scrollsDone++) {
@@ -4769,7 +4770,16 @@
       let added = harvest();
       const after = isDoc ? scrollY : container.scrollTop;
       const moved = Math.abs(after - before) >= 2;
-      if (added === 0 && moved) added = await waitForRows();
+      if (added === 0 && moved) {
+        added = await waitForRows();
+        // A second scroll may cancel the first pending paint. Before giving up,
+        // hold this same viewport for the replacement paint (at most 1 s extra
+        // across this collection). Do not advance or claim more rows on timeout.
+        if (!added && emptyStreak && latePaintChecksLeft > 0) {
+          latePaintChecksLeft--;
+          added = await waitForRows(250);
+        }
+      }
       if (added === 0) {
         emptyStreak++;
         if (!moved) { reachedEnd = true; break; }
