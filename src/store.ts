@@ -139,22 +139,6 @@ export function toggleModelFavorite(id: string) {
   });
 }
 
-/** 新会话页的无头浏览器开关：决定 chrome 工具是否走无头实例，并在侧栏「浏览器」页显示画面。 */
-export function setHeadlessBrowserEnabled(enabled: boolean) {
-  const settings = state.settings;
-  if (!settings || settings.headlessBrowserEnabled === enabled) return;
-  // 乐观更新：开关是即时的，失败再回滚，避免等一下才响应。
-  const previous = settings.headlessBrowserEnabled === true;
-  setState(s => { if (s.settings) s.settings.headlessBrowserEnabled = enabled; });
-  if (!enabled) clearPendingWorkspaceBrowsers();
-  // 只记开关；侧栏留到真正用无头打开页面时再顶开（headless:opened），免得每个会话都开着。
-  // 单车 patch：整份 setSettings 会跑设置校验并与设置弹层互相覆盖。
-  void api.patchUiPreferences({ headlessBrowserEnabled: enabled }).catch(error => {
-    setState(s => { if (s.settings) s.settings.headlessBrowserEnabled = previous; });
-    showToast(`保存无头浏览器开关失败：${String(error)}`);
-  });
-}
-
 /** 在首屏渲染前调用，按已保存偏好设置主题，避免明暗闪烁 */
 export function initTheme() {
   applyThemeToDom(readThemePref());
