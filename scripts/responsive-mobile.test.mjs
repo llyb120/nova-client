@@ -117,6 +117,9 @@ let dropEditAck = false;
 let liveTerminals = [];
 let busyCli = false;
 let snapshotDelay = 0;
+let rejectResumeFor = "";
+let beforeHostResume = null;
+let mockResumeStarts = 0;
 let exitPty;
 let invalidateWindowTabs;
 let progressItems;
@@ -179,7 +182,12 @@ function handleMockCommand(cmd, payload, device) {
       const tab = tabs.find(t => t.rootId === rootId);
       if (action.kind === "resumeTerminal") {
         assert.equal(tab.threadId, threadId);
-        liveTerminals = [{ id: "restored-pty", threadId, cliKind: action.mode, running: false }];
+        if (rejectResumeFor && rejectResumeFor === threadId) throw Error("原 CLI 会话存档不可用");
+        beforeHostResume?.(threadId);
+        if (!liveTerminals.some(t => t.threadId === threadId)) {
+          mockResumeStarts++;
+          liveTerminals.push({ id: "restored-pty", threadId, cliKind: action.mode, running: false });
+        }
         return null;
       }
       if (action.kind === "open") {
@@ -1624,6 +1632,102 @@ async function testResumeHostTerminal(page) {
   console.log("PASS target CLI resume, stale confirmation, late PTY, custom command and no replay");
 }
 
+// Exercise the public selection surfaces, not the explicit recovery button.
+async function testSelectHistoryCli(page) {
+  const a = { ...demoThreadMeta, id: "select-cli-A", title: "历史 CLI A", terminalThread: true,
+    terminalConfig: { mode: "antigravity", agyAccountId: "original-account" }, agyConversationId: "original-A" };
+  const b = { ...a, id: "select-cli-B", title: "历史 CLI B", agyConversationId: "original-B" };
+  const text = t => page.getByRole("button", {name:t, exact:true});
+  const tab = async t => {
+    await text("已打开标签").tap();
+    await page.locator(".mobile-tab-main").filter({hasText:t.title}).tap();
+  };
+  const history = async t => {
+    await text("搜索会话").tap();
+    await page.locator(".session-manager-row").filter({hasText:t.title}).locator(".session-search-recent-main").tap();
+  };
+  listedThreads = [a, b];
+  // B is the restored view; A exists only in history until deliberately selected.
+  windowTabs = { ...hostLayout("selection", 1, [b], b), editSession:"bound-viewer", canResumeTerminal:true };
+  const start = calls.length;
+  const seen = cmd => calls.slice(start).filter(([c]) => c === cmd).map(([,args]) => args);
+  const resumes = () => seen("edit_host_window_tab").filter(p => p.action.kind === "resumeTerminal");
+  const observed = async (predicate, message) => {
+    for (let n=0; n<120 && !predicate(); n++) await page.waitForTimeout(40);
+    assert.ok(predicate(), message);
+  };
+  liveTerminals = [];
+  try {
+    await page.reload();
+    await text("恢复目标机 CLI").waitFor();
+    await text("重连终端").tap();
+    await text("恢复目标机 CLI").waitFor();
+    assert.equal(resumes().length, 0, "passive restore and attach retry must not launch B");
+
+    await history(a);
+    await text("放大终端").waitFor();
+    await observed(() => seen("terminal_attach").some(p => p.expectedThreadId === a.id && p.id === "restored-pty"), "A attached");
+    assert.deepEqual(resumes().map(p => [p.rootId,p.threadId,p.action]),
+      [[a.id,a.id,{kind:"resumeTerminal", mode:"antigravity", binding:"original-A"}]]);
+    assert.ok(seen("edit_host_window_tab").some(p => p.action.kind === "open" && p.threadId === a.id));
+    assert.equal(await page.locator(".web-dialog-modal").count(), 0);
+    await page.waitForFunction(() => !window.history.state?.novaMobile?.layer);
+    await page.goBack();
+    await page.locator(`[data-pane-thread-id="${b.id}"]`).waitFor();
+    await text("恢复目标机 CLI").waitFor();
+    assert.equal(resumes().length, 1, "Back must not start B");
+    await tab(a);
+    await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+    await text("放大终端").waitFor();
+    assert.equal(resumes().length, 1, "selecting a live A only attaches");
+
+    // The other stopped tab is not touched until it too is explicitly selected.
+    rejectResumeFor = b.id;
+    await tab(b);
+    await page.locator(".app-toast").filter({hasText:"原 CLI 会话存档不可用"}).waitFor();
+    await text("恢复目标机 CLI").waitFor();
+    await page.locator(".html-turn").filter({hasText:"保留下来的回答"}).waitFor();
+    await page.waitForTimeout(900);
+    assert.deepEqual(resumes().map(p => p.threadId), [a.id,b.id], "never replay a failed recovery");
+    // A second independently paired mobile viewer also starts passively. Model
+    // a desktop opening the same B between the browser's snapshot and Host
+    // claim. Both viewers must attach the desktop PTY, never launch A again.
+    rejectResumeFor = "";
+    const other = await browser.newContext({ viewport:{ width:390, height:844 }, hasTouch:true, isMobile:true });
+    try {
+      const p2 = await other.newPage();
+      p2.setDefaultTimeout(12000);
+      await p2.goto(baseUrl + "/starlink/#token=" + pairingCode, {waitUntil:"commit"});
+      await p2.getByRole("button", {name:"恢复目标机 CLI",exact:true}).waitFor();
+      assert.deepEqual(resumes().map(p => p.threadId), [a.id,b.id]);
+      const count = mockResumeStarts;
+      let desktopStarts = 0;
+      beforeHostResume = id => {
+        assert.equal(id,b.id);
+        beforeHostResume = null;
+        desktopStarts++;
+        liveTerminals.push({id:"desktop-B",threadId:id,cliKind:"antigravity",running:false});
+      };
+      const openB = async p => {
+        await p.getByRole("button",{name:"已打开标签",exact:true}).tap();
+        await p.locator(".mobile-tab-main").filter({hasText:b.title}).tap();
+        await p.getByRole("button",{name:"放大终端",exact:true}).waitFor();
+      };
+      await Promise.all([openB(page), openB(p2)]);
+      await observed(() => seen("terminal_attach").filter(p => p.id === "desktop-B" && p.expectedThreadId === b.id).length === 2,
+        "both web viewers attached the same desktop PTY");
+      assert.equal(desktopStarts,1);
+      assert.equal(mockResumeStarts,count);
+      assert.equal(seen("terminal_attach").filter(p => p.id === "desktop-B" && p.expectedThreadId === b.id).length,2);
+      assert.deepEqual(liveTerminals.map(t => t.threadId),[a.id,b.id]);
+    } finally { beforeHostResume = null; await other.close(); }
+    for (const cmd of ["terminal_create","terminal_close","terminal_write","terminal_write_prompt","create_thread"]) {
+      assert.deepEqual(seen(cmd), [], cmd);
+    }
+    console.log("PASS explicit history and tab selection restore only the original CLI; passive Back/retry, live attach, missing archive and no replay");
+  } finally { beforeHostResume = null; rejectResumeFor = ""; windowTabs = null; liveTerminals = []; }
+}
+
 async function testCompactCli(page) {
   const cli = { ...demoThreadMeta, id: "active-cli", title: "反重力 CLI · 工作区 · " + "长会话标题".repeat(6),
     terminalThread: true, terminalConfig: { mode: "antigravity" }, agyConversationId: "fixture", running: true };
@@ -1793,7 +1897,15 @@ try {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
-  if (process.argv.includes("--bot-only")) {
+  if (process.argv.includes("--resume-only")) {
+    page.setDefaultTimeout(12000);
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await testMirroredTerminal(page);
+    await testResumeHostTerminal(page);
+    await testSelectHistoryCli(page);
+    assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
+  } else if (process.argv.includes("--bot-only")) {
     page.setDefaultTimeout(12000);
     await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
     await page.locator(".mobile-bar").waitFor();
@@ -1966,6 +2078,7 @@ try {
       await testBotSidebarAndRecovery(page);
       await testMirroredTerminal(page);
       await testResumeHostTerminal(page);
+      await testSelectHistoryCli(page);
       await testCompactCli(page);
       await testHttpTerminal(page);
       await testHttpContent(page);
