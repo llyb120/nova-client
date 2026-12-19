@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { newBot, appendInput, hasWorkTarget } from "../src/bots/conversation.ts";
-import { changeBot, checkRevision, earlier, memoryPage, snapshot } from "../src/bots/exchange.ts";
+import { botIndex, changeBot, checkRevision, earlier, memoryPage, snapshot } from "../src/bots/exchange.ts";
 
 const fixture = name => newBot({ name, model: "local/chat", remember: true });
 const note = (value, expectedVersion) => ({
@@ -26,6 +26,14 @@ test("Starlink reads only the selected Bot and never exports the private memory 
   assert.throws(() => earlier(a,"history", -1));
   assert.throws(() => earlier(a,"history", 76));
   assert.deepEqual(memoryPage(a,"格式",0).items.map(m => m.value), ["主题一"]);
+});
+
+test("The closed-panel index contains only names and IDs, including newly created Bots", () => {
+  const a = fixture("A"), b = fixture("B");
+  changeBot(a, note("仅本机记忆"));
+  a.lines.push({ id: "line", role: "assistant", text: "仅按需读取的正文" });
+  assert.deepEqual(botIndex([]), []);
+  assert.deepEqual(botIndex([a, b]), [{ id: a.id, name: "A" }, { id: b.id, name: "B" }]);
 });
 
 test("A stale viewer cannot roll back another device's correction or revive forgotten memory", () => {

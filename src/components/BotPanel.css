@@ -353,3 +353,19 @@
 :root[data-mobile] .bot-panel .bot-composer textarea { max-height: 12dvh; }
 :root[data-mobile] .bot-panel .bot-history { padding: 8px 14px; }
 :root[data-mobile] .home.session-profile { max-height: 92dvh; max-width: 100%; padding: 12px; }
+
+.bot-read-error {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 8px 12px;
+  color: var(--text-muted);
+}
+.bot-read-error button {
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}

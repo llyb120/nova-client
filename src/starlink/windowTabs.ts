@@ -15,6 +15,7 @@ interface WindowTabs {
   canResumeTerminal?: boolean;
   editSession?: string;
   personalBots?: number;
+  personalBotIndex?: boolean;
   window: "main";
   source: string;
   revision: number;

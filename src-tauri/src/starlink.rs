@@ -1976,6 +1976,7 @@ async fn dispatch_invoke(
                 return fail_text("目标窗口未连接".into());
             }
             snapshot["personalBots"] = json!(2);
+            snapshot["personalBotIndex"] = Value::Bool(true);
             snapshot["editSession"] = Value::String(session.to_string());
             snapshot["canResumeTerminal"] = Value::Bool(true);
         }

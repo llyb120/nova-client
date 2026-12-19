@@ -7,7 +7,10 @@ on:
     paths:
       - 'src/App.tsx'
       - 'src/starlink/**'
-      - 'scripts/starlink-web*.mjs'
+      - 'src/bots/**'
+      - 'src/components/BotPanel*'
+      - 'src-tauri/src/starlink/bots.rs'
+      - 'scripts/starlink-*.mjs'
       - 'scripts/responsive-mobile.test.mjs'
       - 'scripts/session-switch.test.mjs'
       - 'src/responsive.ts'

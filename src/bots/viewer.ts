@@ -10,6 +10,12 @@ export function remoteSession() {
     ? hostTabSession() : undefined;
 }
 
+// The read-only index is optional so a mixed-version Starlink desktop can
+// still open Bots on a Host that only implements the original detail read.
+export function remoteIndexSession() {
+  return hostWindowTabs()?.personalBotIndex === true ? remoteSession() : undefined;
+}
+
 export function outdatedHost() {
   const status = starlinkStatus();
   return status.active && status.state === "connected" && !!hostTabSession() && !remoteSession();
@@ -23,11 +29,16 @@ export const [olderTasks, setOlderTasks] = createSignal(0);
 export const [waiting, setWaiting] = createSignal<string[]>([]);
 export const [loaded, setLoaded] = createSignal(false);
 export const [notice, setNotice] = createSignal("");
+export const [indexNotice, setIndexNotice] = createSignal("");
 export const drafts = new Map<string, { request: string; text: string }>();
 let generation = 0;
 let reading = 0;
+let indexing = 0;
+let readingNow: { id: string; session: string; result: Promise<string | undefined> } | undefined;
+let indexingNow: { session: string; result: Promise<boolean> } | undefined;
 export function pauseViewer() {
   reading++;
+  readingNow = undefined;
   setWaiting([]);
   setDetail(undefined);
   setNotice("");
@@ -36,14 +47,12 @@ export function pauseViewer() {
 }
 export function clearViewer(disconnected = false) {
   generation++;
-  reading++;
-  setWaiting([]);
+  indexing++;
+  indexingNow = undefined;
+  pauseViewer();
   setLoaded(false);
   setEntries([]);
-  setDetail(undefined);
-  setNotice("");
-  setUnreadLines(0);
-  setOlderTasks(0);
+  setIndexNotice("");
   if (disconnected) drafts.clear();
 }
 
@@ -57,13 +66,64 @@ export async function ask<T>(action: Action): Promise<T> {
   }
 }
 
-export async function refresh(id: string) {
+function updateIndex(index: Entry[]) {
+  if (!Array.isArray(index) || index.some(b => typeof b?.id !== "string" || typeof b?.name !== "string")) {
+    throw Error("目标机返回了无效的 Bot 目录");
+  }
+  const old = entries();
+  if (old.length !== index.length || index.some((b, i) => b.id !== old[i]?.id || b.name !== old[i]?.name)) {
+    setEntries(index);
+    const ids = new Set(index.map(b => b.id));
+    for (const key of drafts.keys()) if (!ids.has(key)) drafts.delete(key);
+  }
+  setLoaded(true);
+}
+
+export function refreshDirectory(force = false): Promise<boolean> {
+  const session = remoteIndexSession();
+  if (!session) return Promise.resolve(false);
+  if (!force && indexingNow?.session === session) return indexingNow.result;
+  const ticket = ++indexing;
+  const current = () => ticket === indexing && session === remoteIndexSession();
+  const result = ask<Entry[]>({ kind: "index" })
+    .then(index => {
+      if (!current()) return false;
+      updateIndex(index);
+      setIndexNotice("");
+      return true;
+    }).catch(() => {
+      if (current()) setIndexNotice("无法读取目标机 Bot 列表");
+      return false;
+    }).finally(() => {
+      if (indexingNow?.result === result) indexingNow = undefined;
+    });
+  indexingNow = { session, result };
+  return result;
+}
+
+export function refresh(id: string, selected: () => boolean): Promise<string | undefined> {
+  const session = remoteSession();
+  if (!session) return Promise.resolve(undefined);
+  if (readingNow?.session === session && readingNow.id === id) return readingNow.result;
   const ticket = ++reading;
-  const prev = detail();
-  const revision = prev?.id === id ? prev.revision : undefined;
+  const current = () => ticket === reading && session === remoteSession() && selected();
+  const result = readDetail(id, current).finally(() => {
+    if (readingNow?.result === result) readingNow = undefined;
+  });
+  readingNow = { id, session, result };
+  return result;
+}
+
+async function readDetail(id: string, current: () => boolean) {
+  const cached = detail();
+  const revision = cached?.id === id ? cached.revision : undefined;
   try {
     const result = await ask<ReturnType<typeof snapshot> & { waiting?: string[] }>({kind: "read", id, revision});
-    if (ticket !== reading) return;
+    if (!current()) return;
+    const prev = detail();
+    if (!Array.isArray(result.index) || (!result.bot && result.index.length && (!id || prev?.id !== id))) {
+      throw Error("目标机没有返回所选 Bot 的内容");
+    }
     setNotice("");
     if (result.bot && (!prev || result.bot.id !== prev.id || result.bot.revision >= prev.revision)) {
       const {bot, lineCount, taskCursor} = result;
@@ -77,17 +137,12 @@ export async function refresh(id: string) {
       setDetail(bot);
     } else if (!result.index.length) setDetail(undefined);
     setWaiting(result.waiting ?? []);
-    const old = entries();
-    if (old.length !== result.index.length || result.index.some((b, i) => b.id !== old[i]?.id || b.name !== old[i]?.name)) {
-      setEntries(result.index);
-      for (const key of drafts.keys()) if (!result.index.some(b => b.id === key)) drafts.delete(key);
-    }
-    setLoaded(true);
+    if (!remoteIndexSession()) updateIndex(result.index);
     // Solid commits signals later. Reading detail() here would select the old
     // Bot again and alternate the two IDs on every poll.
     return result.bot?.id ?? (result.index.length ? id : "");
   } catch {
-    if (ticket === reading) setNotice("无法读取目标机 Bot，请检查主窗口和 Starlink 连接。");
+    if (current()) setNotice("无法读取目标机 Bot，请检查主窗口和 Starlink 连接。");
   }
 }
 
