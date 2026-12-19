@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
@@ -31,6 +32,7 @@ export function AntigravityQuotaBadge(props: {
   class?: string;
 }) {
   const [opened, setOpened] = createSignal(false);
+  useMobileDismiss(opened, () => setOpened(false));
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [coords, setCoords] = createSignal<{ left: number; top?: number; bottom?: number }>({
     left: 12,

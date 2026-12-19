@@ -1,3 +1,4 @@
+import { isMobileViewport } from "../responsive";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { FateHeader } from "./ThemeScenes";
 import { listen } from "@tauri-apps/api/event";
@@ -1692,7 +1693,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                     const asks = () => turn()?.asks ?? [];
                     const hasPendingAsk = () => asks().some((a) => a.status === "pending");
                     const showPendingStrip = () =>
-                      !hasPendingAsk() &&
+                      !isMobileViewport() && !hasPendingAsk() &&
                       isLast() &&
                       (isRunningAgyPhase(agyPhase()) || hasPendingOptimistic());
                     const showErrorNote = () =>
@@ -1790,7 +1791,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                 <TerminalPipOverlay
                   cliKind={cliKind()}
                   threadId={props.threadId}
-                  mode={pipMode()}
+                  mode={isMobileViewport() && pipMode() !== "expanded" ? "minimized" : pipMode()}
                   restoreMode={pipRestoreMode()}
                   onModeChange={setPipMode}
                   cliLabel={cliDisplayName()}
@@ -1816,15 +1817,20 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
               <Show when={disconnected()} keyed>
                 {tab => <RemoteTerminalNotice tab={tab} cli start={() => void resumeCliSession()} />}
               </Show>
-              <Show when={isAgySession() || isCodexSession()}>
+              <Show when={!isMobileViewport() && (isAgySession() || isCodexSession())}>
                 <div class="chat-foot-meta-row">
                   <SessionDelegateBar threadId={props.threadId} />
                 </div>
               </Show>
               <TerminalComposer
                 threadId={props.threadId}
+                mobileStatus={agentState()?.label || (isComposerRunning() ? "执行中" : "就绪")}
+                mobileTerminal={showTerminal() ? handleFocusTerminal : undefined}
                 barSlot={
                   <>
+                    <Show when={isMobileViewport() && (isAgySession() || isCodexSession())}>
+                      <SessionDelegateBar threadId={props.threadId} />
+                    </Show>
                     <Show when={isAgySession()}>
                       <TerminalAgyHandoffPicker
                         threadId={props.threadId}
@@ -1840,7 +1846,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                       />
                       <CodexQuotaBadge accountId={codexAccountId()} />
                     </Show>
-                    <Show when={!disconnected()}>
+                    <Show when={!isMobileViewport() && !disconnected()}>
                       <button
                         type="button"
                         class={["terminal-composer-attach", "terminal-pip-toggle", { active: pipMode() !== "minimized" }]}

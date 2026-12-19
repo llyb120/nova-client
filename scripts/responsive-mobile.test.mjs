@@ -115,6 +115,7 @@ let windowTabs = null;
 let failWindowRead = false;
 let dropEditAck = false;
 let liveTerminals = [];
+let busyCli = false;
 let snapshotDelay = 0;
 let exitPty;
 let invalidateWindowTabs;
@@ -177,7 +178,20 @@ function handleMockCommand(cmd, payload) {
       return liveTerminals;
     case "terminal_attach":
       return { sessionId: payload.id, viewerId: 7, primary: false, altScreen: false, cols: 80, rows: 24 };
+    case "get_terminal_cli_state":
+      return busyCli ? { phase: "working", coordinatorBusy: true, hasSwarm: true, subagentCount: 2, taskCount: 2 } : null;
+    case "get_agy_terminal_swarm":
+      return busyCli ? {
+        title: "Planner and Validator 长名称", activeWorkers: 2, totalWorkers: 2, postCount: 15,
+        members: ["Planner", "Validator"].map(name => ({
+          name, role: name, state: "working", task: "正在核对" + "LongEnglishTextPayload".repeat(8), isAux: false,
+        })),
+      } : null;
     case "get_agy_terminal_turns":
+      if (busyCli) return Array.from({ length: 4 }, (_, i) => ({
+        index: i, prompt: "验证长标题、任务进度与终端重连 " + (i + 1), promptTimestamp: Date.now() - 7000 + i * 500,
+        response: i === 3 ? null : "已核对。正在检查移动端布局。",
+      }));
       return [{ index: 0, prompt: "已保存的问题", promptTimestamp: 100, response: "保留下来的回答", responseTimestamp: 200 }];
     case "get_settings":
       return mockSettings;
@@ -571,6 +585,15 @@ async function testRestoredTabs(page, snapshot) {
   await page.locator(".mobile-tab-main").filter({ hasText: b.title }).tap();
   console.log("PASS absent or unavailable snapshots never restore phone tabs, retry selects the Host");
   await input.fill("草稿 B");
+  await page.locator(".mobile-options-trigger").tap();
+  await page.locator(".mobile-composer-options .sel .pill").first().tap();
+  await page.locator(".sel-pop.portal").waitFor();
+  await page.goBack();
+  await page.locator(".sel-pop.portal").waitFor({ state: "hidden" });
+  await page.locator(".mobile-chat-sheet").waitFor();
+  await page.goBack();
+  await page.locator(".mobile-chat-sheet").waitFor({ state: "hidden" });
+  assert.equal(await input.inputValue(), "草稿 B");
   const transcript = page.locator(".pane-column.is-focused .html-transcript");
   const readingPosition = () => transcript.evaluate(el => {
     const top = el.getBoundingClientRect().top;
@@ -1103,9 +1126,9 @@ async function testMirroredTerminal(page) {
   liveTerminals = [pty];
   snapshotDelay = 2;
   await page.getByRole("button", { name: "重连终端" }).tap();
-  await page.locator(".xterm-rows").filter({ hasText: "HOST PTY" }).waitFor({ state: "attached" });
-  assert.equal(snapshotDelay, 0);
   await page.locator('.terminal-pip-icon-btn[aria-label="放大终端"]').tap();
+  await page.locator(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
+  assert.equal(snapshotDelay, 0);
   await page.waitForFunction(() => history.state?.novaMobile?.layer === true);
   liveTerminals = [];
   exitPty();
@@ -1277,6 +1300,103 @@ async function testHttpContent(page) {
   assert.equal(await page.evaluate(() => typeof crypto.randomUUID), "undefined");
   await page.getByText("返回会话", { exact: true }).tap();
   console.log("PASS HTTP creates a chat and imports an XLSX without randomUUID");
+}
+
+async function testCompactCli(page) {
+  const cli = { ...demoThreadMeta, id: "active-cli", title: "反重力 CLI · 工作区 · " + "长会话标题".repeat(6),
+    terminalThread: true, terminalConfig: { mode: "antigravity" }, agyConversationId: "fixture", running: true };
+  listedThreads = [cli, ...Array.from({ length: 5 }, (_, i) => ({
+    ...demoThreadMeta, id: "stage-" + i, title: "阶段 " + "LongTaskTitle".repeat(i + 1), parentThreadId: cli.id,
+  }))];
+  windowTabs = hostLayout("busy", 1, [cli], cli);
+  liveTerminals = [{ id: "busy-pty", cliKind: "antigravity", threadId: cli.id, running: true }];
+  const before = calls.length;
+  const original = { ...mockSettings };
+  mockSettings.theme = "fate-assassin";
+  mockSettings.antigravityEnabled = true;
+  busyCli = true;
+  await page.reload();
+  const ui = selector => page.locator(selector);
+  const draft = ui(".terminal-composer-input");
+  const sheet = ui(".mobile-chat-sheet");
+  const back = async overlay => {
+    await page.waitForFunction(() => history.state?.novaMobile?.layer === true);
+    await page.goBack();
+    await overlay.waitFor({ state: "hidden" });
+  };
+  const reachable = async selector => {
+    const covered = await ui(selector).evaluateAll(nodes => nodes.filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.left < -1 || r.right > innerWidth + 1 || r.top < 0 || r.bottom > innerHeight + 1 ||
+        !el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }).map(el => el.className));
+    assert.deepEqual(covered, []);
+  };
+  await ui(".mobile-cli-status").filter({ hasText: "协作 2/2" }).waitFor();
+  const effects = ui(".fate-banner .fate-motion");
+  if (await effects.getAttribute("aria-pressed") === "false") await effects.tap();
+  const text = "保留草稿 " + "UnbrokenEnglishPhrase".repeat(7);
+  for (const width of [320, 360, 390, 430]) {
+    await page.setViewportSize({ width, height: 821 });
+    await draft.fill("");
+    await page.waitForFunction(w => {
+      const body = document.querySelector(".chat-body");
+      return body?.clientWidth === w && body.clientHeight > 500;
+    }, width);
+    await draft.fill(text);
+    await page.setViewportSize({ width, height: 440 });
+    await page.waitForFunction(() => document.querySelector(".chat-foot")?.getBoundingClientRect().bottom <= innerHeight + 1);
+    assert.equal(await ui(".stage-rail,.terminal-pip-card,.terminal-pip-pill").count(), 0);
+    assert.equal(await effects.getAttribute("aria-pressed"), "true");
+    assert.ok(await ui(".composer-btn.stop").isEnabled());
+    assert.ok(await ui(".composer-btn.send").isEnabled());
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+    await reachable(".mobile-bar button,.mobile-cli-status button,.terminal-composer-bar button,.terminal-composer-input");
+    await ui(".mobile-stage-trigger").tap();
+    await sheet.locator(".stage-rail-item").last().waitFor();
+    assert.equal(await sheet.locator(".stage-rail-item").count(), 6);
+    await back(sheet);
+    await ui('[aria-label="查看任务详情"]').tap();
+    await sheet.getByText("Validator", { exact: true }).waitFor();
+    assert.ok(await sheet.evaluate(el => {
+      const rows = el.querySelectorAll(".terminal-swarm-worker");
+      const body = el.querySelector(".mobile-chat-sheet-body");
+      return body.scrollWidth <= body.clientWidth && rows[0].getBoundingClientRect().bottom <= rows[1].getBoundingClientRect().top;
+    }));
+    await back(sheet);
+    await page.getByRole("button", { name: "更多", exact: true }).tap();
+    await sheet.getByText("仅填入", { exact: true }).waitFor();
+    assert.ok(await sheet.locator(".terminal-composer-fill").isEnabled());
+    await reachable(".terminal-mobile-options button");
+    if (width === 320) {
+      for (const [button, panel] of [[".agy-handoff-pill", ".agy-handoff-popover"], [".agy-quota-pill", ".agy-quota-popover"], [".sdb-wrap button", ".sdb-modal"]]) {
+        await sheet.locator(button).first().tap();
+        await ui(panel).waitFor();
+        await back(ui(panel));
+        assert.ok(await sheet.isVisible());
+      }
+    }
+    await sheet.getByText("打开终端", { exact: true }).tap();
+    await ui(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
+    await back(ui(".terminal-pip-expanded-dialog"));
+    assert.equal(await sheet.count(), 0);
+    assert.equal(await draft.inputValue(), text);
+  }
+  await draft.fill("");
+  for (const width of [960, 1280]) {
+    await page.setViewportSize({ width, height: 821 });
+    await ui(".stage-rail").waitFor();
+    await ui(".terminal-swarm-panel").waitFor();
+    assert.equal(await ui(".mobile-cli-status,.mobile-bar,.mobile-chat-sheet").count(), 0);
+  }
+  const commands = calls.slice(before).map(([cmd]) => cmd);
+  assert.equal(commands.filter(cmd => cmd === "terminal_attach").length, 1);
+  assert.ok(!commands.some(cmd => ["terminal_create", "terminal_close", "terminal_write", "terminal_write_prompt"].includes(cmd)));
+  Object.assign(mockSettings, original);
+  windowTabs = null;
+  liveTerminals = [];
+  busyCli = false;
+  console.log("PASS busy mobile CLI, tasks, stage navigation, More, keyboard-sized viewport, draft and desktop layout");
 }
 
 async function testHttpTerminal(page) {
@@ -1480,6 +1600,7 @@ try {
       await testCloseHostTab(page);
       await testWritableHostTabs(page);
       await testMirroredTerminal(page);
+      await testCompactCli(page);
       await testHttpTerminal(page);
       await testHttpContent(page);
       await testThemeReload(browser);

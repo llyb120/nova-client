@@ -49,7 +49,9 @@ import { ConfigSelects, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { fmtDuration, fmtTokens } from "./TurnGroup";
-import { isTouchDevice } from "../responsive";
+import { MobileChatSheet } from "./MobileChatSheet";
+import { SessionDelegateBar } from "./SessionDelegateBar";
+import { isMobileViewport, isTouchDevice } from "../responsive";
 import { IconChevron, IconFile, IconPaperclip, IconSend, IconStop, IconUndo, IconX } from "./icons";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { splitEffort, watchAltWheel } from "../modelEfforts";
@@ -667,6 +669,82 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
     updateSlashState(el, typedSlash || trackingSlash);
   };
 
+  const [more, setMore] = createSignal(false);
+  const canDelegate = () => !!threadId() && !isGuest();
+  const hasUsage = () => running() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0;
+  createEffect(() => [threadId(), isFocused(), isMobileViewport()], () => { setMore(false); });
+  const options = () => (
+    <>
+      <Show when={!simpleMode()}>
+        <div class="composer-bar-controls">
+          <ConfigSelects
+            agentKind={view.agentKind()}
+            agentKinds={agentKinds()}
+            model={shownModel()}
+            modelSource={usesPeerModels() ? guestModelSource : undefined}
+            onPickModel={(k, m) => { setPicked(true); void pickThreadModel(k, m); }}
+            anchorTo={isMobileViewport() ? ".mobile-chat-sheet" : ".composer"}
+            favorites
+            disabled={running()}
+          />
+          <Show when={!usesPeerModels() && view.agentKind() === "antigravity" && state.settings?.antigravityEnabled}>
+            <AntigravityAccountPicker disabled={running()} />
+            <AntigravityQuotaBadge model={shownModel()} />
+          </Show>
+        </div>
+      </Show>
+      <Show when={hasUsage()}>
+        <span class="composer-run-stats">
+          <Show when={running()}>
+            <span class="composer-run-dot" aria-hidden="true" />
+            <span title={`本轮已运行 ${runElapsed()}`}>{runElapsed()}</span>
+          </Show>
+          <Show when={contextUsage()}>
+            {usage => (
+              <>
+                <Show when={running()}><span class="composer-run-sep">·</span></Show>
+                <span title={usage().used == null ? "上下文用量尚未上报" : `上下文 ${fmtTokens(usage().used!)} / ${usage().limit == null ? "未知上限" : fmtTokens(usage().limit!)} tokens（最近一次模型请求）`}>
+                  上下文 {usage().used == null ? "—" : formatContextTokens(usage().used!)}/{usage().limit == null ? "—" : formatContextTokens(usage().limit!)}
+                </span>
+              </>
+            )}
+          </Show>
+          <Show when={running()}>
+            <span class="composer-run-sep">·</span>
+            <Show when={waitingForResults()} fallback={
+              <span title="实时输出速度：优先采用服务端 output tokens / 模型请求耗时（含 Thinking）；首次用量上报前为文本估算，不含工具执行等待。">
+                ≈{tokenSpeed()} tok/s
+              </span>
+            }>{label => <span role="status" title="任务尚未结束；结果到达后自动续做，等待期间不请求模型，可补充或停止。">{label()}</span>}</Show>
+          </Show>
+          <Show when={running() || cacheUsage()}>
+            <Show when={running() || contextUsage()}><span class="composer-run-sep">·</span></Show>
+            <Show when={cacheUsage()} fallback={<span title="缓存命中率尚未上报" aria-label="缓存命中率尚未上报">—%</span>}>
+              {usage => (
+                <span title={`缓存命中率（当前会话累计）：缓存读取 ${fmtTokens(usage().read)} / 输入 ${fmtTokens(usage().input)} tokens；仅统计已上报用量，未提供缓存明细时按 0 计。`}
+                  aria-label={`缓存命中率 ${usage().rate}%`}>
+                  {usage().rate}%
+                </span>
+              )}
+            </Show>
+          </Show>
+          <Show when={props.sessionUsage && props.sessionUsage.rawTokens() > 0}>
+            <Show when={running() || contextUsage() || cacheUsage()}>
+              <span class="composer-run-sep">·</span>
+            </Show>
+            <span
+              ref={(el) => props.sessionUsage?.badgeRef?.(el)}
+              class="chat-tokens composer-session-tokens"
+              title={props.sessionUsage!.title()}
+            >
+              {fmtTokens(props.sessionUsage!.tokens())} tokens{props.sessionUsage!.costText()}
+            </span>
+          </Show>
+        </span>
+      </Show>
+    </>
+  );
+
   return (
     <>
       <Show when={background().length > 0}>
@@ -865,72 +943,19 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
         />
       </div>
       <div class="composer-bar">
-        <Show when={!simpleMode()}>
-          <div class="composer-bar-controls">
-            <ConfigSelects
-              agentKind={view.agentKind()}
-              agentKinds={agentKinds()}
-              model={shownModel()}
-              modelSource={usesPeerModels() ? guestModelSource : undefined}
-              onPickModel={(k, m) => { setPicked(true); void pickThreadModel(k, m); }}
-              anchorTo=".composer"
-              favorites
-              disabled={running()}
-            />
-            <Show when={!usesPeerModels() && view.agentKind() === "antigravity" && state.settings?.antigravityEnabled}>
-              <AntigravityAccountPicker disabled={running()} />
-              <AntigravityQuotaBadge model={shownModel()} />
+        <Show when={isMobileViewport()} fallback={options()}>
+          <Show when={!simpleMode() || hasUsage() || canDelegate()}>
+            <button type="button" class="mobile-options-trigger" aria-haspopup="dialog"
+              aria-expanded={more() ? "true" : "false"} onClick={() => setMore(true)}>更多</button>
+            <Show when={more()}>
+              <MobileChatSheet title="会话操作" onClose={() => setMore(false)}>
+                <div class="mobile-composer-options">
+                  {options()}
+                  <Show when={canDelegate()}><SessionDelegateBar threadId={threadId()} /></Show>
+                </div>
+              </MobileChatSheet>
             </Show>
-          </div>
-        </Show>
-        <Show when={running() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0}>
-          <span class="composer-run-stats">
-            <Show when={running()}>
-              <span class="composer-run-dot" aria-hidden="true" />
-              <span title={`本轮已运行 ${runElapsed()}`}>{runElapsed()}</span>
-            </Show>
-            <Show when={contextUsage()}>
-              {usage => (
-                <>
-                  <Show when={running()}><span class="composer-run-sep">·</span></Show>
-                  <span title={usage().used == null ? "上下文用量尚未上报" : `上下文 ${fmtTokens(usage().used!)} / ${usage().limit == null ? "未知上限" : fmtTokens(usage().limit!)} tokens（最近一次模型请求）`}>
-                    上下文 {usage().used == null ? "—" : formatContextTokens(usage().used!)}/{usage().limit == null ? "—" : formatContextTokens(usage().limit!)}
-                  </span>
-                </>
-              )}
-            </Show>
-            <Show when={running()}>
-              <span class="composer-run-sep">·</span>
-              <Show when={waitingForResults()} fallback={
-                <span title="实时输出速度：优先采用服务端 output tokens / 模型请求耗时（含 Thinking）；首次用量上报前为文本估算，不含工具执行等待。">
-                  ≈{tokenSpeed()} tok/s
-                </span>
-              }>{label => <span role="status" title="任务尚未结束；结果到达后自动续做，等待期间不请求模型，可补充或停止。">{label()}</span>}</Show>
-            </Show>
-            <Show when={running() || cacheUsage()}>
-              <Show when={running() || contextUsage()}><span class="composer-run-sep">·</span></Show>
-              <Show when={cacheUsage()} fallback={<span title="缓存命中率尚未上报" aria-label="缓存命中率尚未上报">—%</span>}>
-                {usage => (
-                  <span title={`缓存命中率（当前会话累计）：缓存读取 ${fmtTokens(usage().read)} / 输入 ${fmtTokens(usage().input)} tokens；仅统计已上报用量，未提供缓存明细时按 0 计。`}
-                    aria-label={`缓存命中率 ${usage().rate}%`}>
-                    {usage().rate}%
-                  </span>
-                )}
-              </Show>
-            </Show>
-            <Show when={props.sessionUsage && props.sessionUsage.rawTokens() > 0}>
-              <Show when={running() || contextUsage() || cacheUsage()}>
-                <span class="composer-run-sep">·</span>
-              </Show>
-              <span
-                ref={(el) => props.sessionUsage?.badgeRef?.(el)}
-                class="chat-tokens composer-session-tokens"
-                title={props.sessionUsage!.title()}
-              >
-                {fmtTokens(props.sessionUsage!.tokens())} tokens{props.sessionUsage!.costText()}
-              </span>
-            </Show>
-          </span>
+          </Show>
         </Show>
         <div class="composer-actions">
           <Show when={isWebStarlinkMode()}>

@@ -759,7 +759,7 @@ export function ChatView(props: ChatViewProps = {}) {
                 </div>
               </Show>
               <PlanActionCard threadId={threadId() || undefined} />
-              <Show when={hasComposerStatusBadges() || (threadId() && roamingRole() !== "guest")}>
+              <Show when={hasComposerStatusBadges() || (!isMobileViewport() && threadId() && roamingRole() !== "guest")}>
                 <div class="chat-foot-meta-row">
                   <Show when={hasComposerStatusBadges()}>
                     <div class="chat-foot-badges">
@@ -793,7 +793,7 @@ export function ChatView(props: ChatViewProps = {}) {
                       </Show>
                     </div>
                   </Show>
-                  <Show when={threadId() && roamingRole() !== "guest"}>
+                  <Show when={!isMobileViewport() && threadId() && roamingRole() !== "guest"}>
                     <SessionDelegateBar threadId={threadId()} />
                   </Show>
                 </div>

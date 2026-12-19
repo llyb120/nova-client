@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
@@ -33,6 +34,7 @@ export function AntigravityAccountPicker(props: {
   disabled?: boolean;
 }) {
   const [opened, setOpened] = createSignal(false);
+  useMobileDismiss(opened, () => { if (!busy()) setOpened(false); });
   const [statusMsg, setStatusMsg] = createSignal("");
   const [statusTone, setStatusTone] = createSignal<"info" | "ok" | "error">("info");
   const [coords, setCoords] = createSignal<{ left: number; top?: number; bottom?: number }>({

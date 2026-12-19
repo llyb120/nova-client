@@ -21,6 +21,7 @@ import { isPendingThreadId, state } from "../store";
 import { ChatView } from "./ChatView";
 import { HomeView } from "./HomeView";
 import { SessionTabs } from "./SessionTabs";
+import { isMobileViewport } from "../responsive";
 import { StageRail } from "./StageRail";
 import { useWindowDragRegion } from "./TitleBar";
 
@@ -249,7 +250,7 @@ function PaneColumnItem(props: {
             )}
           </Show>
 
-          <Show when={activeThreadId() && !isPendingThreadId(activeThreadId())}>
+          <Show when={!isMobileViewport() && activeThreadId() && !isPendingThreadId(activeThreadId())}>
             <StageRail threadId={activeThreadId()} columnId={props.columnId} />
           </Show>
 

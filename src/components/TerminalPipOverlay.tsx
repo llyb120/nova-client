@@ -1,3 +1,4 @@
+import { isMobileViewport } from "../responsive";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { createTerminalTab, ensureTerminalTabStarted, getTerminalGroup, type TerminalCliKind } from "../terminalSessions";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
@@ -380,6 +381,7 @@ export function TerminalPipOverlay(props: {
           <div class="terminal-pip-expanded-actions">
             <button
               type="button"
+              hidden={isMobileViewport()}
               class="terminal-pip-action-btn"
               title="缩回右下角画中画小窗"
               onClick={() => props.onModeChange("pip")}
@@ -422,7 +424,7 @@ export function TerminalPipOverlay(props: {
 
   return (
     <>
-      <Show when={props.mode === "minimized"}>
+      <Show when={!isMobileViewport() && props.mode === "minimized"}>
         <div
           class={[
             "terminal-pip-pill",
