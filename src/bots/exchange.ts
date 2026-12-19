@@ -58,14 +58,14 @@ export function memoryPage(b: Bot, search: string, offset: number) {
   return { items: rows.slice(offset, offset + 20), more: rows.length > offset + 20 };
 }
 
-export function page<T>(items: T[], before: number) {
-  if (!Number.isSafeInteger(before) || before < 0 || before > items.length) throw Error(stale);
-  return items.slice(Math.max(0, before - 32), before);
-}
-
 function taskView(task: Task): Task {
   const { dispatchedText, chain, ...visible } = task;
   return chain ? { ...visible, chain: { ...chain, next: [] } } : visible;
+}
+
+export function page<T>(items: T[], before: number) {
+  if (!Number.isSafeInteger(before) || before < 0 || before > items.length) throw Error(stale);
+  return items.slice(Math.max(0, before - 32), before);
 }
 
 export function snapshot(bots: Bot[], id: string, revision?: number) {

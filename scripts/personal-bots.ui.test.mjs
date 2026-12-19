@@ -474,9 +474,36 @@ try {
   assert.equal((await starts()).length, 0);
   const manualMatter = bot.locator(".bot-matter").filter({hasText:"手动会话"});
   await manualMatter.getByRole("button",{name:"回复",exact:true}).click();
-  await send("另开一个会话验证这项工作");
+  await send("另开一个会话验证这项工作并持续运行");
   await page.waitForFunction(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink).length === 1);
   assert.equal(await manualMatter.locator(".bot-work").count(), 2);
+  const onlyNew = (await starts())[0].threadId;
+  const ledger = (a,b) => page.evaluate(async ({a,b}) => {
+    const {current} = await import("/src/bots/runtime.ts");
+    const bot = current();
+    return {
+      a: bot.lines.filter(l => l.task === a && l.workUpdate).map(l => [l.id,l.workUpdate]),
+      b: bot.lines.filter(l => l.task === b && l.workUpdate).map(l => [l.id,l.workUpdate]),
+      phaseB: bot.tasks.find(t => t.id === b)?.phase,
+    };
+  },{a,b});
+  const beforeSupplement = await ledger("manual", onlyNew);
+  assert.deepEqual(beforeSupplement.a.map(r=>r[1]), ["dispatch","done"]);
+  assert.equal(beforeSupplement.phaseB, "running");
+  await manualMatter.locator(".bot-matter-step").filter({hasText:"手动会话"}).getByRole("button",{name:"回复",exact:true}).click();
+  await send("补充到旧会话：确认原结果");
+  await page.waitForFunction(() => window.calls.filter(c => c.cmd === "send_prompt" && c.threadId === "manual").length === 2);
+  const afterSupplement = await ledger("manual", onlyNew);
+  assert.deepEqual(afterSupplement.a.slice(0,2), beforeSupplement.a);
+  assert.deepEqual(afterSupplement.a.map(r=>r[1]), ["dispatch","done","dispatch","done"]);
+  assert.deepEqual(afterSupplement.b, beforeSupplement.b);
+  assert.equal(afterSupplement.phaseB, "running");
+  assert.equal((await starts()).length, 1);
+  await page.reload();
+  await label("选择 松").click();
+  await message.waitFor();
+  assert.deepEqual(await ledger("manual", onlyNew), afterSupplement);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 0);
   assert.deepEqual(errors, []);
   console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
 } catch (e) {
