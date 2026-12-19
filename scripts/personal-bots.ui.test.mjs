@@ -281,16 +281,20 @@ try {
   assert.equal(await message.inputValue(), "松的草稿");
   await bot.locator("summary").click();
   assert.equal(await bot.locator(".bot-work").first().isVisible(), false);
-  for (const width of [780, 390]) {
-    await page.setViewportSize({ width, height: 800 });
-    const rect = await bot.boundingBox();
-    assert.ok(rect.x >= 0 && rect.x + rect.width <= width && rect.width > width - 64);
-    await button("工作区").click();
-    assert.equal(await message.isVisible(), false);
-    await label("个人 Bot").click();
-    assert.equal(await message.inputValue(), "松的草稿");
-    assert.equal(await scroll(), 37);
-  }
+  // Desktop / half-screen (780px) stays side-by-side split-screen without covering .app-main-stage.
+  await page.setViewportSize({ width: 780, height: 800 });
+  const splitRect = await bot.boundingBox();
+  const stageRect = await page.locator(".app-main-stage").boundingBox();
+  assert.ok(splitRect.x >= 0 && splitRect.x + splitRect.width <= stageRect.x + 2);
+  // Narrow mobile (390px) switches to full-width overlay with 工作区 back button.
+  await page.setViewportSize({ width: 390, height: 800 });
+  const mobileRect = await bot.boundingBox();
+  assert.ok(mobileRect.x >= 0 && mobileRect.x + mobileRect.width <= 390 && mobileRect.width > 390 - 64);
+  await button("工作区").click();
+  assert.equal(await message.isVisible(), false);
+  await label("个人 Bot").click();
+  assert.equal(await message.inputValue(), "松的草稿");
+  assert.equal(await scroll(), 37);
   await label("创建 Bot").click();
   await create("竹");
   assert.equal(await message.inputValue(), "");
@@ -301,17 +305,9 @@ try {
   await send("叫我小竹");
   await page.evaluate(() => window.altLight = "test/other-light");
   await send("新目标持续运行");
-  await bot.getByText(/尚未派发/).first().waitFor();
-  assert.equal(await bot.locator(".bot-work").count(), 0);
-  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat").at(-1).model), "test/other-light");
-  await label("本次新建会话").click();
-  assert.equal(await page.locator(".session-profile textarea").inputValue(), "新目标持续运行");
-  await page.getByRole("button", { name: "取消配置" }).click();
-  await page.evaluate(() => window.altLight = "");
-  await chooseProfile("本次新建会话", "test/worker");
-  assert.equal(await message.inputValue(), "新目标持续运行");
-  await message.press("Enter");
   await page.waitForFunction(() => window.calls.filter(c => c.cmd === "create_thread" && c.botLink).length === 5);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat").at(-1).model), "test/other-light");
+  await page.evaluate(() => window.altLight = "");
   await setWorkDefault();
   assert.equal((await starts()).length, 5);
   await page.evaluate(() => {

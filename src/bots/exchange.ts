@@ -2,7 +2,7 @@
 // deliberately not a serialization of the stored Bot or its prompt.
 import type { SessionProfile } from "../newSession";
 import type { PromptImage } from "../types";
-import { forget, remember, type Bot, type BotSettings, type Task } from "./conversation.ts";
+import { forget, remember, type Bot, type BotSettings, type ReplyTarget, type Task } from "./conversation.ts";
 import { memoryKinds, type Kind } from "./memory.ts";
 
 export type View = Pick<Bot, "id" | "revision" | "name" | "remember" | "profile" | "worker" |
@@ -19,7 +19,7 @@ export type Action =
   | (Scoped & { kind: "save"; settings: Pick<BotSettings, "name" | "remember" | "profile"> })
   | { kind: "approval"; id: string; task: string }
   | (Scoped & (Change | { kind: "cancel"; task: string } | { kind: "remove" }
-    | { kind: "send"; text: string; override?: SessionProfile; request: string; images: PromptImage[] }
+    | { kind: "send"; text: string; override?: SessionProfile; request: string; images: PromptImage[]; replyTo?: ReplyTarget }
     | { kind: "memory"; search: string; offset: number }
     | { kind: "history" | "tasks"; before: number }));
 
