@@ -499,7 +499,7 @@ export default function App() {
         <Portal>
           <SessionSearchModal
             onOpen={async (id) => {
-              await activateTab(id, { exactThread: true });
+              await activateTab(id, { exactThread: true, userSelection: true });
             }}
             onClose={closeAllSessionsModal}
           />
