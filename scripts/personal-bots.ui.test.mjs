@@ -115,7 +115,7 @@ function nativeFixture() {
           return;
         case "send_prompt": run(t, args.text); return;
         case "bot_work_status": {
-          if (!t || t.owner !== args.botId) return null;
+          if (!t || t.owner !== args.botId || t.id === window.routeUnavailable) return null;
           const turn = t.items.find(i => i.type === "turn" && i.id > args.after);
           return {
             confirmed: "test/resolved/variant/high", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
@@ -504,6 +504,25 @@ try {
   await message.waitFor();
   assert.deepEqual(await ledger("manual", onlyNew), afterSupplement);
   assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 0);
+  const prompts = () => page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt"));
+  await send("手动会话的状态？");
+  await send("刚才那个补充回归检查");
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "send_prompt" && c.threadId === "manual"));
+  assert.deepEqual((await prompts()).map(c=>c.threadId), ["manual"]);
+  assert.equal((await ledger("manual", onlyNew)).phaseB,"running");
+  await send("我只是闲聊？");
+  await send("继续补测一项");
+  await bot.getByText("这条要追加到哪项工作？我还没发出去。",{exact:true}).waitFor();
+  await bot.locator(".bot-route-options").getByRole("button",{name:"手动会话",exact:true}).waitFor();
+  assert.equal((await prompts()).length,1);
+  await page.evaluate(() => { window.routeUnavailable = "manual"; });
+  await send("在「手动会话」会话里继续复查");
+  await bot.getByText("原工作会话不可用，未重复派发。请确认是否另开工作。",{exact:true}).waitFor();
+  assert.equal((await prompts()).length,1);
+  await page.evaluate(() => { window.routeUnavailable = undefined; });
+  await send("另开一个独立会话生成新验收单");
+  await page.waitForFunction(() => window.calls.some(c => c.cmd === "create_thread" && c.botLink));
+  assert.equal((await starts()).length,1);
   assert.deepEqual(errors, []);
   console.log("PASS real main entry · two bots, memory, intent, work, links, restart, layout, prefix");
 } catch (e) {

@@ -188,3 +188,25 @@ test("only the current Bot metadata and user-selected reference are sent, not in
   assert.deepEqual(packet(a).reference,{kind:"session",title:"本轮指定会话"});
   assert.doesNotMatch(JSON.stringify(a.context), /work-private-id|sessions|projects|directResult/);
 });
+
+test("contextual routing uses the user's recent topic, not the latest receipt or a model ID", async () => {
+  const { buildRouting, routePacket } = await import("../src/bots/routing.ts");
+  const a = { ...task(), id:"a", title:"旧表格报告", phase:"done" };
+  const b = { ...task(), id:"b", title:"新网页验证", phase:"waiting" };
+  const bot = { selected:"b", tasks:[a,b], lines:[
+    { id:"u", role:"user", text:"旧表格报告状态？", topicTask:"a" },
+    { id:"p", role:"assistant", text:"这段工作内容不能离开工作会话", task:"b" },
+  ] };
+  const propose = '{ "action":"continue", "threadId":"b", "title":"补充" }';
+  const followUp = (input, value = bot, reply) => decide(propose, input, b, reply, buildRouting(value,input));
+  assert.equal(followUp("刚才那个补充一项").threadId, "a");
+  assert.equal(followUp("再补充一项", bot, { kind:"task", id:"b", title:b.title }).threadId, "b");
+  assert.equal(followUp("另开一个会话补充一项").action,"start");
+  assert.equal(followUp("先聊聊，不要执行").action,"chat");
+  assert.equal(followUp("请不要继续旧表格报告").action,"chat");
+  assert.deepEqual(followUp("继续加一项",{...bot,lines:[]}).choices.map(c=>c.id),["b","a"]);
+  assert.equal(followUp("在「找不到」会话里继续测试").action,"chat");
+  assert.deepEqual(routePacket(buildRouting(bot,"刚才那个补充一项")),[{title:a.title,status:"done"}]);
+  assert.equal(followUp("继续加一项",{tasks:[],lines:[]}).action,"chat");
+  assert.equal(followUp("请独立生成邮件",{...bot,tasks:[a],lines:[]}).action,"chat");
+});
