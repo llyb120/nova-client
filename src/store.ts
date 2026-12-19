@@ -1997,11 +1997,14 @@ export async function ensureHistoryItems(ids?: number[], targetThreadId?: string
   }
 }
 
-export async function openThread(id: string, options?: { viewOnly?: boolean }) {
+export async function openThread(id: string, options?: { viewOnly?: boolean; refreshVisible?: boolean }) {
   // Passive restores and transport updates must never reopen a closed tab.
   if (!options?.viewOnly && state.currentId !== id && hostWindowTabs()) createdThreadPaneBridge?.openOnHost(id);
   if (state.unreadTurns[id]) setUnreadTurns(id, 0);
   const switching = state.currentId !== id;
+  // A same-target reconnect refreshes the view already on screen. Never repaint its older
+  // cache entry or reset the reader's folds while the authoritative Host reply is in flight.
+  const refreshVisible = !!options?.refreshVisible && !switching && !state.loadingThread && !state.threadLoadError;
   const request = ++openThreadRequest;
   const previousId = state.currentId;
   if (switching && !switchTraceStart) markThreadSwitchStart();
@@ -2161,7 +2164,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean }) {
   }
 
   // 内存命中时立即完成切换；后面的后端内存快照只做静默校准，不进入加载态。
-  if (cached && !staleCache) {
+  if (cached && !staleCache && !refreshVisible) {
     commitSnapshot(cached, false);
     if (request !== openThreadRequest || state.currentId !== id) return;
   }
@@ -2194,7 +2197,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean }) {
     rememberThreadSnapshot(t);
     if (state.currentId !== id) return;
     const agentKind = t.agentKind;
-    if (cached) {
+    if (cached || refreshVisible) {
       showThreadSnapshot(t, false, true);
     } else {
       commitSnapshot(t, false);
@@ -5347,11 +5350,13 @@ export async function initStore() {
   void refreshRoamingFolders();
 
   // 恢复可见分屏的推流与断线期间遗漏的会话内容，不重放用户命令。
-  onStarlinkReconnected(() => {
+  onStarlinkReconnected((sameTarget) => {
     reportActivity(true);
     const visible = visibleThreadIdsForReport() ?? (state.currentId ? [state.currentId] : []);
     for (const id of visible) {
-      if (!isPendingThreadId(id)) reloadPaneThread(id);
+      if (isPendingThreadId(id)) continue;
+      if (sameTarget && state.currentId === id) void openThread(id, { viewOnly: true, refreshVisible: true });
+      else reloadPaneThread(id);
     }
     void api.getSettings().then(applySettingsFromBackend).catch(() => {});
     void refreshThreads().catch(() => {});

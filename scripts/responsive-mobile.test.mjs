@@ -121,6 +121,7 @@ let exitPty;
 let invalidateWindowTabs;
 let progressItems;
 let emitProgress;
+let holdProgressRead;
 const longHistory = Array.from({ length: 12 }, (_, i) => [
   { id: 3 * i + 1, type: "user", text: `第 ${i + 1} 轮检查` },
   { id: 3 * i + 2, type: "assistant", text: "请保留切换前正在阅读的轮次和段落。".repeat(7) },
@@ -452,7 +453,8 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion, p
               kind: "json",
               data: JSON.stringify(result),
             });
-            if (frame.cmd === "host_bot_request" && holdBotReply?.(device, frame.payload.action, reply)) { /* released by the fixture */ }
+            if (frame.cmd === "get_thread_view" && frame.payload.threadId === "progress" && holdProgressRead?.(reply)) { /* controlled reconnect snapshot */ }
+            else if (frame.cmd === "host_bot_request" && holdBotReply?.(device, frame.payload.action, reply)) { /* released by the fixture */ }
             else if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
             else if (frame.cmd === "headless_browser_view" && frame.payload.tabTag === "tab-1") setTimeout(reply, 250);
             else reply();
@@ -808,6 +810,21 @@ async function testMobileProgress(page) {
   windowTabs = hostLayout("progress-demo", 1, listedThreads, live);
   const items = [{ id: 1, type: "user", text: "检查目录" }];
   progressItems = items;
+  // Close only the client socket; retain the live document and real IPC bridge.
+  await page.addInitScript(() => {
+    const NativeWebSocket = window.WebSocket;
+    const sockets = new Set();
+    window.dropProgressTransport = () => { for (const ws of sockets) ws.close(4001, "simulated connection loss"); };
+    window.WebSocket = class extends NativeWebSocket {
+      constructor(...args) {
+        super(...args);
+        if (new URL(this.url).pathname === "/v2/starlink/client") {
+          sockets.add(this);
+          this.addEventListener("close", () => sockets.delete(this), { once: true });
+        }
+      }
+    };
+  });
   await page.reload();
   const turn = page.locator(".html-turn").last();
   const body = turn.locator(".ht-thought-body");
@@ -839,12 +856,20 @@ async function testMobileProgress(page) {
   thought.text += "切换后继续。";
   await select(live);
   await turn.locator(".ht-live-preview").filter({ hasText: "切换后继续。" }).waitFor();
+  // Exercise incremental answer text and tool updates in the same production renderer.
+  const output = { id: 4, type: "assistant", text: "检查" };
+  for (const item of [
+    { id: 3, type: "tool", kind: "read", title: "检查文件", toolCallId: "test", status: "in_progress", locations: [], content: [] },
+    output,
+  ]) { items.push(item); emit({ t: "upsert", item }); }
+  for (const text of ["**完", "成**。"]) { output.text += text; emit({ t: "delta", itemId: output.id, text }); }
+  await turn.locator(".ht-assistant strong").filter({ hasText: "完成" }).waitFor();
   for (const item of [
     { id: 3, type: "tool", kind: "read", title: "检查文件", toolCallId: "test", status: "completed", locations: [], content: [] },
-    { id: 4, type: "assistant", text: "检查完成。" },
     { id: 5, type: "turn", durationMs: 2300 },
   ]) {
-    items.push(item);
+    const index = items.findIndex(existing => existing.id === item.id);
+    if (index < 0) items.push(item); else items[index] = item;
     emit({ t: "upsert", item });
   }
   live.running = false;
@@ -855,13 +880,46 @@ async function testMobileProgress(page) {
     await finished.waitFor();
     assert.equal(await body.count(), 0);
     await finished.tap();
+    assert.equal(await body.count(), 0, "opening the turn must not expand every nested thought");
+    await fold.tap();
+    const thoughtButton = turn.locator(".ht-thought-fold");
+    await thoughtButton.waitFor();
+    assert.equal(await thoughtButton.getAttribute("aria-expanded"), "false");
+    await thoughtButton.tap();
     await body.filter({ hasText: summary }).waitFor();
+    if (history) {
+      const until = async fn => {
+        const end = Date.now() + 12_000;
+        while (!await fn()) { assert.ok(Date.now() < end, "same-target reconnect timed out"); await new Promise(r => setTimeout(r, 25)); }
+      };
+      let release;
+      output.text += "已校准。"; // only in the reconnect snapshot, not a prior event
+      holdProgressRead = reply => { release = reply; return true; };
+      try {
+        await page.evaluate(() => window.dropProgressTransport());
+        await until(() => release);
+        assert.equal(await thoughtButton.getAttribute("aria-expanded"), "true", "same-host reconnect keeps explicit disclosure");
+        assert.equal(await turn.locator(".ht-assistant strong").textContent(), "完成");
+        holdProgressRead = undefined; release();
+        await turn.locator(".ht-assistant").filter({ hasText: "已校准。" }).waitFor();
+        // A subsequent event proves the reconnected socket is live.
+        output.text += "重连后。"; emit({ t: "delta", itemId: output.id, text: "重连后。" });
+        await turn.locator(".ht-assistant").filter({ hasText: "重连后。" }).waitFor();
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 844 });
+          assert.equal(await thoughtButton.getAttribute("aria-expanded"), "true");
+          assert.equal(await turn.locator(".ht-assistant").count(), 1);
+        }
+      } finally { holdProgressRead = undefined; }
+    }
+    await thoughtButton.tap();
+    await fold.tap();
     await finished.tap();
     await body.waitFor({ state: "hidden" });
     await turn.locator(".ht-assistant").filter({ hasText: "检查完成。" }).waitFor();
   }
   progressItems = undefined;
-  console.log("PASS mobile progress / status / live summary / delta / switch / completed / history");
+  console.log("PASS mobile progress / nested disclosure / streaming Markdown / completed history / same-target reconnect");
 }
 
 // A browser Back may skip history created before the first interaction. A trusted Escape
@@ -1790,7 +1848,13 @@ try {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
-  if (process.argv.includes("--bot-only")) {
+  if (process.argv.includes("--progress-only")) {
+    page.setDefaultTimeout(12000);
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await testMobileProgress(page);
+    assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
+  } else if (process.argv.includes("--bot-only")) {
     page.setDefaultTimeout(12000);
     await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
     await page.locator(".mobile-bar").waitFor();
