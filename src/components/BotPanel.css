@@ -273,6 +273,7 @@
   .bot-panels-host.bot-collapsed { visibility: hidden; pointer-events: none; }
   .bot-panel { width: 100% !important; min-width: 100%; max-width: none; }
   .bot-panel:not(.bot-focused):not(.bot-panel-create) { display: none; }
+  .bot-panels-host:has(.bot-panel-create) .bot-panel:not(.bot-panel-create) { display: none; }
   .bot-panel.bot-collapsed { visibility: hidden; pointer-events: none; }
   .bot-split-resizer { display: none; }
   .bot-back { display: block; }
@@ -340,6 +341,9 @@
   padding-bottom: env(safe-area-inset-bottom);
 }
 :root[data-mobile] .bot-panel:not(.bot-focused):not(.bot-panel-create) {
+  display: none;
+}
+:root[data-mobile] .bot-panels-host:has(.bot-panel-create) .bot-panel:not(.bot-panel-create) {
   display: none;
 }
 :root[data-mobile] .bot-panel :is(select, textarea, input) { font-size: 16px; }

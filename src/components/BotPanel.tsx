@@ -13,7 +13,7 @@ import {
   clearRestoredApprovals, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed,
   setCreatingPane, setPanel, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
-import { ask, clearViewer, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, remoteSession, unreadLines, waiting } from "../bots/viewer";
+import { ask, clearViewer, detail, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, remoteSession, unreadLines, waiting } from "../bots/viewer";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import { active, phases, selectedTask, sensitive, type AskForm, type ReplyTarget, type Task } from "../bots/conversation";
 import { IconChat, IconPlus, IconSend, IconX } from "./icons";
@@ -21,19 +21,24 @@ import { PermissionCard } from "./PermissionCard";
 import "./BotPanel.css";
 
 function botNeedsAttention(id: string) {
-  const b = bots().find(x => x.id === id);
+  const b = getBotView(id);
   if (!b) return false;
   return b.tasks.some(t =>
-    t.phase === "waiting" || (t.attention && t.attention !== "已排队") || state.permissions.some(p => p.threadId === t.id));
+    t.phase === "waiting"
+    || (t.attention && t.attention !== "已排队")
+    || waiting().includes(t.id)
+    || state.permissions.some(p => p.threadId === t.id));
 }
 
 function botHasRunning(id: string) {
-  const b = bots().find(x => x.id === id);
+  const b = getBotView(id);
   return !!b?.tasks.some(active);
 }
 
 export function BotRail() {
-  const attention = () => bots().some(b => botNeedsAttention(b.id));
+  const attention = () => localBots()
+    ? bots().some(b => botNeedsAttention(b.id))
+    : (waiting().length > 0 || (!!detail() && botNeedsAttention(detail()!.id)));
   return <Show when={available()} fallback={
     <Show when={outdatedHost()}>
       <button class="rail-btn" aria-label="个人 Bot" title="目标机版本较旧"
@@ -712,7 +717,7 @@ export function BotPanel() {
       <Show when={creatingPane()}>
         <aside class={["bot-panel", "bot-panel-create", { "bot-collapsed": collapsed() }]} aria-label="创建个人 Bot">
           <header class="bot-row">
-            <strong class="bot-create-heading">新建个人 Bot</strong>
+            <strong class="bot-create-heading">{localBots() || loaded() ? "新建个人 Bot" : "个人 Bot"}</strong>
             <button class="bot-back" onClick={() => setCollapsed(true)}>工作区</button>
             <button
               title="关闭"
@@ -721,7 +726,7 @@ export function BotPanel() {
             ><IconX size={16} /></button>
           </header>
           <Show when={notice()}><p role="alert">{notice()}</p></Show>
-          <Show when={localBots() || loaded() || !notice()} fallback={<p class="bot-loading">正在读取目标机 Bot…</p>}>
+          <Show when={localBots() || loaded()} fallback={<Show when={!notice()}><p class="bot-loading">正在读取目标机 Bot…</p></Show>}>
             <Settings close={() => setCreatingPane(false)} />
           </Show>
         </aside>

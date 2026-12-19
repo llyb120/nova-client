@@ -26,6 +26,14 @@ export const [notice, setNotice] = createSignal("");
 export const drafts = new Map<string, { request: string; text: string }>();
 let generation = 0;
 let reading = 0;
+export function pauseViewer() {
+  reading++;
+  setWaiting([]);
+  setDetail(undefined);
+  setNotice("");
+  setUnreadLines(0);
+  setOlderTasks(0);
+}
 export function clearViewer(disconnected = false) {
   generation++;
   reading++;
