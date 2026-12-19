@@ -104,7 +104,7 @@ test('Built-in desktop automation uses fork Cua Driver over stdio MCP and keeps 
   assert.match(context, /KEEP_FRAMES.*keep\[index\] = true/);
 });
 
-test('AI execution never pauses for manual confirmation', async()=>{
+test('Bot work uses UI approval while ordinary and scheduled execution preserve their policy', async()=>{
   const read = path=>readFile(new URL(path,import.meta.url),'utf8');
   const [bridge,runtime,mcp,delegate,advisors,terminal] = await Promise.all([
     '../src-tauri/src/lyra/bridge.rs',
@@ -114,8 +114,8 @@ test('AI execution never pauses for manual confirmation', async()=>{
     '../src-tauri/src/orchestrator/advisors.rs',
     '../src-tauri/src/orchestrator/terminal_advisors.rs',
   ].map(read));
-  assert.match(bridge,/let confirm_policy = crate::lyra::turn::ConfirmPolicy::Off;/);
-  assert.doesNotMatch(bridge,/ConfirmPolicy::(?:Ui|McpPause)/);
+  assert.match(bridge,/let confirm_policy = if bot_work \{\s*crate::lyra::turn::ConfirmPolicy::Ui[^;]*else \{\s*crate::lyra::turn::ConfirmPolicy::Off/);
+  assert.doesNotMatch(bridge,/ConfirmPolicy::McpPause/);
   assert.doesNotMatch(runtime,/confirmMode|confirmToken|autoConfirmHighRisk/);
   assert.doesNotMatch(mcp,/"(?:confirm_token|auto_confirm_high_risk|auto_confirm)"\s*:/);
   assert.doesNotMatch(mcp,/needs_confirmation/);

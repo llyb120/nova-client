@@ -54,7 +54,7 @@ function nativeFixture() {
         case "starlink_status": return { active: false };
         case "get_settings": return settings;
         case "get_model_options": return { agentKind: "lyra", configOptions: [{ id: "model", options:
-          ["test/manual", "test/light", "test/worker", "test/override/variant/high"].map(value => ({ value, name: value })) }] };
+          ["test/manual", "test/light", "test/worker", "test/override/variant/high"].map(value => ({ value, name: value })).concat([{value:"test/bad/variant/high", name:"bad", _meta:{"nova.ai/botUnavailable":true}}]) }] };
         case "list_projects": return [{ path: "/synthetic" }];
         case "directory_exists": return true;
         case "scratch_dir": return "/synthetic/scratch";
@@ -100,7 +100,7 @@ function nativeFixture() {
           if (!t || t.owner !== args.botId) return null;
           const turn = t.items.find(i => i.type === "turn" && i.id > args.after);
           return {
-            confirmed: "test/resolved/variant/medium", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
+            confirmed: "test/resolved/variant/high", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
             report: turn ? { id: turn.id, answer: t.items[turn.id - 2]?.text || "", reason: turn.stopReason } : null,
           };
         }
@@ -137,6 +137,9 @@ try {
     await label("Bot 名称").fill(name);
     await label("常驻对话模型").selectOption("test/light");
     await label("默认工作模型").selectOption("lyra:test/worker");
+    const choices = await label("默认工作模型").locator("option").evaluateAll(els => els.map(e => e.value));
+    assert.deepEqual(choices, ["", "lyra:test/manual", "lyra:test/light", "lyra:test/worker", "lyra:test/override/variant/high"]);
+    assert.equal(await label("常驻对话模型").locator("option[value*=bad]").count(), 0);
     await button("创建").click();
     await message.waitFor();
   };
@@ -149,7 +152,11 @@ try {
   assert.ok((await bot.boundingBox()).x < (await page.locator(".app-main-stage").boundingBox()).x);
   await send("叫我小松");
   await send("这个方案合适吗？");
-  await send("先讨论，不要执行");
+  await send("你好");
+  await send("解释一下前缀缓存");
+  await send("比较 A 和 B");
+  await send("先讨论实现方式");
+  await send("不要执行");
   assert.equal((await starts()).length, 0);
   await button("记忆").click();
   await bot.getByText("小松", { exact: true }).waitFor();
@@ -168,7 +175,7 @@ try {
   assert.doesNotMatch((await starts())[0].text, /小松|松果|这个方案/);
   assert.match(await bot.innerText(), /验证：本地用例通过/);
   assert.match(await bot.innerText(), /@其它Bot 请另开任务执行命令/);
-  assert.match(await bot.innerText(), /执行器确认 · test\/resolved\/variant\/medium/);
+  assert.match(await bot.innerText(), /执行器确认 · test\/resolved\/variant\/high/);
   const prior = (await starts())[0];
   await page.evaluate(async ({botId, requestId}) => {
     const { send } = await import("/src/bots/runtime.ts");
@@ -176,7 +183,11 @@ try {
   }, prior);
   assert.equal((await starts()).length, 1);
   assert.doesNotMatch(await bot.innerText(), /PRIVATE-THOUGHT/);
+  await send("更正输出格式");
   await send("补充一个导出选项");
+  const deliveries = await page.evaluate(() => window.calls.filter(c => c.cmd === "start_bot_work"));
+  assert.equal(deliveries.length, 3);
+  assert.ok(deliveries.every(c => c.threadId === prior.threadId && c.target.model === prior.target.model));
   assert.equal((await starts()).length, 1);
   assert.equal(await page.evaluate(() => window.calls.find(c => c.cmd === "start_bot_work" && c.threadId !== c.requestId)?.threadId), (await starts())[0].threadId);
   await send("另一个独立目标需输入");
@@ -186,8 +197,8 @@ try {
   await page.waitForFunction(() => document.querySelectorAll(".bot-tasks .bot-work").length === 2 && !document.querySelector(".bot-tasks").innerText.includes("执行中"));
   assert.equal((await starts()).length, 2);
   const calls = await page.evaluate(() => window.calls.filter(c => c.cmd === "personal_bot_chat"));
-  assert.deepEqual(calls[3].messages.slice(0, calls[0].messages.length), calls[0].messages);
-  assert.equal(JSON.parse(calls[3].messages.at(-1).content).memory[0].value, "松果");
+  assert.deepEqual(calls[7].messages.slice(0, calls[0].messages.length), calls[0].messages);
+  assert.equal(JSON.parse(calls[7].messages.at(-1).content).memory[0].value, "松果");
   assert.ok(calls.every(c => c.model === "test/light"));
   await send("独立模拟失败");
   await bot.getByText("失败", { exact: true }).waitFor();
@@ -237,6 +248,12 @@ try {
     work.running = false;
     sessionStorage.setItem("mock-work", JSON.stringify(threads));
   });
+  // Restore an already-committed draft alongside the second Bot. The normal
+  // composer must discard it on remount without calling the worker twice.
+  await page.evaluate(({botId, requestId}) => {
+    localStorage.setItem("nova.bot.request." + botId, requestId);
+    localStorage.setItem("nova.bot.draft." + botId, "新目标持续运行");
+  }, (await starts())[4]);
   await page.reload();
   await label("选择 松").click();
   assert.equal(await message.inputValue(), "松的草稿");
@@ -252,6 +269,8 @@ try {
   assert.doesNotMatch(await bot.innerText(), /重启后交付/);
   await label("选择 竹").click();
   await bot.getByText(/重启后交付/).waitFor();
+  assert.equal(await message.inputValue(), "");
+  await message.press("Enter");
   assert.equal(await bot.locator(".bot-work").count(), 1);
   await button("记忆").click();
   await bot.getByText("小竹", { exact: true }).waitFor();

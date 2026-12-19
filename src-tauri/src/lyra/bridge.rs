@@ -530,10 +530,14 @@ async fn handle_prompt(
     let selection = if settings.simple_mode {
         Some(managed.as_ref().and_then(|v| v["lightweight"].as_str()).ok_or("中转站尚未指定可用模型")?)
     } else { request.get("model").and_then(Value::as_str) };
-    if request["botWork"] == true && (selection.is_none_or(str::is_empty) || selection != request["model"].as_str()) {
+    let bot_work = request["botWork"] == true;
+    if bot_work && (selection.is_none_or(str::is_empty) || selection != request["model"].as_str()) {
         return Err("Bot 请求的工作模型已不可用，未切换模型".into());
     }
     let resolved = config::resolve_model(&config_value, selection, &env)?;
+    if bot_work {
+        crate::personal_bot::verify_effort(selection.unwrap_or_default(), &resolved)?;
+    }
     let thinking_level = resolved.thinking_level.clone().or_else(|| {
         if settings.simple_mode { return None; }
         request
@@ -793,9 +797,13 @@ async fn handle_prompt(
     if !crate::lyra::history::pending_calls(history.items()).is_empty() {
         history.record(user_message(crate::lyra::turn::TURN_ABORTED_NOTE, &[]));
     }
-    // 高风险工具也直接执行；不再保留任何会停下来等人工确认的策略。
-    // 只读限制、工具白名单、取消和凭证校验不受这里影响。
-    let confirm_policy = crate::lyra::turn::ConfirmPolicy::Off;
+    // Only a delegated Bot turn needs the host approval card. Preserve the
+    // existing policy of ordinary manual sessions and scheduled automation.
+    let confirm_policy = if bot_work {
+        crate::lyra::turn::ConfirmPolicy::Ui { allow_session: Arc::new(AtomicBool::new(false)) }
+    } else {
+        crate::lyra::turn::ConfirmPolicy::Off
+    };
     let mut session = Session {
         http: routed.or_else(|| http.cloned()),
         summarizer: lightweight.unwrap_or_else(|| resolved.clone()),
@@ -832,7 +840,8 @@ async fn handle_prompt(
         }),
         scenes: None,
         // 高级开关：循环内推理预算（默认关）；关闭时始终使用用户选的档位。
-        governor: settings.effort_governor_enabled.then(crate::lyra::turn::EffortGovernor::default),
+        bot_work,
+        governor: (settings.effort_governor_enabled && !bot_work).then(crate::lyra::turn::EffortGovernor::default),
         max_tool_rounds,
         stuck_loop_guard: desktop,
         confirm_policy,

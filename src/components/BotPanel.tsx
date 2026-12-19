@@ -41,14 +41,19 @@ const decode = (value: string): WorkTarget => {
 const managed = () => state.settings?.simpleMode ? state.modelOptions.lyra?.serverSceneModels?.lightweight : undefined;
 const light = () => managed() ?? state.settings?.sceneModels?.lightweight?.find(t => t.agentKind === "lyra")?.model ?? "";
 
+function availableModels(chat = false) {
+  return enabledAgentKinds().filter(k => !chat || k === "lyra").flatMap(agentKind =>
+    modelChoices(agentKind).filter(c => !!c.value && c._meta?.["nova.ai/botUnavailable"] !== true &&
+      (!state.settings?.simpleMode || (agentKind === "lyra" && c.value === managed())))
+      .map(c => ({ id: chat ? c.value : encode({ agentKind, model: c.value }), name: agentKind + " · " + c.name })));
+}
+
 function ModelSelect(props: { label: string; value: string; change: (v: string) => void; chat?: boolean; placeholder: string }) {
-  const options = () => enabledAgentKinds().filter(k => !props.chat || k === "lyra").flatMap(agentKind =>
-    modelChoices(agentKind).filter(c => !!c.value && (!state.settings?.simpleMode || (agentKind === "lyra" && c.value === managed())))
-      .map(c => ({ id: props.chat ? c.value : encode({ agentKind, model: c.value }), name: agentKind + " · " + c.name })));
+  const options = () => availableModels(props.chat);
   return <select aria-label={props.label} title={props.label} value={props.value} onChange={e => props.change(e.currentTarget.value)}>
     <option value="">{props.placeholder}</option>
     <Show when={props.value && !options().some(o => o.id === props.value)}>
-      <option value={props.value} selected>{props.value}（请检查配置）</option>
+      <option value={props.value} selected disabled>{props.value}（配置不可用）</option>
     </Show>
     <For each={options()}>{o => <option selected={o.id === props.value} value={o.id}>{o.name}</option>}</For>
   </select>;
@@ -63,8 +68,10 @@ function Settings(props: { bot?: Bot; close: () => void }) {
   const [auto, setAuto] = createSignal(props.bot?.remember ?? true);
   const [confirm, setConfirm] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
+  const ready = () => name().trim() && availableModels(true).some(o => o.id === model()) &&
+    availableModels().some(o => o.id === worker());
   const save = async () => {
-    if (saving()) return;
+    if (saving() || !ready()) return;
     setSaving(true);
     try {
       await saveBot({ name: name().trim(), model: model(), worker: decode(worker()), cwd: cwd(), remember: auto() }, id);
@@ -91,7 +98,7 @@ function Settings(props: { bot?: Bot; close: () => void }) {
     <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我明确给出的称呼、语言和偏好</label>
     <p>聊天和记忆保存在本机，并随对话发送给所选模型。明确要求执行时，Bot 将当前消息交给独立工作会话。关闭 Nova 后工作可能中断。</p>
     <div class="bot-row">
-      <button class="bot-primary" disabled={saving() || !name().trim() || !model() || !worker()} onClick={() => void save()}>{id ? "保存" : "创建"}</button>
+      <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{id ? "保存" : "创建"}</button>
       <Show when={bots().length}><button onClick={props.close}>返回</button></Show>
       <Show when={id}><button onClick={() => setConfirm(true)}>删除 Bot</button></Show>
     </div>

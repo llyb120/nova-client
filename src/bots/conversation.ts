@@ -126,13 +126,15 @@ export function decide(raw: string, input: string, selected?: Task): Decision {
   try { output = JSON.parse(text); } catch { return chat(text || "请重新描述需求。"); }
   const reply = typeof output?.reply === "string" ? publicText(output.reply) : "";
   if (!["continue", "start"].includes(output?.action)) return chat(reply || "请说明想讨论或交付的内容。");
-  if (/^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
+  const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
+    !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
+  if (discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
     /(?:[吗呢么]|如何|怎么样|可行|合适)[？?。 ]*$/.test(input) ||
-    /^(?:为什么|怎么理解|如何理解|解释一下|这是什么|有什么区别|能否解释|what is |why |how does )|先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only/i.test(input)) {
+    /^(?:为什么|怎么理解|如何理解|这是什么|有什么区别|能否解释|what is |why |how does )|先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only/i.test(input)) {
     return chat("先只讨论，没有派发工作。");
   }
   const title = typeof output.title === "string" ? publicText(output.title).slice(0, 56) : "";
-  const followUp = /^(?:补充|继续|接着|顺便|改成|追加|再把|刚才|上一(?:个|条)|还要|另外还要|也要|再加|上面|同一个|follow[- ]?up|continue\b)/i.test(input);
+  const followUp = /^(?:请)?(?:补充|更正|纠正|改为|继续|接着|顺便|改成|追加|再把|刚才|上一(?:个|条)|还要|另外还要|也要|再加|上面|同一个|follow[- ]?up|continue\b)/i.test(input);
   if (output.action === "continue" || followUp || (selected && title === selected.title)) {
     if (!selected) return chat("请先选中要继续的工作。");
     return { action: "continue", reply: "", title: selected.title };
@@ -158,6 +160,11 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
   if (report.id <= task.after) return;
   task.after = report.id;
   const text = publicText(report.answer);
+  const requested = task.target.model.match(/\/variant\/(minimal|low|medium|high|xhigh|max|ultra)$/)?.[1];
+  if (requested && task.confirmed && !task.confirmed.endsWith("/variant/" + requested)) {
+    finish(bot, task, "failed", "执行器确认的推理档与请求不符，请核对工作会话。未自动重试。");
+    return;
+  }
   const question = text.match(/^待补充[：:]\s*(.+)/s);
   task.approval = report.reason === "needs_confirmation";
   if (task.approval) {

@@ -264,6 +264,18 @@ pub(super) fn apply_context_rules(provider: &mut Value, explicit: &Map<String, V
     if let Some(models) = provider.get_mut("models") { apply(models, "", &explicit, &rules); }
 }
 
+// Named presets may have arbitrary names. Standard effort labels, however,
+// promise that exact level to a Bot and must agree with the resolved wire option.
+pub(crate) fn bot_effort_matches(variant: &str, level: Option<&str>, supports_effort: bool) -> bool {
+    match variant {
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+            supports_effort && level == Some(variant)
+        }
+        "none" | "off" => matches!(level, Some("none" | "off")),
+        _ => true,
+    }
+}
+
 /// 模型选择器枚举，与 alkaidModelOptions 输出保持一致。
 pub fn model_options(config: &Value) -> Vec<Value> {
     let mut out = Vec::new();
@@ -313,6 +325,13 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .unwrap_or_else(|| variant_label(variant));
+                    let mut meta = meta.clone();
+                    let level = variant_config.get("reasoningEffort").and_then(Value::as_str)
+                        .or_else(|| meta["nova.ai/defaultReasoningEffort"].as_str());
+                    let supported = compat_flag(model, provider, "supportsReasoningEffort").unwrap_or(true);
+                    if !bot_effort_matches(variant, level, supported) {
+                        meta["nova.ai/botUnavailable"] = json!(true);
+                    }
                     out.push(json!({
                         "value": format!("{value}/variant/{variant}"),
                         "name": format!("{name} · {label}"),

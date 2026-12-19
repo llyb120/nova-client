@@ -1066,7 +1066,9 @@ impl LyraRuntime {
         let Some(request_id) = permission.get("id").and_then(Value::as_str) else {
             return;
         };
-        let request_key = format!("lyr-perm-{thread_id}-{request_id}");
+        // Provider tool IDs may repeat across turns. A stale click must never
+        // resolve a later tool with the same provider ID.
+        let request_key = format!("lyr-perm-{thread_id}-{}", uuid::Uuid::new_v4());
         self.pending_permissions.lock().unwrap().insert(
             request_key.clone(),
             (thread_id.to_string(), request_id.to_string()),
@@ -1107,9 +1109,9 @@ impl LyraRuntime {
             .map(|bridge| bridge.control.clone())
             .ok_or("Lyra 会话已结束")?;
         let reply = match option_id {
-            "reject" => "reject",
+            "once" | "allow_once" => "once",
             "session" | "allow_always" => "session",
-            _ => "once",
+            _ => "reject",
         };
         write_control(&control, &json!({ "action": "permission", "requestId": request_id, "reply": reply })).await?;
         let _ = self.app.emit(
@@ -1143,6 +1145,14 @@ impl LyraRuntime {
                 .or_insert_with(Instant::now);
         } else {
             self.running.lock().unwrap().remove(thread_id);
+            let mut expired = Vec::new();
+            self.pending_permissions.lock().unwrap().retain(|key, (owner, _)| {
+                if owner == thread_id { expired.push(key.clone()); }
+                owner != thread_id
+            });
+            for key in expired {
+                let _ = self.app.emit(crate::acp::EV_PERMISSION_RESOLVED, json!({ "requestKey": key }));
+            }
         }
         let _ = self.app.emit(
             EV_TURN,

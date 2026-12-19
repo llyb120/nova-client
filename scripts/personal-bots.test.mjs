@@ -10,9 +10,10 @@ const task = () => ({ id: "w", request: "w", after: 0, phase: "running", title: 
 const start = JSON.stringify({ action: "start", title: "导出" });
 
 test("a structured decision can authorize one goal, continue it or decline to act", () => {
-  for (const input of ["你好", "这方案合适吗？", "为什么要改", "先讨论一下实现", "只想问这个", "不要执行", "别动代码", "don't run it"]) {
+  for (const input of ["你好", "比较方案", "解释这个实现", "比较两种导出方式", "解释该技术", "先讨论", "这方案合适吗？", "为什么要改", "先讨论一下实现", "只想问这个", "不要执行", "别动代码", "don't run it"]) {
     assert.equal(decide(start, input, task()).action, "chat", input);
   }
+  assert.equal(decide(start, "比较后再实现首选项").action, "start");
   assert.equal(decide(start, "实施导出，测试，再说明用法").action, "start");
   const next = JSON.stringify({ action: "start", title: "新文件" });
   assert.equal(decide(next, "补充 CSV", task()).action, "continue");
@@ -109,4 +110,14 @@ test("reports, mentions and imperatives are bounded data for their own task, nev
     assert.equal(bot.lines.at(-1).task, work.id);
     assert.doesNotMatch(bot.lines.at(-1).text, /不应声称交付/);
   }
+});
+
+test("an unexpected executor effort is a visible failure, never a successful handoff", () => {
+  const bot = newBot(settings);
+  const work = { ...task(), confirmed: "local/work/variant/low" };
+  bot.tasks.push(work);
+  applyReport(bot, work, {id: 1, reason: "end_turn", answer: "结果：OK"});
+  assert.equal(work.phase, "failed");
+  assert.match(bot.lines.at(-1).text, /推理档与请求不符/);
+  assert.equal(bot.tasks.length, 1);
 });

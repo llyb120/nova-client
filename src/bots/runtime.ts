@@ -4,7 +4,7 @@ import { newBrowserUuid as uuid } from "../browserUuid";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { showToast } from "../store";
+import { showToast, state } from "../store";
 import {
   active, appendInput, applyReport, decide, finish, line, newBot, publicText, selectedTask,
   sensitive, workInput, type Bot, type BotSettings, type Task, type WorkTarget, type WorkStatus,
@@ -130,7 +130,7 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
           return respond("继续工作沿用原会话模型。如需更换，请在右侧工作会话选择后再补充。");
         }
         if (before.report && (active(original) || original.phase === "waiting")) applyReport(bot, original, before.report);
-        if (original.approval) return respond("请在原工作会话处理审批，Bot 不会代为确认。");
+        if (original.approval || state.permissions.some(p => p.threadId === original.id)) return respond("请在原工作会话处理审批，Bot 不会代为确认。");
         task = original;
         task.after = before.cursor;
         task.target = { ...before.target, reasoningEffort: before.reasoningEffort };
@@ -191,9 +191,14 @@ export async function send(id: string, text: string, override?: WorkTarget, requ
 }
 
 export async function cancel(id: string, taskId: string) {
+  const original = bots().find(b => b.id === id)?.tasks.find(t => t.id === taskId);
+  if (!original || !["running", "waiting"].includes(original.phase)) return;
+  const found = await status(id, taskId, original.after);
+  if (!found) throw Error("无法确认原工作会话，未取消。");
   const saved = await edit(id, b => {
     const t = b.tasks.find(t => t.id === taskId);
-    if (!t || !localBots() || !["running", "waiting"].includes(t.phase)) return false;
+    if (!t || !localBots() || t.request !== original.request || t.after !== original.after || t.phase !== original.phase) return false;
+    if (found.report) return applyReport(b, t, found.report);
     if (t.phase === "waiting") finish(b, t, "cancelled", "已停止等待，未继续执行。");
     else { t.phase = "cancelling"; t.started = Date.now(); }
   });

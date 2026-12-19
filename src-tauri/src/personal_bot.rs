@@ -30,8 +30,25 @@ fn resolve(state: &AppState, model: &str) -> Result<config::Resolved, String> {
         return Err("简易模式仅支持中转站指定的模型，请重新选择".into());
     }
     let cfg = crate::lyra_complete::load_config(&state.config_dir)?;
-    config::resolve_model(&cfg, Some(model), &config::process_env())
-        .map_err(|_| "模型配置不可用，请检查 Bot 的模型选择".into())
+    let target = config::resolve_model(&cfg, Some(model), &config::process_env())
+        .map_err(|_| "模型配置不可用，请检查 Bot 的模型选择")?;
+    verify_effort(model, &target)?;
+    Ok(target)
+}
+
+pub(crate) fn verify_effort(selection: &str, target: &config::Resolved) -> Result<(), String> {
+    if let Some((_, variant)) = selection.rsplit_once("/variant/") {
+        if !config::bot_effort_matches(
+            variant,
+            target.thinking_level.as_deref(),
+            target.model.supports_reasoning_effort,
+        ) {
+            return Err(format!(
+                "请求的推理档 {variant} 与执行器配置不符或不可用，已停止"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -245,6 +262,12 @@ fn claim(
     effort: Option<&str>,
     create: impl FnOnce() -> Thread,
 ) -> Result<bool, String> {
+    // A continuation ID must not become a new session on a stale replay.
+    if store.threads.iter().any(|t| {
+        t.id != thread_id && t.bot_work.as_ref().is_some_and(|b| b.requests.contains(&request_id))
+    }) {
+        return Err("此请求已登记到另一工作会话，未重复派发".into());
+    }
     let first = thread_id == request_id;
     if let Some(thread) = store.get_mut(thread_id) {
         if thread.bot_work.is_none()
@@ -404,6 +427,13 @@ mod tests {
         assert_eq!(claims.load(std::sync::atomic::Ordering::SeqCst), 1);
         let mut restored = crate::ThreadStore::load(dir.path().into());
         assert_eq!(restored.threads.len(), 1);
+        let more = uuid::Uuid::new_v4().to_string();
+        assert!(claim(&mut restored, &id, "a".into(), more.clone(), target.clone(), None,
+            || unreachable!()).unwrap());
+        let mut restored = crate::ThreadStore::load(dir.path().into());
+        assert!(claim(&mut restored, &more, "a".into(), more.clone(), target.clone(), None,
+            || unreachable!()).is_err());
+        assert_eq!(restored.threads.len(), 1);
         assert!(!reserve(
             restored.get_mut(&id).unwrap(),
             "a".into(),
@@ -411,6 +441,25 @@ mod tests {
             target
         )
         .unwrap());
+    }
+
+    #[test]
+    fn offered_bot_efforts_must_match_the_executor() {
+        let cfg = json!({"provider":{"local":{"api":"openai-completions","options":{
+        "baseURL":"http://127.0.0.1:1/v1","apiKey":"synthetic"},
+        "models":{"work":{"name":"Work","variants":{
+            "medium":{"reasoningEffort":"medium"},"high":{"reasoningEffort":"low"},"xhigh":{}
+        }}}}}});
+        let options = config::model_options(&cfg);
+        assert_eq!(options.len(), 3);
+        for choice in &options {
+            let selection = choice["value"].as_str().unwrap();
+            let target = config::resolve_model(&cfg, Some(selection), &Default::default()).unwrap();
+            let supported = selection.ends_with("/medium");
+            assert_eq!(choice["_meta"]["nova.ai/botUnavailable"] != true, supported);
+            assert_eq!(verify_effort(selection, &target).is_ok(), supported);
+        }
+        assert!(!config::bot_effort_matches("high", Some("high"), false));
     }
 
     #[test]
@@ -451,11 +500,11 @@ mod tests {
             "model":"local/light",
             "provider":{"local":{"name":"Local","api":"openai-completions",
                 "options":{"baseURL":url,"apiKey":"synthetic"},
-                "models":{"light":{"name":"Light"},"worker":{"name":"Worker"}}}}
+                "models":{"light":{"name":"Light"},"worker":{"name":"Worker","reasoning":true,"variants":{"high":{"reasoningEffort":"high"}}}}}}
         });
         std::fs::create_dir(root.path().join("alkaid")).unwrap();
         std::fs::write(root.path().join("alkaid/config.jsonc"), cfg.to_string()).unwrap();
-        for unavailable in ["local/missing", "local/worker/variant/high"] {
+        for unavailable in ["local/missing", "local/worker/variant/unsupported"] {
             assert!(config::resolve_model(&cfg, Some(unavailable), &Default::default()).is_err());
         }
         let target = config::resolve_model(&cfg, Some("local/light"), &Default::default()).unwrap();
@@ -475,7 +524,7 @@ mod tests {
             chat(&target, "bot-synthetic", &input).await.unwrap(),
             response
         );
-        let request = json!({"action":"prompt","botWork":true,"cwd":root.path(),"mode":"build","model":"local/worker",
+        let request = json!({"action":"prompt","botWork":true,"cwd":root.path(),"mode":"build","model":"local/worker/variant/high",
             "parts":[{"type":"text","text":"export task"}]});
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut work = crate::lyra::bridge::spawn_prompt(
@@ -497,7 +546,7 @@ mod tests {
             }
         }
         assert!(answer);
-        assert_eq!(executor.as_deref(), Some("local/worker"));
+        assert_eq!(executor.as_deref(), Some("local/worker/variant/high"));
         let requests = bodies.lock().unwrap();
         let bot: Value = serde_json::from_str(&requests[0]).unwrap();
         let next: Value = serde_json::from_str(&requests[1]).unwrap();
@@ -513,6 +562,7 @@ mod tests {
         assert_eq!(bot["model"], "light");
         assert!(bot["tools"].as_array().is_none_or(Vec::is_empty));
         assert_eq!(work["model"], "worker");
+        assert_eq!(work["reasoning_effort"], "high");
         assert!(requests[2].contains("export task"));
         assert!(!requests[2].contains("private preference"));
     }
