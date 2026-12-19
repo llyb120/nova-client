@@ -235,6 +235,9 @@ function handleMockCommand(cmd, payload, device) {
       return [{ index: 0, prompt: "已保存的问题", promptTimestamp: 100, response: "保留下来的回答", responseTimestamp: 200 }];
     case "get_settings":
       return mockSettings;
+    case "set_settings":
+      mockSettings.headlessBrowserEnabled = payload.settings.headlessBrowserEnabled;
+      return null;
     case "get_status":
       return { connected: true, agent: "lyra" };
     case "get_backend_availability":
@@ -1895,7 +1898,40 @@ try {
     await page.getByRole("button", { name: "打开导航", exact: true }).click();
     await snapshot("nav");
     await page.locator('.rail-btn[aria-label="设置"]').click();
-    if (relayServer) await testTerminalSettings(page);
+    if (relayServer) {
+      const openMode = async () => {
+        await page.locator(".settings-tab").getByText("浏览器 / 电脑", {exact: true}).click();
+        return page.getByRole("combobox", {name: /默认浏览器模式/});
+      };
+      const reopenSettings = async () => {
+        if (!(await page.locator('.rail-btn[aria-label="设置"]').isVisible())) {
+          await page.getByRole("button", {name: "打开导航", exact: true}).click();
+        }
+        await page.locator('.rail-btn[aria-label="设置"]').click();
+      };
+      assert.equal(await page.getByLabel("无头浏览器（双引擎智能模式）", {exact:true}).count(), 0);
+      const previous = mockSettings.headlessBrowserEnabled ? "smart" : "headed";
+      const alternate = previous === "smart" ? "headed" : "smart";
+      const mode = await openMode();
+      assert.equal(await mode.inputValue(), previous);
+      await mode.selectOption(alternate);
+      await page.locator('.settings-modal .modal-foot').getByRole("button", {name:"取消", exact:true}).click();
+      await reopenSettings();
+      assert.equal(await (await openMode()).inputValue(), previous);
+      await mode.selectOption(alternate);
+      await page.locator('.settings-modal .modal-foot').getByRole("button", {name:"保存", exact:true}).click();
+      await page.locator(".settings-modal").waitFor({state:"hidden"});
+      assert.equal(mockSettings.headlessBrowserEnabled, alternate === "smart");
+      await reopenSettings();
+      assert.equal(await (await openMode()).inputValue(), alternate);
+      await mode.selectOption(previous);
+      await page.locator('.settings-modal .modal-foot').getByRole("button", {name:"保存", exact:true}).click();
+      await page.locator(".settings-modal").waitFor({state:"hidden"});
+      assert.equal(mockSettings.headlessBrowserEnabled, previous === "smart");
+      await reopenSettings();
+      console.log("PASS host browser mode only in settings, cancel and persist both modes");
+      await testTerminalSettings(page);
+    }
     await page.locator(".settings-tab").getByText("高级选项", { exact: true }).click();
     const scheduler = page.locator(".settings-group").filter({ hasText: "Lyra 调度" }).locator("select");
     await scheduler.waitFor();
