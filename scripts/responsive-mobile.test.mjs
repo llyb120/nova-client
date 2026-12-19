@@ -114,6 +114,7 @@ let listedThreads = [demoThreadMeta];
 let windowTabs = null;
 let failWindowRead = false;
 let liveTerminals = [];
+let snapshotDelay = 0;
 let invalidateWindowTabs;
 let progressItems;
 let emitProgress;
@@ -143,9 +144,12 @@ function handleMockCommand(cmd, payload) {
       return null;
     }
     case "terminal_runtime_snapshot":
+      if (snapshotDelay > 0) { snapshotDelay--; return []; }
       return liveTerminals;
     case "terminal_attach":
       return { sessionId: payload.id, viewerId: 7, primary: false, altScreen: false, cols: 80, rows: 24 };
+    case "get_agy_terminal_turns":
+      return [{ index: 0, prompt: "已保存的问题", promptTimestamp: 100, response: "保留下来的回答", responseTimestamp: 200 }];
     case "get_settings":
       return mockSettings;
     case "get_status":
@@ -161,7 +165,6 @@ function handleMockCommand(cmd, payload) {
     case "get_logs":
     case "get_achievements":
     case "list_slash_commands":
-    case "get_agy_terminal_turns":
     case "list_skills":
     case "list_achievements":
     case "list_scheduled_tasks":
@@ -977,10 +980,13 @@ async function testMirroredTerminal(page) {
   await page.getByRole("button", { name: "已打开标签", exact: true }).tap();
   await page.locator(".mobile-tab-main").filter({ hasText: shell.title }).tap();
   // Never attach a neighbouring session or launch a second shell on a miss.
-  await page.locator(".workspace-error").filter({ hasText: "目标机没有可连接" }).waitFor();
+  await page.locator(".remote-terminal-notice").filter({ hasText: "目标机终端未运行" }).waitFor();
+  assert.equal(await page.locator(".workspace-error").count(), 0);
+  assert.equal(await page.getByRole("button", { name: "启动新终端" }).count(), 0);
   assert.equal(calls.slice(before).some(([cmd]) => cmd === "terminal_attach"), false);
   liveTerminals = [
     { id: "other-pty", threadId: a.id, running: true },
+    { id: "wrong-kind", threadId: shell.id, cliKind: "codex", running: true },
     { id: "existing-pty", threadId: shell.id, running: false },
   ];
   await page.getByRole("button", { name: "重连终端" }).tap();
@@ -991,9 +997,26 @@ async function testMirroredTerminal(page) {
   await page.locator(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
   assert.deepEqual(calls.slice(before).filter(([cmd]) => cmd === "terminal_attach").map(([,args]) => args.id), ["existing-pty"]);
   assert.equal(calls.slice(before).some(([cmd]) => ["terminal_create", "terminal_close", "create_thread"].includes(cmd)), false);
+  const cli = { ...shell, id: "agy-history", title: "反重力 CLI", terminalConfig: { mode: "antigravity" } };
+  listedThreads = [cli, shell];
+  windowTabs = hostLayout("desktop-pty", 2, listedThreads, cli);
+  const pty = { id: "agy-live", cliKind: "antigravity", threadId: cli.id, running: false };
+  liveTerminals = [pty, { ...pty, id: "duplicate" }];
+  await page.reload();
+  await page.locator(".remote-terminal-notice").filter({ hasText: "无法确定" }).waitFor();
+  await page.locator(".html-turn").filter({ hasText: "保留下来的回答" }).waitFor();
+  assert.equal(await page.locator(".terminal-pip-expanded-dialog,.workspace-error").count(), 0);
+  assert.ok(!calls.slice(before).some(([cmd,p]) => cmd === "terminal_attach" && p.id !== "existing-pty"));
+  liveTerminals = [pty];
+  snapshotDelay = 2;
+  await page.getByRole("button", { name: "重连终端" }).tap();
+  await page.locator(".xterm-rows").filter({ hasText: "HOST PTY" }).waitFor({ state: "attached" });
+  assert.equal(snapshotDelay, 0);
+  assert.deepEqual(calls.slice(before).filter(([cmd]) => cmd === "terminal_attach").map(([,p]) => p.id), ["existing-pty", pty.id]);
+  assert.ok(!calls.slice(before).some(([cmd]) => ["terminal_create", "terminal_write", "terminal_close", "terminal_write_prompt"].includes(cmd)));
   windowTabs = null;
   liveTerminals = [];
-  console.log("PASS mirrored shell uses attach only, even on a missing PTY and retry");
+  console.log("PASS attach-only shell/CLI, ambiguous PTY, readable history and delayed desktop startup");
 }
 
 // Serve the real worker on a shared HTTPS-equivalent (loopback) origin. Two
@@ -1171,6 +1194,14 @@ async function testHttpTerminal(page) {
   for (const thread of listedThreads) {
     await page.getByRole("button", { name: "搜索会话", exact: true }).tap();
     await page.locator(".session-manager-row").filter({ hasText: thread.title }).locator(".session-search-recent-main").tap();
+    await page.locator(".remote-terminal-notice").filter({ hasText: "未运行" }).waitFor();
+    assert.ok(!calls.some(([cmd, p]) => cmd === "terminal_create" && p.threadId === thread.id));
+    const start = page.getByRole("button", { name: thread === cli ? "恢复 CLI 会话" : "启动新终端", exact: true });
+    await start.tap();
+    await page.locator(".web-dialog-modal .secondary").tap();
+    assert.ok(!calls.some(([cmd, p]) => cmd === "terminal_create" && p.threadId === thread.id));
+    await start.tap();
+    await page.getByRole("button", { name: "确认启动" }).tap();
     if (thread === cli) await page.locator('.terminal-pip-icon-btn[aria-label="放大终端"]').tap();
     await page.locator(".xterm-rows:visible").filter({ hasText: "PTY READY" }).waitFor();
     const create = calls.find(([cmd, args]) => cmd === "terminal_create" && args.threadId === thread.id);

@@ -9,6 +9,7 @@ import { hostWindowTabs } from "./starlink/windowTabs";
 import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
 import {
   closeTerminalGroup,
+  noteNewRemoteTerminal,
   dispatchRemoteTerminalAsk,
   dispatchRemoteTerminalCancel,
   dispatchRemoteTerminalSend,
@@ -2472,6 +2473,7 @@ export async function createTerminalThread(
   };
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
+    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {
@@ -2555,6 +2557,7 @@ export async function handoffAgyTerminalThread(
   };
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
+    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {
@@ -2635,6 +2638,7 @@ export async function handoffCodexTerminalThread(
   };
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
+    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {

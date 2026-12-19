@@ -53,6 +53,13 @@ export function isHostWindowThread(threadId: string): boolean {
   return !!hostWindowTabs()?.tabs.some(t => t.threadId === threadId || t.rootId === threadId);
 }
 
+// Standalone/headless history retains its explicit launch action. A
+// pending/failed window read cannot make a mirrored tab launchable.
+export function canStartHistoryTerminal(threadId: string): boolean {
+  const snapshot = hostWindowTabs();
+  return snapshot === unsupported || (!!snapshot?.revision && !isHostWindowThread(threadId));
+}
+
 interface WindowReader {
   target: () => string;
   read: () => Promise<WindowTabs | null>;
@@ -61,6 +68,10 @@ interface WindowReader {
 let reader: WindowReader | undefined;
 let readGeneration = 0;
 let snapshotTarget = "";
+
+export function hostWindowTarget(): string {
+  return reader?.target() ?? "";
+}
 
 export function clearHostWindowTabs() {
   reader = undefined;

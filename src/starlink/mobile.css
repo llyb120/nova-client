@@ -392,7 +392,15 @@
 :root[data-mobile] .composer-bar > * { max-width: 100%; }
 :root[data-mobile] .composer-actions { margin-left: auto; }
 :root[data-mobile] .terminal-pip-expanded-backdrop { padding: 0; }
-:root[data-mobile] .terminal-pip-expanded-dialog { border-radius: 0; }
+:root[data-mobile] .terminal-pip-expanded-dialog { border-radius: 0; min-width: 0; }
+:root[data-mobile] .terminal-pip-expanded-head { gap: 6px; padding-inline: 8px; }
+:root[data-mobile] .terminal-pip-expanded-summary { display: none; }
+:root[data-mobile] .terminal-pip-expanded-actions button { min-width: 40px; min-height: 42px; }
+:root[data-mobile] .html-turn .markdown .codeblock pre { padding-inline-end: 42px; overflow-wrap: anywhere; }
+:root[data-mobile] .workspace-preview .markdown pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+:root[data-mobile] .workspace-terminal-status { min-width: 0; flex-wrap: wrap; }
+:root[data-mobile] .workspace-terminal-status > span { min-width: 0; max-width: 100%; }
+:root[data-mobile] .workspace-terminal-status > span:nth-child(3) { display: none; }
 :root[data-mobile] .terminal-pip-expanded-dialog .terminal-mobile-keys { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
 :root[data-mobile] :is(.terminal-composer textarea, .composer-input, .sl-connect-input) { font-size: 16px; }
 

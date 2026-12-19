@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
-import { createTerminalTab, ensureTerminalTabStarted, getTerminalGroup } from "../terminalSessions";
+import { createTerminalTab, ensureTerminalTabStarted, getTerminalGroup, type TerminalCliKind } from "../terminalSessions";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
 import "./TerminalPipOverlay.css";
@@ -155,6 +155,7 @@ export function TerminalPipOverlay(props: {
   restoreMode?: "pip" | "expanded";
   onModeChange: (mode: TerminalPipMode) => void;
   cliLabel: string;
+  cliKind?: TerminalCliKind | null;
   cwd: string;
   initCommand?: string;
   altScreen?: boolean;
@@ -206,6 +207,7 @@ export function TerminalPipOverlay(props: {
           try {
             const tab = createTerminalTab(group, tid, props.cwd, {
               initCommand: props.initCommand,
+              expectedCli: props.cliKind,
               fontSize: props.fontSize,
               altScreen: props.altScreen,
               allowResume: true,
@@ -401,6 +403,7 @@ export function TerminalPipOverlay(props: {
           class="terminal-pip-expanded-body"
         >
           <WorkspaceTerminal
+            cliKind={props.cliKind}
             threadId={props.threadId}
             cwd={props.cwd}
             initCommand={props.initCommand}
@@ -520,6 +523,7 @@ export function TerminalPipOverlay(props: {
               style={{ transform: `scale(${pipScale().toFixed(4)})` }}
             >
               <WorkspaceTerminal
+                cliKind={props.cliKind}
                 threadId={props.threadId}
                 cwd={props.cwd}
                 initCommand={props.initCommand}
