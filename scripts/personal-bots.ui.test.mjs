@@ -190,7 +190,7 @@ try {
   await label("个人 Bot").waitFor({ timeout: 45000 });
   const initial = await page.locator(".app-main-stage").boundingBox();
   assert.equal(await label("自动模式").count(), 0);
-  await label("无头浏览器（双引擎智能模式）").waitFor({ state: "attached" });
+  assert.equal(await label("无头浏览器（双引擎智能模式）").count(), 0);
   await label("个人 Bot").click();
   await page.evaluate(() => window.noLight = true);
   await create("松");

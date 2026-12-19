@@ -6951,7 +6951,7 @@ pub(crate) async fn ensure_headless_for_url(
         }
         Err(err) => {
             stop_headless(app);
-            let msg = format!("{err}；可在新会话页关闭「无头浏览器」开关改用真实浏览器");
+            let msg = format!("{err}；可在「设置 → 浏览器 / 电脑」选择「仅有头」改用真实浏览器");
             *mgr.failure.lock().unwrap() = Some((msg.clone(), Instant::now()));
             Err(msg)
         }
