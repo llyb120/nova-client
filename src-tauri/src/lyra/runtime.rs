@@ -918,6 +918,8 @@ impl LyraRuntime {
                         "needs_confirmation"
                     } else if event["botHandoff"] == true {
                         "bot_handoff"
+                    } else if event["botQuickAnswer"] == true {
+                        "bot_quick_answer"
                     } else {
                         "end_turn"
                     };

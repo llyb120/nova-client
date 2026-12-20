@@ -23,21 +23,25 @@ try {
     const api=window.__TAURI_INTERNALS__, base=api.invoke;
     const log=[], brains=new Map();
     api.invoke=async(cmd,a={})=>{
-      if (cmd==="bot_drive_listing") {
-        log.push(["probe",a.drive]);
-        if(a.drive==="C") return {kind:"blocked",text:"目标机拒绝访问"};
-        if(a.drive==="E") return {kind:"delegate"};
-        if(a.drive==="F") { await new Promise(r=>window.unblock=r); return {kind:"delegate"}; }
-        return {kind:"answer",text:"[目录] Documents\n[文件] test.txt"};
+      if(cmd==="bot_drive_listing") {
+        log.push(["disk",a.drive]);
+        return {kind:"answer",text:"[目录] Documents"};
       }
       if(cmd==="create_thread" && a.botBrain) {
         const t={...await base(cmd,a), id:crypto.randomUUID(),botBrain:true,items:[]}; brains.set(t.id,t);log.push(["brain"]);return structuredClone(t);
       }
       if(cmd==="send_prompt" && brains.has(a.threadId)){
         const t=brains.get(a.threadId),n=t.items.length;
-        const terminal=a.text.endsWith("检查等待审批")?"needs_confirmation":a.text.endsWith("检查模拟授权失败")?"error":a.text.includes("检查示例文件集合")?"bot_handoff":"end_turn";
-        if(terminal==="error")t.items.push({id:n+1,type:"system",level:"error",text:"目标机拒绝访问"});
-        else t.items.push({id:n+1,type:"assistant",text: terminal==="end_turn"?"你好，我们聊聊。":"这不是可以当作完成的结果"});
+        log.push(["model",a.text.slice(a.text.lastIndexOf("【用户消息】"))]);
+        const request=a.text.slice(a.text.lastIndexOf("【用户消息】")).split("\n").at(-1);
+        const deny=request==="检查模拟授权失败";
+        const terminal=request==="检查等待审批"?"needs_confirmation":deny?"error":
+          /太大的文档|检查示例文件集合|检查无法及时完成|递归扫描|查询但不要委派/.test(request)?"bot_handoff":
+          /第3行|文件大小|仓库分支|输出原文/.test(request)?"bot_quick_answer":"end_turn";
+        if(request==="检查无法及时完成") await new Promise(r=>window.unblock=r);
+        const quick=request.includes("第3行")?"READY=true":request.includes("文件大小")?"52 字节":request.includes("仓库分支")?"develop":"{\"action\":\"start\",\"title\":\"不得派单\"}";
+        if(deny)t.items.push({id:n+1,type:"system",level:"error",text:"目标机拒绝访问"});
+        else t.items.push({id:n+1,type:"assistant",text:terminal==="bot_quick_answer"?quick:terminal==="end_turn"?"你好，我们聊聊。":"这不是可以当作完成的结果"});
         t.items.push({id:n+2,type:"turn",stopReason:terminal});return;
       }
       if(cmd==="get_thread" && brains.has(a.threadId)) return structuredClone(brains.get(a.threadId));
@@ -49,25 +53,39 @@ try {
     const lines=()=>rt.bots().find(b=>b.id===id).lines;
     const last=()=>lines().at(-1).text;
     const send=(s,key=crypto.randomUUID(),images=[])=>rt.send(id,s,undefined,key,images);
-    await send("查D盘目录");const fast={text:last(),operations:[...log]};
-    const replay=crypto.randomUUID(); await send("查E盘目录",replay);const afterOverflow=log.filter(x=>x[0]==="work").length;
-    const replayResult=await send("查E盘目录",replay);
-    await send("查C盘目录");const denied=last();
-    const pending=send("查F盘目录");while(!window.unblock)await new Promise(r=>setTimeout(r,5));await rt.stopBotTurn(id);window.unblock();await pending;
-    const cancelled=last(),beforeChat=log.filter(x=>x[0]==="work").length;
+    await send("把 notes.md 第3行给我");const read=last();
+    await send("文件大小是多少");const info=last();
+    await send("当前仓库分支是哪个");const git=last();
+    await send("读取输出原文");const literal=last();
+    await send("看看 D 盘的一级目录");const disk=last();
+    const fastWork=log.filter(x=>x[0]==="work").length;
+    const replay=crypto.randomUUID();await send("读取一个太大的文档",replay);
+    const afterOverflow=log.filter(x=>x[0]==="work").length;
+    const replayResult=await send("读取一个太大的文档",replay);
+    const pending=send("检查无法及时完成");
+    while(!window.unblock)await new Promise(r=>setTimeout(r,5));
+    await rt.stopBotTurn(id);
+    window.unblock();await pending;
+    const cancelled=last();
     await send("你好");const chat=last();
+    const blocked=log.filter(x=>x[0]==="work").length;
     const image={mimeType:"text/plain",name:"fixture.txt",data:"Ym90"};
-    await send("检查示例文件集合",crypto.randomUUID(),[image]);const work=log.filter(x=>x[0]==="work").at(-1)?.[1];
+    await send("检查示例文件集合",crypto.randomUUID(),[image]);
+    const work=log.filter(x=>x[0]==="work").at(-1)?.[1];
     const forwarded=window.calls.find(c=>c.cmd==="send_prompt" && c.threadId===work);
-    await send("检查模拟授权失败"); const deniedNative=last(); await send("检查等待审批");const waiting=last();
+    await send("检查模拟授权失败");const denied=last();
+    await send("检查等待审批");const waiting=last();
+    await send("查询但不要委派");const noHandoff=last();
     await send("帮我递归扫描整个目录");const finalCount=log.filter(x=>x[0]==="work").length;
-    return {tail:lines().slice(-14).map(l=>l.text),fast,afterOverflow,replayResult,cancelled,denied,beforeChat,chat,forwarded,deniedNative,waiting,finalCount,log};
+    return {read,info,git,literal,disk,fastWork,afterOverflow,replayResult,cancelled,chat,blocked,forwarded,denied,waiting,noHandoff,finalCount,log};
   });
-  if(result.finalCount!==3) console.error(result);
-  assert.deepEqual(result.fast.operations,[["probe","D"]]);assert.match(result.fast.text,/Documents/);
+  if(result.finalCount!==3)console.error(result);
+  assert.equal(result.read,"READY=true");assert.equal(result.info,"52 字节");assert.equal(result.git,"develop");
+  assert.match(result.literal,/不得派单/);assert.match(result.disk,/Documents/);assert.equal(result.fastWork,0);
+  assert.deepEqual(result.log.filter(x=>x[0]==="disk"),[["disk","D"]]);
   assert.equal(result.afterOverflow,1);assert.equal(result.replayResult,false);
-  assert.match(result.denied,/拒绝/);assert.match(result.cancelled,/已停止/);assert.equal(result.beforeChat,1);
-  assert.match(result.chat,/我们聊聊/);assert.match(result.forwarded.text,/检查示例文件集合/);
-  assert.match(result.waiting,/原会话确认/);assert.equal(result.forwarded.images[0].data,"Ym90");assert.match(result.deniedNative,/拒绝/);assert.equal(result.finalCount,3);
-  console.log("PASS: actual app send entry • fast/overflow/replay/denial/cancel/chat/native handoff with attachment/explicit long task");
+  assert.match(result.cancelled,/已停止/);assert.match(result.chat,/我们聊聊/);assert.equal(result.blocked,1);
+  assert.match(result.forwarded.text,/检查示例文件集合/);assert.equal(result.forwarded.images[0].data,"Ym90");
+  assert.match(result.denied,/拒绝/);assert.match(result.waiting,/原会话确认/);assert.match(result.noHandoff,/没另开/);assert.equal(result.finalCount,3);
+  console.log("PASS: app entry • read/file metadata/Git HEAD/no action injection/limit and replay/cancellation/chat/attachment/denial/approval/explicit handoff refusal");
 } finally {sqlite.close();await browser?.close();await server.close();}

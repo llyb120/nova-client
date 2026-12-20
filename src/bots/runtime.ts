@@ -1,4 +1,4 @@
-import { formatDriveListing, driveLookup, clearLongWork, forbidsDelegation, type Probe } from "./quickTurn";
+import { explicitDriveRoot, literalDriveListing, forbidsDelegation, type Probe } from "./quickTurn";
 import { hostStore, type Summary } from "./hostStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -58,6 +58,7 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
 }
 const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
 const handoff = Symbol("bot_handoff");
+type BrainReply = string | typeof handoff | { quickAnswer: string };
 const activeTurnCancels = new Map<string, () => Promise<void>>();
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean) {
@@ -712,7 +713,7 @@ function buildBrainPrompt(
       `你是「${bot.name}」，用户的长期个人 AI 助手（运行在 Nova ${engine === "cli" ? "AI CLI" : "原生 Lyra"} 会话引擎上）。`,
       "平时像长期默契的个人助手一样直接用自然中文回复，先给结论再补充要点，支持 Markdown 排版。",
       "核心分工原则（一下子就能做的自己做，否则调度工作会话去做）：",
-      "- **自己直接完成**：闲聊、讨论、问答、建议，以及 至多一次快速只读查看（如列一级目录、读一个小文件）。不要尝试第二种方法，不要在聊天中执行命令、修改或长扫描。拿到完整结果就回答，不要为了简单查看而派单，也不要附带 nova-action。",
+      "- **自己直接完成**：聊天、讨论、问答、建议照常。现有工具一次能安全、快速查到结果，就实际调用后直接回答；不要为了用工具而派单。需要再执行、查很多东西或主动等待的工作交给普通会话，不要在聊天里换工具绕圈。",
       "- **调度独立工作会话（任务）**：凡是涉及写代码、修 Bug、功能开发、重构、多文件改动、清理代码、跑构建/测试套件、提交/合并/发布、或长耗时多步排查，以及需要续接已有工作会话的补充/纠偏，**不要在当前聊天大脑里硬扛**——先用一两句话向用户说明你准备怎么安排，然后在回复末尾附带一个代码块交给工作会话执行：",
       "```nova-action",
       '{"action":"start"|"continue"|"ask","title":"简短标题","cwd":"目标项目绝对路径（若已知）","brief":"基于前文讨论整理的目标、约束、涉及文件与思路","acceptance":"期望的验证或交付标准（可选）","reply":"给用户的简短自然说明（可选）"}',
@@ -810,7 +811,8 @@ async function waitCliBrainReply(botId: string, threadId: string, beforeTurns: n
       await new Promise(r => window.setTimeout(r, 500));
     }
     if (cancelled) throw Error("对话已停止");
-    if (lastText) return lastText;
+    // Timeout does not prove a CLI tool has stopped. Never interpret a partial
+    // reply as authorization to replay the work in a new session.
     throw Error("CLI 大脑响应超时，可打开底层会话查看进度。");
   } finally {
     activeTurnCancels.delete(botId);
@@ -823,7 +825,7 @@ async function waitLyraBrainReply(
   threadId: string,
   afterItemId: number,
   timeoutMs = 180_000,
-): Promise<string | typeof handoff> {
+): Promise<BrainReply> {
   let deadline = Date.now() + timeoutMs;
   let cancelled = false;
   activeTurnCancels.set(botId, async () => {
@@ -888,7 +890,7 @@ async function waitLyraBrainReply(
             .map(item => item.text.trim())
             .filter(Boolean)
             .join("\n\n");
-          if (answer) return answer;
+          if (answer) return turn.type === "turn" && turn.stopReason === "bot_quick_answer" ? { quickAnswer: answer } : answer;
           if (errItem && errItem.type === "system") throw Error(errItem.text);
           throw Error("Bot 未返回可用的回答");
         }
@@ -910,7 +912,7 @@ async function runBotBrain(
   images: PromptImage[],
   briefing?: TurnBriefing,
   extraPacket?: Record<string, unknown>,
-): Promise<{ raw: string | typeof handoff; modelLabel: string }> {
+): Promise<{ raw: BrainReply; modelLabel: string }> {
   const brain = bot.brain;
 
   if (brain?.mode === "cli") {
@@ -1096,14 +1098,6 @@ async function sendLocal(
   try {
     if(await storage.line(id,requestId)) return false;
     const historical = replyTo?.kind==="message" ? await storage.line(id,replyTo.id) : null;
-    // Pre-check lightweight scene only when the Bot uses the default lightweight brain.
-    const currentBot = bots().find(b => b.id === id);
-    const lookup = !images.length && !replyTo && !override ? driveLookup(input) : undefined;
-    const longWork = clearLongWork(input);
-    if (!lookup && !longWork && (!currentBot?.brain || currentBot.brain.mode === "lightweight")) {
-      const lw = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
-      if (!lw || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
-    }
     const snapshot = await edit(id, bot => {
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
@@ -1131,28 +1125,29 @@ async function sendLocal(
     if (!referencedId(reference) && (route.named || route.matches.length || route.follows || route.shortAnswer)) {
       extraPacket = { candidateSessions: routePacket(route) };
     }
+    const driveGrant = !images.length && !replyTo && !override ? explicitDriveRoot(input) : undefined;
     const sendToWork = (): Decision => {
       if (forbidsDelegation(input)) return {action:"chat",title:"",reply:"这项没能在一次快查里完成。按你的要求，我没另开会话。"};
-      if (lookup) return {action:"start",title:`查看 ${lookup.drive} 盘一级目录`};
-      return decide(JSON.stringify({action:"start",title:input.slice(0,56)}), input, undefined, reference, route);
+      return driveGrant
+        ? {action:"start",title:"查看 "+driveGrant.drive+" 盘一级目录"}
+        : decide(JSON.stringify({action:"start",title:input.slice(0,56)}), input, undefined, reference, route);
     };
     let model = "";
     let decision: Decision;
     let sawAttachments = false;
+    let quickAnswer = false;
     if (userLine?.preference) {
       decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
-    } else if (lookup) {
+    } else if (driveGrant) {
       checkTurn();
-      setBotBrainLive(id,{phase:"正在查看一级目录…"});
+      setBotBrainLive(id, {phase:"正在查看目标机..."});
       let result: Probe;
-      try { result = await invoke<Probe>("bot_drive_listing", lookup); }
-      finally { setBotBrainLive(id,undefined); }
+      try { result = await invoke<Probe>("bot_drive_listing", driveGrant); }
+      finally { setBotBrainLive(id, undefined); }
       checkTurn();
+      quickAnswer = result.kind === "answer";
       decision = result.kind === "delegate" ? sendToWork() : {action:"chat",title:"",
-        reply:result.kind==="blocked"?result.text:formatDriveListing(lookup.drive, publicText(result.text))};
-    } else if (longWork) {
-      checkTurn();
-      decision = sendToWork();
+        reply:result.kind==="blocked" ? result.text : literalDriveListing(driveGrant.drive, publicText(result.text)) };
     } else {
       checkTurn();
       const briefing = parseTurnBriefing(snapshot);
@@ -1160,7 +1155,16 @@ async function sendLocal(
       model = brainResult.modelLabel;
       sawAttachments = brainResult.raw !== handoff;
       checkTurn();
-      decision = brainResult.raw === handoff ? sendToWork() : decide(brainResult.raw, input, undefined, reference, route);
+      if (brainResult.raw === handoff) {
+        decision = sendToWork();
+      } else if (typeof brainResult.raw === "object") {
+        // A verified quick-tool answer is content, not a dispatch packet, even if
+        // the file contained JSON/action fences. Do not extract memory from it.
+        quickAnswer = true;
+        decision = { action:"chat", title:"", reply:publicText(brainResult.raw.quickAnswer) };
+      } else {
+        decision = decide(brainResult.raw, input, undefined, reference, route);
+      }
     }
 
     if (decision.action !== "chat" && forbidsDelegation(input)) {
@@ -1183,10 +1187,10 @@ async function sendLocal(
           const topic = referencedId(reference) ?? (route.matches.length === 1 ? route.matches[0].id : undefined);
           if (topic && bot.tasks.some(task => task.id === topic && task.linked)) entry.topicTask = topic;
         }
-        if (lookup && entry) entry.privateContext = true;
-        bot.context.push({ role: "assistant", content: lookup ? "已反馈目标机快查结果。" : decision.reply });
+        if (quickAnswer && entry) entry.privateContext = true;
+        bot.context.push({ role: "assistant", content: quickAnswer ? "已反馈目标机快查结果。" : decision.reply });
       });
-      if (!lookup && !userLine?.preference && snapshot.remember) {
+      if (!quickAnswer && !userLine?.preference && snapshot.remember) {
         void maybeExtractMemories(id, request, input, decision.reply);
       }
       return true;

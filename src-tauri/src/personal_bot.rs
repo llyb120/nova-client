@@ -64,7 +64,7 @@ pub fn personal_bot_lightweight(state: State<'_, AppState>) -> Result<String, St
 
 #[tauri::command]
 pub async fn bot_drive_listing(drive: String, only: String) -> Result<crate::bot_probe::Probe, String> {
-    crate::bot_probe::bot_drive_listing(drive, only).await
+    crate::bot_probe::explicit_drive_root(drive, only).await
 }
 
 #[tauri::command]
