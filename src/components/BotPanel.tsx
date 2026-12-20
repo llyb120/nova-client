@@ -15,7 +15,7 @@ import {
   setCreatingPane, setPanel, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
 import { PermissionCard } from "./PermissionCard";
-import { ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, refreshDirectory, remoteIndexSession, remoteSession, unreadLines, waiting } from "../bots/viewer";
+import { ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, pairedBotTarget, readyToWrite, refreshDirectory, retainedTarget, retainTarget, suspendViewer, remoteIndexSession, remoteSession, unreadLines, waiting } from "../bots/viewer";
 import { mobileNavOpen } from "../responsive";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import { active, phases, selectedTask, sensitive, workMatters, type AskForm, type BotBrainConfig, type BrainMode, type ReplyTarget, type Task } from "../bots/conversation";
@@ -158,7 +158,7 @@ function Settings(props: { bot?: View; close: () => void }) {
   createEffect(() => !id && !botId() && !name().trim() && directory()[0]?.id,
     first => { if (first) select(first); });
   const request = uuid();
-  const session = remoteSession();
+  const targetScope = pairedBotTarget();
   const [profile, setProfile] = createSignal<SessionProfile>();
   const [auto, setAuto] = createSignal(props.bot?.remember ?? true);
   const initialBrain = props.bot?.brain;
@@ -206,7 +206,7 @@ function Settings(props: { bot?: View; close: () => void }) {
     props.close();
   };
   const save = async () => {
-    if (saving() || !ready() || session !== remoteSession()) return;
+    if (saving() || !ready() || targetScope !== pairedBotTarget()) return;
     setSaving(true);
     try {
       if (id) await saveBot({ name: name().trim(), remember: auto(), profile: profile(), brain: buildBrain() }, id, revision!);
@@ -535,7 +535,7 @@ function Conversation(props: { bot: View }) {
   const draftKey = "nova.bot.draft." + id;
   const requestKey = "nova.bot.request." + id;
   const desktop = localBots();
-  const session = remoteSession();
+  const targetScope = pairedBotTarget();
   let requestId = (desktop ? localStorage.getItem(requestKey) : drafts.get(id)?.request) ?? uuid();
   // A reload can race the response after the request was already committed.
   if (props.bot.lines.some(l => l.id === requestId)) {
@@ -561,7 +561,7 @@ function Conversation(props: { bot: View }) {
     if (draft() !== v) requestId = uuid();
     setDraft(v);
     if (!desktop) {
-      if (!session || session !== remoteSession()) return;
+      if (!targetScope || targetScope !== pairedBotTarget()) return;
       if (v && !sensitive(v)) drafts.set(id, { request: requestId, text: v });
       else drafts.delete(id);
       return;
@@ -590,6 +590,8 @@ function Conversation(props: { bot: View }) {
     composerInput?.focus();
   };
   const submit = async () => {
+    const session = remoteSession();
+    if (!desktop && (targetScope !== pairedBotTarget() || !readyToWrite(id))) return;
     const input = draft(), model = override(), key = requestId, target = replyTo(), files = attachments();
     if (submitting() || sent() || props.bot.pending || (!input.trim() && !files.length)) return;
     setSubmitting(true);
@@ -612,7 +614,7 @@ function Conversation(props: { bot: View }) {
   // Drop the attachment draft only after the work session acknowledges handoff.
   createEffect(() => {
     const info = sent();
-    if (!info || session !== remoteSession()) return;
+    if (!info || (!desktop && (targetScope !== pairedBotTarget() || !readyToWrite(id)))) return;
     const turn = props.bot.lines.find(l => l.id === info.key);
     if (!turn || props.bot.pending === info.key) return;
     if (!turn.filesForwarded && props.bot.tasks.some(t => t.request === info.key && t.phase === "starting")) return;
@@ -633,6 +635,8 @@ function Conversation(props: { bot: View }) {
     }
   });
   const choose = async (task: Task, open = true) => {
+    const session = remoteSession();
+    if (!desktop && (targetScope !== pairedBotTarget() || !readyToWrite(id))) return;
     if (props.bot.selected !== task.id) await change(id, {kind: "select", task: task.id});
     if (waiting().includes(task.id)) await restoreApproval(id, task.id);
     if (!open || !task.linked || !available() || session !== remoteSession()) return;
@@ -690,7 +694,7 @@ function Conversation(props: { bot: View }) {
   createEffect(
     () => {
       const brainId = props.bot.brainThreadId;
-      return !desktop && brainId && waiting().includes(brainId) && !state.permissions.some(p => p.threadId === brainId) ? brainId : "";
+      return !desktop && readyToWrite(id) && brainId && waiting().includes(brainId) && !state.permissions.some(p => p.threadId === brainId) ? brainId : "";
     },
     brainId => {
       if (brainId) void restoreApproval(id, brainId).catch(() => {});
@@ -890,7 +894,7 @@ function Conversation(props: { bot: View }) {
         }} />
       <div class="bot-row">
         <button type="button" aria-label="添加附件" title="添加图片或文件" onClick={() => void attach.pickFiles().catch(notifyError)}><IconPaperclip size={16} /></button>
-        <button class="bot-primary" aria-label="发送给 Bot" disabled={(!draft().trim() && !attachments().length) || submitting() || !!sent() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
+        <button class="bot-primary" aria-label="发送给 Bot" disabled={(!desktop && !readyToWrite(id)) || (!draft().trim() && !attachments().length) || submitting() || !!sent() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
       </div>
     </div>
   </>;
@@ -981,6 +985,9 @@ function BotPane(props: { id: string; single: boolean }) {
         ><IconX size={16} /></button>
       </header>
       <RemoteReadError />
+      <Show when={bot() && !localBots() && !readyToWrite(props.id) && !notice()}>
+        <small role="status">正在重新连接目标机，草稿已保留。</small>
+      </Show>
       <Show when={bot()?.id} keyed fallback={<Show when={!notice()}><p class="bot-loading">正在读取目标机 Bot…</p></Show>}>
         {id => <>
           <div class="bot-row bot-nav">
@@ -1011,17 +1018,45 @@ export function BotPanel() {
   const owner = createMemo(localBots);
   const sessionId = createMemo(remoteSession);
   createEffect(owner, local => local ? watchBots() : undefined);
-  createEffect(sessionId, session => {
-    if (!session) return;
-    const clear = () => {
-      setPanel(false); setBotId(""); clearViewer(true); clearRestoredApprovals(); scrollPositions.clear();
-    };
-    window.addEventListener("pagehide", clear);
-    return () => {
-      window.removeEventListener("pagehide", clear);
-      if (panel()) notifyError("Bot 连接已结束，请重新连接目标机后打开 Bot 并核对列表。");
-      clear();
-    };
+  const leaveTarget = () => {
+    retainTarget(undefined); setPanel(false); setBotId(""); clearViewer(true);
+    clearRestoredApprovals(); scrollPositions.clear();
+  };
+  createEffect(() => [pairedBotTarget(), sessionId(), outdatedHost()] as const, ([target, session, outdated]) => {
+    const old = retainedTarget();
+    if (old && (old !== target || outdated)) leaveTarget();
+    if (session) retainTarget(target);
+  });
+  // Token rotation revokes RPC authority even if the view stays mounted.
+  createEffect(sessionId, session => session ? () => { suspendViewer(); clearRestoredApprovals(); } : undefined);
+  let wake: number | undefined;
+  const resume = () => {
+    if (wake !== undefined || !retainedTarget() || document.hidden) return;
+    wake = window.setTimeout(() => {
+      wake = undefined;
+      if (!sessionId() || document.hidden) return;
+      void refreshDirectory();
+      if (panel() && (!remoteIndexSession() || openBotIds().length)) void sync();
+    }, 0);
+  };
+  const visibility = () => {
+    if (document.hidden && retainedTarget()) { suspendViewer(); clearRestoredApprovals(); }
+    else resume();
+  };
+  const hide = (e: PageTransitionEvent) => {
+    if (!retainedTarget()) return;
+    if (e.persisted) { suspendViewer(); clearRestoredApprovals(); }
+    else leaveTarget();
+  };
+  window.addEventListener("pagehide", hide);
+  window.addEventListener("pageshow", resume);
+  document.addEventListener("visibilitychange", visibility);
+  onCleanup(() => {
+    window.removeEventListener("pagehide", hide);
+    window.removeEventListener("pageshow", resume);
+    document.removeEventListener("visibilitychange", visibility);
+    window.clearTimeout(wake);
+    if (retainedTarget()) leaveTarget();
   });
   const readingSession = createMemo(() =>
     (remoteIndexSession() ? openBotIds().length > 0 : panel()) ? sessionId() : undefined);

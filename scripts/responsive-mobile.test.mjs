@@ -138,6 +138,8 @@ let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ t
 let legacyBots = [{ id: "host-bot", name: "配对助手", body: "目标机历史" },
   { id: "second-bot", name: "第二助手", body: "第二段聊天" }];
 let otherBots = [{ id: "host-bot", name: "另一目标机助手", body: "另一目标机正文" }];
+let nativeBrainApproval;
+const nativeBrainId = "paired-bot-native-brain";
 let rejectedBotRead = "";
 let rejectedBotIndex = false;
 let holdBotReply;
@@ -165,14 +167,26 @@ function handleMockCommand(cmd, payload, device) {
         list.push({ id: request, name, body: "网页新建正文" });
         return request;
       }
+      if (kind === "send") return true; // Host receipt; tests count writes at the real relay boundary.
+      if (kind === "approval") {
+        assert.deepEqual([device, payload.action.id, payload.action.task], ["A", "host-bot", nativeBrainId]);
+        return nativeBrainApproval ? [nativeBrainApproval] : [];
+      }
       if (kind === "memory") return { items: [{key:"时区", value:"测试地区", scope:"", kind:"fact", version:1}], more:false };
       assert.equal(kind, "read");
       if (rejectedBotRead && rejectedBotRead === payload.action.id) throw Error("Synthetic read error");
       const entry = list.find(b => b.id === payload.action.id) ?? list[0];
-      if (!entry || (revision === 1 && entry.id === payload.action.id)) return { index };
-      return { index, lineCount:1, taskCursor:0, bot: {
+      const brain = device === "A" && entry?.id === "host-bot" && entry.padded;
+      const waiting = brain && nativeBrainApproval ? [nativeBrainId] : [];
+      if (!entry || (revision === 1 && entry.id === payload.action.id)) return { index, waiting };
+      const lines = entry.padded ? Array.from({length:24}, (_,i) => ({
+        id:"history-"+i, role:"assistant", text:"长聊天第 " + i + " 条。".repeat(40),
+      })) : [];
+      lines.push({id:"host-line", role:"assistant", text:entry.body});
+      return { index, waiting, lineCount:lines.length, taskCursor:0, bot: {
         id:entry.id, name:entry.name, revision:1, remember:true, tasks:[],
-        lines:[{id:"host-line",role:"assistant",text:entry.body}],
+        ...(brain ? { brainThreadId:nativeBrainId } : {}),
+        lines,
       }};
     }
     case "edit_host_window_tab": {
@@ -1196,6 +1210,17 @@ async function testWritableHostTabs(page) {
 }
 
 async function testPairedBot(page) {
+  await page.addInitScript(() => {
+    const NativeSocket = window.WebSocket;
+    let client;
+    window.dropBotSocket = () => client.close(4001, "simulated background suspension");
+    window.WebSocket = class extends NativeSocket {
+      constructor(...args) {
+        super(...args);
+        if (new URL(this.url).pathname === "/v2/starlink/client") client = this;
+      }
+    };
+  });
   const [a] = restoredThreads;
   const button = name => page.getByRole("button", {name, exact:true});
   const prior = calls.length;
@@ -1207,6 +1232,7 @@ async function testPairedBot(page) {
   await button("个人 Bot").tap();
   await page.getByText(/请升级目标机 Nova/).first().waitFor();
   assert.deepEqual(actions(), [], "old Bot host requires upgrade before creating");
+  legacyBots[0].padded = true;
   windowTabs = { ...windowTabs, personalBots:2 };
   await page.reload();
   await button("打开导航").tap();
@@ -1237,16 +1263,106 @@ async function testPairedBot(page) {
   assert.equal(await page.evaluate(async () =>
     (await indexedDB.databases()).some(d => d.name === "nova-personal-bots") ||
     JSON.stringify([localStorage, sessionStorage]).includes("临时私人草稿")), false);
-  windowTabs = {...windowTabs, editSession:"next",revision:3};
-  invalidateWindowTabs();
-  await page.locator(".bot-panel").waitFor({state:"detached"});
-  await button("打开导航").tap();
-  await button("个人 Bot").tap();
-  await draft.waitFor();
-  assert.equal(await draft.inputValue(), "");
-  assert.ok(!actions().includes("send"));
+  const send = button("发送给 Bot");
+  const original = await draft.elementHandle();
+  const scroll = await page.locator(".bot-history").evaluate(el => {
+    el.scrollTop = 95; el.dispatchEvent(new Event("scroll"));
+    return el.scrollTop;
+  });
+  assert.ok(scroll > 0, "fixture has a scrollable Bot conversation");
+  const hostCalls = () => calls.slice(prior).filter(([cmd]) => cmd === "host_bot_request").map(([, p]) => p);
+  const wait = async condition => {
+    for (let n=0; n<160; n++) { if (condition()) return; await page.waitForTimeout(40); }
+    assert.fail("Expected the paired Host request");
+  };
+  let heldRead, lostAck;
+  try {
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !heldRead) { heldRead = reply; return true; }
+      return false;
+    };
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted:true}));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted:true}));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await wait(() => heldRead);
+    assert.equal(await send.isDisabled(), true, "cached content is read-only until the fresh snapshot");
+    assert.equal(await draft.inputValue(), "临时私人草稿");
+    heldRead(); holdBotReply = undefined;
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="发送给 Bot"]').disabled);
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "send") { lostAck = reply; return true; }
+      return false;
+    };
+    await send.tap(); await wait(() => lostAck);
+    await draft.fill("断线前新写的草稿");
+    windowTabs = {...windowTabs, editSession:"next",revision:3};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => hostCalls().some(p=>p.session === "next" && p.action.kind === "read" && p.action.revision === undefined));
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="发送给 Bot"]').disabled);
+    lostAck(); holdBotReply = undefined;
+    assert.ok(await original.evaluate(node => node === document.querySelector('textarea[aria-label="Bot 消息"]')),
+      "same-host reconnect preserves the conversation DOM");
+    assert.equal(await draft.inputValue(), "断线前新写的草稿");
+    assert.ok(Math.abs(await page.locator(".bot-history").evaluate(el => el.scrollTop) - scroll) <= 2,
+      "retain the reading position rather than jumping to the newest reply");
+    assert.equal(hostCalls().filter(p=>p.action.kind === "send").length, 1, "never replay an uncertain write");
+    await send.tap();
+    await page.waitForFunction(() => document.querySelector('textarea[aria-label="Bot 消息"]').value === "");
+    assert.deepEqual(hostCalls().filter(p=>p.action.kind === "send").map(p=>[p.session,p.action.text]), [
+      ["phone","临时私人草稿"], ["next","断线前新写的草稿"],
+    ]);
+    // The Host gets a native-brain approval while the phone's stream is disconnected.
+    nativeBrainApproval = {
+      threadId:nativeBrainId, requestKey:"paired-native-permission",
+      toolCall:{ title:"测试操作待确认", rawInput:"fixture only" },
+      options:[{ optionId:"once", name:"本次允许", kind:"allow_once" }],
+    };
+    const card = page.locator(".bot-inline-approval");
+    const decisions = () => hostCalls().filter(p => p.action.kind === "respond_approval");
+    const approvalReads = () => hostCalls().filter(p => p.action.kind === "approval");
+    let reconnectRead;
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !reconnectRead) { reconnectRead = reply; return true; }
+      return false;
+    };
+    windowTabs = {...windowTabs, editSession:"brain-pending",revision:4};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => reconnectRead);
+    assert.equal(await card.count(), 0);
+    assert.equal(approvalReads().length, 0, "no approval lookup before the fresh Bot snapshot");
+    reconnectRead(); holdBotReply = undefined;
+    await card.getByText("需要确认 · 测试操作待确认").waitFor();
+    assert.equal(await card.count(), 1, "restore exactly one current Host approval");
+    assert.deepEqual(approvalReads().map(p => p.session), ["brain-pending"]);
+    assert.equal(decisions().length, 0, "reading never answers or replays a permission");
+
+    // Resolve on the desktop while the phone loses its connection again.
+    nativeBrainApproval = undefined;
+    reconnectRead = undefined;
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !reconnectRead) { reconnectRead = reply; return true; }
+      return false;
+    };
+    windowTabs = {...windowTabs, editSession:"brain-resolved",revision:5};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => reconnectRead);
+    await card.waitFor({state:"detached"});
+    await draft.fill("保留这条草稿");
+    assert.equal(await send.isDisabled(), true);
+    reconnectRead(); holdBotReply = undefined;
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="发送给 Bot"]').disabled);
+    assert.equal(await card.count(), 0, "an approval resolved by the Host stays gone after reconnect");
+    assert.deepEqual(approvalReads().map(p => p.session), ["brain-pending"]);
+    assert.equal(decisions().length, 0);
+    assert.equal(await draft.inputValue(), "保留这条草稿");
+  } finally {
+    holdBotReply = undefined; nativeBrainApproval = undefined;
+    delete legacyBots[0].padded; await original.dispose();
+  }
   await button("退出 Bot 模式").tap();
-  console.log("PASS paired phone Bot demand reads, tab updates and connection cleanup");
+  console.log("PASS paired phone Bot on-demand reads, BFCache, socket rotation, stable draft, current approval and no write replay");
 }
 
 async function testBotSidebarAndRecovery(page) {

@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
-import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, remoteSession } from "./viewer";
+import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, readyToWrite, remoteSession, visibleRemote, waiting } from "./viewer";
 import { expire, ingestExtractedMemories, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
@@ -63,7 +63,7 @@ export function setPanel(open: boolean) {
     setCreatingPane(true);
   }
 }
-export const available = () => localBots() || !!remoteSession();
+export const available = () => localBots() || visibleRemote();
 const [hostIndex, setHostIndex] = createSignal<Summary[]>([]);
 const browsingHistory = new Set<string>();
 function trimHistory(id?: string) {
@@ -75,7 +75,7 @@ export const directory = () => localBots() ? hostIndex() : entries();
 export const localUnread = (id:string) => Math.max(0,(counts()[id] ?? 0) - (bots().find(b=>b.id===id)?.lines.length ?? 0));
 export const getBotView = (id: string): View | undefined => localBots()
   ? bots().find(b => b.id === id)
-  : remoteSession() && detail()?.id === id ? detail() : undefined;
+  : visibleRemote() && detail()?.id === id ? detail() : undefined;
 export const current = (): View | undefined => getBotView(botId());
 export const notifyError = (e: unknown) => showToast(String(e));
 
@@ -1119,6 +1119,7 @@ export async function sync(id = botId()) {
   const current = () => panel() && remoteSession() === session && botId() === id;
   const next = await refresh(id, current);
   if (next === undefined || !current()) return false;
+  clearRestoredApprovals(waiting());
   if (next !== id) setBotId(next);
   const open = openBotIds();
   // Reassigning a fresh array at every poll used to restart the panel's
@@ -1178,23 +1179,29 @@ export function send(
     : remote<boolean>({kind: "send", id, revision: revisionOf(id), text, override, request, images, replyTo});
 }
 
-// Only rehydrate a missed event when the user opens that specific work
-// session. The normal permission card and native single-use resolver own it.
-const restoredKeys = new Set<string>();
-export function clearRestoredApprovals() {
+// These cards came from the selected Host, not from local permission events.
+// A fresh snapshot can prune them; disconnect discards all restored cards.
+const restoredKeys = new Map<string, string>();
+export function clearRestoredApprovals(waitingThreads: readonly string[] = []) {
   if (!restoredKeys.size) return;
-  const keys = new Set(restoredKeys);
-  restoredKeys.clear();
-  setState(s => { s.permissions = s.permissions.filter(p => !keys.has(p.requestKey)); });
+  const keys = new Set<string>();
+  for (const [key, thread] of restoredKeys) {
+    if (waitingThreads.includes(thread)) continue;
+    restoredKeys.delete(key);
+    keys.add(key);
+  }
+  if (keys.size) setState(s => { s.permissions = s.permissions.filter(p => !keys.has(p.requestKey)); });
 }
 
 export async function restoreApproval(id: string, task: string) {
-  if (localBots() || state.permissions.some(p => p.threadId === task)) return;
+  const canRestore = () => readyToWrite(id) && waiting().includes(task);
+  if (localBots() || !canRestore() || state.permissions.some(p => p.threadId === task)) return;
   const pending = await ask<PermissionRequest[]>({kind: "approval", id, task});
+  if (!canRestore()) return;
   setState(s => {
     for (const p of pending) {
       if (p.threadId === task && !s.permissions.some(q => q.requestKey === p.requestKey)) {
-        restoredKeys.add(p.requestKey);
+        restoredKeys.set(p.requestKey, p.threadId);
         s.permissions.push(p);
       }
     }
@@ -1207,6 +1214,7 @@ export async function respondBotApproval(id: string, requestKey: string, optionI
     return;
   }
   await remote<boolean>({ kind: "respond_approval", id, requestKey, optionId });
+  restoredKeys.delete(requestKey);
   setState(s => { s.permissions = s.permissions.filter(p => p.requestKey !== requestKey); });
 }
 
@@ -1221,7 +1229,7 @@ export function watchRemote() {
     timer = window.setTimeout(poll, delay);
   };
   void poll();
-  return () => { disposed = true; clearTimeout(timer); pauseViewer(); };
+  return () => { disposed = true; clearTimeout(timer); if (!panel() || !visibleRemote()) pauseViewer(); };
 }
 
 const manualNotice = "命令终端已创建。请打开工作会话检查草稿后手动发送，终端不提供结构化结果。";

@@ -10,6 +10,22 @@ export function remoteSession() {
     ? hostTabSession() : undefined;
 }
 
+// The view belongs to a paired host, not the short-lived window edit token.
+export function pairedBotTarget() {
+  const { active, server, targetId } = starlinkStatus();
+  return active && targetId ? JSON.stringify([server, targetId]) : undefined;
+}
+export const [retainedTarget, retainTarget] = createSignal<string>();
+export const visibleRemote = () => retainedTarget()
+  ? retainedTarget() === pairedBotTarget() && !outdatedHost()
+  : !!remoteSession();
+const [confirmed, setConfirmed] = createSignal<{ session: string; id: string }>();
+let directorySession: string | undefined;
+export function readyToWrite(id: string) {
+  const session = remoteSession(), fresh = confirmed();
+  return !!session && session === fresh?.session && fresh.id === id;
+}
+
 // The read-only index is optional so a mixed-version Starlink desktop can
 // still open Bots on a Host that only implements the original detail read.
 export function remoteIndexSession() {
@@ -36,7 +52,16 @@ let reading = 0;
 let indexing = 0;
 let readingNow: { id: string; session: string; result: Promise<string | undefined> } | undefined;
 let indexingNow: { session: string; result: Promise<boolean> } | undefined;
+// Invalidate in-flight results and all write authority, but keep the existing
+// host-owned presentation in memory during a transient reconnect or BFCache.
+export function suspendViewer() {
+  generation++; indexing++; reading++;
+  readingNow = undefined; indexingNow = undefined; directorySession = undefined;
+  setConfirmed(undefined);
+  setWaiting([]);
+}
 export function pauseViewer() {
+  setConfirmed(undefined);
   reading++;
   readingNow = undefined;
   setWaiting([]);
@@ -46,9 +71,7 @@ export function pauseViewer() {
   setOlderTasks(0);
 }
 export function clearViewer(disconnected = false) {
-  generation++;
-  indexing++;
-  indexingNow = undefined;
+  suspendViewer();
   pauseViewer();
   setLoaded(false);
   setEntries([]);
@@ -57,12 +80,16 @@ export function clearViewer(disconnected = false) {
 }
 
 export async function ask<T>(action: Action): Promise<T> {
-  const session = remoteSession(), ticket = generation;
+  const session = remoteSession(), target = pairedBotTarget(), ticket = generation;
   if (!session) throw Error("请重新连接目标机并打开 Bot");
+  if (action.kind !== "read" && action.kind !== "index") {
+    const ready = action.kind === "create" ? directorySession === session : readyToWrite(action.id);
+    if (!ready) throw Error("正在重新读取目标机 Bot，请稍后再试");
+  }
   try {
     return await invoke<T>("host_bot_request", { session, action });
   } finally {
-    if (session !== remoteSession() || ticket !== generation) throw Error("目标机连接已变化，请重连并核对 Bot 列表后再试");
+    if (session !== remoteSession() || target !== pairedBotTarget() || ticket !== generation) throw Error("目标机连接已变化，请重连并核对 Bot 列表后再试");
   }
 }
 
@@ -76,6 +103,7 @@ function updateIndex(index: Entry[]) {
     const ids = new Set(index.map(b => b.id));
     for (const key of drafts.keys()) if (!ids.has(key)) drafts.delete(key);
   }
+  directorySession = remoteSession();
   setLoaded(true);
 }
 
@@ -103,10 +131,10 @@ export function refreshDirectory(force = false): Promise<boolean> {
 
 export function refresh(id: string, selected: () => boolean): Promise<string | undefined> {
   const session = remoteSession();
-  if (!session) return Promise.resolve(undefined);
+  if (!session || document.hidden) return Promise.resolve(undefined);
   if (readingNow?.session === session && readingNow.id === id) return readingNow.result;
   const ticket = ++reading;
-  const current = () => ticket === reading && session === remoteSession() && selected();
+  const current = () => ticket === reading && session === remoteSession() && !document.hidden && selected();
   const result = readDetail(id, current).finally(() => {
     if (readingNow?.result === result) readingNow = undefined;
   });
@@ -116,31 +144,35 @@ export function refresh(id: string, selected: () => boolean): Promise<string | u
 
 async function readDetail(id: string, current: () => boolean) {
   const cached = detail();
-  const revision = cached?.id === id ? cached.revision : undefined;
+  const fresh = readyToWrite(id);
+  const revision = fresh && cached?.id === id ? cached.revision : undefined;
   try {
     const result = await ask<ReturnType<typeof snapshot> & { waiting?: string[] }>({kind: "read", id, revision});
     if (!current()) return;
     const prev = detail();
-    if (!Array.isArray(result.index) || (!result.bot && result.index.length && (!id || prev?.id !== id))) {
+    if (!Array.isArray(result.index) || (!result.bot && result.index.length && (!fresh || prev?.id !== id))) {
       throw Error("目标机没有返回所选 Bot 的内容");
     }
     setNotice("");
-    if (result.bot && (!prev || result.bot.id !== prev.id || result.bot.revision >= prev.revision)) {
+    if (result.bot && (!fresh || !prev || result.bot.id !== prev.id || result.bot.revision >= prev.revision)) {
       const {bot, lineCount, taskCursor} = result;
       const start = lineCount! - bot.lines.length;
       const oldStart = unreadLines();
-      if (prev?.id === bot.id && oldStart < start && oldStart + prev.lines.length >= start) {
+      if (prev?.id === bot.id && prev.revision <= bot.revision && oldStart < start && oldStart + prev.lines.length >= start) {
         bot.lines = [...prev.lines.slice(0, start - oldStart), ...bot.lines];
       }
       setUnreadLines(lineCount! - bot.lines.length);
       setOlderTasks(taskCursor!);
       setDetail(bot);
     } else if (!result.index.length) setDetail(undefined);
+    const selectedId = result.bot?.id ?? (result.index.length ? id : "");
     setWaiting(result.waiting ?? []);
+    if (selectedId && (result.bot || fresh)) setConfirmed({session: remoteSession()!, id: selectedId});
+    else setConfirmed(undefined);
     if (!remoteIndexSession()) updateIndex(result.index);
     // Solid commits signals later. Reading detail() here would select the old
     // Bot again and alternate the two IDs on every poll.
-    return result.bot?.id ?? (result.index.length ? id : "");
+    return selectedId;
   } catch {
     if (current()) setNotice("无法读取目标机 Bot，请检查主窗口和 Starlink 连接。");
   }
