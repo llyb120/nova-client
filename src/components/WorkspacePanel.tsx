@@ -218,10 +218,12 @@ export default function WorkspacePanel(props: {
   onSettled(() => document.addEventListener('pointerdown', dismissActions));
   onCleanup(() => document.removeEventListener('pointerdown', dismissActions));
   const report = (action: Promise<unknown>) => { void action.catch(e => setError(String(e))); };
+  let indexedArtifacts: string[] = [];
   const refreshArtifacts = () => {
     const seen = new Set<string>();
     setArtifacts([
     ...[...drafts].filter(([key]) => key.startsWith(`${props.threadId}\0`)).map(([, value]) => value.file.path),
+    ...indexedArtifacts,
     ...untrack(() => collectWorkspaceArtifacts(state.items)),
     ].filter(path => {
       let key = absolutePath(path).replace(/\\/g, '/').replace(/^\/\/\?\//, '');
@@ -237,7 +239,14 @@ export default function WorkspacePanel(props: {
   onSettled(refreshArtifacts);
   // Artifact discovery needs old tool bodies too, not only the visible transcript page.
   createEffect(() => !state.loadingThread && state.currentId === props.threadId, ready => {
-    if (ready) void ensureHistoryItems().then(refreshArtifacts).catch(e => setError(String(e)));
+    if (!ready) return;
+    let cancelled = false;
+    const history = state.history;
+    const load = history?.owner === props.threadId && (history.before || history.after)
+      ? api.getThread(props.threadId).then(thread => { if (!cancelled) indexedArtifacts = collectWorkspaceArtifacts(thread.items); })
+      : ensureHistoryItems();
+    void load.then(() => { if (!cancelled) refreshArtifacts(); }).catch(e => { if (!cancelled) setError(String(e)); });
+    return () => { cancelled = true; indexedArtifacts = []; };
   });
   const snapshotTabs = () => {
     const file = preview();

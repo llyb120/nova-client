@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { transformSync } from "esbuild";
 import { LruMap } from "../src/lruMap.ts";
+import { displayHistory, mergeHistoryTail } from "../src/threadHistoryPaging.ts";
+import { newBrowserUuid } from "../src/browserUuid.ts";
 
 const source = readFileSync(new URL("../src/store.ts", import.meta.url), "utf8");
 const js = (text) => transformSync(text, { loader: "ts", target: "esnext" }).code;
@@ -62,6 +64,7 @@ function createHarness(overrides = {}) {
   };
 
   const cacheCore = section("const THREAD_SNAPSHOT_LIMIT =", "function recoverProposedPlan(");
+  const pagingHelpers = section("function ownHistory(", "function historyState(");
   const openAndClose = section("export async function openThread(", "export async function createThread(")
     .replaceAll("export async function ", "async function ")
     .replaceAll("export function ", "function ");
@@ -73,6 +76,8 @@ function createHarness(overrides = {}) {
     hostWindowTabs: () => overrides.openOnHost ? {} : null,
     createdThreadPaneBridge: { openOnHost: overrides.openOnHost },
     LruMap,
+    displayHistory,
+    mergeHistoryTail,
     state,
     api,
     setState: (update) => update(state),
@@ -123,6 +128,7 @@ function createHarness(overrides = {}) {
     ...Object.keys(deps),
     `
       let openThreadRequest = 0, snapshotToolUpdates, switchTraceStart = 0, lastActivityReport = 0;
+      ${js(pagingHelpers)}
       ${js(cacheCore)}
       ${js(openAndClose)}
       ${js(cwdListener)}
@@ -456,6 +462,7 @@ test("createThreadOptimistic 创建完成前用户已切走时，不缓存空快
   const noop = () => {};
   const deps = {
     state,
+    newBrowserUuid,
     rememberChapter: (id, chapter) => bound.push([id, chapter]),
     isSupportedAgentKind: () => true,
     PENDING_THREAD_PREFIX: "__pending__",

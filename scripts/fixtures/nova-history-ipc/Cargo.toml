@@ -1,0 +1,11 @@
+[package]
+name = "nova-history-ipc-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+nova-history-store = { path = "../../../crates/nova-history-store" }
+serde_json = "1"
+tempfile = "3"

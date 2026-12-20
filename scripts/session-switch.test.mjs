@@ -228,7 +228,7 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
   assert.ok(stats);
   assert.ok(hasUsage);
   const code = transformSync(`const ${hasUsage.getText(file)}; const view = ${stats.getText(file)};`, { loader: "tsx", jsxFactory: "h", jsxFragment: "Fragment", target: "esnext" }).code;
-  const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", `${code}; return view;`);
+  const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", "historyCacheLabel", `${code}; return view;`);
   const h = (tag, props, ...children) => typeof tag === "function" ? tag({ ...props, children }) : children.join("");
   const Show = ({ when, children, fallback }) => when ? children.map(child => typeof child === "function" ? child(() => when) : child).join("") : fallback ?? "";
   for (const running of [true, false]) for (const used of [null, 0, 128000]) for (const limit of [null, 1000000]) for (const cached of [false, true]) {
@@ -237,7 +237,7 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
     const context = `上下文 ${used ?? "—"}/${limit ?? "—"}`;
     for (const waiting of [false, true]) for (const total of [0, 120]) {
       const sessionUsage = { rawTokens: () => total, tokens: () => total, costText: () => " · $0.50", title: () => "会话用量" };
-      const text = render({ sessionUsage }, h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting ? "等待结果" : "", String, String);
+      const text = render({ sessionUsage }, h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting ? "等待结果" : "", String, String, () => "缓存命中率（当前会话累计）");
       const base = running ? `1:23·${context}·${waiting ? "等待结果" : "≈35 tok/s"}` : context;
       assert.equal(text, `${base}${cache ? "·50.0%" : running ? "·—%" : ""}${total ? "·120 tokens · $0.50" : ""}`);
     }
@@ -415,9 +415,9 @@ test("search reveal waits for bottom-follow state to commit and ignores a depart
   createRoot(dispose => {
     t.after(dispose);
     const st = { get currentId() { return id(); }, loadingThread: false };
-    new Function('createEffect', 'searchReveal', 'setSearchReveal', 'state', 'threadId', 'view', 'transcriptReady', 'previewItems', 'cancelBottomFollow', 'transcriptRef', source)(
+    new Function('createEffect', 'searchReveal', 'setSearchReveal', 'state', 'threadId', 'view', 'transcriptReady', 'previewItems', 'cancelBottomFollow', 'transcriptRef', 'revealOlderThreadItem', 'let revealGeneration = 0;\n' + source)(
       createEffect, hit, setHit, st, () => st.currentId, { loadingThread: () => st.loadingThread }, () => true, () => null,
-      () => { setFollowing(false); }, { revealMatch(...args) { assert.equal(following(), false); calls.push(args); } });
+      () => { setFollowing(false); }, { revealMatch(...args) { assert.equal(following(), false); calls.push(args); } }, async () => true);
   });
   flush(() => setHit({ threadId: 'a', itemId: 42, query: 'target' }));
   await new Promise(setImmediate);

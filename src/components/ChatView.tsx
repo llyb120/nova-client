@@ -11,6 +11,9 @@ import {
   chatScrollToBottomSignal,
   createThreadViewAccessor,
   ensureHistoryItems,
+  loadAdjacentThreadHistory,
+  revealOlderThreadItem,
+  returnToThreadHistoryTail,
   isSubagentThread,
   openThread,
   pickThreadModel,
@@ -79,6 +82,24 @@ export function ChatView(props: ChatViewProps = {}) {
   let transcriptRef: HtmlTranscriptHandle | undefined;
   const [transcriptReady, setTranscriptReady] = createSignal(false);
   const [stickToBottom, setStickToBottom] = createSignal(true);
+  const [pager,setPager] = createSignal({id:"",busy:false,error:""});
+  let pageGeneration = 0;
+  let revealGeneration = 0;
+  onCleanup(() => { pageGeneration++; revealGeneration++; });
+
+  const loadPage = (direction: "before" | "after", automatic = false) => {
+    const id = threadId();
+    if (!id || view.loadingThread() || previewItems() ||
+        !(direction === "before" ? view.canLoadOlderHistory() : view.canLoadNewerHistory())) return;
+    if (pager().id === id && (pager().busy || automatic && pager().error)) return;
+    const generation = ++pageGeneration;
+    setPager({id,busy:true,error:""});
+    let error = "";
+    void loadAdjacentThreadHistory(id,direction).catch(reason => { error = String(reason); }).finally(() => {
+      if (generation === pageGeneration && id === threadId()) setPager({id,busy:false,error});
+    });
+  };
+
 
   mountSessionShortcuts({
     allowedActions: ["selectModel"],
@@ -108,7 +129,7 @@ export function ChatView(props: ChatViewProps = {}) {
   // 上一轮停在中断处（用户停止/出错/进程被杀）时，在断点后给一个「继续」，
   // 免去每次手动输入；发送内容就是一条普通的「继续」。
   const interrupted = createMemo(
-    () => !previewItems() && !view.loadingThread() && !isRunning() && interruptedTurn(displayedItems()),
+    () => !previewItems() && !view.canLoadNewerHistory() && !view.loadingThread() && !isRunning() && interruptedTurn(displayedItems()),
   );
   const timeStops = createMemo(() => {
     let turn = 0;
@@ -138,6 +159,14 @@ export function ChatView(props: ChatViewProps = {}) {
   };
 
   const returnToNow = () => {
+    if (view.canLoadNewerHistory()) {
+      const id = threadId();
+      revealGeneration++;
+      void returnToThreadHistoryTail(id).then(() => {
+        if (threadId() === id && !view.canLoadNewerHistory()) enableBottomFollow();
+      });
+      return;
+    }
     enableBottomFollow();
     setActiveTimeIndex(latestTimeIndex());
   };
@@ -168,9 +197,20 @@ export function ChatView(props: ChatViewProps = {}) {
   createEffect(threadId, (id) => {
     if (!id) return;
     const unregister = registerTimeMachineScrollHandler(id, {
-      scrollToPrompt: (promptIndex) => {
-        const stop = timeStops()[promptIndex];
-        if (stop) travelTo(stop.index);
+      scrollToPrompt: (promptIndex,itemId) => {
+        if (itemId == null) {
+          const stop = timeStops()[promptIndex];
+          if (stop) travelTo(stop.index);
+          return;
+        }
+        const generation = ++revealGeneration;
+        const active = () => generation === revealGeneration && threadId() === id && !previewItems();
+        void revealOlderThreadItem(id,itemId,active).then(found => {
+          if (!found || !active()) return;
+          flush();
+          const index = groups().findIndex(group => group.user?.id === itemId);
+          if (index >= 0) travelTo(index);
+        }).catch(() => {});
       },
       returnToNow,
     });
@@ -213,7 +253,7 @@ export function ChatView(props: ChatViewProps = {}) {
     if (s.cacheWrite > 0) parts.push(`缓存写入 ${fmtTokens(s.cacheWrite)}`);
     const live = liveUsage();
     if (live?.totalTokens) parts.push(`本轮进行中 ${fmtTokens(live.totalTokens)}`);
-    const scope = previewItems() ? "当前预览的历史节点" : "本会话";
+    const scope = previewItems() ? "当前预览的历史节点" : view.hasPartialHistory() ? "已加载的会话记录" : "本会话";
     return `${scope}累计 token 用量\n${parts.join(" / ")} tokens`;
   };
   const legacyPartsKey = createMemo(() => {
@@ -358,6 +398,8 @@ export function ChatView(props: ChatViewProps = {}) {
   // 保留手机上正在回看的轮次；读到末尾的会话仍随新消息吸底。
   createEffect(threadId, (id, prevId) => {
     if (id !== prevId) {
+      pageGeneration++; revealGeneration++;
+      setPager({id,busy:false,error:""});
       if (untrack(isMobileViewport) && mobilePositions.has(id)) cancelBottomFollow();
       else enableBottomFollow();
       setActiveTimeIndex(latestTimeIndex());
@@ -373,11 +415,12 @@ export function ChatView(props: ChatViewProps = {}) {
     setSearchReveal(null);
     cancelBottomFollow();
     const transcript = transcriptRef;
-    queueMicrotask(() => {
-      if (transcript === transcriptRef && threadId() === hit.threadId && !view.loadingThread() && !previewItems()) {
-        transcript?.revealMatch(hit.itemId, hit.query);
-      }
-    });
+    const generation = ++revealGeneration;
+    const active = () => generation === revealGeneration && transcript === transcriptRef &&
+      threadId() === hit.threadId && !view.loadingThread() && !previewItems();
+    void revealOlderThreadItem(hit.threadId,hit.itemId,active).then(found => {
+      if (found && active()) transcript?.revealMatch(hit.itemId,hit.query);
+    }).catch(() => {});
   });
 
   // 会话加载和新增轮次后，让“现在”刻度跟随最新用户轮次；回看过去时不抢走光标。
@@ -714,11 +757,17 @@ export function ChatView(props: ChatViewProps = {}) {
               loading={view.loadingThread()}
               loadError={view.threadLoadError()}
               onRetryLoad={() => { if (threadId()) reloadPaneThread(threadId()); }}
+              historyPager={!previewItems() && view.canLoadOlderHistory() ? {
+                busy: pager().id === threadId() && pager().busy,
+                failed: pager().id === threadId() && !!pager().error,
+                load: () => loadPage("before"),
+              } : undefined}
               preview={!!previewCheckpointId()}
               onReturnToCurrent={returnToCurrentTimeline}
               onScroll={(top, max, user) => {
                 if (user) {
                   setStickToBottom(resolveUserScrollStick(lastScrollTop, top, max));
+                  if (top < lastScrollTop && top <= 56) loadPage("before",true);
                 }
                 lastScrollTop = top;
                 syncTimeCursor();
@@ -792,17 +841,26 @@ export function ChatView(props: ChatViewProps = {}) {
                   </Show>
                 </div>
               </Show>
-              <Composer
-                threadId={threadId() || undefined}
-                focused={isFocused()}
-                sessionUsage={{
-                  tokens: () => usageRoll()?.tokens ?? totalTokens(),
-                  rawTokens: totalTokens,
-                  costText: shownSessionCost,
-                  title: () => sessionCost() == null ? totalTokensTitle() : `${totalTokensTitle()}\n模型估价 ${sessionCost()}`,
-                  badgeRef: (el) => { usageBadge = el; },
-                }}
-              />
+              <Show when={view.canLoadNewerHistory() && !previewItems()} fallback={
+                <Composer
+                  threadId={threadId() || undefined}
+                  focused={isFocused()}
+                  sessionUsage={{
+                    tokens: () => usageRoll()?.tokens ?? totalTokens(),
+                    rawTokens: totalTokens,
+                    costText: shownSessionCost,
+                    title: () => sessionCost() == null ? totalTokensTitle() : `${totalTokensTitle()}\n模型估价 ${sessionCost()}`,
+                    badgeRef: (el) => { usageBadge = el; },
+                  }}
+                />
+              }>
+                <div class="chat-foot-meta-row" aria-label="历史记录导航">
+                  <button type="button" class="btn secondary small" disabled={pager().busy} onClick={() => loadPage("after")}>
+                    {pager().busy ? "正在加载…" : pager().error ? "重试较新记录" : "查看较新记录"}
+                  </button>
+                  <button type="button" class="btn secondary small" onClick={returnToNow}>回到最新消息</button>
+                </div>
+              </Show>
             </Show>
           </footer>
         </div>

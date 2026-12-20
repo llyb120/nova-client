@@ -118,6 +118,10 @@ export const api = {
   exportThreadDiagnosticsBytes: (threadId: string) =>
     invoke<string>("export_thread_diagnostics_bytes", { threadId }),
   getThreadView: (threadId: string) => invoke<Thread>("get_thread_view", { threadId }),
+  getThreadHistoryPage: (threadId: string, cursor: import("./types").HistoryCursor, direction?: "after") =>
+    invoke<import("./types").ThreadHistoryPage>("get_thread_history_page", {threadId,...cursor,...(direction ? {direction} : {})}),
+  getThreadHistoryAt: (threadId: string, itemId: number) =>
+    invoke<import("./types").ThreadHistoryPage | null>("get_thread_history_at", {threadId,itemId}),
   getThreadItems: (threadId: string, itemIds: number[]) =>
     invoke<Thread["items"]>("get_thread_items", { threadId, itemIds }),
   inspectThreadContext: (threadId: string) =>

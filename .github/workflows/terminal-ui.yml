@@ -13,6 +13,12 @@ on:
       - 'scripts/starlink-*.mjs'
       - 'scripts/responsive-mobile.test.mjs'
       - 'scripts/session-switch.test.mjs'
+      - 'scripts/thread-history-*.mjs'
+      - 'scripts/fixtures/nova-history-ipc/**'
+      - 'crates/nova-history-store/**'
+      - 'src-tauri/src/history_native.rs'
+      - 'src-tauri/src/threads.rs'
+      - 'src/threadHistoryPaging.ts'
       - 'src/responsive.ts'
       - 'public/starlink-sw.js'
       - 'src/workspaceLayout.ts'
@@ -61,6 +67,21 @@ jobs:
       - run: npm run test:terminal
       - run: npm run build
       - run: npm run test:starlink-web
+      - name: Setup Rust for compiled SQLite history fixture
+        if: runner.os == 'Linux'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Use crates.io for the SQLite fixture on GitHub runners
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+      - name: Check migrated history in Chromium and paired Starlink
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --manifest-path scripts/fixtures/nova-history-ipc/Cargo.toml --target-dir "$RUNNER_TEMP/nova-history-ipc"
+          export NOVA_HISTORY_FIXTURE="$RUNNER_TEMP/nova-history-ipc/debug/nova-history-ipc-fixture"
+          CHROMIUM_PATH="$TEST_BROWSER" node scripts/thread-history-paging.ui.test.mjs
+          node --test --test-name-pattern='paired history' scripts/starlink-web.test.mjs
       - run: node scripts/workspace-panel.test.mjs
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4

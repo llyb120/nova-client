@@ -424,6 +424,13 @@ export interface PlanEntry {
   status: string;
 }
 
+export interface HistoryCursor { before: number; revision: string }
+export interface ThreadHistoryPage {
+  items: Item[];
+  historyBefore?: HistoryCursor | null;
+  historyAfter?: HistoryCursor | null;
+  historyRevision?: string;
+}
 export interface Thread {
   id: string;
   title: string;
@@ -465,6 +472,10 @@ export interface Thread {
   createdAt: number;
   updatedAt: number;
   items: Item[];
+  /** Display-only history envelope; full-thread APIs do not send this. */
+  historyBefore?: HistoryCursor | null;
+  historyAfter?: HistoryCursor | null;
+  historyRevision?: string;
   plan?: PlanEntry[] | null;
 }
 

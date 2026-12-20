@@ -1215,6 +1215,7 @@ impl AntigravityRuntime {
             let context = if account.is_ok() { thread.take_prompt_context("Antigravity") } else { None };
             let session_id = thread.acp_session_id.clone();
             let account_id = thread.acp_account_id.clone();
+            let first=thread.items.len();
             let item = thread.push_user(text.clone(), images.clone());
             if thread.title == "新会话" {
                 let fallback = derive_title(&text, !images.is_empty());
@@ -1232,7 +1233,7 @@ impl AntigravityRuntime {
                 context,
                 thread.bot_work.is_some(),
             );
-            store.save_thread(&thread_id);
+            store.save_thread_from(&thread_id,first);
             values
         };
 
@@ -2352,16 +2353,16 @@ impl AntigravityRuntime {
                     return;
                 };
                 if let Some(id) = item_state.current_assistant_id {
-                    if let Some(Item::Assistant { text, .. }) =
-                        thread.items.iter_mut().find(|it| it.id() == id)
-                    {
+                    let idx=if thread.items.last().is_some_and(|row|row.id()==id){thread.items.len().checked_sub(1)}
+                        else{thread.items.iter().position(|row|row.id()==id)};
+                    if let Some((idx,Item::Assistant {text,..}))=idx.and_then(|i|thread.items.get_mut(i).map(|row|(i,row))){
                         text.push_str(&delta);
                         thread.updated_at = now_ms();
                         let _ = self.emit_op(
                             thread_id,
                             json!({ "t": "delta", "itemId": id, "text": delta }),
                         );
-                        store.save_thread(thread_id);
+                        store.save_thread_from(thread_id,idx);
                         return;
                     }
                 }
@@ -2371,11 +2372,12 @@ impl AntigravityRuntime {
                     text: delta,
                     ts: now_ms(),
                 };
+                let first=thread.items.len();
                 thread.items.push(item.clone());
                 thread.updated_at = now_ms();
                 item_state.current_assistant_id = Some(id);
                 let _ = self.emit_update(thread_id, &item);
-                store.save_thread(thread_id);
+                store.save_thread_from(thread_id,first);
             }
             MappedAction::ThoughtDelta(delta) => {
                 item_state.current_assistant_id = None;
@@ -2385,16 +2387,16 @@ impl AntigravityRuntime {
                     return;
                 };
                 if let Some(id) = item_state.current_thought_id {
-                    if let Some(Item::Thought { text, .. }) =
-                        thread.items.iter_mut().find(|it| it.id() == id)
-                    {
+                    let idx=if thread.items.last().is_some_and(|row|row.id()==id){thread.items.len().checked_sub(1)}
+                        else{thread.items.iter().position(|row|row.id()==id)};
+                    if let Some((idx,Item::Thought {text,..}))=idx.and_then(|i|thread.items.get_mut(i).map(|row|(i,row))){
                         text.push_str(&delta);
                         thread.updated_at = now_ms();
                         let _ = self.emit_op(
                             thread_id,
                             json!({ "t": "delta", "itemId": id, "text": delta }),
                         );
-                        store.save_thread(thread_id);
+                        store.save_thread_from(thread_id,idx);
                         return;
                     }
                 }
@@ -2404,11 +2406,12 @@ impl AntigravityRuntime {
                     text: delta,
                     ts: now_ms(),
                 };
+                let first=thread.items.len();
                 thread.items.push(item.clone());
                 thread.updated_at = now_ms();
                 item_state.current_thought_id = Some(id);
                 let _ = self.emit_update(thread_id, &item);
-                store.save_thread(thread_id);
+                store.save_thread_from(thread_id,first);
             }
             MappedAction::ToolUpsert(mapped) => {
                 item_state.close_text_blocks();
@@ -2419,8 +2422,11 @@ impl AntigravityRuntime {
                     return;
                 };
                 let existing_id = item_state.tool_item_ids.get(&call.tool_call_id).copied();
+                let mut first=thread.items.len();
                 let item = if let Some(id) = existing_id {
-                    if let Some(slot) = thread.items.iter_mut().find(|it| it.id() == id) {
+                    if let Some(idx)=thread.items.iter().position(|row|row.id()==id) {
+                        first=idx;
+                        let slot=&mut thread.items[idx];
                         let started_at = match slot {
                             Item::Tool { ts, .. } => *ts,
                             _ => now_ms(),
@@ -2462,7 +2468,7 @@ impl AntigravityRuntime {
                 };
                 thread.updated_at = now_ms();
                 let _ = self.emit_update(thread_id, &item);
-                store.save_thread(thread_id);
+                store.save_thread_from(thread_id,first);
             }
             MappedAction::Plan(entries) => {
                 let state = self.app.state::<AppState>();
@@ -2483,7 +2489,7 @@ impl AntigravityRuntime {
                 };
                 thread.updated_at = now_ms();
                 let _ = self.emit_op(thread_id, json!({ "t": "plan", "plan": plan_val }));
-                store.save_thread(thread_id);
+                store.save_thread_meta(thread_id);
             }
             MappedAction::LiveUsage { context_tokens, .. } => {
                 let _ = self.emit_op(
@@ -2533,7 +2539,7 @@ impl AntigravityRuntime {
                     if let Some(thread) = store.get_mut(thread_id) {
                         if thread.title == "新会话" {
                             thread.title = title;
-                            store.save_thread(thread_id);
+                            store.save_thread_meta(thread_id);
                             let _ = self.app.emit(EV_THREADS, json!({}));
                         }
                     }
@@ -2760,7 +2766,7 @@ impl AntigravityRuntime {
         }
         if let Some(thread) = store.get_mut(thread_id) {
             if detach_stalled_session(thread, session_id) {
-                store.save_thread(thread_id);
+                store.save_thread_meta(thread_id);
             }
         }
     }
@@ -2807,17 +2813,18 @@ impl AntigravityRuntime {
             thread.acp_session_id = Some(session_id.to_string());
             thread.acp_account_id = account_id.map(str::to_string);
         }
-        store.save_thread(thread_id);
+        store.save_thread_meta(thread_id);
     }
 
     fn push_system(&self, thread_id: &str, text: String, level: &str) {
         let state = self.app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(thread_id) {
-            let item = thread.push_system(text, level);
-            let _ = self.emit_update(thread_id, &item);
+            let first=thread.items.len();
+            let item=thread.push_system(text,level);
+            let _=self.emit_update(thread_id,&item);
+            store.save_thread_from(thread_id,first);
         }
-        store.save_thread(thread_id);
     }
 
     fn set_running(&self, thread_id: &str, running: bool, stop_reason: Option<&str>) {
@@ -2858,13 +2865,15 @@ impl AntigravityRuntime {
         let state = self.app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(thread_id) {
-            for item in settle_unconfirmed_tools(thread) {
-                let _ = self.emit_update(thread_id, &item);
+            let mut first=thread.items.len();
+            for (idx,item) in settle_unconfirmed_tools(thread){
+                first=first.min(idx);
+                let _=self.emit_update(thread_id,&item);
             }
-            let item = thread.push_turn(duration, usage.as_ref(), stop_reason, false);
-            let _ = self.emit_update(thread_id, &item);
+            let item=thread.push_turn(duration,usage.as_ref(),stop_reason,false);
+            let _=self.emit_update(thread_id,&item);
+            store.save_thread_from(thread_id,first);
         }
-        store.save_thread(thread_id);
         drop(store);
         self.set_running(thread_id, false, Some(stop_reason));
     }
@@ -3034,10 +3043,10 @@ fn set_tool_duration(call: &mut ToolCall, duration_ms: u64) {
     }
 }
 
-fn settle_unconfirmed_tools(thread: &mut crate::threads::Thread) -> Vec<Item> {
+fn settle_unconfirmed_tools(thread: &mut crate::threads::Thread) -> Vec<(usize,Item)> {
     let mut changed = Vec::new();
     let finished_at = now_ms();
-    for item in thread.items.iter_mut().rev().take_while(|it| !matches!(it, Item::User { .. } | Item::Turn { .. })) {
+    for (idx,item) in thread.items.iter_mut().enumerate().rev().take_while(|(_,row)| !matches!(row, Item::User { .. } | Item::Turn { .. })) {
         let Item::Tool { ts, call, .. } = item else {
             continue;
         };
@@ -3045,7 +3054,7 @@ fn settle_unconfirmed_tools(thread: &mut crate::threads::Thread) -> Vec<Item> {
             call.status = "failed".to_string();
             call.content.push(json!({"type":"content", "content":{"type":"text", "text":"本轮已结束，未收到该工具的最终状态，执行结果未确认。"}}));
             set_tool_duration(call, finished_at.saturating_sub(*ts) as u64);
-            changed.push(item.clone());
+            changed.push((idx,item.clone()));
         }
     }
     changed
@@ -3108,7 +3117,9 @@ fn unconfirmed_tool_is_not_success_and_previous_turn_is_untouched() {
     thread.push_user("继续".into(), vec![]);
     thread.items.extend([tool(3, "in_progress"), tool(4, "completed")]);
     let changed = settle_unconfirmed_tools(&mut thread);
-    assert!(matches!(&changed[..], [Item::Tool { id: 3, call, .. }] if call.status == "failed"));
+    assert!(matches!(&changed[..], [(2, Item::Tool { id: 3, call, .. })] if call.status == "failed"));
+    assert!(matches!(&thread.items[0], Item::Tool { id: 1, call, .. } if call.status == "pending"));
+    assert!(matches!(&thread.items[3], Item::Tool { id: 4, call, .. } if call.status == "completed"));
     assert!(settle_unconfirmed_tools(&mut thread).is_empty());
 }
 
