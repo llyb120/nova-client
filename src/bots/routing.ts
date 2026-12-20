@@ -51,7 +51,7 @@ export function buildRouting(
     : (follows || shortAnswer) && previous ? previous
     : undefined;
   const choices = (matches.length ? matches : named ? [] : own.slice().reverse()).slice(0, 6);
-  return { follows, shortAnswer, named, matches, target, choices, uniqueWork: own.length === 1 ? own[0] : undefined };
+  return { follows, shortAnswer, named, matches, target, previous, choices, uniqueWork: own.length === 1 ? own[0] : undefined };
 }
 
 export type RoutingContext = ReturnType<typeof buildRouting>;

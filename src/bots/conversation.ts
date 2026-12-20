@@ -335,17 +335,15 @@ const supplement = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:补充
 const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|看一下|看下|查一下|查查|查下|实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:scan|list|search|run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
 const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
 const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
-const actionRequestPrefix = /^(?:请|帮我|给我|帮忙|麻烦)(?:去|先|直接)?(?:查|排查|调查|修|改|测|跑|看下|检查|实现|优化|处理|定位|解决|重构|清理|部署|发布|提交|合并)/;
-const politeActionRequest = /^(?:(?:能(?:不能)?|可以|麻烦|请|你)\s*)*(?:帮我|给我|直接|去|派(?:个|一个)?(?:会话|任务)|开(?:个|一个)?(?:会话|任务))\s*(?:去|先|直接|把)?[\s\S]{0,24}?(?:实现|修复|修一下|修掉|修改|改一下|改掉|重构|开发|编码|排查|定位|解决|清理|部署|发布|提交|合并|测试|构建|打包|处理|执行|做一下|做了|派发)/;
 const pureQuestionPrefix = /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
 const discussionOnly = (input: string) => {
   if (explicitRefusal.test(input)) return true;
   if (pureQuestionPrefix.test(input) && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
-  if (actionRequestPrefix.test(input) || politeActionRequest.test(input)) return false;
   const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
     !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
+  // The model makes the semantic decision; keep a backstop for clearly advisory questions.
   return discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
-    /(?:[吗呢么]|如何|怎么样|可行|合适)[？?。 ]*$/.test(input);
+    /(?:有(?:没有)?必要|值不值得|是否值得|该不该|要不要|合适(?:吗|么)|可行(?:吗|么)|怎么样|should (?:i|we)\b|is it worth\b)[^，,。；;！!？?\n]*[？?。 ]*$/i.test(input);
 };
 
 export function stripLiveActionFence(raw: string): string {
@@ -388,10 +386,14 @@ export function extractActionPayload(raw: string): { parsed?: Record<string, unk
 }
 
 export function decide(raw: string, input: string, selected?: Task, replyTo?: ReplyTarget, route?: RoutingContext): Decision {
-  const chat = (reply: string, form?: AskForm): Decision => (form ? { action: "chat", reply, title: "", form } : { action: "chat", reply, title: "" });
   const { parsed, prose } = extractActionPayload(raw);
-  if (!parsed) return chat(prose || "请重新描述需求。");
-  const output = parsed;
+  return resolveBotDecision(parsed, prose, input, selected, replyTo, route, true);
+}
+
+// Shared by the native typed tool and legacy text-capable CLI responses.
+export function resolveBotDecision(output: Record<string, unknown> | undefined, prose: string, input: string, selected?: Task, replyTo?: ReplyTarget, route?: RoutingContext, deliberate = false): Decision {
+  const chat = (reply: string, form?: AskForm): Decision => (form ? { action: "chat", reply, title: "", form } : { action: "chat", reply, title: "" });
+  if (!output) return chat(prose || "请重新描述需求。");
   const reply = (typeof output.reply === "string" ? publicText(output.reply).trim() : "") || prose;
   const brief = cleanStr(output.brief, 1200);
   const acceptance = cleanStr(output.acceptance, 400);
@@ -415,7 +417,7 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
   if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56), ...meta, ...(cwd ? { cwd } : {}) };
   const followUp = supplement.test(input) || route?.follows;
   const answersSelected = action === "continue" && (route?.shortAnswer || selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input));
-  const authorized = followUp || answersSelected || workWords.test(input) || shortApproval.test(input) || !!reference || !!brief;
+  const authorized = deliberate || followUp || answersSelected || workWords.test(input) || shortApproval.test(input) || !!reference || !!brief;
   if (!authorized) return chat(reply || "这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
 
   if (route) {
@@ -424,7 +426,8 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
       return { action: "continue", title: name || title || "补充工作", threadId: reference, ...meta };
     }
     if (route.named || route.matches.length || followUp || action === "continue") {
-      const target = route.target ?? (!route.named && !route.matches.length && (followUp || answersSelected) ? route.uniqueWork : undefined);
+      const target = route.target ?? (!route.named && !route.matches.length && action === "continue" ? route.previous : undefined)
+        ?? (!route.named && !route.matches.length && (followUp || answersSelected) ? route.uniqueWork : undefined);
       if (target) return { action: "continue", title: target.title, threadId: target.id, ...meta, resolved: target };
       return {
         action: "chat", title: "",

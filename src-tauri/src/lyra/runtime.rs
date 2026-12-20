@@ -1401,6 +1401,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
         ),
         kind: match tool {
             "bash" | "shell" => "execute",
+            "delegate_work" => "bot_dispatch",
             "read" | "load_skill" => "read",
             "edit" | "write" => "edit",
             "grep" | "find" | "ls" | "glob" => "search",
