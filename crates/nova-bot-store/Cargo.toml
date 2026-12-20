@@ -6,7 +6,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+# Keep both stores on the same bundled SQLite; 0.39.0 includes the WAL-reset fix.
+rusqlite = { version = "=0.39.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
