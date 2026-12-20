@@ -321,13 +321,81 @@ function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null
   return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
 }
 
-function startProfile(bot: Bot, override?: SessionProfile): SessionProfile | undefined {
+function inferWorkCwd(bot: Bot, input: string, decisionCwd?: string): string {
+  const direct = decisionCwd?.trim();
+  if (direct) return direct;
+  const configured = bot.profile?.cwd?.trim();
+  if (configured) return configured;
+  const lower = input.toLowerCase();
+  const candidates = [...state.threads]
+    .filter(t => !t.subagent && !t.botBrain && t.cwd?.trim())
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  // Match by folder basename or repo keyword in user input (e.g. "nova" -> D:\code\nova-client-master)
+  for (const t of candidates) {
+    const base = t.cwd.trim().replace(/[\\/]+$/, "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+    if (!base) continue;
+    const tokens = base.split(/[-_.\s]+/).filter(tok => tok.length >= 3);
+    if (lower.includes(base) || tokens.some(tok => lower.includes(tok))) {
+      return t.cwd.trim();
+    }
+  }
+  return candidates[0]?.cwd?.trim() ?? "";
+}
+
+function inferDefaultExecutor(bot: Bot): Partial<SessionProfile> | undefined {
+  const brainProfile = bot.brain?.profile;
+  if (bot.brain?.mode === "cli" && brainProfile?.terminalMenuId) {
+    const preset = terminalMenu(brainProfile.terminalMenuId);
+    if (preset && preset.mode !== "command") {
+      return { agentKind: "lyra", model: preset.model || "", terminalMenuId: preset.id };
+    }
+  }
+  if (bot.brain?.mode === "lyra" && brainProfile?.model?.trim()) {
+    return {
+      agentKind: "lyra",
+      model: brainProfile.model.trim(),
+      reasoningEffort: brainProfile.reasoningEffort || "",
+      terminalMenuId: "",
+    };
+  }
+  if (state.settings?.simpleMode) {
+    const managed = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
+    if (managed.model) return { ...managed, simple: true };
+  }
+  // Fallback to Nova's currently configured Lyra default model or most recent ordinary Lyra thread
+  const lyraOpt = state.modelOptions.lyra?.configOptions?.find(o => o.id === "model");
+  const defaultModel = lyraOpt?.currentValue || lyraOpt?.options?.[0]?.value;
+  if (defaultModel) {
+    return { agentKind: "lyra", model: defaultModel, terminalMenuId: "" };
+  }
+  const recentLyra = [...state.threads]
+    .filter(t => !t.subagent && !t.botBrain && t.agentKind === "lyra" && t.model?.trim())
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+  if (recentLyra?.model) {
+    return { agentKind: "lyra", model: recentLyra.model, terminalMenuId: "" };
+  }
+  const lw = state.settings?.sceneModels?.lightweight?.find(m => m.agentKind === "lyra" && m.model?.trim());
+  if (lw?.model?.trim()) {
+    return { agentKind: "lyra", model: lw.model.trim(), terminalMenuId: "" };
+  }
+  return undefined;
+}
+
+function startProfile(bot: Bot, override?: SessionProfile, input = "", decisionCwd?: string): SessionProfile | undefined {
   if (override) return hasWorkTarget({profile: override}) ? override : undefined;
-  if (hasWorkTarget(bot)) return sessionProfile(bot);
-  if (!state.settings?.simpleMode) return;
-  const managed = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
-  if (!managed.model) return;
-  return { ...sessionProfile(bot), ...managed, cwd: "", freshScratch: true, simple: true };
+  const inferredCwd = inferWorkCwd(bot, input, decisionCwd);
+  if (hasWorkTarget(bot)) {
+    const base = sessionProfile(bot);
+    return decisionCwd?.trim() ? { ...base, cwd: decisionCwd.trim(), freshScratch: false } : base;
+  }
+  const exec = inferDefaultExecutor(bot);
+  if (!exec) return;
+  return {
+    ...sessionProfile(bot),
+    ...exec,
+    cwd: inferredCwd,
+    freshScratch: !inferredCwd,
+  };
 }
 
 async function status(botId: string, threadId: string, after: number) {
@@ -383,7 +451,7 @@ async function dispatchSingleTask(
     before = projectTerminal(before, turns, live, tab?.status(), { after: turns.length, phase: "starting" });
   }
   const continuing = !!(existingBotTask || adoptingThread);
-  const resolvedProfile = decision.action === "start" ? startProfile(snapshot, override) : undefined;
+  const resolvedProfile = decision.action === "start" ? startProfile(snapshot, override, input, decision.cwd) : undefined;
   const preset = decision.action === "start" && resolvedProfile ? terminalMenu(resolvedProfile.terminalMenuId) : undefined;
   const workText = workInput(input, decision.brief, decision.acceptance);
 
