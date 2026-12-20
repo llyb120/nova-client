@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
-import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, remoteSession } from "./viewer";
+import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, remoteSession, visibleRemote } from "./viewer";
 import { expire, ingestExtractedMemories, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
@@ -63,7 +63,7 @@ export function setPanel(open: boolean) {
     setCreatingPane(true);
   }
 }
-export const available = () => localBots() || !!remoteSession();
+export const available = () => localBots() || visibleRemote();
 const [hostIndex, setHostIndex] = createSignal<Summary[]>([]);
 const browsingHistory = new Set<string>();
 function trimHistory(id?: string) {
@@ -75,7 +75,7 @@ export const directory = () => localBots() ? hostIndex() : entries();
 export const localUnread = (id:string) => Math.max(0,(counts()[id] ?? 0) - (bots().find(b=>b.id===id)?.lines.length ?? 0));
 export const getBotView = (id: string): View | undefined => localBots()
   ? bots().find(b => b.id === id)
-  : remoteSession() && detail()?.id === id ? detail() : undefined;
+  : visibleRemote() && detail()?.id === id ? detail() : undefined;
 export const current = (): View | undefined => getBotView(botId());
 export const notifyError = (e: unknown) => showToast(String(e));
 
@@ -1021,7 +1021,7 @@ export function watchRemote() {
     timer = window.setTimeout(poll, delay);
   };
   void poll();
-  return () => { disposed = true; clearTimeout(timer); pauseViewer(); };
+  return () => { disposed = true; clearTimeout(timer); if (!panel() || !visibleRemote()) pauseViewer(); };
 }
 
 const manualNotice = "命令终端已创建。请打开工作会话检查草稿后手动发送，终端不提供结构化结果。";
