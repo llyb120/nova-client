@@ -395,7 +395,7 @@ pub fn start(ledger: Arc<Mutex<UsageLedger>>) {
 
 tokio::task_local! {
     /// 会话内的实际请求收据（含失败/取消时已收到的用量），与全局台账使用同一笔计价。
-    pub(crate) static REQUEST_SETTLED: Box<dyn Fn(UsageBucket) + Send + Sync>;
+    pub(crate) static REQUEST_SETTLED: Arc<dyn Fn(UsageBucket) + Send + Sync>;
 }
 
 fn request_bucket(value: &serde_json::Value, complete: bool) -> UsageBucket {
@@ -636,7 +636,7 @@ mod tests {
         let usage = serde_json::json!({"input":10,"output":5,"cacheRead":0,"cacheWrite":0});
         let receipts = Arc::new(Mutex::new(Vec::new()));
         let captured = receipts.clone();
-        REQUEST_SETTLED.sync_scope(Box::new(move |b| captured.lock().unwrap().push(b)), || {
+        REQUEST_SETTLED.sync_scope(Arc::new(move |b| captured.lock().unwrap().push(b)), || {
             { let mut retry = make(); retry.complete(&usage, false); }
             { let mut cancelled = make(); cancelled.observe(&serde_json::json!({"input":7})); }
             { let mut success = make(); success.set_model("actual"); success.complete(&usage, true); }

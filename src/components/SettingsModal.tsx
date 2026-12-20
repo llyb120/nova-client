@@ -352,6 +352,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     s?.lyraScheduler === "ctf" ? "ctf" : "default",
   );
   const [effortGovernorEnabled, setEffortGovernorEnabled] = createSignal(s?.effortGovernorEnabled ?? false);
+  const [interleavedToolsEnabled, setInterleavedToolsEnabled] = createSignal(s?.interleavedToolsEnabled ?? false);
   const [ponytailLevel, setPonytailLevel] = createSignal<"lite" | "full" | "ultra">(
     s?.ponytailLevel === "lite" ? "lite" : s?.ponytailLevel === "ultra" ? "ultra" : "full",
   );
@@ -1478,6 +1479,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     ponytailEnabled: ponytailEnabled(),
     lyraScheduler: lyraScheduler(),
     effortGovernorEnabled: effortGovernorEnabled(),
+    interleavedToolsEnabled: interleavedToolsEnabled(),
     ponytailLevel: ponytailLevel(),
     checkpointEnabled: checkpointEnabled(),
     headlessBrowserEnabled: browserModeEnabled(),
@@ -3280,6 +3282,21 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </label>
                 <span class="field-hint">
                   默认关闭。开启后，连续几轮只调工具、不解释却思考很久时自动降一档思考强度；出错、截断、收尾或收到新指令立刻回到原档。上下文压缩不影响它。保存后对新会话生效。
+                </span>
+              </div>
+              <div class="field">
+                <span class="field-label">交错推理（实验）</span>
+                <label class="backend-switch">
+                  <input
+                    type="checkbox"
+                    aria-label="交错推理（实验）"
+                    checked={interleavedToolsEnabled()}
+                    onChange={(e) => setInterleavedToolsEnabled(e.currentTarget.checked)}
+                  />
+                  <span>启用</span>
+                </label>
+                <span class="field-hint">
+                  默认关闭。支持推理流的 Lyra 会话可提前请求当前可用的任一工具；工作区安全读取和预算查询可直接运行，其他请求须逐次确认。工具完成后仅用已确认的结果续推，不恢复模型内部思考。不支持的协议仍按原流程运行。保存后从下一轮普通 Lyra 请求生效。
                 </span>
               </div>
               <div class="field">

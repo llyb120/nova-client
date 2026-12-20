@@ -8,6 +8,105 @@ use std::path::{Path, PathBuf};
 const DEFAULT_MAX_LINES: usize = 2000;
 const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 const MAX_RANGES_PER_READ: usize = 16;
+const INTERLEAVED_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn interleaved_path_allowed(input: &str) -> bool {
+    // Use exact ordinary relative paths; no home expansion, link following,
+    // Windows alternate streams/devices or fallback filename substitutions.
+    !input.is_empty()
+        && input == input.trim()
+        && !input.contains(['\\', ':', '\0'])
+        && input.split('/').all(|segment| {
+            if segment.is_empty()
+                || segment.starts_with('.')
+                || segment.ends_with(['.', ' '])
+                || segment.chars().any(char::is_control)
+            {
+                return false;
+            }
+            let stem = segment
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            !matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            ) && !stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|n| {
+                    matches!(
+                        n,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+        })
+}
+
+pub(crate) fn read_interleaved(
+    root: &Path,
+    input: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    ranges: Option<&[(usize, usize)]>,
+) -> Result<Vec<Value>, String> {
+    #[cfg(unix)]
+    use cap_fs_ext::OpenOptionsSyncExt as _;
+    use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, OpenOptions};
+    use std::io::Read as _;
+
+    if !interleaved_path_allowed(input) {
+        return Err("交错读取仅限普通工作区相对路径。".into());
+    }
+    let deny = |_| "交错读取无法打开受限工作区文件。".to_string();
+    let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(deny)?;
+    let device = dir.dir_metadata().map_err(deny)?.dev();
+    let mut segments = input.rsplitn(2, '/');
+    let name = segments.next().unwrap();
+    if let Some(parents) = segments.next() {
+        for parent in parents.split('/') {
+            dir = dir.open_dir_nofollow(parent).map_err(deny)?;
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.nonblock(true); // Never block opening a FIFO swapped into this path.
+    let file = dir.open_with(name, &options).map_err(deny)?;
+    let metadata = file.metadata().map_err(deny)?;
+    if !metadata.is_file() {
+        return Err("交错读取只允许普通文件。".into());
+    }
+    if metadata.nlink() != 1 || metadata.dev() != device {
+        return Err("交错读取不跟随硬链接或跨设备挂载。".into());
+    }
+    let too_big = || "交错读取上限为 4 MiB；请缩小输入或使用正常工具调用。".to_string();
+    if metadata.len() > INTERLEAVED_MAX_BYTES {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    file.take(INTERLEAVED_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(deny)?;
+    if bytes.len() as u64 > INTERLEAVED_MAX_BYTES {
+        return Err(too_big());
+    }
+    if image_mime(Path::new(input)).is_some() {
+        if let Ok(reader) =
+            image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
+        {
+            if let Ok((w, h)) = reader.into_dimensions() {
+                if u64::from(w) * u64::from(h) > 16_000_000 {
+                    return Err("交错读取的图像超过 1600 万像素；请用正常工具调用。".into());
+                }
+            }
+        }
+    }
+    decode(Path::new(input), bytes, true, offset, limit, ranges)
+}
 
 fn expand_home(input: &str) -> PathBuf {
     let trimmed = input.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
@@ -167,9 +266,7 @@ fn text_read(
 
 fn merge_line_ranges(ranges: &[(usize, usize)]) -> Result<Vec<(usize, usize)>, String> {
     if ranges.len() > MAX_RANGES_PER_READ {
-        return Err(format!(
-            "read ranges 最多支持 {MAX_RANGES_PER_READ} 段区间"
-        ));
+        return Err(format!("read ranges 最多支持 {MAX_RANGES_PER_READ} 段区间"));
     }
     let mut sorted = Vec::with_capacity(ranges.len());
     for &(start, end) in ranges {
@@ -318,11 +415,7 @@ pub fn read(
 ) -> Result<Vec<Value>, String> {
     let path = resolve_read_path(root, path_arg)?;
     let bytes = fs::read(&path).map_err(|e| format!("Failed to read {path_arg}: {e}"))?;
-    if let Some(image_blocks) = read_image_if_applicable(&path, bytes.clone()) {
-        return Ok(image_blocks);
-    }
-    let result = text_read(&bytes, offset, limit, line_numbers)?;
-    Ok(vec![json!({ "type": "text", "text": result["content"] })])
+    decode(&path, bytes, line_numbers, offset, limit, None)
 }
 
 pub fn read_ranges(
@@ -336,16 +429,118 @@ pub fn read_ranges(
     }
     let path = resolve_read_path(root, path_arg)?;
     let bytes = fs::read(&path).map_err(|e| format!("Failed to read {path_arg}: {e}"))?;
-    if let Some(image_blocks) = read_image_if_applicable(&path, bytes.clone()) {
-        return Ok(image_blocks);
+    decode(&path, bytes, line_numbers, None, None, Some(ranges))
+}
+
+fn decode(
+    path: &Path,
+    bytes: Vec<u8>,
+    line_numbers: bool,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    ranges: Option<&[(usize, usize)]>,
+) -> Result<Vec<Value>, String> {
+    if image_mime(path).is_some() {
+        return Ok(read_image_if_applicable(path, bytes).expect("image extension already checked"));
     }
-    let result = text_read_ranges(&bytes, ranges, line_numbers)?;
+    let result = if let Some(ranges) = ranges.filter(|r| !r.is_empty()) {
+        text_read_ranges(&bytes, ranges, line_numbers)?
+    } else {
+        text_read(&bytes, offset, limit, line_numbers)?
+    };
     Ok(vec![json!({ "type": "text", "text": result["content"] })])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framed_read_preserves_existing_text_ranges_offsets_and_images() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/fixture.txt"),
+            "first\nsecond\nthird\nfourth\n",
+        )
+        .unwrap();
+        let root = dir.path();
+        let path = "src/fixture.txt";
+        assert_eq!(
+            read_interleaved(root, path, Some(2), Some(2), None).unwrap(),
+            read(root, path, Some(2), Some(2), true).unwrap()
+        );
+        let ranges = [(1, 1), (3, 3)];
+        assert_eq!(
+            read_interleaved(root, path, None, None, Some(&ranges)).unwrap(),
+            read_ranges(root, path, &ranges, true).unwrap()
+        );
+        image::RgbImage::new(2, 2)
+            .save(root.join("pixel.png"))
+            .unwrap();
+        assert_eq!(
+            read_interleaved(root, "pixel.png", None, None, None).unwrap(),
+            read(root, "pixel.png", None, None, true).unwrap()
+        );
+    }
+
+    #[test]
+    fn framed_read_rejects_non_plain_paths_and_over_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for path in [
+            "",
+            "/etc/passwd",
+            " ../fixture",
+            "src/../fixture",
+            "src/./fixture",
+            "src//fixture",
+            "src/.fixture",
+            ".env",
+            "a:b",
+            "a\\b",
+            "NUL.txt",
+            "COM¹.log",
+            "LPT9.txt",
+            "bin /a",
+        ] {
+            assert!(!interleaved_path_allowed(path), "{path:?}");
+            assert!(read_interleaved(root, path, None, None, None).is_err());
+        }
+        let big = fs::File::create(root.join("big.txt")).unwrap();
+        big.set_len(INTERLEAVED_MAX_BYTES + 1).unwrap();
+        assert!(read_interleaved(root, "big.txt", None, None, None)
+            .unwrap_err()
+            .contains("4 MiB"));
+        assert!(read_interleaved(root, "directory", None, None, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn framed_read_never_follows_replaced_files_or_directories_outside() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("fixture.txt"), "outside sentinel").unwrap();
+        fs::write(root.join("fixture.txt"), "inside sentinel").unwrap();
+        assert!(read_interleaved(&root, "fixture.txt", None, None, None).is_ok());
+
+        // Same authorized lexical input, but the object was replaced after approval.
+        fs::remove_file(root.join("fixture.txt")).unwrap();
+        symlink(outside.join("fixture.txt"), root.join("fixture.txt")).unwrap();
+        symlink(&outside, root.join("linkdir")).unwrap();
+        fs::hard_link(outside.join("fixture.txt"), root.join("hard.txt")).unwrap();
+        for path in ["fixture.txt", "linkdir/fixture.txt", "hard.txt"] {
+            assert!(interleaved_path_allowed(path));
+            assert!(
+                read_interleaved(&root, path, None, None, None).is_err(),
+                "{path}"
+            );
+        }
+    }
     use tempfile::tempdir;
 
     #[test]
@@ -385,7 +580,9 @@ mod tests {
         )
         .unwrap();
         let text = out[0]["text"].as_str().unwrap();
-        assert!(text.contains("2|line-2\n3|line-3\n4|line-4\n5|line-5\n6|line-6\n7|line-7\n8|line-8"));
+        assert!(
+            text.contains("2|line-2\n3|line-3\n4|line-4\n5|line-5\n6|line-6\n7|line-7\n8|line-8")
+        );
         assert!(text.contains("... [lines 9-19 omitted] ..."));
         assert!(text.contains("20|line-20\n21|line-21\n22|line-22"));
         assert!(text.contains("[Showing lines 2-8, 20-22 of 30 total.]"));

@@ -293,9 +293,9 @@ fn effort_switch(current: &str, next: &str) -> Option<(String, String)> {
 }
 
 /// 用请求入账的同一笔收据更新费用与 token（包括传输重试和中断），不等整轮收尾。
-pub(super) fn request_usage_sink(emit: &Emit, total: &Arc<Mutex<Value>>) -> Box<dyn Fn(crate::usage::UsageBucket) + Send + Sync> {
+pub(super) fn request_usage_sink(emit: &Emit, total: &Arc<Mutex<Value>>) -> Arc<dyn Fn(crate::usage::UsageBucket) + Send + Sync> {
     let (emit, total) = (emit.clone(), total.clone());
-    Box::new(move |request| {
+    Arc::new(move |request| {
         let mut total = total.lock().unwrap();
         merge_usage(&mut total, &json!({
             "input": request.input, "output": request.output, "cacheRead": request.cache_read,
@@ -480,6 +480,12 @@ fn turn_event_sink_with_permissions<'a>(
                 }));
             } else {
                 let _ = reply.send("reject".into());
+            }
+        }
+        TurnEvent::PermissionResolved { id } => {
+            if let Some(map) = &pending_permissions {
+                map.lock().unwrap().remove(&id);
+                emit(&json!({ "type": "permission_resolved", "id": id }));
             }
         }
     }
@@ -858,6 +864,7 @@ async fn handle_prompt(
         stuck_loop_guard: desktop,
         confirm_policy,
         ctf_enabled: ctf,
+        interleaved_tools_enabled: settings.interleaved_tools_enabled && !bot_brain && !bot_work,
     };
     if let Some(routing) = routing { routing.install(&mut session); }
     session.cache_key = session.context.memory_prompt_cache_key(&session.system_prompt, &tool_definitions);
