@@ -1546,9 +1546,28 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
         }
         let mut guard = Restore { session: s, completed: false, keep_agents: false, was_cancelled: false };
         let diagnostic_scope = guard.session.sessions_root.clone().map(|root| (root, guard.session.session_id.clone()));
-        let outcome = crate::session_diagnostics::SESSION.scope(
-            diagnostic_scope, run_turn_inner(&mut *guard.session, input, on_event),
-        ).await;
+        let s = &mut *guard.session;
+        let outcome = crate::session_diagnostics::SESSION.scope(diagnostic_scope, async move {
+            if !interleaved::supported(s) || input.as_ref().is_none_or(|m| m["role"] != "user") {
+                return run_turn_inner(s,input,on_event,None).await;
+            }
+            // Keep permission cards responsive while the ordinary scheduler is
+            // busy. The inactive path does not allocate a channel or alter a prompt.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let wire = tx.clone();
+            let mut emit = move |e| {let _ = tx.send(e);};
+            let run = run_turn_inner(s,input,&mut emit,Some(wire));
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    res = &mut run => {
+                        while let Ok(e) = rx.try_recv() {on_event(e);}
+                        return res;
+                    }
+                    Some(e) = rx.recv() => on_event(e),
+                }
+            }
+        }).await;
         guard.completed = true;
         guard.was_cancelled = outcome.cancelled;
         if outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none() {
@@ -1558,31 +1577,7 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
     })
 }
 
-fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
-    Box::pin(async move {
-        if !interleaved::supported(s) || input.as_ref().is_none_or(|m| m["role"] != "user") {
-            return run_turn_work(s,input,on_event,None).await;
-        }
-        // Keep permission cards responsive while the ordinary scheduler is
-        // busy. The inactive path does not allocate a channel or alter a prompt.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let wire = tx.clone();
-        let mut emit = move |e| {let _ = tx.send(e);};
-        let run = run_turn_work(s,input,&mut emit,Some(wire));
-        tokio::pin!(run);
-        loop {
-            tokio::select! {
-                res = &mut run => {
-                    while let Ok(e) = rx.try_recv() {on_event(e);}
-                    return res;
-                }
-                Some(e) = rx.recv() => on_event(e),
-            }
-        }
-    })
-}
-
-fn run_turn_work<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>,
+fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>,
     ui: Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
         let mut interleave = ui.as_ref().map(|_|interleaved::Turn::new());
