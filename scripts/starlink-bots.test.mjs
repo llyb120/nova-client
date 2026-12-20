@@ -94,3 +94,14 @@ test("A name creates an unbound Bot. Historical chat labels never supply an exec
   b.profile = { ...b.profile, terminalMenuId: undefined };
   assert.equal(hasWorkTarget(b), false, "an empty saved profile cannot revive an old worker");
 });
+
+test("snapshot exposes per-Bot brain config, brainThreadId and matterNotes", () => {
+  const b = fixture("SmartBot");
+  b.brain = { mode: "cli", profile: { cwd: "/repo", freshScratch: false, roam: null, terminalMenuId: "codex-1", quote: "", agentKind: "lyra", model: "", mode: "build", reasoningEffort: "" }, allowDirectWrite: true };
+  b.brainThreadId = "brain-thread-1";
+  b.matterNotes = { m1: { matterId: "m1", title: "重构", summary: "已完成第一阶段", decisions: ["保留旧 API"], updatedAt: 100 } };
+  const snap = snapshot([b], b.id);
+  assert.equal(snap.bot.brain?.mode, "cli");
+  assert.equal(snap.bot.brainThreadId, "brain-thread-1");
+  assert.equal(snap.bot.matterNotes?.m1?.summary, "已完成第一阶段");
+});

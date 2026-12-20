@@ -169,6 +169,9 @@ pub fn create_task_in_file(
         session: input.session,
         misfire_policy: input.misfire_policy.unwrap_or_default(),
         concurrency_policy: input.concurrency_policy,
+        bot_id: input.bot_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        notify_policy: input.notify_policy,
+        draft_only: input.draft_only,
         created_at: now_ms,
         updated_at: now_ms,
         next_run_at,
@@ -219,6 +222,9 @@ pub fn update_task_in_file(
         task.misfire_policy = policy;
     }
     task.concurrency_policy = input.concurrency_policy;
+    task.bot_id = input.bot_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    task.notify_policy = input.notify_policy;
+    task.draft_only = input.draft_only;
     task.updated_at = now_ms;
     task.next_run_at = next_run_at;
 
@@ -347,6 +353,9 @@ mod tests {
             session: ScheduleSessionConfig::default(),
             misfire_policy: Some(MisfirePolicy::Skip),
             concurrency_policy: ConcurrencyPolicy::Skip,
+            bot_id: None,
+            notify_policy: crate::schedule::ScheduleNotifyPolicy::Always,
+            draft_only: false,
         }
     }
 

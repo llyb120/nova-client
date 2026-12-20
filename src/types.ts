@@ -252,6 +252,8 @@ export interface ThreadMeta {
   /** 旧场景标记，仅显式桌面场景仍生效。 */
   autoScene?: string | null;
   personalWork?: boolean;
+  /** Dedicated backing session for a Personal Bot brain (e.g. CLI session). */
+  botBrain?: boolean;
   /** 普通 /stage 引用的源会话。 */
   stageSourceThreadId?: string | null;
   /** 由日程表定时任务自动启动的会话关联字段 */

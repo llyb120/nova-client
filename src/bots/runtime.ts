@@ -5,11 +5,11 @@ import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
 import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, remoteSession } from "./viewer";
-import { expire, prepareBook } from "./memory";
+import { expire, ingestExtractedMemories, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { showToast, state, setState, sendPromptTo } from "../store";
+import { showToast, state, setState, sendPromptTo, respondPermission, createTerminalThread } from "../store";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import { enqueuePrompt, failedQueueIds, queuedPrompts, releasePromptQueue } from "../promptQueue";
@@ -21,7 +21,7 @@ import { buildRouting, referencedId, routePacket, sessionNameInInput, sessionTit
 import {
   active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText,
   sensitive, workInput, workUpdate, retireLegacyCoordination, taskMatter,
-  type Bot, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
+  type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
@@ -31,6 +31,18 @@ export const [openBotIds, setOpenBotIds] = createSignal<string[]>([]);
 export const [creatingPane, setCreatingPane] = createSignal(false);
 export const [botId, setBotId] = createSignal("");
 export const [collapsed, setCollapsed] = createSignal(false);
+export const [brainLivePhase, setBrainLivePhase] = createSignal<Record<string, string>>({});
+function setBotBrainPhase(id: string, phase?: string) {
+  setBrainLivePhase(prev => {
+    if (!phase) {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    }
+    return prev[id] === phase ? prev : { ...prev, [id]: phase };
+  });
+}
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean) {
   if (!open) {
@@ -182,10 +194,66 @@ async function createLocal(value: string, request: string) {
   }
 }
 
-type Changes = Pick<BotSettings, "name" | "remember" | "profile">;
+type Changes = Pick<BotSettings, "name" | "remember" | "profile" | "brain">;
+
+function validateBrainConfig(brain?: BotBrainConfig): BotBrainConfig | undefined {
+  if (!brain) return undefined;
+  if (brain.mode === "lightweight") return { mode: "lightweight" };
+  if (brain.mode === "lyra") {
+    const model = brain.profile?.model?.trim();
+    if (!model) throw Error("请选择 Bot 对话使用的模型");
+    return {
+      mode: "lyra",
+      profile: {
+        cwd: brain.profile?.cwd ?? "",
+        freshScratch: brain.profile?.freshScratch ?? true,
+        roam: null,
+        quote: "",
+        agentKind: "lyra",
+        model,
+        mode: brain.profile?.mode ?? state.settings?.defaultMode ?? "build",
+        reasoningEffort: brain.profile?.reasoningEffort?.trim() || "",
+      },
+    };
+  }
+  if (brain.mode === "cli") {
+    const preset = terminalMenu(brain.profile?.terminalMenuId);
+    if (!preset) throw Error("请选择有效的 CLI 终端预设作为 Bot 大脑");
+    if (!preset.mode || preset.mode === "command") {
+      throw Error("Bot 对话大脑仅支持 AI CLI 终端（如 Codex / Claude Code / Antigravity），不支持普通命令终端");
+    }
+    return {
+      mode: "cli",
+      profile: {
+        cwd: brain.profile?.cwd?.trim() ?? "",
+        freshScratch: !brain.profile?.cwd?.trim(),
+        roam: null,
+        terminalMenuId: preset.id,
+        quote: "",
+        agentKind: "lyra",
+        model: preset.model || "",
+        mode: state.settings?.defaultMode ?? "build",
+        reasoningEffort: "",
+      },
+      allowDirectWrite: !!brain.allowDirectWrite,
+    };
+  }
+  throw Error("不支持的 Bot 大脑模式");
+}
+
+function brainChanged(prev?: BotBrainConfig, next?: BotBrainConfig) {
+  const a = prev ?? { mode: "lightweight" as const };
+  const b = next ?? { mode: "lightweight" as const };
+  return a.mode !== b.mode
+    || a.profile?.model !== b.profile?.model
+    || a.profile?.reasoningEffort !== b.profile?.reasoningEffort
+    || a.profile?.terminalMenuId !== b.profile?.terminalMenuId
+    || a.profile?.cwd !== b.profile?.cwd;
+}
 
 async function saveLocal(settings: Changes, id: string, revision: number) {
   const { name, profile, remember } = settings;
+  const brain = "brain" in settings ? validateBrainConfig(settings.brain) : undefined;
   if (typeof remember !== "boolean" || (profile && !hasWorkTarget({profile}))) throw Error("请核对 Bot 配置");
   if (!await edit(id, b => {
     checkRevision(b, revision);
@@ -196,6 +264,14 @@ async function saveLocal(settings: Changes, id: string, revision: number) {
       b.profile = profile;
       delete b.worker;
       delete b.cwd;
+    }
+    if ("brain" in settings) {
+      if (b.brainThreadId && brainChanged(b.brain, brain)) {
+        b.retiredBrainThreadIds = [...(b.retiredBrainThreadIds ?? []), b.brainThreadId].slice(-12);
+        delete b.brainThreadId;
+      }
+      if (!brain || brain.mode === "lightweight") delete b.brain;
+      else b.brain = brain;
     }
   })) throw Error(stale);
 }
@@ -222,7 +298,7 @@ export function sessionProfile(bot: BotSettings): SessionProfile {
 }
 
 export function continuableSessions() {
-  return state.threads.filter(t => !t.subagent && !t.experienceThread && !t.employeeThread);
+  return state.threads.filter(t => !t.subagent && !t.experienceThread && !t.employeeThread && !t.botBrain);
 }
 
 function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null): ReplyTarget | undefined {
@@ -309,7 +385,7 @@ async function dispatchSingleTask(
   const continuing = !!(existingBotTask || adoptingThread);
   const resolvedProfile = decision.action === "start" ? startProfile(snapshot, override) : undefined;
   const preset = decision.action === "start" && resolvedProfile ? terminalMenu(resolvedProfile.terminalMenuId) : undefined;
-  const workText = workInput(input);
+  const workText = workInput(input, decision.brief, decision.acceptance);
 
   const saved = await edit(id, bot => {
     if (bot.pending !== request) return false;
@@ -473,6 +549,172 @@ async function dispatchSingleTask(
   }
 }
 
+const CLI_PHASE_LABELS: Record<string, string> = {
+  working: "CLI 大脑思考中…",
+  tool_use: "CLI 大脑正在调用工具检查…",
+  reviewing: "CLI 大脑正在整理回复…",
+  error: "CLI 大脑遇到异常…",
+};
+
+function buildCliBrainPrompt(bot: Bot, input: string, isSeed: boolean, extraPacket?: Record<string, unknown>) {
+  const parts: string[] = [];
+  if (isSeed) {
+    parts.push(
+      `你是「${bot.name}」，用户的长期个人 Bot 对话大脑。`,
+      "平时直接用自然中文回复用户，先给结论再补充要点。",
+      "如果你判断需要派发新工作会话、续接已有工作会话、或弹出结构化补充表单，请在回复末尾附带一个代码块：",
+      "```nova-action",
+      '{"action":"start"|"continue"|"ask","title":"简短标题","brief":"给执行器的背景和范围","acceptance":"验收标准","threadId":"续接时填","reply":"给用户的简短说明"}',
+      "```",
+      "纯讨论、闲聊、或你已经直接检查并回答完毕时，不需要附带 nova-action 代码块。",
+    );
+    if (bot.memory.length) {
+      const mem = bot.memory.slice(-16).map(m => `- [${m.kind}${m.scope ? "/" + m.scope : ""}] ${m.key}: ${m.value}`).join("\n");
+      parts.push("【已记住的长期偏好与事实】\n" + mem);
+    }
+  }
+  const noteList = bot.matterNotes ? Object.values(bot.matterNotes).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6) : [];
+  if (noteList.length) {
+    const notes = noteList.map(n => `- ${n.title}: ${n.summary}${n.nextStep ? `（下一步：${n.nextStep}）` : ""}`).join("\n");
+    parts.push("【当前事项工作笔记】\n" + notes);
+  }
+  if (extraPacket && Object.keys(extraPacket).length) {
+    parts.push("【上下文线索】\n" + JSON.stringify(extraPacket));
+  }
+  parts.push("【用户消息】\n" + input);
+  return parts.join("\n\n");
+}
+
+async function waitCliBrainReply(botId: string, threadId: string, beforeTurns: number, timeoutMs = 180_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let sawRunning = false;
+  let lastText = "";
+  let stableCount = 0;
+  try {
+    while (Date.now() < deadline && localBots()) {
+      const [turns, live] = await Promise.all([
+        api.getAgyTerminalTurns(threadId).catch(() => []),
+        api.getTerminalCliState(threadId).catch(() => null),
+      ]);
+      const tab = getTerminalGroup("thread:" + threadId).tabs()[0];
+      const livePhase = live?.phase ?? "";
+      if (livePhase && CLI_PHASE_LABELS[livePhase]) setBotBrainPhase(botId, CLI_PHASE_LABELS[livePhase]);
+      else setBotBrainPhase(botId, "CLI 大脑处理中…");
+
+      const running = !!live && (livePhase === "working" || livePhase === "tool_use" || livePhase === "reviewing");
+      if (running) sawRunning = true;
+
+      const latest = turns.length > beforeTurns ? turns[turns.length - 1] : undefined;
+      const text = (latest?.response ?? "").trim();
+      if (text) {
+        if (text === lastText && !running) {
+          stableCount += 1;
+          if (stableCount >= 2 || livePhase === "idle") return text;
+        } else {
+          lastText = text;
+          stableCount = 0;
+        }
+      } else if (sawRunning && livePhase === "error") {
+        throw Error("CLI 大脑执行失败，可打开底层会话查看详情。");
+      } else if (tab?.status() === "exited" && !text) {
+        throw Error("CLI 大脑会话已退出，请重新发送或切换大脑配置。");
+      }
+      await new Promise(r => window.setTimeout(r, 700));
+    }
+    if (lastText) return lastText;
+    throw Error("CLI 大脑响应超时，可打开底层会话查看进度。");
+  } finally {
+    setBotBrainPhase(botId, undefined);
+  }
+}
+
+async function runBotBrain(
+  bot: Bot,
+  request: string,
+  input: string,
+  messages: Bot["context"],
+  extraPacket?: Record<string, unknown>,
+): Promise<{ raw: string; modelLabel: string }> {
+  const brain = bot.brain;
+  const projectCwd = brain?.profile?.cwd || bot.profile?.cwd || bot.cwd || null;
+
+  if (brain?.mode === "cli") {
+    const preset = terminalMenu(brain.profile?.terminalMenuId);
+    if (!preset || !preset.mode || preset.mode === "command") {
+      throw Error("Bot 配置的 CLI 终端预设不可用，请在管理中重新选择大脑。");
+    }
+    setBotBrainPhase(bot.id, `正在唤醒 ${preset.name}…`);
+    let threadId = bot.brainThreadId;
+    let beforeTurns = 0;
+    if (threadId) {
+      const existing = await api.getAgyTerminalTurns(threadId).catch(() => null);
+      if (!existing) threadId = undefined;
+      else beforeTurns = existing.length;
+    }
+    if (!threadId) {
+      const cwd = brain.profile?.cwd?.trim() || bot.profile?.cwd?.trim() || bot.cwd?.trim() || await api.scratchDir();
+      const seedPrompt = buildCliBrainPrompt(bot, input, true, extraPacket);
+      threadId = await createTerminalThread(cwd, preset, { text: seedPrompt, images: [] }, null, null, undefined);
+      await invoke("bot_mark_brain_thread", { threadId }).catch(() => {});
+      await edit(bot.id, b => { b.brainThreadId = threadId; }).catch(() => {});
+    } else {
+      const turnPrompt = buildCliBrainPrompt(bot, input, false, extraPacket);
+      enqueueTerminalPrompt(threadId, turnPrompt, [], request);
+    }
+    const raw = await waitCliBrainReply(bot.id, threadId, beforeTurns);
+    return { raw, modelLabel: `CLI · ${preset.name}` };
+  }
+
+  if (brain?.mode === "lyra" && brain.profile?.model?.trim()) {
+    const model = brain.profile.model.trim();
+    const raw = await invoke<string>("personal_bot_chat", {
+      botId: bot.id,
+      model,
+      messages,
+      customModel: true,
+      enableReadonlyTools: true,
+      projectCwd,
+    });
+    return { raw, modelLabel: model };
+  }
+
+  const model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
+  if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
+  const raw = await invoke<string>("personal_bot_chat", {
+    botId: bot.id,
+    model,
+    messages,
+    customModel: false,
+    enableReadonlyTools: true,
+    projectCwd,
+  });
+  return { raw, modelLabel: model };
+}
+
+async function maybeExtractMemories(botId: string, sourceLineId: string, userText: string, assistantText: string) {
+  try {
+    if (!localBots() || userText.length < 12) return;
+    const bot = bots().find(b => b.id === botId);
+    if (!bot?.remember) return;
+    const model = await invoke<string>("personal_bot_lightweight").catch(() => "");
+    if (!model) return;
+    const transcript = `用户：${userText.slice(0, 600)}\nBot：${assistantText.slice(0, 600)}`;
+    const raw = await invoke<string>("personal_bot_summarize", { model, transcript }).catch(() => "");
+    if (!raw) return;
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) return;
+    const parsed = JSON.parse(match[0]) as { memories?: ExtractedMemoryCandidate[] };
+    if (!Array.isArray(parsed.memories) || !parsed.memories.length) return;
+    await edit(botId, b => {
+      if (!b.remember) return false;
+      const added = ingestExtractedMemories(b, parsed.memories!, sourceLineId);
+      if (!added) return false;
+    }).catch(() => {});
+  } catch {
+    // Non-blocking best-effort memory extraction
+  }
+}
+
 async function sendLocal(
   id: string,
   text: string,
@@ -501,10 +743,12 @@ async function sendLocal(
   try {
     if(await storage.line(id,requestId)) return false;
     const historical = replyTo?.kind==="message" ? await storage.line(id,replyTo.id) : null;
-    // Keep the draft and all memory changes intact if the Host has no
-    // usable lightweight scene. Native chat checks the selection again.
-    const model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
-    if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
+    // Pre-check lightweight scene only when the Bot uses the default lightweight brain.
+    const currentBot = bots().find(b => b.id === id);
+    if (!currentBot?.brain || currentBot.brain.mode === "lightweight") {
+      const lw = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
+      if (!lw || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
+    }
     const snapshot = await edit(id, bot => {
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
@@ -529,15 +773,23 @@ async function sendLocal(
     const userLine = snapshot.lines.find(l => l.id === request);
     const reference = userLine?.replyTo;
     let messages = snapshot.context;
+    let extraPacket: Record<string, unknown> | undefined;
     if (!referencedId(reference) && (route.named || route.matches.length || route.follows || route.shortAnswer)) {
+      extraPacket = { candidateSessions: routePacket(route) };
       const tail = messages.at(-1);
       if (tail?.role === "user") messages = [...messages.slice(0, -1), {
         ...tail, content: JSON.stringify({ ...JSON.parse(tail.content), candidateSessions: routePacket(route) }),
       }];
     }
-    const decision: Decision = userLine?.preference
-      ? { action: "chat", reply: "已更新私人记忆。", title: "" }
-      : decide(await invoke<string>("personal_bot_chat", { botId: id, model, messages }), input, undefined, reference, route);
+    let model = "";
+    let decision: Decision;
+    if (userLine?.preference) {
+      decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
+    } else {
+      const brainResult = await runBotBrain(snapshot, request, input, messages, extraPacket);
+      model = brainResult.modelLabel;
+      decision = decide(brainResult.raw, input, undefined, reference, route);
+    }
 
     if (decision.action === "chat") {
       await edit(id, bot => {
@@ -556,6 +808,9 @@ async function sendLocal(
         }
         bot.context.push({ role: "assistant", content: decision.reply });
       });
+      if (!userLine?.preference && snapshot.remember) {
+        void maybeExtractMemories(id, request, input, decision.reply);
+      }
       return true;
     }
 
@@ -593,7 +848,7 @@ async function serve(a: Action) {
     const owner=bots().find(b=>b.id===id) ?? await storage.read(id);
     if(!owner) throw Error(stale);
     const result=snapshot([owner],id,a.id===id?a.revision:undefined);
-    const waiting=state.permissions.filter(p=>owner.tasks.some(t=>t.id===p.threadId && active(t)));
+    const waiting=state.permissions.filter(p=>owner.tasks.some(t=>t.id===p.threadId && active(t)) || (owner.brainThreadId && p.threadId===owner.brainThreadId));
     return {...result,index,...(result.bot ? {lineCount:counts()[id]} : {}),waiting:waiting.map(p=>p.threadId)};
   }
   if (a.kind === "create") return createLocal(a.name, a.request);
@@ -604,8 +859,16 @@ async function serve(a: Action) {
   const b = bots().find(b => b.id === a.id) ?? await storage.read(a.id);
   if (!b) throw Error(stale);
   if (a.kind === "approval") {
-    if (!b.tasks.some(t => t.id === a.task && t.linked && active(t))) return [];
+    if (!b.tasks.some(t => t.id === a.task && t.linked && active(t)) && b.brainThreadId !== a.task) return [];
     return state.permissions.filter(p => p.threadId === a.task);
+  }
+  if (a.kind === "respond_approval") {
+    const req = state.permissions.find(p => p.requestKey === a.requestKey);
+    if (!req) throw Error("审批请求已失效或已处理");
+    const allowed = b.tasks.some(t => t.id === req.threadId && t.linked && active(t)) || b.brainThreadId === req.threadId;
+    if (!allowed) throw Error("该审批不属于当前 Bot");
+    await respondPermission(a.requestKey, a.optionId);
+    return true;
   }
   if (a.kind === "send" && (await storage.line(a.id,a.request))?.role === "user") return true;
   checkRevision(b, a.revision);
@@ -618,6 +881,7 @@ async function serve(a: Action) {
     case "memory": return memoryPage(b, a.search, a.offset);
     case "remove": return removeLocal(a.id, a.revision);
     case "cancel": throw Error("请打开原工作会话停止工作。");
+
     case "send": {
       if (typeof a.request !== "string" || !requestPattern.test(a.request) ||
         typeof a.text !== "string" || a.text.length > 12000 || !Array.isArray(a.images) ||
@@ -737,6 +1001,15 @@ export async function restoreApproval(id: string, task: string) {
   });
 }
 
+export async function respondBotApproval(id: string, requestKey: string, optionId: string) {
+  if (localBots()) {
+    await respondPermission(requestKey, optionId);
+    return;
+  }
+  await remote<boolean>({ kind: "respond_approval", id, requestKey, optionId });
+  setState(s => { s.permissions = s.permissions.filter(p => p.requestKey !== requestKey); });
+}
+
 export function watchRemote() {
   let disposed = false, timer: number;
   let failures = 0;
@@ -778,6 +1051,7 @@ async function reconcile(id: string, snapshot: Task) {
 export function watchBots() {
   let disposed = false;
   let off: (() => void) | undefined;
+  let offRoutine: (() => void) | undefined;
   let timer: number;
   const poll = async () => {
     if (disposed || !localBots()) return;
@@ -819,8 +1093,21 @@ export function watchBots() {
       }
       if (disposed || !localBots()) return;
       off = await hostListener().catch(() => undefined);
-      if (disposed) { off?.(); return; }
+      offRoutine = await listen<{
+        botId: string; taskId: string; taskName: string; runId: string;
+        status: string; summary: string; threadId?: string; draftOnly?: boolean;
+      }>("bot:routine-report", async ({ payload }) => {
+        if (disposed || !localBots() || !payload?.botId) return;
+        const badge = payload.status === "failed" ? "异常" : payload.draftOnly ? "草稿待确认" : "已完成";
+        const body = `[定时巡检 · ${payload.taskName}] ${badge}\n${payload.summary || "无摘要"}`;
+        await edit(payload.botId, b => {
+          line(b, "assistant", body, payload.threadId || undefined);
+          const last = b.lines[b.lines.length - 1];
+          last.workUpdate = payload.status === "failed" ? "failed" : "done";
+        }).catch(() => {});
+      }).catch(() => undefined);
+      if (disposed) { off?.(); offRoutine?.(); return; }
       void poll();
   }).catch(notifyError);
-  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); off?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
+  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); off?.(); offRoutine?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
 }
