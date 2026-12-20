@@ -14,6 +14,7 @@ tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 tempfile = "3"
+nova-history-store = { path = "../crates/nova-history-store" }
 nova-bot-store = { path = "../crates/nova-bot-store" }
 tauri = { version = "2.12", features = ["unstable", "protocol-asset"] }
 semver = "1"

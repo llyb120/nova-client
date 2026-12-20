@@ -194,6 +194,7 @@ impl LyraRuntime {
             }
             let context = thread.take_prompt_context("Lyra");
             let session_id = thread.acp_session_id.clone();
+            let first=thread.items.len();
             let item = show_user.then(|| thread.push_user(text.clone(), images.clone()));
             if show_user && thread.title == "新会话" {
                 if thread.bot_brain {
@@ -223,7 +224,7 @@ impl LyraRuntime {
                 thread.bot_work.is_some(),
                 thread.bot_brain,
             );
-            store.save_thread(&thread_id);
+            store.save_thread_from(&thread_id,first);
             values
         };
         if let Some((prompt, fallback)) = title_job {
@@ -269,7 +270,7 @@ impl LyraRuntime {
                         }
                     }
                     if appended {
-                        store.save_thread(&thread_id);
+                        store.save_thread_meta(&thread_id);
                     }
                     appended
                 };
@@ -396,7 +397,7 @@ impl LyraRuntime {
             if let Some(thread) = store.get_mut(thread_id) {
                 thread.handoff_from = Some(AgentKind::Lyra);
             }
-            store.save_thread(&thread_id);
+            store.save_thread_meta(&thread_id);
         }
         self.finish_turn(thread_id, "cancelled", None);
     }
@@ -488,7 +489,7 @@ impl LyraRuntime {
                         }
                     }
                     if appended {
-                        store.save_thread(thread_id);
+                        store.save_thread_meta(thread_id);
                     }
                     appended
                 };
@@ -509,9 +510,10 @@ impl LyraRuntime {
             let Some(thread) = store.get_mut(thread_id) else {
                 return;
             };
+            let first=thread.items.len();
             let item = thread.push_user(text.clone(), images.clone());
             let _ = self.emit_update(thread_id, &item);
-            store.save_thread(thread_id);
+            store.save_thread_from(thread_id,first);
         }
 
         let parts = prompt_parts(&text, &images);
@@ -711,7 +713,7 @@ impl LyraRuntime {
             if let Some(thread) = store.get_mut(&thread_id) {
                 if thread.title == "新会话" || thread.title == fallback {
                     thread.title = title;
-                    store.save_thread(&thread_id);
+                    store.save_thread_meta(&thread_id);
                     let _ = manager.app.emit(EV_THREADS, json!({}));
                 }
             }
@@ -945,7 +947,7 @@ impl LyraRuntime {
             if let Some(thread) = store.get_mut(thread_id) {
                 thread.cwd = cwd.clone();
             }
-            store.save_thread(thread_id);
+            store.save_thread_meta(thread_id);
         }
         // touch 同时覆盖“已有则切换到最前、没有则创建”，并持久化 projects.json。
         state.projects.lock().unwrap().touch(&cwd);
@@ -963,7 +965,7 @@ impl LyraRuntime {
         if let Some(thread) = store.get_mut(thread_id) {
             thread.acp_session_id = Some(session_id.to_string());
         }
-        store.save_thread(thread_id);
+        store.save_thread_meta(thread_id);
     }
 
     pub(crate) fn apply_item(&self, thread_id: &str, value: &Value, ids: &mut HashMap<String, u64>) {
@@ -1026,12 +1028,14 @@ impl LyraRuntime {
             return;
         };
         let mut update = Some(json!({ "t": "upsert", "item": item }));
+        let mut first=thread.items.len();
         if existing.is_some() {
-            if let Some(slot) = thread
-                .items
-                .iter_mut()
-                .find(|candidate| candidate.id() == id)
-            {
+            let index=if thread.items.last().is_some_and(|row|row.id()==id) {
+                thread.items.len().checked_sub(1)
+            }else{thread.items.iter().position(|row|row.id()==id)};
+            if let Some(index)=index{
+                first=index;
+                let slot=&mut thread.items[index];
                 let mut item = item;
                 if let (Item::Tool { ts: started_at, .. }, Item::Tool { ts, call, .. }) =
                     (&*slot, &mut item)
@@ -1058,7 +1062,7 @@ impl LyraRuntime {
         if let Some(op) = update {
             let _ = self.emit_op(thread_id, op);
         }
-        store.save_thread(thread_id);
+        store.save_thread_from(thread_id,first);
     }
 
     fn apply_plan(&self, thread_id: &str, plan: &Value) {
@@ -1074,7 +1078,7 @@ impl LyraRuntime {
         thread.plan = Some(plan.clone());
         thread.updated_at = now_ms();
         let _ = self.emit_op(thread_id, json!({ "t": "plan", "plan": plan }));
-        store.save_thread(thread_id);
+        store.save_thread_meta(thread_id);
     }
 
     fn emit_permission(&self, thread_id: &str, permission: &Value) {
@@ -1140,10 +1144,11 @@ impl LyraRuntime {
         let state = self.app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(thread_id) {
-            let item = thread.push_system(text, level);
-            let _ = self.emit_update(thread_id, &item);
+            let first=thread.items.len();
+            let item=thread.push_system(text,level);
+            let _=self.emit_update(thread_id,&item);
+            store.save_thread_from(thread_id,first);
         }
-        store.save_thread(thread_id);
     }
 
     pub(crate) fn set_running(&self, thread_id: &str, running: bool, stop_reason: Option<&str>) {
@@ -1210,15 +1215,16 @@ impl LyraRuntime {
         let state = self.app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(thread_id) {
-            for item in complete_pending_tools(thread) {
-                let _ = self.emit_update(thread_id, &item);
+            let mut first=thread.items.len();
+            for (idx,item) in complete_pending_tools(thread){
+                first=first.min(idx);
+                let _=self.emit_update(thread_id,&item);
             }
-            let item = thread.push_turn(duration, usage.as_ref(), stop_reason, true);
-            let _ = self.emit_update(thread_id, &item);
-            // 请求用量已实时入账；这里仅登记轮次和记忆前缀统计。
+            let item=thread.push_turn(duration,usage.as_ref(),stop_reason,true);
+            let _=self.emit_update(thread_id,&item);
             state.usage.lock().unwrap().account(thread);
+            store.save_thread_from(thread_id,first);
         }
-        store.save_thread(thread_id);
         drop(store);
         state.usage.lock().unwrap().flush();
         self.set_running(thread_id, false, Some(stop_reason));
@@ -1736,17 +1742,17 @@ fn set_tool_duration(call: &mut ToolCall, duration_ms: u64) {
     }
 }
 
-fn complete_pending_tools(thread: &mut crate::threads::Thread) -> Vec<Item> {
+fn complete_pending_tools(thread: &mut crate::threads::Thread) -> Vec<(usize,Item)> {
     let mut changed = Vec::new();
     let finished_at = now_ms();
-    for item in &mut thread.items {
+    for (idx,item) in thread.items.iter_mut().enumerate() {
         let Item::Tool { ts, call, .. } = item else {
             continue;
         };
         if call.status == "pending" || call.status == "in_progress" {
             call.status = "completed".to_string();
             set_tool_duration(call, finished_at.saturating_sub(*ts) as u64);
-            changed.push(item.clone());
+            changed.push((idx,item.clone()));
         }
     }
     changed

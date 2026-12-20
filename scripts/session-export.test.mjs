@@ -45,10 +45,20 @@ test("cancel writes nothing; export failure releases busy state and never claims
 });
 
 test("export keeps its accessible name and busy guard in the session actions dropdown", () => {
-  const menu = chat.slice(chat.indexOf('<details class="chat-action-menu"'), chat.indexOf('</details>', chat.indexOf('<details class="chat-action-menu"')));
-  assert.match(menu, /aria-label=\{exportBusy\(\)/);
-  assert.match(menu, /disabled=\{exportBusy\(\)\}/);
-  assert.match(menu, /chooseAction\(\(\) => void exportSession\(\)\)/);
+  const card = readFileSync(new URL("../src/components/CurrentSessionCard.tsx", import.meta.url), "utf8");
+  const tabs = readFileSync(new URL("../src/components/SessionTabs.tsx", import.meta.url), "utf8");
+  const active = card.indexOf("<Show when={bridge()?.exportSession}>");
+  const context = tabs.indexOf("<Show when={m().activeBridge?.exportSession}>");
+  assert.ok(active >= 0 && context >= 0);
+  const cardAction=card.slice(active,card.indexOf("</Show>",active));
+  const tabAction=tabs.slice(context,tabs.indexOf("</Show>",context));
+  assert.match(cardAction,/title="导出会话 ZIP"/);
+  assert.match(cardAction,/disabled=\{bridge\(\)\?\.exportBusy\}/);
+  assert.match(cardAction,/bridge\(\)!\.exportSession!\(\)/);
+  assert.match(tabAction,/disabled=\{m\(\)\.activeBridge\?\.exportBusy\}/);
+  assert.match(tabAction,/导出会话 ZIP/);
+  assert.match(tabAction,/exp\?\.\(\)/);
+  assert.match(chat,/exportSession: snap\.hasMeta \? \(\) => \{ void exportSession\(\); \} : undefined/);
   const ipc = readFileSync(new URL("../src/ipc.ts", import.meta.url), "utf8");
   assert.match(ipc, /invoke<void>\("export_thread_diagnostics", \{ threadId, path \}\)/);
 });

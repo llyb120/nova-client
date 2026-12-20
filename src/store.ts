@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
 import { LruMap } from "./lruMap";
+import { displayHistory, mergeHistoryPage, mergeHistoryTail, type DisplayHistory } from "./threadHistoryPaging";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
 import { hostWindowTabs } from "./starlink/windowTabs";
 import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
@@ -150,6 +151,7 @@ interface AppStore {
   currentId: string | null;
   /** 当前打开线程的 transcript */
   items: Item[];
+  history: DisplayHistory | null;
   plan: PlanEntry[] | null;
   /** Plan 模式产出的 proposed plan：非空时展示「实施此计划」选项 */
   proposedPlan: string | null;
@@ -226,6 +228,7 @@ export const [state, setState] = createStore<AppStore>({
   projects: [],
   currentId: null,
   items: [],
+  history: null,
   plan: null,
   proposedPlan: null,
   cwd: "",
@@ -362,6 +365,7 @@ export function setTheme(theme: ThemePref) {
 export interface PaneThreadView {
   id: string;
   items: Item[];
+  history?: DisplayHistory | null;
   plan: PlanEntry[] | null;
   proposedPlan: string | null;
   cwd: string;
@@ -442,6 +446,9 @@ export function createThreadViewAccessor(threadId: () => string) {
     id: threadId,
     isCurrent,
     items: (): Item[] => (isCurrent() ? state.items : (bg()?.items ?? [])),
+    canLoadOlderHistory: () => Boolean(historyState(threadId())?.before),
+    canLoadNewerHistory: () => Boolean(historyState(threadId())?.after),
+    hasPartialHistory: () => Boolean(historyState(threadId())?.before || historyState(threadId())?.after),
     plan: (): PlanEntry[] | null => (isCurrent() ? state.plan : (bg()?.plan ?? null)),
     proposedPlan: (): string | null => (isCurrent() ? state.proposedPlan : (bg()?.proposedPlan ?? null)),
     cwd: (): string => (isCurrent() ? state.cwd : (bg()?.cwd ?? meta()?.cwd ?? "")),
@@ -1429,6 +1436,7 @@ function buildPaneViewFromThread(thread: Thread, loadingThread = false): PaneThr
   return {
     id: thread.id,
     items: thread.items,
+    history: displayHistory(thread),
     plan: (thread.plan as PlanEntry[] | null) ?? null,
     proposedPlan: recoverProposedPlan(thread),
     cwd: thread.cwd,
@@ -1450,6 +1458,7 @@ function stashCurrentStateToPane(id: string) {
   const view: PaneThreadView = {
     id,
     items: snapshot(state.items),
+    history: ownHistory(id,state.history),
     plan: state.plan ? snapshot(state.plan) : null,
     proposedPlan: state.proposedPlan,
     cwd: state.cwd,
@@ -1484,11 +1493,12 @@ function savePaneThreadSnapshot(id: string) {
     reasoningEffort: view.reasoningEffort || null,
     teamSkills: [...view.teamSkills],
     items: snapshot(view.items),
+    ...historyFields(view.history),
     plan: view.plan ? snapshot(view.plan) : null,
   });
 }
 
-async function hydrateBackgroundPaneThread(id: string, forceReload = false) {
+async function hydrateBackgroundPaneThread(id: string, forceReload = false, resetHistory = false) {
   if (!id || isPendingThreadId(id) || id === state.currentId) return;
   const meta = state.threads.find((t) => t.id === id);
   // 终端/CLI 会话由 TerminalSessionView 自行轮询 transcript，无需拉取 Lyra items。
@@ -1513,7 +1523,7 @@ async function hydrateBackgroundPaneThread(id: string, forceReload = false) {
     return;
   }
 
-  if (!existing || forceReload) {
+  if (!existing || forceReload && (resetHistory || !existing.history?.after)) {
     setPaneThreads(s => {
       s[id] = {
         id,
@@ -1553,8 +1563,9 @@ async function hydrateBackgroundPaneThread(id: string, forceReload = false) {
     setPaneThreads(s => {
       const prev = s[id];
       if (prev && prev.items.length > 0 && !prev.loadingThread) {
-        reconcile(t.items, "id")(prev.items);
-        Object.assign(prev, buildPaneViewFromThread({ ...t, items: prev.items }, false));
+        const page = mergeHistoryTail(snapshot(prev.items), resetHistory ? null : prev.history, t.items, displayHistory(t));
+        reconcile(page.items, "id")(prev.items);
+        Object.assign(prev, buildPaneViewFromThread({ ...t, ...historyFields(page.history), items: prev.items }, false));
       } else {
         s[id] = buildPaneViewFromThread(t, false);
       }
@@ -1815,16 +1826,20 @@ function rememberCurrentThreadSnapshot() {
     teamSkills: [...state.teamSkills],
     // snapshot 保留未修改子树的身份，避免切换时深拷贝整段 transcript。
     items: snapshot(state.items),
+    ...historyFields(ownHistory(id,state.history)),
     plan: state.plan ? snapshot(state.plan) : null,
   });
 }
 
-function showThreadSnapshot(thread: Thread, loadingThread: boolean, reconcileItems = false) {
+function showThreadSnapshot(thread: Thread, loadingThread: boolean, reconcileItems = false, resetHistory = false) {
   // 快照即权威：序号基线重置，否则恢复推流后的第一条会被误判为跳号。
   streamSeqByThread.delete(thread.id);
   flush(() => setState(s => {
-    if (reconcileItems) reconcile(thread.items, "id")(s.items);
-    else s.items = thread.items;
+    const page = mergeHistoryTail(state.currentId === thread.id ? snapshot(state.items) : [],
+      resetHistory ? null : ownHistory(thread.id,state.history),thread.items,displayHistory(thread));
+    if (reconcileItems) reconcile(page.items, "id")(s.items);
+    else s.items = page.items;
+    s.history = page.history;
     Object.assign(s, {
       currentId: thread.id,
       plan: (thread.plan as PlanEntry[] | null) ?? null,
@@ -1981,7 +1996,7 @@ export async function ensureHistoryItems(ids?: number[], targetThreadId?: string
   }
 }
 
-export async function openThread(id: string, options?: { viewOnly?: boolean; refreshVisible?: boolean }) {
+export async function openThread(id: string, options?: { viewOnly?: boolean; refreshVisible?: boolean; resetHistory?: boolean }) {
   // Passive restores and transport updates must never reopen a closed tab.
   if (!options?.viewOnly && state.currentId !== id && hostWindowTabs()) createdThreadPaneBridge?.openOnHost(id);
   if (state.unreadTurns[id]) setUnreadTurns(id, 0);
@@ -2016,6 +2031,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
   if (canPromotePane && promotedPane) {
     const restoredExpanded = paneExpanded[id] ? { ...snapshot(paneExpanded[id]) } : {};
     const promotedItems = snapshot(promotedPane.items);
+    const promotedHistory = promotedPane.history ?? null;
     const promotedPlan = promotedPane.plan ? snapshot(promotedPane.plan) : null;
     const promotedMeta = {
       proposedPlan: promotedPane.proposedPlan,
@@ -2034,6 +2050,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
       setState(s => {
         s.expanded = restoredExpanded;
         s.items = promotedItems;
+        s.history = promotedHistory;
         Object.assign(s, {
           currentId: id,
           plan: promotedPlan,
@@ -2111,7 +2128,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
     discardPendingStreamUpdates();
     flush(() => {
       resetExpanded();
-      showThreadSnapshot(thread, loadingThread, reconcileItems);
+      showThreadSnapshot(thread, loadingThread, reconcileItems, options?.resetHistory);
     });
   };
 
@@ -2182,7 +2199,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
     if (state.currentId !== id) return;
     const agentKind = t.agentKind;
     if (cached || refreshVisible) {
-      showThreadSnapshot(t, false, true);
+      showThreadSnapshot(t, false, true, options?.resetHistory);
     } else {
       commitSnapshot(t, false);
       if (request !== openThreadRequest || state.currentId !== id) return;
@@ -2196,7 +2213,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
     // Image projection can outlast multiple streaming events. Deltas have no backend
     // cursor, so fetch authoritative items and only commit a page if no newer delta
     // arrived during that read. Never concatenate possibly already-included deltas.
-    while (toolUpdates.deltaVersions.size && request === openThreadRequest && state.currentId === id) {
+    while (toolUpdates.deltaVersions.size && request === openThreadRequest && state.currentId === id && !historyState(id)?.after) {
       const versions = new Map([...toolUpdates.deltaVersions].slice(0, 256));
       const items = await api.getThreadItems(id, [...versions.keys()]);
       if (request !== openThreadRequest || state.currentId !== id) return;
@@ -3962,6 +3979,7 @@ export async function editUserMessage(itemId: number, text: string, images: Prom
   const optimisticId = -Date.now();
   setState(s => {
     s.items = [...retained, { type: "user", id: optimisticId, text, images, ts: Date.now() } as Item];
+    s.history = null;
     s.plan = s.proposedPlan = null;
     s.expanded = {};
     s.running[id] = true;
@@ -4303,7 +4321,7 @@ function applyPaneOp(threadId: string, op: UpdateOp) {
     setPaneThreads(s => { if (s[threadId]) s[threadId].mode = mode; });
     return;
   }
-  if (pane.loadingThread) return;
+  if (pane.loadingThread || pane.history?.after) return;
   if (op.t === "delta") {
     queuePaneDelta(threadId, op);
     return;
@@ -4358,6 +4376,8 @@ function applyOp(op: UpdateOp) {
     lastUsed.setMode(state.agentKind, mode);
     return;
   }
+  // A historical window and the live tail may be far apart; never append across that gap.
+  if (state.history?.owner === state.currentId && state.history?.after) return;
   if (op.t === "delta") {
     queueDelta(op);
     return;
@@ -5402,4 +5422,99 @@ export async function initStore() {
 
   // 监听用户交互并节流上报活动，供后端静默升级判断「一段时间没有操作」
   initActivityTracking();
+}
+
+const historyPageRequests = new Map<string, Promise<boolean>>();
+const historyAnchorTickets = new WeakMap<object, object>();
+
+function ownHistory(id: string, value?: DisplayHistory | null) {
+  return value?.owner === id ? value : null;
+}
+function historyFields(value?: DisplayHistory | null) {
+  return { historyBefore: value?.before ?? null, historyAfter: value?.after ?? null, historyRevision: value?.revision };
+}
+function historyState(id: string) {
+  return id === state.currentId ? ownHistory(id,state.history) : ownHistory(id,paneThreads[id]?.history);
+}
+function currentHistoryItems(id: string) {
+  return id === state.currentId ? state.items : paneThreads[id]?.items ?? [];
+}
+function historyGuard(id: string) {
+  const current = state.currentId === id;
+  const owner = current ? state : paneThreads[id];
+  const generation = current ? openThreadRequest : paneLoadRequests.get(id);
+  const valid = () => Boolean(owner) && (current ? state.currentId === id && openThreadRequest === generation
+    : state.currentId !== id && paneThreads[id] === owner && paneLoadRequests.get(id) === generation);
+  return { current, owner, generation, valid };
+}
+function writeHistoryWindow(id: string, current: boolean, items: Item[], history: DisplayHistory) {
+  flush(() => {
+    if (current) setState(s => { s.items = items; s.history = history; });
+    else setPaneThreads(s => { if (s[id]) { s[id].items = items; s[id].history = history; } });
+  });
+  if (current) rememberCurrentThreadSnapshot();
+  else savePaneThreadSnapshot(id);
+}
+
+export async function returnToThreadHistoryTail(id: string) {
+  if (id === state.currentId) await openThread(id,{viewOnly:true,refreshVisible:true,resetHistory:true});
+  else if (paneThreads[id]) await hydrateBackgroundPaneThread(id,true,true);
+}
+
+export async function loadAdjacentThreadHistory(id: string, direction: "before" | "after" = "before"): Promise<boolean> {
+  const cursor = historyState(id)?.[direction];
+  if (!cursor) return false;
+  const view = historyGuard(id);
+  const key = JSON.stringify([id,view.current,view.generation,direction,cursor.revision,cursor.before]);
+  const unchanged = () => {
+    const edge = historyState(id)?.[direction];
+    return view.valid() && edge?.revision === cursor.revision && edge.before === cursor.before;
+  };
+  const existing = historyPageRequests.get(key);
+  if (existing) return existing;
+  const pending = (async () => {
+    try {
+      const page = await api.getThreadHistoryPage(id,cursor,direction === "after" ? direction : undefined);
+      if (!unchanged()) return false;
+      flushPendingStreamUpdates();
+      flushPendingPaneDeltas();
+      const next = mergeHistoryPage(snapshot(currentHistoryItems(id)),historyState(id)!,direction,page);
+      writeHistoryWindow(id,view.current,next.items,next.history);
+      if (direction === "after" && !next.history.after && view.current) {
+        await openThread(id,{viewOnly:true,refreshVisible:true});
+      }
+      return true;
+    } catch (error) {
+      if (!unchanged()) return false;
+      if (!/历史已更新/.test(String(error))) throw error;
+      await returnToThreadHistoryTail(id);
+      return false;
+    }
+  })().finally(() => historyPageRequests.delete(key));
+  historyPageRequests.set(key,pending);
+  return pending;
+}
+
+/** Search/timeline uses one bounded original-item-ID lookup; legacy full views already contain the item. */
+export async function revealOlderThreadItem(id: string,itemId: number,active = () => true) {
+  const view = historyGuard(id);
+  const owner = view.owner;
+  if (!owner || !active()) return false;
+  const ticket = {};
+  historyAnchorTickets.set(owner,ticket);
+  const valid = () => active() && view.valid() && historyAnchorTickets.get(owner) === ticket;
+  if (!currentHistoryItems(id).some(item => item.id === itemId)) {
+    const currentHistory = historyState(id);
+    if (!currentHistory || (!currentHistory.before && !currentHistory.after)) return false;
+    const page = await api.getThreadHistoryAt(id,itemId);
+    if (!valid() || !page || page.items.length > 96 || !page.items.some(item => item.id === itemId)) return false;
+    const history = displayHistory({...page,id});
+    if (!history || history.revision !== historyState(id)?.revision) return false;
+    flushPendingStreamUpdates();
+    flushPendingPaneDeltas();
+    writeHistoryWindow(id,view.current,page.items,history);
+  }
+  if (!valid()) return false;
+  await ensureHistoryItems([itemId],id);
+  return valid() && currentHistoryItems(id).some(item => item.id === itemId);
 }

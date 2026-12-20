@@ -341,6 +341,30 @@ pub(crate) fn read(path: &Path) -> Result<Thread, String> {
     }
 }
 
+/// Only decode the small v1 manifest for startup listing. Older monolithic or
+/// recoverable records are read with the existing codec, but never rewritten.
+pub(crate) fn metadata(path: &Path) -> Result<Thread, String> {
+    let bytes=fs::read(path).map_err(|e|e.to_string())?;
+    if let Ok(value)=serde_json::from_slice::<Value>(&bytes) {
+        if let Some(version)=value.get("storageVersion") {
+            if version.as_u64()!=Some(VERSION as u64) {
+                return Err("unsupported conversation storage version; original file retained".into());
+            }
+            if let Ok(manifest)=serde_json::from_value::<Manifest>(value) {
+                if let Ok(thread)=serde_json::from_value::<Thread>(manifest.thread) {
+                    return Ok(thread);
+                }
+            }
+        } else if let Ok(mut thread)=serde_json::from_value::<Thread>(value) {
+            thread.items=vec![];
+            return Ok(thread);
+        }
+    }
+    let mut thread=read(path)?;
+    thread.items=vec![];
+    Ok(thread)
+}
+
 pub(crate) fn is_chunked(path: &Path) -> bool {
     fs::read(path)
         .ok()

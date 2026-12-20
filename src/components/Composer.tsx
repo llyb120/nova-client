@@ -670,6 +670,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
 
   const [more, setMore] = createSignal(false);
   const canDelegate = () => !!threadId() && !isGuest();
+  const historyCacheLabel = () => view.hasPartialHistory() ? "缓存命中率（已加载记录）" : "缓存命中率（当前会话累计）";
   const hasUsage = () => running() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0;
   createEffect(() => [threadId(), isFocused(), isMobileViewport()], () => { setMore(false); });
   const options = () => (
@@ -720,7 +721,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
             <Show when={running() || contextUsage()}><span class="composer-run-sep">·</span></Show>
             <Show when={cacheUsage()} fallback={<span title="缓存命中率尚未上报" aria-label="缓存命中率尚未上报">—%</span>}>
               {usage => (
-                <span title={`缓存命中率（当前会话累计）：缓存读取 ${fmtTokens(usage().read)} / 输入 ${fmtTokens(usage().input)} tokens；仅统计已上报用量，未提供缓存明细时按 0 计。`}
+                <span title={`${historyCacheLabel()}：缓存读取 ${fmtTokens(usage().read)} / 输入 ${fmtTokens(usage().input)} tokens；仅统计已上报用量，未提供缓存明细时按 0 计。`}
                   aria-label={`缓存命中率 ${usage().rate}%`}>
                   {usage().rate}%
                 </span>

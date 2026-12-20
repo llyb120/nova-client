@@ -14,7 +14,7 @@ const [timelines, setTimelines] = createStore<Record<string, TimeMachineTimeline
 export const [rightDockShowTimeline, setRightDockShowTimeline] = createSignal(false);
 
 const scrollHandlers = new Map<string, {
-  scrollToPrompt: (promptIndex: number) => void;
+  scrollToPrompt: (promptIndex: number,itemId?: number) => void;
   returnToNow: () => void;
 }>();
 
@@ -60,7 +60,7 @@ export async function refreshTimeMachineTimeline(threadId: string): Promise<Time
 export function registerTimeMachineScrollHandler(
   threadId: string,
   handler: {
-    scrollToPrompt: (promptIndex: number) => void;
+    scrollToPrompt: (promptIndex: number,itemId?: number) => void;
     returnToNow: () => void;
   },
 ): () => void {
@@ -72,8 +72,8 @@ export function registerTimeMachineScrollHandler(
   };
 }
 
-export function scrollTimeMachineToPrompt(threadId: string, promptIndex: number): void {
-  scrollHandlers.get(threadId)?.scrollToPrompt(promptIndex);
+export function scrollTimeMachineToPrompt(threadId: string,promptIndex: number,itemId?: number): void {
+  scrollHandlers.get(threadId)?.scrollToPrompt(promptIndex,itemId);
 }
 
 export function returnTimeMachineToNow(threadId: string): void {

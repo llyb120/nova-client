@@ -300,6 +300,65 @@ test("WebStarlinkClient supports cookie-auth connect and multiplexes invoke, raw
   assert.equal(client.isActive(), false);
 });
 
+test("paired history shares SQLite search hits without listing a native private Bot brain",
+  { skip: !process.env.NOVA_HISTORY_FIXTURE, timeout: 15000 }, async t => {
+  const { spawn } = await import("node:child_process");
+  const { createInterface } = await import("node:readline");
+  const native=spawn(process.env.NOVA_HISTORY_FIXTURE,[],{stdio:["pipe","pipe","inherit"]});
+  const pending=[];
+  const lines=createInterface({input:native.stdout});
+  lines.on("line",line=>{
+    const next=pending.shift();
+    if (!next) return;
+    const result=JSON.parse(line);
+    if (result.error) next.reject(Error(result.error)); else next.resolve(result.ok);
+  });
+  const ipc=(cmd,args={})=>new Promise((resolve,reject)=>{
+    pending.push({resolve,reject});native.stdin.write(JSON.stringify({cmd,args})+"\n");
+  });
+  native.on("error",error=>{for (const req of pending.splice(0)) req.reject(error);});
+  t.after(()=>{native.stdin.end();lines.close();});
+  const token="sl1_0123456789abcdef0123456789abcdef";
+  const relay=createStarlinkRelayServer({hostToken:"history-fixture-host"});
+  await new Promise(resolve=>relay.listen(0,"127.0.0.1",resolve));
+  const port=relay.address().port;
+  t.after(()=>{relay.closeAllConnections?.();relay.close();});
+  let ready;
+  const hostReady=new Promise(resolve=>{ready=resolve;});
+  const host=await connectRawWs(port,"/v2/starlink/host",{
+    Authorization:"Bearer history-fixture-host","X-Starlink-Pairing":token,
+    "X-Relay-Version":"0.1.999","X-Relay-Device":"history-host",
+  },{onFrame(frame){
+    if(frame.op==="host.ready") ready();
+    if(frame.op==="invoke"){
+      void ipc(frame.cmd,frame.payload).then(data=>host.ws.send({op:"invoke.res",id:frame.id,
+        clientId:frame.clientId,kind:"json",ok:true,data:JSON.stringify(data)}),
+      error=>host.ws.send({op:"invoke.res",id:frame.id,clientId:frame.clientId,ok:false,error:String(error)}));
+    }
+  }});
+  t.after(()=>host.socket.destroy());await hostReady;
+  const paired=await fetch(`http://127.0.0.1:${port}/starlink/login`,{method:"POST",body:new URLSearchParams({token}),redirect:"manual"});
+  assert.equal(paired.status,303);
+  const auth=paired.headers.get("set-cookie").split(";")[0];
+  const replies=new Map();let readyClient;
+  const clientReady=new Promise(resolve=>{readyClient=resolve;});
+  const viewer=await connectRawWs(port,"/v2/starlink/client",{Cookie:auth},{onFrame(frame){
+    if(frame.op==="ready") readyClient();
+    if(frame.op==="invoke.res") { replies.get(frame.id)?.(frame);replies.delete(frame.id); }
+  }});
+  t.after(()=>viewer.socket.destroy());await clientReady;
+  let request=0;
+  const invoke=(cmd,payload)=>new Promise(resolve=>{
+    const id=++request;replies.set(id,resolve);viewer.ws.send({op:"invoke",id,cmd,payload});
+  }).then(frame=>{assert.equal(frame.ok,true,frame.error);return JSON.parse(frame.data);});
+  for (const showAutomationMcpSessions of [false,true]){
+    assert.deepEqual(await invoke("list_threads",{showAutomationMcpSessions}),["history-a","history-b"]);
+    assert.deepEqual(await invoke("search_threads",{query:"共同检索词",showAutomationMcpSessions}),["history-a"]);
+  }
+  assert.deepEqual(await invoke("search_threads",{query:"private-synthetic-only"}),[]);
+  assert.equal((await ipc("get_thread",{threadId:"history-private-brain"})).acpSessionId,"private-resume-id");
+});
+
 test("pure-relay server relays frontend via Host web.asset with (version, path) cache and Cookie WS auth", async () => {
   const relay = createStarlinkRelayServer({ hostToken: "pure-relay-tok" });
   await new Promise((resolve) => relay.listen(0, "127.0.0.1", resolve));
