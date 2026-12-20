@@ -16,7 +16,7 @@ export type SessionProfile = PendingNewSessionSeed & StartOptions & {
 export type SessionInput = { text: string; images: PromptImage[] };
 
 export function terminalMenu(id?: string) {
-  if (id === undefined) return;
+  if (!id || !id.trim()) return;
   const preset = state.settings?.terminalMenuItems?.find(m => m.id === id && m.name.trim());
   if (!preset) throw Error("所选终端菜单已移除，请重新选择");
   return preset;
@@ -50,7 +50,7 @@ export async function startNewSession(seed: SessionProfile, input: SessionInput,
   const quote = seed.quote.trim();
   const prompt = quote ? "<nova_quote>\n" + quote + "\n</nova_quote>\n\n" + input.text.trim() : input.text.trim();
   const { images } = input;
-  if (terminalMenuId !== undefined) {
+  if (terminalMenuId && terminalMenuId.trim()) {
     if (link && seed.menuRevision !== await menuRevision(terminalMenuId)) {
       throw Error("终端预设已变化，请重新确认账号、模型和权限");
     }

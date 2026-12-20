@@ -355,7 +355,7 @@ function inferDefaultExecutor(bot: Bot): Partial<SessionProfile> | undefined {
       agentKind: "lyra",
       model: brainProfile.model.trim(),
       reasoningEffort: brainProfile.reasoningEffort || "",
-      terminalMenuId: "",
+      terminalMenuId: undefined,
     };
   }
   if (state.settings?.simpleMode) {
@@ -366,17 +366,17 @@ function inferDefaultExecutor(bot: Bot): Partial<SessionProfile> | undefined {
   const lyraOpt = state.modelOptions.lyra?.configOptions?.find(o => o.id === "model");
   const defaultModel = lyraOpt?.currentValue || lyraOpt?.options?.[0]?.value;
   if (defaultModel) {
-    return { agentKind: "lyra", model: defaultModel, terminalMenuId: "" };
+    return { agentKind: "lyra", model: defaultModel, terminalMenuId: undefined };
   }
   const recentLyra = [...state.threads]
     .filter(t => !t.subagent && !t.botBrain && t.agentKind === "lyra" && t.model?.trim())
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
   if (recentLyra?.model) {
-    return { agentKind: "lyra", model: recentLyra.model, terminalMenuId: "" };
+    return { agentKind: "lyra", model: recentLyra.model, terminalMenuId: undefined };
   }
   const lw = state.settings?.sceneModels?.lightweight?.find(m => m.agentKind === "lyra" && m.model?.trim());
   if (lw?.model?.trim()) {
-    return { agentKind: "lyra", model: lw.model.trim(), terminalMenuId: "" };
+    return { agentKind: "lyra", model: lw.model.trim(), terminalMenuId: undefined };
   }
   return undefined;
 }
