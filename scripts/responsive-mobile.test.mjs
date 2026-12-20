@@ -116,6 +116,9 @@ let failWindowRead = false;
 let dropEditAck = false;
 let liveTerminals = [];
 let busyCli = false;
+let customCliTurns = null;
+let customCliState = null;
+let detachPty;
 let snapshotDelay = 0;
 let rejectResumeFor = "";
 let beforeHostResume = null;
@@ -236,12 +239,58 @@ function handleMockCommand(cmd, payload, device) {
         current: windowTabs.current === tab.threadId ? tabs[0]?.threadId ?? null : windowTabs.current };
       return null;
     }
+    case "starlink_ping":
+      return true;
+    case "create_terminal_thread": {
+      const id = "created-cli-" + Date.now();
+      const created = {
+        ...demoThreadMeta,
+        id,
+        title: payload.title || "反重力 CLI",
+        cwd: payload.cwd || demoThreadMeta.cwd,
+        terminalThread: true,
+        terminalConfig: payload.terminalConfig ?? { mode: "antigravity" },
+        running: false,
+      };
+      listedThreads = [created, ...listedThreads];
+      return created;
+    }
+    case "terminal_create": {
+      const thread = listedThreads.find(t => t.id === payload.threadId);
+      const cliKind = thread?.terminalConfig?.mode === "antigravity"
+        ? "antigravity"
+        : thread?.terminalConfig?.mode === "codex"
+          ? "codex"
+          : thread?.terminalConfig?.mode === "devin"
+            ? "devin"
+            : undefined;
+      return {
+        sessionId: payload.id,
+        viewerId: 1,
+        primary: true,
+        altScreen: cliKind === "antigravity" || cliKind === "codex",
+        cliKind,
+        reused: false,
+        cols: payload.cols ?? 104,
+        rows: payload.rows ?? 30,
+      };
+    }
+    case "save_terminal_attachments":
+      return (payload.attachments ?? []).map((att, idx) => {
+        if (!att?.data) return null;
+        return `C:\\Users\\Host\\AppData\\Local\\Temp\\Nova-attachments\\t-${idx}\\${att.name}`;
+      }).filter(Boolean);
+    case "terminal_paste_agy_images":
+      return { pastedPaths: payload.paths ?? [], fallbackPaths: [] };
+    case "terminal_write_prompt":
+      return null;
     case "terminal_runtime_snapshot":
       if (snapshotDelay > 0) { snapshotDelay--; return []; }
       return liveTerminals;
     case "terminal_attach":
       return { sessionId: payload.id, viewerId: 7, primary: false, altScreen: false, cols: 80, rows: 24 };
     case "get_terminal_cli_state":
+      if (customCliState) return customCliState;
       return busyCli ? { phase: "working", coordinatorBusy: true, hasSwarm: true, subagentCount: 2, taskCount: 2 } : null;
     case "get_agy_terminal_swarm":
       return busyCli ? {
@@ -251,6 +300,7 @@ function handleMockCommand(cmd, payload, device) {
         })),
       } : null;
     case "get_agy_terminal_turns":
+      if (customCliTurns) return customCliTurns;
       if (busyCli) return Array.from({ length: 4 }, (_, i) => ({
         index: i, prompt: "验证长标题、任务进度与终端重连 " + (i + 1), promptTimestamp: Date.now() - 7000 + i * 500,
         response: i === 3 ? null : "已核对。正在检查移动端布局。",
@@ -489,10 +539,22 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion, p
                 op: "channel", clientId: frame.clientId, kind: "json",
                 chId: Number(frame.payload.onEvent.replace("__CHANNEL__:", "")),
               };
+              let nextIdx = 1;
               ws.send({ ...channel, index: 0,
                 data: { type: "data", data: [...Buffer.from(frame.cmd === "terminal_create" ? "PTY READY\r\n" : "HOST PTY\r\n")] },
               });
-              exitPty = () => ws.send({ ...channel, index: 1, data: { type: "exit", code: 0 } });
+              detachPty = () => ws.send({ ...channel, index: nextIdx++, data: { type: "detached", message: "后台输出积压" } });
+              exitPty = () => ws.send({ ...channel, index: nextIdx++, data: { type: "exit", code: 0 } });
+              if (frame.cmd === "terminal_create" && result?.cliKind === "antigravity") {
+                setTimeout(() => {
+                  ws.send({
+                    op: "event",
+                    clientId: frame.clientId,
+                    event: "terminal:agy-state",
+                    payload: { threadId: frame.payload.threadId, sessionId: frame.payload.id, state: "idle" },
+                  });
+                }, 80);
+              }
             }
           } catch (err) {
             ws.send({
@@ -1999,6 +2061,156 @@ async function testCompactCli(page) {
   console.log("PASS busy mobile CLI, tasks, stage navigation, More, keyboard-sized viewport, draft and desktop layout");
 }
 
+async function testMobileCliResumeAutoSendAndImages(page) {
+  const cli = {
+    ...demoThreadMeta,
+    id: "mobile-resume-cli",
+    title: "反重力 CLI · 后台恢复",
+    terminalThread: true,
+    terminalConfig: { mode: "antigravity", bypassPermissions: true },
+    agyConversationId: "conv-resume",
+    running: true,
+  };
+  const originalSettings = { ...mockSettings, terminalMenuItems: [...(mockSettings.terminalMenuItems ?? [])] };
+  mockSettings.terminalMenuItems = [
+    {
+      id: "preset-agy",
+      name: "反重力 CLI",
+      mode: "antigravity",
+      command: "",
+      shell: "",
+      args: [],
+      bypassPermissions: true,
+      model: "",
+    },
+  ];
+  listedThreads = [cli];
+  windowTabs = hostLayout("cli-resume", 1, [cli], cli);
+  liveTerminals = [{ id: "resume-pty", cliKind: "antigravity", threadId: cli.id, running: true }];
+  customCliState = { phase: "working", coordinatorBusy: true, hasSwarm: false, subagentCount: 0, taskCount: 0 };
+  customCliTurns = [
+    { index: 1, prompt: "后台切回前第 1 轮", promptTimestamp: 1000, response: null },
+  ];
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await page.locator(".html-transcript").filter({ hasText: "后台切回前第 1 轮" }).waitFor();
+  for (let i = 0; i < 40 && !calls.some(([cmd, p]) => cmd === "terminal_attach" && p.id === "resume-pty"); i++) {
+    await page.waitForTimeout(50);
+  }
+
+  // 1) 模拟手机切后台（pagehide + visibilityState=hidden），后台期间 Host 完成回复并触发慢速副视图驱逐。
+  const beforeBg = calls.length;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(120);
+  assert.equal(
+    calls.slice(beforeBg).some(([cmd]) => cmd === "terminal_detach" || cmd === "terminal_close"),
+    false,
+    "移动端 pagehide 不应销毁远端终端标签",
+  );
+
+  // 模拟后台期间任务完成并因输出积压收到 Detached 通知。
+  cli.running = false;
+  customCliState = { phase: "idle", coordinatorBusy: false, hasSwarm: false, subagentCount: 0, taskCount: 0 };
+  customCliTurns = [
+    { index: 1, prompt: "后台切回前第 1 轮", promptTimestamp: 1000, response: "后台期间完成的新回答", responseTimestamp: 2000 },
+  ];
+  detachPty?.();
+  await page.waitForTimeout(80);
+
+  // 2) 切回前台（visibilityState=visible + pageshow）：应保留终端、重挂 PTY、探活并刷新最新轮次。
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await page.locator(".html-transcript").filter({ hasText: "后台期间完成的新回答" }).waitFor();
+  for (let i = 0; i < 40 && !calls.slice(beforeBg).some(([cmd]) => cmd === "terminal_attach"); i++) {
+    await page.waitForTimeout(50);
+  }
+  assert.ok(calls.slice(beforeBg).some(([cmd]) => cmd === "starlink_ping"), "前台切回应发送 starlink_ping 保活探针");
+  assert.ok(calls.slice(beforeBg).some(([cmd]) => cmd === "terminal_attach"), "后台被驱逐后切回前台应自动重挂 PTY");
+  await page.locator(".terminal-composer-input").fill("切回后仍可发送");
+  assert.ok(await page.locator(".terminal-composer .composer-btn.send").isEnabled());
+  await page.locator(".terminal-composer-input").fill("");
+
+  // 3) 新建 CLI 会话带手机点号名 JPEG 图片（无 MIME）：应自动发送并走原生图片粘贴而非纯文本路径。
+  customCliTurns = [];
+  customCliState = null;
+  await page.locator('.mobile-bar button[aria-label="新建会话"]').tap();
+  await page.locator(".home-composer").filter({ hasText: "反重力 CLI" }).waitFor();
+
+  const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const [homeChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.locator('.home-composer button[aria-label="添加附件"]').tap(),
+  ]);
+  await homeChooser.setFiles([{ name: "IMG.2026.12.20", mimeType: "", buffer: jpgBytes }]);
+  await page.locator(".home-composer .image-chip img").waitFor();
+
+  const beforeNewCli = calls.length;
+  await page.locator(".home-composer textarea.composer-input").fill("帮我看看这张图");
+  await page.locator(".home-composer .composer-btn.send").tap();
+
+  for (let i = 0; i < 80 && !calls.slice(beforeNewCli).some(([cmd]) => cmd === "terminal_write_prompt"); i++) {
+    await page.waitForTimeout(100);
+  }
+  const newCliCalls = calls.slice(beforeNewCli);
+  const saveCall = newCliCalls.find(([cmd]) => cmd === "save_terminal_attachments");
+  const pasteCall = newCliCalls.find(([cmd]) => cmd === "terminal_paste_agy_images");
+  const writeCall = newCliCalls.find(([cmd]) => cmd === "terminal_write_prompt");
+  assert.ok(saveCall, "新建 CLI 会话应自动保存附件并自动发送");
+  assert.equal(saveCall[1].attachments[0].name, "IMG.2026.12.20.jpg");
+  assert.equal(saveCall[1].attachments[0].mimeType, "image/jpeg");
+  assert.equal(saveCall[1].attachments[0].data, jpgBytes.toString("base64"));
+  assert.equal(saveCall[1].attachments[0].uri, undefined);
+  assert.ok(pasteCall, "图片应通过 terminal_paste_agy_images 原生图片通道发送");
+  assert.ok(pasteCall[1].paths[0].endsWith("IMG.2026.12.20.jpg"));
+  assert.ok(writeCall, "新建 CLI 会话应自动调用 terminal_write_prompt 提交首轮消息");
+  assert.equal(writeCall[1].text, "帮我看看这张图");
+  assert.equal(writeCall[1].submit, "enter");
+
+  // 4) 在 CLI 输入框直接点击「附件」按钮选择无扩展名 Android PNG：应内联预览为图片并走原生图片通道。
+  const pngBytes = Buffer.from(DEMO_PNG_BASE64, "base64");
+  const [cliChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.locator(".terminal-composer .terminal-composer-attach").first().tap(),
+  ]);
+  await cliChooser.setFiles([{ name: "1000012345", mimeType: "application/octet-stream", buffer: pngBytes }]);
+  await page.locator(".terminal-composer .image-chip img").waitFor();
+  assert.equal(await page.locator(".terminal-composer .file-chip").count(), 0);
+
+  const beforeCliImg = calls.length;
+  await page.locator(".terminal-composer .composer-btn.send").tap();
+  for (let i = 0; i < 60 && !calls.slice(beforeCliImg).some(([cmd]) => cmd === "terminal_write_prompt"); i++) {
+    await page.waitForTimeout(100);
+  }
+  const cliImgCalls = calls.slice(beforeCliImg);
+  const cliSave = cliImgCalls.find(([cmd]) => cmd === "save_terminal_attachments");
+  const cliPaste = cliImgCalls.find(([cmd]) => cmd === "terminal_paste_agy_images");
+  const cliWrite = cliImgCalls.find(([cmd]) => cmd === "terminal_write_prompt");
+  assert.ok(cliSave, "CLI 附件按钮选择的图片应带 base64 落盘");
+  assert.equal(cliSave[1].attachments[0].name, "1000012345.png");
+  assert.equal(cliSave[1].attachments[0].mimeType, "image/png");
+  assert.equal(cliSave[1].attachments[0].data, DEMO_PNG_BASE64);
+  assert.ok(cliPaste && cliPaste[1].paths[0].endsWith("1000012345.png"));
+  assert.ok(cliWrite && cliWrite[1].text === "请查看图片" && !cliWrite[1].text.includes("附件文件"));
+
+  Object.assign(mockSettings, originalSettings);
+  listedThreads = [demoThreadMeta];
+  windowTabs = null;
+  liveTerminals = [];
+  customCliTurns = null;
+  customCliState = null;
+  console.log("PASS mobile CLI background resume, new CLI auto-send, and native image paste over Starlink");
+}
+
 async function testHttpTerminal(page) {
   // http://localhost 和回环 IP 都是可信来源，无法复现局域网 HTTP 的 Web Crypto 环境。
   const cli = { ...demoThreadMeta, id: "test-agy", title: "反重力 CLI", terminalThread: true, terminalConfig: { mode: "antigravity" } };
@@ -2048,7 +2260,7 @@ let hostSocket = await connectHost();
 const noProxy = [process.env.no_proxy || process.env.NO_PROXY, "starlink.test"].filter(Boolean).join(",");
 const browser = await chromium.launch({
   headless: true,
-  args: relayServer ? ["--host-resolver-rules=MAP starlink.test 127.0.0.1"] : [],
+  args: relayServer ? ["--host-resolver-rules=MAP starlink.test 127.0.0.1", "--no-proxy-server"] : [],
   env: relayServer ? { ...process.env, NO_PROXY: noProxy, no_proxy: noProxy } : undefined,
   executablePath: process.env.TEST_BROWSER || process.env.CHROME_BIN,
   channel: process.env.PLAYWRIGHT_CHANNEL,
@@ -2260,6 +2472,7 @@ try {
       await testResumeHostTerminal(page);
       await testSelectHistoryCli(page);
       await testCompactCli(page);
+      await testMobileCliResumeAutoSendAndImages(page);
       await testHttpTerminal(page);
       await testHttpContent(page);
       await testThemeReload(browser);

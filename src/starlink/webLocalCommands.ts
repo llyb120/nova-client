@@ -1,6 +1,7 @@
 /**
  * Web Starlink 模式下必须在浏览器本地兜底的 Tauri 命令（对应 `starlink.rs` 的 `LOCAL_ONLY_COMMANDS`）。
  */
+import { blobToNormalizedAttachment } from "../attachmentNormalize";
 import { clearWebAssetCache } from "./webAssets";
 import { webStarlinkClient } from "./webClient";
 import {
@@ -37,19 +38,6 @@ export const WEB_LOCAL_COMMANDS = new Set([
   "starlink_write_local_file",
 ]);
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      const idx = result.indexOf(",");
-      resolve(idx >= 0 ? result.slice(idx + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("读取剪贴板图片失败"));
-    reader.readAsDataURL(blob);
-  });
-}
-
 async function readBrowserClipboardImage(): Promise<PromptImage | null> {
   if (typeof navigator === "undefined" || typeof navigator.clipboard?.read !== "function") {
     return null;
@@ -60,14 +48,7 @@ async function readBrowserClipboardImage(): Promise<PromptImage | null> {
       const mimeType = item.types.find((type) => type.startsWith("image/"));
       if (!mimeType) continue;
       const blob = await item.getType(mimeType);
-      const data = await blobToBase64(blob);
-      const ext = mimeType.split("/")[1] || "png";
-      return {
-        name: `clipboard.${ext}`,
-        mimeType,
-        data,
-        size: blob.size,
-      };
+      return await blobToNormalizedAttachment(blob, "clipboard");
     }
   } catch {
     // 移动端浏览器未授权 clipboard.read 时静默返回 null，常规粘贴仍由 paste 事件处理。

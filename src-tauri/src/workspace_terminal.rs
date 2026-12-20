@@ -64,6 +64,10 @@ pub enum TerminalEvent {
     Role {
         primary: bool,
     },
+    /// 慢速副视图因后台长期未 ack 被摘除时通知其待前台恢复后重挂，不误判为进程退出。
+    Detached {
+        message: String,
+    },
 }
 
 struct OutputSubscriber {
@@ -7269,8 +7273,11 @@ where
                         while index < hub.subscribers.len() {
                             let delivered = {
                                 let sub = &hub.subscribers[index];
-                                // 积压失控的视图直接摘掉，不让它掩埋 Starlink WS 发送队列。
+                                // 积压失控的视图摘除前发一条轻量通知，便于手机端切回前台时主动重挂回放。
                                 if multi && sub.pending >= SECONDARY_MAX_PENDING {
+                                    let _ = (sub.send)(TerminalEvent::Detached {
+                                        message: "后台输出积压，切回前台后将自动重连".into(),
+                                    });
                                     false
                                 } else {
                                     (sub.send)(TerminalEvent::Data {
@@ -8903,24 +8910,86 @@ pub fn get_agy_terminal_swarm(
     Ok(read_agy_swarm_state(&dir, &cid, live_session, live_subagent_count))
 }
 
-fn ensure_attachment_extension(name: &str, mime_type: &str) -> String {
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]) {
+        return Some("image/tiff");
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok()?;
+    let trimmed = head.trim_start_matches('\u{FEFF}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<svg")
+        && lower
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+    {
+        return Some("image/svg+xml");
+    }
+    if lower.starts_with("<?xml") && lower.contains("<svg") {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+pub(crate) fn ensure_attachment_extension(name: &str, mime_type: &str) -> String {
     let trimmed = name.trim();
     let base = if trimmed.is_empty() {
         "attachment"
     } else {
         trimmed
     };
+    let normalized_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let image_ext: Option<&str> = match normalized_mime.as_str() {
+        "image/png" | "image/x-png" => Some("png"),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/jfif" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        "image/tiff" | "image/tif" => Some("tiff"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    };
+    if let Some(preferred) = image_ext {
+        if let Some(dot) = base.rfind('.') {
+            if dot > 0 && dot + 1 < base.len() {
+                let ext = base[dot + 1..].to_ascii_lowercase();
+                if matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg"
+                ) {
+                    return base.to_string();
+                }
+                if matches!(ext.as_str(), "jfif" | "svg+xml" | "heic" | "heif" | "avif" | "ico") {
+                    return format!("{}.{preferred}", &base[..dot]);
+                }
+            }
+        }
+        return format!("{base}.{preferred}");
+    }
     if Path::new(base).extension().is_some() {
         return base.to_string();
     }
-    let ext = match mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
-        "image/png" => Some("png"),
-        "image/jpeg" | "image/jpg" => Some("jpg"),
-        "image/webp" => Some("webp"),
-        "image/gif" => Some("gif"),
-        "image/bmp" => Some("bmp"),
-        "image/tiff" | "image/tif" => Some("tiff"),
-        "image/svg+xml" => Some("svg"),
+    let ext = match normalized_mime.as_str() {
         "application/pdf" => Some("pdf"),
         "text/plain" => Some("txt"),
         "text/markdown" => Some("md"),
@@ -9117,8 +9186,36 @@ pub(crate) fn format_terminal_prompt_with_paths(text: &str, paths: &[String]) ->
 pub(crate) fn save_remote_terminal_attachments(
     attachments: Vec<crate::threads::PromptImage>,
 ) -> Result<Vec<String>, String> {
+    use base64::Engine as _;
     let mut paths = Vec::with_capacity(attachments.len());
     for mut img in attachments {
+        // Starlink/远端附件携带 data 时优先按字节落盘，避免与目标机同名本机 uri 意外冲突。
+        if let Some(data) = img.data.as_deref().filter(|d| !d.is_empty()) {
+            let mime_lower = img
+                .mime_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let needs_sniff = mime_lower.is_empty()
+                || matches!(
+                    mime_lower.as_str(),
+                    "application/octet-stream" | "binary/octet-stream" | "image/*"
+                );
+            if needs_sniff {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+                    if let Some(sniffed) = sniff_image_mime(&decoded) {
+                        img.mime_type = sniffed.to_string();
+                    }
+                }
+            }
+            img.name = ensure_attachment_extension(&img.name, &img.mime_type);
+            let saved = crate::threads::save_attachment_to_temp(&img)
+                .ok_or_else(|| format!("保存附件「{}」到临时文件失败", img.name))?;
+            paths.push(saved);
+            continue;
+        }
         if let Some(uri) = img.uri.as_deref() {
             if let Some(local) = crate::threads::file_uri_to_local_path(uri) {
                 if Path::new(&local).exists() {
@@ -9126,12 +9223,6 @@ pub(crate) fn save_remote_terminal_attachments(
                     continue;
                 }
             }
-        }
-        if img.data.is_some() {
-            img.name = ensure_attachment_extension(&img.name, &img.mime_type);
-            let saved = crate::threads::save_attachment_to_temp(&img)
-                .ok_or_else(|| format!("保存附件「{}」到临时文件失败", img.name))?;
-            paths.push(saved);
         }
     }
     Ok(paths)
@@ -11065,7 +11156,10 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                     }
                 }
                 TerminalEvent::Error { message } => panic!("{message}"),
-                TerminalEvent::Attached { .. } | TerminalEvent::Replay { .. } | TerminalEvent::Role { .. } => {}
+                TerminalEvent::Attached { .. }
+                | TerminalEvent::Replay { .. }
+                | TerminalEvent::Role { .. }
+                | TerminalEvent::Detached { .. } => {}
                 TerminalEvent::Exit { code } => {
                     return (String::from_utf8_lossy(&output).into_owned(), code)
                 }
@@ -13317,5 +13411,63 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             String::from_utf8(flat).unwrap(),
             "你好世界\x1b\r第二行\x1b\r第三行"
         );
+    }
+
+    #[test]
+    fn ensure_attachment_extension_normalizes_mobile_image_names_for_native_paste() {
+        assert_eq!(ensure_attachment_extension("1000012345", "image/jpeg"), "1000012345.jpg");
+        assert_eq!(ensure_attachment_extension("IMG.2026.12.20", "image/png"), "IMG.2026.12.20.png");
+        assert_eq!(ensure_attachment_extension("photo.jfif", "image/jpeg"), "photo.jpg");
+        assert_eq!(ensure_attachment_extension("IMG_001.HEIC", "image/jpeg"), "IMG_001.jpg");
+        assert_eq!(ensure_attachment_extension("clipboard.svg+xml", "image/svg+xml"), "clipboard.svg");
+        assert_eq!(ensure_attachment_extension("keep.jpeg", "image/jpeg"), "keep.jpeg");
+        assert_eq!(ensure_attachment_extension("report.v2", "application/pdf"), "report.v2");
+        assert_eq!(ensure_attachment_extension("report", "application/pdf"), "report.pdf");
+    }
+
+    #[test]
+    fn save_remote_terminal_attachments_prefers_data_and_sniffs_image_magic_bytes() {
+        use base64::Engine as _;
+        let png: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        let jpg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let dir = tempfile::tempdir().unwrap();
+        let decoy = dir.path().join("decoy.txt");
+        std::fs::write(&decoy, b"not an image").unwrap();
+        let decoy_uri = format!(
+            "file:///{}",
+            decoy.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+
+        let saved = save_remote_terminal_attachments(vec![
+            crate::threads::PromptImage {
+                name: "IMG.2026.12.20".into(),
+                mime_type: "application/octet-stream".into(),
+                data: Some(base64::engine::general_purpose::STANDARD.encode(png)),
+                uri: Some(decoy_uri),
+                size: Some(png.len() as u64),
+            },
+            crate::threads::PromptImage {
+                name: "1000012345".into(),
+                mime_type: "".into(),
+                data: Some(base64::engine::general_purpose::STANDARD.encode(jpg)),
+                uri: None,
+                size: Some(jpg.len() as u64),
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(saved.len(), 2);
+        assert!(is_agy_native_image_path(&saved[0]), "expected native PNG path, got {}", saved[0]);
+        assert!(saved[0].ends_with("IMG.2026.12.20.png"));
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), png);
+        assert!(is_agy_native_image_path(&saved[1]), "expected native JPG path, got {}", saved[1]);
+        assert!(saved[1].ends_with("1000012345.jpg"));
+        assert_eq!(std::fs::read(&saved[1]).unwrap(), jpg);
+
+        for p in saved {
+            if let Some(parent) = std::path::Path::new(&p).parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
     }
 }

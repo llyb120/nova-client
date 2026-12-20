@@ -3315,11 +3315,15 @@ fn guess_attachment_mime_type(name: &str) -> String {
         .unwrap_or_default();
     let mime = match ext.as_str() {
         "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
         "json" => "application/json",
         "md" => "text/markdown",
         "txt" => "text/plain",
@@ -3345,16 +3349,27 @@ fn read_local_attachment(path: String) -> Result<PromptImage, String> {
         return Err("附件过大：单个附件不能超过 20MB".into());
     }
     let bytes = std::fs::read(&abs).map_err(|error| format!("读取文件失败：{error}"))?;
-    let name = abs
+    let raw_name = abs
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .unwrap_or("attachment")
         .to_string();
+    let mut mime_type = guess_attachment_mime_type(&raw_name);
+    if mime_type == "application/octet-stream" {
+        if let Some(sniffed) = workspace_terminal::sniff_image_mime(&bytes) {
+            mime_type = sniffed.to_string();
+        }
+    }
+    let name = if mime_type.starts_with("image/") {
+        workspace_terminal::ensure_attachment_extension(&raw_name, &mime_type)
+    } else {
+        raw_name
+    };
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(PromptImage {
-        mime_type: guess_attachment_mime_type(&name),
+        mime_type,
         name,
         data: Some(data),
         uri: None,

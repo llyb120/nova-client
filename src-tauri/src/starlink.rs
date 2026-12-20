@@ -1688,6 +1688,16 @@ impl StarlinkHost {
                                         });
                                         continue;
                                     }
+                                    // `starlink_ping`：移动端切回前台时的连接活性探针，同步内联回复，不经 webview 且无副作用。
+                                    if frame.get("cmd").and_then(Value::as_str) == Some("starlink_ping") {
+                                        let client_id = frame.get("clientId").and_then(Value::as_str).unwrap_or_default();
+                                        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                                        let _ = self.send(
+                                            client_id,
+                                            json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": "true"}),
+                                        );
+                                        continue;
+                                    }
                                     // `report_activity` 同步内联处理：
                                     //   1) 严格保证先于紧随其后的 `send_prompt` / `get_thread_view` 生效，绝不竞态丢首段流式输出；
                                     //   2) 按 clientId 独立登记在 `client_active_threads`，不覆盖本机主窗口的 `active_thread`；
@@ -2349,7 +2359,9 @@ fn decode_ws_msg(message: Message) -> Result<Value, String> {
 }
 
 async fn read_asset(path: &str) -> Result<(String, Vec<u8>), String> {
-    const ALLOWED: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif"];
+    const ALLOWED: [&str; 11] = [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif", "tif", "tiff",
+    ];
     let file = std::path::Path::new(path);
     let extension = file
         .extension()
@@ -2374,6 +2386,7 @@ async fn read_asset(path: &str) -> Result<(String, Vec<u8>), String> {
         "svg" => "image/svg+xml".to_string(),
         "ico" => "image/x-icon".to_string(),
         "jpg" | "jpeg" => "image/jpeg".to_string(),
+        "tif" | "tiff" => "image/tiff".to_string(),
         other => format!("image/{other}"),
     };
     Ok((mime, bytes))

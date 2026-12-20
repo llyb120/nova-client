@@ -2,33 +2,22 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import { blobToNormalizedAttachment, guessMimeTypeFromName } from "../attachmentNormalize";
 import { api, fileUriPath } from "../ipc";
 import { clipboardFiles, MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
+import { isStarlinkActive } from "../starlink/bridge";
+import { isTauriRuntime } from "../starlink/env";
+import { isVirtualFilePath } from "../starlink/webFiles";
 import { showToast } from "../store";
 import type { PromptImage } from "../types";
 import { isFileDropBlocked, workspaceFileDropTarget } from "../utils";
 import { IconFile, IconX } from "./icons";
 
 export function fileToAttachment(f: File): Promise<PromptImage> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const url = reader.result as string;
-      resolve({
-        name: f.name || (f.type.startsWith("image/") ? "粘贴的图片" : "粘贴的文件"),
-        mimeType: f.type || guessMimeType(f.name),
-        data: url.slice(url.indexOf(",") + 1),
-        size: f.size,
-      });
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(f);
-  });
-}
-
-function fileNameExt(name: string) {
-  const i = name.lastIndexOf(".");
-  return i >= 0 ? name.slice(i + 1).toLowerCase() : "";
+  return blobToNormalizedAttachment(
+    f,
+    f.name || (f.type.startsWith("image/") ? "粘贴的图片" : "粘贴的文件"),
+  );
 }
 
 function fileName(path: string) {
@@ -36,40 +25,7 @@ function fileName(path: string) {
 }
 
 function guessMimeType(name: string) {
-  switch (fileNameExt(name)) {
-    case "png":
-      return "image/png";
-    case "jpg":
-    case "jpeg":
-      return "image/jpeg";
-    case "gif":
-      return "image/gif";
-    case "webp":
-      return "image/webp";
-    case "bmp":
-      return "image/bmp";
-    case "svg":
-      return "image/svg+xml";
-    case "json":
-      return "application/json";
-    case "md":
-      return "text/markdown";
-    case "txt":
-      return "text/plain";
-    case "html":
-      return "text/html";
-    case "css":
-      return "text/css";
-    case "js":
-    case "ts":
-    case "tsx":
-    case "jsx":
-      return "text/plain";
-    case "pdf":
-      return "application/pdf";
-    default:
-      return "application/octet-stream";
-  }
+  return guessMimeTypeFromName(name);
 }
 
 function pathToFileUri(path: string) {
@@ -135,7 +91,25 @@ export function createImageAttachments(
     if (files.length > 0) void Promise.all(files.map(fileToAttachment)).then(add);
   };
 
-  const addPaths = (paths: string[]) => {
+  const addPaths = async (paths: string[]) => {
+    if (paths.length === 0) return;
+    // Starlink（网页/桌面远控）或浏览器虚拟句柄必须在本机读取为 base64 data，
+    // 否则目标机无法访问发起端路径，会导致预览裂图或退化成纯文本路径附件。
+    const mustInline = !isTauriRuntime() || isStarlinkActive() || paths.some(isVirtualFilePath);
+    if (mustInline) {
+      const added: PromptImage[] = [];
+      const failed: string[] = [];
+      for (const path of paths) {
+        try {
+          added.push(await api.readLocalAttachment(path));
+        } catch (error) {
+          failed.push(`${fileName(path)}（${error instanceof Error ? error.message : String(error)}）`);
+        }
+      }
+      if (added.length > 0) add(added);
+      if (failed.length > 0) showToast(`部分附件读取失败：${failed.join("；")}`);
+      return;
+    }
     const next = paths.map((path) => {
       const name = fileName(path);
       return {
@@ -168,7 +142,7 @@ export function createImageAttachments(
             setDragging(true);
           } else if (event.payload.type === "drop") {
             setDragging(false);
-            addPaths(event.payload.paths);
+            void addPaths(event.payload.paths);
           } else {
             setDragging(false);
           }
@@ -204,10 +178,16 @@ export function createImageAttachments(
     );
     if (paths.length === 0) return;
     const added: PromptImage[] = [];
+    const failed: string[] = [];
     for (const path of paths) {
-      added.push(await api.readLocalAttachment(path));
+      try {
+        added.push(await api.readLocalAttachment(path));
+      } catch (error) {
+        failed.push(`${fileName(path)}（${error instanceof Error ? error.message : String(error)}）`);
+      }
     }
     if (added.length > 0) add(added);
+    if (failed.length > 0) showToast(`部分附件读取失败：${failed.join("；")}`);
   };
 
   return { images, dragging, onPaste, remove, clear, set, pickFiles, addPaths, add };

@@ -75,10 +75,28 @@ export function TerminalComposer(props: {
   mobileTerminal?: () => void;
 }) {
   let draftThreadId = untrack(() => props.threadId);
-  const initialDraft = takeSessionDraft(terminalDraftKey(draftThreadId));
-  const [text, setText] = createSignal(initialDraft?.text ?? "");
+  let autoSendDraft = takeSessionDraft(terminalDraftKey(draftThreadId));
+  let autoSendTimer: number | undefined;
+  const [text, setText] = createSignal(autoSendDraft?.text ?? "");
   const [sending, setSending] = createSignal(false);
   const [autoPending, setAutoPending] = createSignal(false);
+  const cancelAutoPending = () => {
+    if (autoSendTimer !== undefined) {
+      window.clearTimeout(autoSendTimer);
+      autoSendTimer = undefined;
+    }
+    setAutoPending(false);
+  };
+  const armAutoSend = (draft: typeof autoSendDraft) => {
+    cancelAutoPending();
+    autoSendDraft = draft;
+    if (!draft?.autoSend) return;
+    setAutoPending(true);
+    autoSendTimer = window.setTimeout(() => {
+      autoSendTimer = undefined;
+      setAutoPending(false);
+    }, 45_000);
+  };
   const compact = () => props.agy && isMobileViewport();
   const [sheet, setSheet] = createSignal<"tasks" | "more" | null>(null);
   const dismiss = () => { setSheet(null); };
@@ -135,12 +153,15 @@ export function TerminalComposer(props: {
 
   const attach = createImageAttachments({ enableFileDrop: true });
   onSettled(() => {
-    attach.set(initialDraft?.images ?? []);
+    attach.set(autoSendDraft?.images ?? []);
     if (untrack(() => props.autoFocus)) textareaRef?.focus({ preventScroll: true });
-    if (!initialDraft?.autoSend) return;
-    setAutoPending(true);
-    const timer = window.setTimeout(() => setAutoPending(false), 45_000);
-    return () => window.clearTimeout(timer);
+    armAutoSend(autoSendDraft);
+    return () => {
+      if (autoSendTimer !== undefined) {
+        window.clearTimeout(autoSendTimer);
+        autoSendTimer = undefined;
+      }
+    };
   });
 
   const flushInputResize = (force: boolean) => {
@@ -188,7 +209,7 @@ export function TerminalComposer(props: {
     () => props.threadId,
     (nextId, prevId) => {
       if (!nextId || prevId === undefined || nextId === prevId) return;
-      setAutoPending(false);
+      cancelAutoPending();
       setShowFinishedTasks(false);
       setSwarmExpandedOverride(null);
       saveSessionDraft(terminalDraftKey(draftThreadId), text(), attach.images());
@@ -196,12 +217,17 @@ export function TerminalComposer(props: {
       const draft = takeSessionDraft(terminalDraftKey(nextId));
       setText(draft?.text ?? "");
       attach.set(draft?.images ?? []);
+      armAutoSend(draft);
       resizeInput(true);
     },
   );
 
   onCleanup(() => {
     disposed = true;
+    if (autoSendTimer !== undefined) {
+      window.clearTimeout(autoSendTimer);
+      autoSendTimer = undefined;
+    }
     if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
     const keepAutoSend = untrack(autoPending) && untrack(() => props.autoSendState === "waiting");
     saveSessionDraft(terminalDraftKey(draftThreadId), text(), attach.images(), keepAutoSend);
@@ -238,13 +264,13 @@ export function TerminalComposer(props: {
   };
 
   const pickAttachments = async () => {
-    setAutoPending(false);
+    cancelAutoPending();
     try {
       const picked = await openDialog({ multiple: true, title: "选择要附加的文件或图片" });
       const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter(
         (item): item is string => typeof item === "string" && item.length > 0,
       );
-      if (paths.length > 0) attach.addPaths(paths);
+      if (paths.length > 0) await attach.addPaths(paths);
     } catch (error) {
       showToast(`选择附件失败：${error}`);
     }
@@ -349,7 +375,7 @@ export function TerminalComposer(props: {
   };
 
   const withdrawQueuedPrompt = (item: TerminalQueuedPrompt) => {
-    setAutoPending(false);
+    cancelAutoPending();
     props.onWithdrawQueued?.(item);
     const existing = text();
     const restored = existing.trim() ? `${item.text}\n${existing}` : item.text;
@@ -364,7 +390,7 @@ export function TerminalComposer(props: {
   };
 
   const submit = async (autoSubmit: boolean, fromHome = false) => {
-    setAutoPending(false);
+    cancelAutoPending();
     if (disabled()) return;
     const threadId = props.threadId;
     const currentText = text();
@@ -456,22 +482,23 @@ export function TerminalComposer(props: {
   };
 
   createEffect(() => {
-    if (!autoPending() || !initialDraft) return;
+    if (!autoPending() || !autoSendDraft) return;
+    const draft = autoSendDraft;
     const images = attach.images();
-    if (text() !== initialDraft.text || images.length !== initialDraft.images.length || images.some((image, index) => {
-      const seed = initialDraft.images[index];
+    if (text() !== draft.text || images.length !== draft.images.length || images.some((image, index) => {
+      const seed = draft.images[index];
       return image.name !== seed.name || image.mimeType !== seed.mimeType || image.data !== seed.data || image.uri !== seed.uri;
     })) return "cancelled";
     if (props.autoSendState === "cancelled") return "cancelled";
     if (props.autoSendState === "ready" && !disabled()) return "ready";
   }, (decision) => {
-    if (decision === "cancelled") setAutoPending(false);
+    if (decision === "cancelled") cancelAutoPending();
     if (decision === "ready") void submit(true, true);
   });
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (isPasteFilePathsShortcut(e)) {
-      setAutoPending(false);
+      cancelAutoPending();
       e.preventDefault();
       e.stopPropagation();
       pasteAsPaths = true;
@@ -517,7 +544,7 @@ export function TerminalComposer(props: {
   };
 
   const onPaste = (e: ClipboardEvent) => {
-    setAutoPending(false);
+    cancelAutoPending();
     const asPaths = pasteAsPaths;
     pasteAsPaths = false;
     if (asPaths) {
@@ -534,7 +561,7 @@ export function TerminalComposer(props: {
       if (oversized > 0) {
         void api.clipboardFilePaths()
           .then((paths) => {
-            if (paths.length > 0) attach.addPaths(paths);
+            if (paths.length > 0) void attach.addPaths(paths);
             else showToast(`附件过大：单个文件不能超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`);
           })
           .catch(() => {
@@ -547,7 +574,7 @@ export function TerminalComposer(props: {
       e.preventDefault();
       void api.clipboardFilePaths()
         .then((paths) => {
-          if (paths.length > 0) attach.addPaths(paths);
+          if (paths.length > 0) void attach.addPaths(paths);
           else showToast(`附件过大：单个文件不能超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`);
         })
         .catch(() => {
@@ -567,7 +594,7 @@ export function TerminalComposer(props: {
         try {
           const paths = await api.clipboardFilePaths();
           if (paths.length > 0) {
-            attach.addPaths(paths);
+            await attach.addPaths(paths);
             return;
           }
         } catch {
@@ -891,7 +918,7 @@ export function TerminalComposer(props: {
       </Show>
       {props.topSlot}
       <div class={["composer", "terminal-composer", { "is-dragging": attach.dragging() }]}>
-        <ImageAttachmentStrip images={attach.images()} onRemove={(index) => { setAutoPending(false); attach.remove(index); }} />
+        <ImageAttachmentStrip images={attach.images()} onRemove={(index) => { cancelAutoPending(); attach.remove(index); }} />
         <Show when={slashSuggestions().length > 0}>
           <div ref={slashMenuRef} class="slash-menu" role="listbox" aria-label="Nova 快捷指令">
             <div class="slash-menu-head">Nova 指令</div>
@@ -938,7 +965,7 @@ export function TerminalComposer(props: {
             value={text()}
             readonly={sending()}
             onInput={(e) => {
-              setAutoPending(false);
+              cancelAutoPending();
               setText(e.currentTarget.value);
               updateSlashState(e.currentTarget, true);
             }}

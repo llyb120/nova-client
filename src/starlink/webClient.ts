@@ -23,6 +23,7 @@ const BINARY_ENVELOPE_MAX_HEADER = 64 * 1024;
 const BINARY_BODY_SYMBOL = Symbol("nvBinaryBody");
 const CONNECT_TIMEOUT_MS = 15_000;
 const ASSET_TIMEOUT_MS = 20_000;
+const LIVENESS_PROBE_TIMEOUT_MS = 3_500;
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000];
 
 const textEncoder = new TextEncoder();
@@ -379,6 +380,7 @@ export type RemoteEventListener = (event: { event: string; id: number; payload: 
 
 export class WebStarlinkClient {
   private wsFactory: WebSocketFactory;
+  private livenessTimeoutMs: number;
   private socket: WebSocketLike | null = null;
   private cancelHandshake?: () => void;
   private generation = 0;
@@ -388,6 +390,8 @@ export class WebStarlinkClient {
   private reconnectAttempt = 0;
   private relayBinary = false;
   private lifecycleBound = false;
+  private wasHidden = false;
+  private livenessProbe: { socket: WebSocketLike; id: number; timer: ReturnType<typeof setTimeout> } | null = null;
 
   private statusValue: StarlinkStatus = {
     active: false,
@@ -415,8 +419,9 @@ export class WebStarlinkClient {
   private statusListeners = new Set<(status: StarlinkStatus) => void>();
   private eventListeners = new Set<RemoteEventListener>();
 
-  constructor(wsFactory?: WebSocketFactory) {
+  constructor(wsFactory?: WebSocketFactory, options?: { livenessTimeoutMs?: number }) {
     this.wsFactory = wsFactory ?? ((url) => new WebSocket(url) as unknown as WebSocketLike);
+    this.livenessTimeoutMs = options?.livenessTimeoutMs ?? LIVENESS_PROBE_TIMEOUT_MS;
   }
 
   getStatus(): StarlinkStatus {
@@ -452,24 +457,128 @@ export class WebStarlinkClient {
     }
   }
 
+  private clearLivenessProbe(): void {
+    if (!this.livenessProbe) return;
+    clearTimeout(this.livenessProbe.timer);
+    this.pendingInvokes.delete(this.livenessProbe.id);
+    this.livenessProbe = null;
+  }
+
+  private forceReconnect(reason: string): void {
+    if (!this.statusValue.active) return;
+    const generation = this.generation;
+    this.clearLivenessProbe();
+    this.cancelHandshake?.();
+    const ws = this.socket;
+    this.socket = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try { ws.close(4003, "mobile resume reconnect"); } catch { /* ignore */ }
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempt = 0;
+    this.statusValue = {
+      ...this.statusValue,
+      state: "reconnecting",
+      lastError: reason,
+    };
+    this.failPending(reason);
+    this.emitStatus();
+    void this.openSession(generation, false).catch((error) => {
+      if (generation !== this.generation || !this.statusValue.active) return;
+      this.statusValue = {
+        ...this.statusValue,
+        state: "reconnecting",
+        lastError: error instanceof Error ? error.message : String(error),
+      };
+      this.emitStatus();
+      this.scheduleReconnect(generation);
+    });
+  }
+
+  private probeConnectionLiveness(): void {
+    const ws = this.socket;
+    if (!this.statusValue.active || !ws || ws.readyState !== WS_OPEN || this.statusValue.state !== "connected") return;
+    if (this.livenessProbe?.socket === ws) return;
+    this.clearLivenessProbe();
+    const id = this.nextRequestId++;
+    const timer = setTimeout(() => {
+      if (this.livenessProbe?.id !== id || this.socket !== ws) return;
+      this.livenessProbe = null;
+      this.pendingInvokes.delete(id);
+      this.forceReconnect("Starlink 连接已休眠中断，正在重新连接");
+    }, this.livenessTimeoutMs);
+    this.livenessProbe = { socket: ws, id, timer };
+    const confirmAlive = () => {
+      if (this.livenessProbe?.id === id) {
+        clearTimeout(timer);
+        this.livenessProbe = null;
+      }
+    };
+    this.pendingInvokes.set(id, {
+      resolve: confirmAlive,
+      reject: () => {
+        // 收到目标机任何帧（含旧版主机的 invoke.res 错误）时 handleFrame 会先清掉 livenessProbe；
+        // 若此处仍指向本次探测，说明是本地 ws.send 失败，需要立即重建连接。
+        if (this.livenessProbe?.id === id && this.socket === ws) {
+          this.clearLivenessProbe();
+          this.forceReconnect("Starlink 连接已断开，正在重新连接");
+        }
+      },
+    });
+    if (!this.sendFrame({ op: "invoke", id, cmd: "starlink_ping", payload: {} })) {
+      this.clearLivenessProbe();
+      this.forceReconnect("Starlink 连接已断开，正在重新连接");
+    }
+  }
+
   private bindMobileLifecycle(): void {
     if (this.lifecycleBound || typeof window === "undefined") return;
     this.lifecycleBound = true;
-    const nudgeReconnect = () => {
+    const handleResume = (checkOpenSocket: boolean) => {
       if (!this.statusValue.active) return;
-      if (this.socket) return;
-      this.reconnectAttempt = 0;
-      if (this.reconnectTimer !== null) {
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
+      this.wasHidden = false;
+      if (!this.socket) {
+        this.reconnectAttempt = 0;
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        const generation = this.generation;
+        void this.openSession(generation, false).catch(() => this.scheduleReconnect(generation));
+        return;
       }
-      const generation = this.generation;
-      void this.openSession(generation, false).catch(() => this.scheduleReconnect(generation));
+      if (this.socket.readyState !== WS_OPEN || this.statusValue.state !== "connected") {
+        // 后台冻结期间卡在 CONNECTING / CLOSING / CLOSED 的连接直接重建，不等握手超时。
+        this.forceReconnect("Starlink 正在恢复连接");
+        return;
+      }
+      if (checkOpenSocket) {
+        this.probeConnectionLiveness();
+      }
     };
-    window.addEventListener("online", nudgeReconnect);
+    window.addEventListener("online", () => handleResume(true));
+    window.addEventListener("pagehide", () => {
+      if (this.statusValue.active) this.wasHidden = true;
+    });
+    window.addEventListener("pageshow", (event) => {
+      if ((event as PageTransitionEvent).persisted || this.wasHidden) {
+        handleResume(true);
+      }
+    });
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") nudgeReconnect();
+        if (document.visibilityState === "hidden") {
+          if (this.statusValue.active) this.wasHidden = true;
+        } else if (document.visibilityState === "visible") {
+          handleResume(this.wasHidden);
+        }
       });
     }
   }
@@ -515,6 +624,8 @@ export class WebStarlinkClient {
 
   private shutdownInternal(emit: boolean): void {
     this.generation += 1;
+    this.wasHidden = false;
+    this.clearLivenessProbe();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -690,6 +801,7 @@ export class WebStarlinkClient {
       ws.onclose = (event) => {
         clearHandshakeTimer();
         if (generation !== this.generation || this.socket !== ws) return;
+        this.clearLivenessProbe();
         this.socket = null;
         const message = mapCloseReason(event?.code, event?.reason);
         if (!handshakeDone) {
@@ -843,6 +955,9 @@ export class WebStarlinkClient {
   }
 
   private handleFrame(frame: Record<string, unknown>): void {
+    if (this.livenessProbe && this.livenessProbe.socket === this.socket) {
+      this.clearLivenessProbe();
+    }
     const op = typeof frame.op === "string" ? frame.op : "";
     switch (op) {
       case "invoke.res": {
