@@ -696,15 +696,108 @@ async function waitCliBrainReply(botId: string, threadId: string, beforeTurns: n
   }
 }
 
+function buildLyraBrainPrompt(bot: Bot, input: string, isSeed: boolean, extraPacket?: Record<string, unknown>) {
+  const parts: string[] = [];
+  if (isSeed) {
+    parts.push(
+      `你是「${bot.name}」，用户的长期个人 Bot 对话大脑，直接运行在 Nova 原生 Lyra 会话引擎上。`,
+      "平时直接用自然中文回复用户，先给结论再补充要点，支持 Markdown 排版。",
+      "核心原则（一步到位）：",
+      "- 简单、一步到位的任务（例如看目录/文件、查 git 状态或日志、执行快速检查/简单命令、直接回答问题）请直接使用你原生的工具（read、bash 等）自己完成并给出清晰结果，不要反问“这是要派发的任务还是先讨论”。",
+      "- 只有涉及较复杂的多步代码开发/改造需要独立工作会话，或需要续接已有工作会话、或缺少关键参数需要弹窗确认时，才在回复末尾附带一个代码块：",
+      "```nova-action",
+      '{"action":"start"|"continue"|"ask","title":"简短标题","cwd":"目标项目绝对路径（若已知）","brief":"给执行器的背景、约束与文件路径","acceptance":"验收标准（可选）","reply":"给用户的简短说明"}',
+      "```",
+      "纯讨论、闲聊、或你已经直接检查/执行完毕时，不需要附带 nova-action 代码块。",
+    );
+    if (bot.memory.length) {
+      const mem = bot.memory.slice(-16).map(m => `- [${m.kind}${m.scope ? "/" + m.scope : ""}] ${m.key}: ${m.value}`).join("\n");
+      parts.push("【已记住的长期偏好与事实】\n" + mem);
+    }
+  }
+  const noteList = bot.matterNotes ? Object.values(bot.matterNotes).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6) : [];
+  if (noteList.length) {
+    const notes = noteList.map(n => `- ${n.title}: ${n.summary}${n.nextStep ? `（下一步：${n.nextStep}）` : ""}`).join("\n");
+    parts.push("【当前事项工作笔记】\n" + notes);
+  }
+  const recentSessions = continuableSessions()
+    .slice()
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .slice(0, 6)
+    .map(t => ({ id: t.id, title: publicText(t.title).slice(0, 80), cwd: t.cwd, running: !!t.running }));
+  if (recentSessions.length) {
+    parts.push("【近期普通 Nova 会话】\n" + JSON.stringify(recentSessions));
+  }
+  if (extraPacket && Object.keys(extraPacket).length) {
+    parts.push("【上下文线索】\n" + JSON.stringify(extraPacket));
+  }
+  parts.push("【用户消息】\n" + input);
+  return parts.join("\n\n");
+}
+
+async function waitLyraBrainReply(
+  botId: string,
+  threadId: string,
+  afterItemId: number,
+  timeoutMs = 180_000,
+): Promise<string> {
+  let deadline = Date.now() + timeoutMs;
+  try {
+    setBotBrainPhase(botId, "思考中…");
+    while (Date.now() < deadline && localBots()) {
+      const pendingPerm = state.permissions.find(p => p.threadId === threadId);
+      if (pendingPerm) {
+        setBotBrainPhase(botId, `等待你确认：${pendingPerm.toolCall?.title || "执行操作"}…`);
+        // Do not time out while waiting on user approval in chat
+        deadline = Math.max(deadline, Date.now() + 30_000);
+      }
+      const thread = await api.getThread(threadId).catch(() => null);
+      if (thread) {
+        const fresh = thread.items.filter(item => item.id > afterItemId);
+        if (!pendingPerm && fresh.length) {
+          const latest = fresh[fresh.length - 1];
+          if (latest.type === "tool") {
+            setBotBrainPhase(botId, `正在执行：${latest.title || latest.kind || "工具"}…`);
+          } else if (latest.type === "thought") {
+            setBotBrainPhase(botId, "思考中…");
+          } else if (latest.type === "assistant") {
+            setBotBrainPhase(botId, "正在整理回复…");
+          }
+        }
+        const turnIndex = fresh.findIndex(item => item.type === "turn");
+        if (turnIndex >= 0) {
+          const turn = fresh[turnIndex];
+          if (turn.type === "turn" && turn.stopReason === "cancelled") {
+            throw Error("对话已取消");
+          }
+          const slice = fresh.slice(0, turnIndex);
+          const answer = slice
+            .filter((item): item is Extract<typeof item, { type: "assistant" }> => item.type === "assistant")
+            .map(item => item.text.trim())
+            .filter(Boolean)
+            .join("\n\n");
+          if (answer) return answer;
+          const errItem = [...slice].reverse().find(item => item.type === "system" && item.level === "error");
+          if (errItem && errItem.type === "system") throw Error(errItem.text);
+          throw Error("Bot 未返回可用的回答");
+        }
+      }
+      await new Promise(r => window.setTimeout(r, 450));
+    }
+    throw Error("Bot 响应超时，请稍后重试。");
+  } finally {
+    setBotBrainPhase(botId, undefined);
+  }
+}
+
 async function runBotBrain(
   bot: Bot,
   request: string,
   input: string,
-  messages: Bot["context"],
+  images: PromptImage[],
   extraPacket?: Record<string, unknown>,
 ): Promise<{ raw: string; modelLabel: string }> {
   const brain = bot.brain;
-  const projectCwd = brain?.profile?.cwd || bot.profile?.cwd || bot.cwd || null;
 
   if (brain?.mode === "cli") {
     const preset = terminalMenu(brain.profile?.terminalMenuId);
@@ -720,43 +813,83 @@ async function runBotBrain(
       else beforeTurns = existing.length;
     }
     if (!threadId) {
-      const cwd = brain.profile?.cwd?.trim() || bot.profile?.cwd?.trim() || bot.cwd?.trim() || await api.scratchDir();
+      const cwd = brain.profile?.cwd?.trim() || bot.profile?.cwd?.trim() || bot.cwd?.trim() || inferWorkCwd(bot, input) || await api.scratchDir();
       const seedPrompt = buildCliBrainPrompt(bot, input, true, extraPacket);
-      threadId = await createTerminalThread(cwd, preset, { text: seedPrompt, images: [] }, null, null, undefined);
+      threadId = await createTerminalThread(cwd, preset, { text: seedPrompt, images }, null, null, undefined);
       await invoke("bot_mark_brain_thread", { threadId }).catch(() => {});
       await edit(bot.id, b => { b.brainThreadId = threadId; }).catch(() => {});
     } else {
       const turnPrompt = buildCliBrainPrompt(bot, input, false, extraPacket);
-      enqueueTerminalPrompt(threadId, turnPrompt, [], request);
+      enqueueTerminalPrompt(threadId, turnPrompt, images, request);
     }
     const raw = await waitCliBrainReply(bot.id, threadId, beforeTurns);
     return { raw, modelLabel: `CLI · ${preset.name}` };
   }
 
+  // Native Lyra session engine for both custom Lyra and default lightweight brains
+  let model = "";
+  let reasoningEffort: string | null = null;
+  let modelLabel = "";
   if (brain?.mode === "lyra" && brain.profile?.model?.trim()) {
-    const model = brain.profile.model.trim();
-    const raw = await invoke<string>("personal_bot_chat", {
-      botId: bot.id,
-      model,
-      messages,
-      customModel: true,
-      enableReadonlyTools: true,
-      projectCwd,
-    });
-    return { raw, modelLabel: model };
+    model = brain.profile.model.trim();
+    reasoningEffort = brain.profile.reasoningEffort?.trim() || null;
+    modelLabel = reasoningEffort ? `${model} · ${reasoningEffort}` : model;
+  } else {
+    model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
+    if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
+    modelLabel = model;
   }
 
-  const model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
-  if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
-  const raw = await invoke<string>("personal_bot_chat", {
-    botId: bot.id,
-    model,
-    messages,
-    customModel: false,
-    enableReadonlyTools: true,
-    projectCwd,
-  });
-  return { raw, modelLabel: model };
+  let threadId = bot.brainThreadId;
+  let afterItemId = 0;
+  let isSeed = false;
+  if (threadId) {
+    const existing = await api.getThread(threadId).catch(() => null);
+    if (
+      existing
+      && existing.agentKind === "lyra"
+      && !existing.terminalThread
+      && (existing.model || "") === model
+      && (existing.reasoningEffort || null) === reasoningEffort
+    ) {
+      afterItemId = existing.items.at(-1)?.id ?? 0;
+    } else {
+      threadId = undefined;
+    }
+  }
+  if (!threadId) {
+    const cwd = brain?.profile?.cwd?.trim()
+      || bot.profile?.cwd?.trim()
+      || bot.cwd?.trim()
+      || inferWorkCwd(bot, input)
+      || await api.scratchDir();
+    const created = await api.createThread(
+      cwd,
+      "lyra",
+      model,
+      "build",
+      reasoningEffort,
+      false,
+      false,
+      null,
+      null,
+      null,
+      undefined,
+      true,
+    );
+    threadId = created.id;
+    isSeed = true;
+    await edit(bot.id, b => {
+      if (b.brainThreadId && b.brainThreadId !== threadId) {
+        b.retiredBrainThreadIds = [...(b.retiredBrainThreadIds ?? []), b.brainThreadId].slice(-12);
+      }
+      b.brainThreadId = threadId;
+    }).catch(() => {});
+  }
+  const promptText = buildLyraBrainPrompt(bot, input, isSeed, extraPacket);
+  await api.sendPrompt(threadId, promptText, images);
+  const raw = await waitLyraBrainReply(bot.id, threadId, afterItemId);
+  return { raw, modelLabel };
 }
 
 async function maybeExtractMemories(botId: string, sourceLineId: string, userText: string, assistantText: string) {
@@ -767,7 +900,10 @@ async function maybeExtractMemories(botId: string, sourceLineId: string, userTex
     const model = await invoke<string>("personal_bot_lightweight").catch(() => "");
     if (!model) return;
     const transcript = `用户：${userText.slice(0, 600)}\nBot：${assistantText.slice(0, 600)}`;
-    const raw = await invoke<string>("personal_bot_summarize", { model, transcript }).catch(() => "");
+    const raw = await invoke<string>("personal_bot_summarize", {
+      systemPrompt: '从对话中提取值得长期记住的用户偏好、项目路径或事实，仅返回 JSON：{"memories":[{"kind":"preference"|"fact"|"constraint","scope":"global"|"project","key":"简短键","value":"具体值"}]}；无可沉淀内容返回 {"memories":[]}。',
+      input: transcript,
+    }).catch(() => "");
     if (!raw) return;
     const match = raw.match(/\{[\s\S]*\}/);
     if (!match) return;
@@ -840,21 +976,16 @@ async function sendLocal(
     const route = initial.route!;
     const userLine = snapshot.lines.find(l => l.id === request);
     const reference = userLine?.replyTo;
-    let messages = snapshot.context;
     let extraPacket: Record<string, unknown> | undefined;
     if (!referencedId(reference) && (route.named || route.matches.length || route.follows || route.shortAnswer)) {
       extraPacket = { candidateSessions: routePacket(route) };
-      const tail = messages.at(-1);
-      if (tail?.role === "user") messages = [...messages.slice(0, -1), {
-        ...tail, content: JSON.stringify({ ...JSON.parse(tail.content), candidateSessions: routePacket(route) }),
-      }];
     }
     let model = "";
     let decision: Decision;
     if (userLine?.preference) {
       decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
     } else {
-      const brainResult = await runBotBrain(snapshot, request, input, messages, extraPacket);
+      const brainResult = await runBotBrain(snapshot, request, input, images, extraPacket);
       model = brainResult.modelLabel;
       decision = decide(brainResult.raw, input, undefined, reference, route);
     }
@@ -869,6 +1000,7 @@ async function sendLocal(
         if (decision.form) lastLine.askForm = decision.form;
         if (decision.choices?.length) lastLine.routeChoices = { request, candidates: decision.choices, hasAttachments: images.length > 0 };
         const entry = bot.lines.find(item => item.id === request && item.role === "user");
+        if (entry && images.length) entry.filesForwarded = true;
         // Topic references only ground later supplements for this Bot's work.
         if (entry && !decision.choices && !entry.preference) {
           const topic = referencedId(reference) ?? (route.matches.length === 1 ? route.matches[0].id : undefined);

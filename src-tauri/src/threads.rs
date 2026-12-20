@@ -836,7 +836,7 @@ fn subagent_metadata_defaults_and_roundtrips() {
 
 impl Thread {
     pub fn visible_in_history(&self, show_mcp: bool) -> bool {
-        show_mcp || self.automation_scope.is_none()
+        !self.bot_brain && (show_mcp || self.automation_scope.is_none())
     }
 
     pub fn new(
