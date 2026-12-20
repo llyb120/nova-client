@@ -951,6 +951,11 @@ async function testMobileProgress(page) {
   ]) { items.push(item); emit({ t: "upsert", item }); }
   for (const text of ["**完", "成**。"]) { output.text += text; emit({ t: "delta", itemId: output.id, text }); }
   await turn.locator(".ht-assistant strong").filter({ hasText: "完成" }).waitFor();
+  // Live, no turn-finished event. 2,200 chars are below the size guard but
+  // would take over 2.7 s at the old max reveal rate (0.8 chars/ms).
+  const slowTail = "x".repeat(2200) + "流式同步标记";
+  output.text += slowTail; emit({ t: "delta", itemId: output.id, text: slowTail });
+  await turn.locator(".ht-assistant").filter({ hasText: "流式同步标记" }).waitFor({ timeout: 2000 });
   for (const item of [
     { id: 3, type: "tool", kind: "read", title: "检查文件", toolCallId: "test", status: "completed", locations: [], content: [] },
     { id: 5, type: "turn", durationMs: 2300 },

@@ -8,7 +8,7 @@ import { api } from "../ipc";
 import { linkedFile, openWorkspaceFile } from "../workspaceLinks";
 import { state } from "../store";
 import { localImagePath, transcriptImageSrc } from "../transcriptImage";
-import { advanceStreamText, STREAM_PREBUFFER_MS } from "../streamReveal";
+import { advanceStreamText, shouldSyncStream, STREAM_PREBUFFER_MS } from "../streamReveal";
 import { createFileContextMenu } from "./FileContextMenu";
 
 const escape = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -254,7 +254,7 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
   const windowed = createMemo(() => !!props.virtual && shown().length > LONG_MARKDOWN_THRESHOLD);
   let revealRaf = 0;
   let lastTickAt = performance.now();
-  let readyAt = 0;
+  let burstStartedAt = 0;
   let remainder = 0;
 
   const stopTick = () => {
@@ -262,18 +262,25 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
       cancelAnimationFrame(revealRaf);
       revealRaf = 0;
     }
-    readyAt = 0;
+    burstStartedAt = 0;
     remainder = 0;
   };
 
   const tick = (now: number) => {
     revealRaf = 0;
-    if (now < readyAt) {
+    const target = props.text;
+    const cur = untrack(shown);
+    const age = now - burstStartedAt;
+    // Use the latest target, including deltas that arrived during the prebuffer.
+    if (shouldSyncStream(target.length - cur.length, age)) {
+      stopTick();
+      setShown(target);
+      return;
+    }
+    if (age < STREAM_PREBUFFER_MS) {
       revealRaf = requestAnimationFrame(tick);
       return;
     }
-    const target = props.text;
-    const cur = untrack(shown);
     const next = advanceStreamText(cur, target, now - lastTickAt, remainder);
     lastTickAt = now;
     remainder = next.remainder;
@@ -284,8 +291,9 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
   const startTick = () => {
     if (revealRaf) return;
     const now = performance.now();
-    readyAt = now + STREAM_PREBUFFER_MS;
-    lastTickAt = readyAt;
+    burstStartedAt = now;
+    lastTickAt = now + STREAM_PREBUFFER_MS;
+    remainder = 0;
     revealRaf = requestAnimationFrame(tick);
   };
 
