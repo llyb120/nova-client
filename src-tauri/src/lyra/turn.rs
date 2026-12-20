@@ -116,6 +116,8 @@ pub struct Session {
     pub scenes: Option<crate::lyra::scene::Routing>,
     /// Bot work keeps the explicitly selected effort even during recovery.
     pub bot_work: bool,
+    /// Only the host-created hidden Bot brain: Some(true) requests ordinary work handoff.
+    pub bot_probe: Option<bool>,
     /// 循环内推理预算（高级开关，默认关）；None = 关闭，始终使用用户选的档位。
     pub governor: Option<EffortGovernor>,
     /// 自动化会话单轮最大工具回合数上限；None 表示不限。
@@ -1598,6 +1600,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             let ctf_enabled = s.ctf_enabled;
             for tool in &mut s.tools {
+                if s.bot_probe.is_some() { break; } // No chaining/speculation metadata on the one-shot schema.
                 let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
                     if !ctf_enabled {
@@ -1830,7 +1833,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let spec_browser_headless = crate::browser::is_headless_for(&spec_owner);
-                let mut speculative_open = output_recovery.is_none();
+                let mut speculative_open = s.bot_probe.is_none() && output_recovery.is_none();
                 let mut barrier_seen = false;
                 let mut streamed_calls: Vec<(String, String, Value)> = Vec::new();
                 let actionable = Arc::new(AtomicBool::new(false));
@@ -2142,6 +2145,46 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     if let Some(g) = guide.take() { g.commit(s).await; }
                 }
                 return TurnOutcome::default();
+            }
+            if s.bot_probe.is_some() {
+                // Gate BEFORE any ordinary execution, not by observing/cancelling an opaque process.
+                // A malformed/multi-call, or second tool attempt, executes none of that batch.
+                let unsupported = calls.iter().any(|(_, name, args)| match name.as_str() {
+                    "read" | "list_directory" => !args.as_object().is_some_and(|a| a.len() == 1 && args["path"].is_string()),
+                    "delegate_work" => !args.as_object().is_some_and(|a| a.is_empty()),
+                    _ => true,
+                });
+                if unsupported {
+                    s.history.close_pending_calls("快查不支持该工具或参数；未执行、未转交。");
+                    return TurnOutcome { error: Some("当前 Bot 快查不支持这个工具或参数，未执行、未派发。".into()), ..Default::default() };
+                }
+                let only = calls.first().filter(|(_,name,args)| tool_rounds == 0 && calls.len()==1
+                    && matches!(name.as_str(), "read" | "list_directory")
+                    && args.as_object().is_some_and(|a| a.len()==1 && args["path"].is_string()));
+                let probe = if let Some((id, name, args)) = only {
+                    on_event(TurnEvent::ToolStart { id:id.clone(),name:name.clone(),args:args.clone() });
+                    let result=crate::bot_probe::workspace(s.cwd.clone(),args["path"].as_str().unwrap().to_owned(),name=="list_directory").await;
+                    let (text, failed) = match &result {
+                        crate::bot_probe::Probe::Answer(output) => (output.as_str(), false),
+                        crate::bot_probe::Probe::Blocked(reason) => (reason.as_str(), true),
+                        crate::bot_probe::Probe::Delegate => ("快查已结束，没有得到完整结果。", true),
+                    };
+                    s.history.record(finish(id,name,text_outcome(text.to_owned(),failed),on_event));
+                    result
+                } else {
+                    s.history.close_pending_calls("仅做一次快速只读查看，此工具调用未执行。");
+                    crate::bot_probe::Probe::Delegate
+                };
+                if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
+                match probe {
+                    crate::bot_probe::Probe::Answer(_) => { tool_rounds+=1; continue; }
+                    crate::bot_probe::Probe::Blocked(reason) => return TurnOutcome {error:Some(reason),..Default::default()},
+                    crate::bot_probe::Probe::Delegate => {
+                        s.bot_probe = Some(true);
+                        crate::lyra::provider::reset_response_state(&s.session_id);
+                        return TurnOutcome::default();
+                    }
+                }
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。
             let notice = if calls.iter().any(|(_, name, _)| {
@@ -3700,6 +3743,7 @@ pub(crate) mod tests {
             agents: None,
             scenes: None,
             bot_work: false,
+            bot_probe: None,
             governor: None,
             max_tool_rounds: None,
             stuck_loop_guard: false,
@@ -4943,6 +4987,34 @@ pub(crate) mod tests {
                 5 => assert!(matches!(verdict, StuckVerdict::Trip(_)), "step {step}"),
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_probe_replies_or_hands_off_before_a_second_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.txt"), "read once").unwrap();
+        let call = |name: &str, args: Value| Some(vec![json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":name,"function":{"name":name,"arguments":args.to_string()}}
+        ]},"finish_reason":"tool_calls"}]})]);
+        for (next, expected) in [
+            (text_reply("fast answer"), Some(false)),
+            (call("read", json!({"path":"one.txt"})), Some(true)),
+            (call("delegate_work", json!({})), Some(true)),
+            (call("write", json!({"path":"should-not-exist","content":"x"})), None),
+        ] {
+            let (url, requests) = capturing_server(vec![call("read",json!({"path":"one.txt"})),next]).await;
+            let mut s = test_session(url,dir.path().into());
+            s.bot_probe = Some(false);
+            s.tools = crate::lyra::tools::tool_set(true,false,false);
+            let mut executed = Vec::new();
+            let outcome = run_turn(&mut s,Some(user_message("read one.txt",&[])),&mut |event|
+                if let TurnEvent::ToolStart{name,..}=event { executed.push(name); }).await;
+            assert_eq!(executed,["read"]);
+            assert_eq!(requests.lock().unwrap().len(),2);
+            assert!(!dir.path().join("should-not-exist").exists());
+            assert_eq!(expected.is_none(), outcome.error.is_some());
+            if let Some(handoff)=expected {assert_eq!(s.bot_probe,Some(handoff));}
         }
     }
 

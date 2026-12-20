@@ -332,7 +332,7 @@ export function parseAskForm(raw: unknown): AskForm | undefined {
 
 const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
 const supplement = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:补充|更正|纠正|改为|继续|接着|顺便|改成|追加|再把|同一个|follow[- ]?up|continue\b)/i;
-const workWords = /(?:实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
+const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|看一下|看下|查一下|查查|查下|实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:scan|list|search|run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
 const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
 const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
 const actionRequestPrefix = /^(?:请|帮我|给我|帮忙|麻烦)(?:去|先|直接)?(?:查|排查|调查|修|改|测|跑|看下|检查|实现|优化|处理|定位|解决|重构|清理|部署|发布|提交|合并)/;

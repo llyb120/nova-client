@@ -34,7 +34,7 @@ export async function menuRevision(id?: string) {
   return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
 }
 
-export async function startNewSession(seed: SessionProfile, input: SessionInput, link?: SessionLink) {
+export async function startNewSession(seed: SessionProfile, input: SessionInput, link?: SessionLink, assertActive?: () => void) {
   const { agentKind, mode, reasoningEffort, terminalMenuId, delegate, roam } = seed;
   const simple = !!state.settings?.simpleMode;
   let model = seed.model;
@@ -47,6 +47,7 @@ export async function startNewSession(seed: SessionProfile, input: SessionInput,
   }
   if (link && seed.simple !== undefined && seed.simple !== simple) throw Error("会话模式已变化，请重新确认配置");
   const cwd = simple || (!roam && seed.freshScratch) ? await api.scratchDir() : seed.cwd;
+  assertActive?.(); // The Bot may have been stopped while resolving its target scratch directory.
   const quote = seed.quote.trim();
   const prompt = quote ? "<nova_quote>\n" + quote + "\n</nova_quote>\n\n" + input.text.trim() : input.text.trim();
   const { images } = input;
@@ -54,6 +55,7 @@ export async function startNewSession(seed: SessionProfile, input: SessionInput,
     if (link && seed.menuRevision !== await menuRevision(terminalMenuId)) {
       throw Error("终端预设已变化，请重新确认账号、模型和权限");
     }
+    assertActive?.(); // Checking a terminal preset can be asynchronous.
     const preset = terminalMenu(terminalMenuId)!;
     return createTerminalThread(cwd, preset, { text: quote ? prompt : input.text, images }, delegate, null, link);
   }
@@ -69,6 +71,7 @@ export async function startNewSession(seed: SessionProfile, input: SessionInput,
     }
     const id = await createRoamingThread(peer, roam.folder, agentKind, model, mode, prompt,
       worktree, branch, base, null, link);
+    assertActive?.();
     await sendPromptTo(id, prompt, images);
     return id;
   }
