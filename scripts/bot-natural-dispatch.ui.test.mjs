@@ -11,7 +11,7 @@ const store=testHostStore();
 let browser;
 try {
   await server.listen();
-  browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||(existsSync("/usr/bin/chromium")?"/usr/bin/chromium":undefined)});
+  browser=await chromium.launch({executablePath:process.env.TEST_BROWSER||process.env.CHROMIUM_PATH||(existsSync("/usr/bin/chromium")?"/usr/bin/chromium":undefined)});
   const page=await browser.newPage({viewport:{width:1280,height:840}});
   await page.route("**/*",r=>new URL(r.request().url()).hostname==="127.0.0.1"?r.continue():r.abort());
   await page.exposeFunction("nativeBotStore",store.run);
