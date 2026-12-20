@@ -1619,6 +1619,7 @@ impl OrchestratorRuntime {
                     parent_thread_id.clone(),
                     None,
                     None,
+                    None,
                 )
                 .await?
             };

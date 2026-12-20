@@ -26,6 +26,9 @@ import "./BotPanel.css";
 function botNeedsAttention(id: string) {
   const b = getBotView(id);
   if (!b) return false;
+  if (b.brainThreadId && (waiting().includes(b.brainThreadId) || state.permissions.some(p => p.threadId === b.brainThreadId))) {
+    return true;
+  }
   return b.tasks.some(t =>
     t.phase === "waiting"
     || (t.attention && t.attention !== "已排队")
@@ -228,7 +231,7 @@ function Settings(props: { bot?: View; close: () => void }) {
           <button type="button" class={{ active: brainMode() === "cli" }} onClick={() => setBrainMode("cli")}>CLI 会话</button>
         </div>
         <Show when={brainMode() === "lightweight"}>
-          <p>使用{localBots() ? "本机" : "目标机"}轻量化场景模型（当前：{currentScene()}），支持只读检查会话与项目状态。</p>
+          <p>使用{localBots() ? "本机" : "目标机"}轻量化场景模型（当前：{currentScene()}），复用 Nova 原生 Lyra 引擎与工具链。</p>
         </Show>
         <Show when={brainMode() === "lyra"}>
           <label>选择模型
@@ -684,6 +687,15 @@ function Conversation(props: { bot: View }) {
   const requests = () => state.permissions.filter(p =>
     props.bot.tasks.some(t => t.id === p.threadId && active(t))
     || (props.bot.brainThreadId && p.threadId === props.bot.brainThreadId));
+  createEffect(
+    () => {
+      const brainId = props.bot.brainThreadId;
+      return !desktop && brainId && waiting().includes(brainId) && !state.permissions.some(p => p.threadId === brainId) ? brainId : "";
+    },
+    brainId => {
+      if (brainId) void restoreApproval(id, brainId).catch(() => {});
+    },
+  );
   const filteredMatters = createMemo(() => {
     const f = matterFilter();
     if (f === "all") return matters();

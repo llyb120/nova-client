@@ -266,6 +266,7 @@ export const api = {
     worktreeBase: string | null = null,
     parentThreadId: string | null = null,
     botLink?: SessionLink,
+    botBrain?: boolean,
   ) =>
     invoke<Thread>("create_thread", {
       cwd,
@@ -279,6 +280,7 @@ export const api = {
       worktreeBase,
       parentThreadId,
       ...(botLink ? { botLink } : {}),
+      ...(botBrain ? { botBrain: true } : {}),
     }),
   createStageThread: (sourceThreadId: string, inheritSourceModel = false) =>
     invoke<Thread>("create_stage_thread", { sourceThreadId, inheritSourceModel }),
