@@ -721,6 +721,9 @@ pub struct Thread {
     /// Local dispatch receipts only. No Bot memory or conversation is part of the work prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_work: Option<crate::personal_bot::Binding>,
+    /// Dedicated backing session for a Personal Bot brain (e.g. CLI session). Hidden from ordinary lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bot_brain: bool,
     /// MCP 会话来源及任务类型（chrome / desktop / both）；不决定 Lyra 工具权限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_scope: Option<String>,
@@ -882,6 +885,7 @@ impl Thread {
             stage_source_thread_id: None,
             auto_scene: None,
             bot_work: None,
+            bot_brain: false,
             automation_scope: None,
             scheduled_task_id: None,
             scheduled_task_name: None,

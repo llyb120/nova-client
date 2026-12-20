@@ -945,7 +945,47 @@ fn finish_run(
     emit_run_updated(app, &updated);
     emit_changed(app);
     notify_run_outcome(app, &updated);
+    emit_bot_routine_report(app, rt, &updated);
     updated
+}
+
+fn emit_bot_routine_report(app: &AppHandle, rt: &ScheduleRuntime, record: &ScheduleRunRecord) {
+    let meta = {
+        let Ok(file) = rt.data.lock() else { return };
+        file.tasks
+            .iter()
+            .find(|t| t.id == record.task_id)
+            .and_then(|t| t.bot_id.clone().map(|bot_id| (bot_id, t.notify_policy, t.draft_only)))
+    };
+    let Some((bot_id, notify_policy, draft_only)) = meta else { return };
+    let is_issue = matches!(record.status, ScheduleRunStatus::Failed);
+    if notify_policy == super::ScheduleNotifyPolicy::OnlyOnIssue && !is_issue {
+        return;
+    }
+    let summary = record.thread_id.as_deref().and_then(|tid| {
+        let state = app.try_state::<crate::AppState>()?;
+        let store = state.store.lock().ok()?;
+        let thread = store.get(tid)?;
+        thread.items.iter().rev().find_map(|item| match item {
+            crate::Item::Assistant { text, .. } if !text.trim().is_empty() => {
+                Some(text.chars().take(600).collect::<String>())
+            }
+            _ => None,
+        })
+    });
+    let _ = app.emit(
+        super::EV_BOT_ROUTINE_REPORT,
+        json!({
+            "botId": bot_id,
+            "taskId": record.task_id,
+            "taskName": record.task_name,
+            "status": record.status,
+            "threadId": record.thread_id,
+            "error": record.error,
+            "summary": summary,
+            "draftOnly": draft_only,
+        }),
+    );
 }
 
 fn notify_run_outcome(app: &AppHandle, record: &ScheduleRunRecord) {
@@ -1162,6 +1202,9 @@ mod tests {
             session: ScheduleSessionConfig::default(),
             misfire_policy,
             concurrency_policy,
+            bot_id: None,
+            notify_policy: crate::schedule::ScheduleNotifyPolicy::Always,
+            draft_only: false,
             created_at: 1_765_000_000_000,
             updated_at: 1_765_000_000_000,
             next_run_at,

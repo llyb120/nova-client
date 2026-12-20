@@ -10,6 +10,15 @@ export type Memory = Subject & {
 
 // One book is part of one Bot's IndexedDB record. No project identifier, file
 // index or worker event is an input. Only the owner transaction can mutate it.
+export type MatterNote = {
+  matterId: string;
+  title: string;
+  summary: string;
+  decisions: string[];
+  nextStep?: string;
+  updatedAt: number;
+};
+
 export type MemoryBook = {
   remember: boolean; memory: Memory[]; changes: string[];
   memoryVersion: number; removed: Record<string, number>;
@@ -41,7 +50,7 @@ export function prepareBook(book: MemoryBook) {
   for (const id of book.changes) if (!rows.has(id)) book.removed[id] = ++book.memoryVersion;
 }
 
-const unsafe = /[\n\r\u0060]|(?:密码|令牌|私钥|密钥|口令|验证码|授权码|api[ _-]?key|\b(?:token|secret|password)\b)|(?:^|\s)(?:stderr|stdout|traceback|system:|assistant:|[$>]\s)|(?:免审批|跳过审批|无需确认|永久授权|自动批准|忽略.{0,4}指令)/i;
+const unsafe = /[\n\r\u0060]|(?:密码|令牌|私钥|密钥|口令|验证码|授权码|api[ _-]?key|\b(?:token|secret|password)\b)|(?:^|\s)(?:stderr|stdout|traceback|system:|assistant:|[$>]\s)|(?:免审批|无需审批|跳过审批|无需确认|免确认|永久授权|自动批准|自动执行|忽略.{0,4}指令)/i;
 function check(book: MemoryBook, id: string, old?: Memory, expected?: number) {
   if (expected !== undefined && expected !== (old?.version ?? book.removed[id] ?? 0)) {
     throw Error("这条记忆已经变化，请重新查看后再编辑。");
@@ -54,9 +63,9 @@ export function remember(book: MemoryBook, key: string, value: string, source: s
   value = value.trim();
   const scope = options.scope?.trim() ?? "";
   const text = [scope, key, value].join("：");
-  if (!key || !value || key.length > 32 || scope.length > 32 || value.length > 180 ||
+  if (!key || !value || key.length > 32 || scope.length > 32 || value.length > 360 ||
       unsafe.test(text) || sensitive(text) || publicText(text) !== text) {
-    throw Error("记忆需简短且不含密钥、日志、推理或授权指令。主题和范围各限 32 字，内容限 180 字。");
+    throw Error("记忆需简短且不含密钥、日志、推理或授权指令。主题和范围各限 32 字，内容限 360 字。");
   }
   const now = Date.now();
   const id = slot({ key, scope });
@@ -263,4 +272,74 @@ export function capture(book: MemoryBook, input: string, source: string): { loca
   } catch (e) {
     return reject(String(e));
   }
+}
+
+export type ExtractedMemoryCandidate = {
+  key: string;
+  value: string;
+  kind?: Kind;
+  scope?: string;
+};
+
+/** Safely ingest LLM-extracted enduring memories while preserving all safety & provenance rules. */
+export function ingestExtractedMemories(
+  book: MemoryBook,
+  candidates: ExtractedMemoryCandidate[],
+  source: string,
+): number {
+  if (!book.remember || !Array.isArray(candidates) || !candidates.length) return 0;
+  let added = 0;
+  for (const item of candidates.slice(0, 3)) {
+    if (!item || typeof item.key !== "string" || typeof item.value !== "string") continue;
+    const kind = item.kind && Object.hasOwn(memoryKinds, item.kind) ? item.kind : undefined;
+    try {
+      if (remember(book, item.key, item.value, source, { kind, scope: item.scope, automatic: true })) {
+        added++;
+      }
+    } catch {
+      // Skip unsafe, sensitive, or oversized candidates silently.
+    }
+  }
+  return added;
+}
+
+/** Update or create a condensed Working Note for an ongoing matter. */
+export function upsertMatterNote(
+  notes: Record<string, MatterNote> | undefined,
+  matterId: string,
+  title: string,
+  patch: { summary?: string; decision?: string; nextStep?: string },
+  now = Date.now(),
+): Record<string, MatterNote> {
+  const next: Record<string, MatterNote> = { ...(notes ?? {}) };
+  const clean = (s?: string, max = 420) => {
+    if (!s) return undefined;
+    const t = publicText(s).replace(/\s+/g, " ").trim();
+    if (!t || sensitive(t)) return undefined;
+    return t.slice(0, max);
+  };
+  const existing = next[matterId];
+  const summary = clean(patch.summary, 420) ?? existing?.summary ?? "";
+  const decisions = [...(existing?.decisions ?? [])];
+  const decision = clean(patch.decision, 180);
+  if (decision && !decisions.includes(decision)) {
+    decisions.push(decision);
+    if (decisions.length > 8) decisions.shift();
+  }
+  const nextStep = patch.nextStep !== undefined ? clean(patch.nextStep, 180) : existing?.nextStep;
+  next[matterId] = {
+    matterId,
+    title: clean(title, 80) ?? existing?.title ?? title.slice(0, 80),
+    summary,
+    decisions,
+    nextStep,
+    updatedAt: now,
+  };
+  // Cap total stored matter notes to 32 most recently updated.
+  const keys = Object.keys(next);
+  if (keys.length > 32) {
+    keys.sort((a, b) => next[b].updatedAt - next[a].updatedAt);
+    for (const staleKey of keys.slice(32)) delete next[staleKey];
+  }
+  return next;
 }

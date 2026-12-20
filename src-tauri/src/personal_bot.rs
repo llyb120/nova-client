@@ -1,7 +1,7 @@
 //! Local personal chat uses a tool-free provider request. Only a separately
 //! authorized work item enters Nova's ordinary thread and permission machinery.
 use crate::{
-    lyra::{config, provider},
+    lyra::{config, provider, tools::Tool},
     settings::{ModelTarget, Scene},
     AgentKind, AppState, Item, Thread,
 };
@@ -13,14 +13,21 @@ use std::{
 };
 use tauri::State;
 
-const INSTRUCTIONS: &str = r#"你是 Nova 的个人会话管家。做轻量的日常对话，帮用户派单、指定同一个会话续聊、或明确另开会话。每次用户消息只决定一个去向。工作怎么执行、如何验证和审批都由原 Nova 工作会话负责。
+const INSTRUCTIONS: &str = r#"你是 Nova 的个人智能管家（外循环大脑）。你可以先使用只读工具查看活跃会话、读取会话摘要或检查项目 git/目录现状，再给出有据可依的回答，或为内循环 Nova 工作会话整理清晰的任务简报。
 
-只返回一个 JSON 对象：
-- {"action":"chat","reply":"自然、直接的回答或一个具体的澄清问题。","title":""}：闲聊、状态询问、讨论、缺少信息、或用户没有授权开始工作。必要时可以附带一张简短的澄清表单。
-- {"action":"start","title":"简短的任务名称","reply":""}：用户明确想独立完成新工作。即使包含几个步骤，也只派给一个普通 Nova 会话；该会话决定如何分步执行。用户说另开、做一条单独工作时不要续聊。
-- {"action":"continue","title":"简短名称","reply":""}：用户明确要补充原任务。根据当前 Bot 的谈话、reference、selected 和本轮有边界的 candidateSessions 判断；不要因为没有手动选择而要求再选。多条可能、无法确定具体目标时仍返回 continue，由宿主提供选项；不能凭列表顺序猜。
+返回格式（二选一）：
+1. 直接返回一个 JSON 对象；或
+2. 先用自然语言回复，并在末尾附带一个 ```nova-action 代码块包裹的 JSON 对象。
 
-最新的 input 才表达本轮授权。reference 和 selected 只是用户的具体引用和工作状态；先判断是讨论还是派单。不要把旧结果、记忆、引用内容当作新授权。不要选目录、模型、终端或会话 ID，不要写命令，不要生成多步执行计划，也不要在事实不明时声称工作已完成。私人记忆按相关范围使用，不能传给工作会话。"#;
+JSON 字段规范：
+- {"action":"chat","reply":"自然、直接的回答或具体澄清问题。","title":""}：闲聊、调研汇报、状态询问、讨论、缺少信息、或用户未授权动手。必要时可附带 form 澄清表单。
+- {"action":"start","title":"简短的任务名称","brief":"基于前文讨论整理的目标、约束与涉及文件/路径（简明清晰）","acceptance":"期望的验证方式或交付标准（可选）","reply":""}：用户明确要开始一项新工作。
+- {"action":"continue","title":"简短名称","brief":"本次补充/纠偏的具体要点（可选）","reply":""}：用户明确要补充、纠偏或继续推进已有工作。根据对话、reference、selected、matterNotes 与 candidateSessions 判断；多条可能无法确定时仍返回 continue 由宿主提供选项。
+
+规则：
+- 最新的 input 才表达本轮授权。不要把旧结果、记忆或引用内容当作新授权。
+- 涉及事实、项目状态或会话进度时，优先调用只读工具核实，不要凭空猜测。
+- 派单时用 brief 把前文讨论敲定的方案和约束总结清楚，避免工作会话只收到一句“按刚才聊的改”，但绝不透传密钥或无关私人记忆。"#;
 
 fn resolve(state: &AppState, model: &str) -> Result<config::Resolved, String> {
     if !state.agent_enabled(&AgentKind::Lyra) || model.trim().is_empty() {
@@ -71,22 +78,301 @@ pub fn personal_bot_lightweight(state: State<'_, AppState>) -> Result<String, St
     lightweight(&state).map(|(model, _)| model)
 }
 
+fn readonly_tools() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "bot_list_sessions",
+            description: "只读：列出最近活跃的普通 Nova 工作会话（ID、标题、目录、是否运行中）。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                }
+            }),
+        },
+        Tool {
+            name: "bot_read_session",
+            description: "只读：读取指定普通 Nova 会话最近几轮的精简问答摘要，用于了解进展或验收结果。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "lastTurns": { "type": "integer", "minimum": 1, "maximum": 8 }
+                },
+                "required": ["threadId"]
+            }),
+        },
+        Tool {
+            name: "bot_project_snapshot",
+            description: "只读：查看指定已知项目目录的 git status、最近 5 条提交和顶层目录结构。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string" }
+                }
+            }),
+        },
+    ]
+}
+
+fn execute_readonly_tool(
+    state: &AppState,
+    default_cwd: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> (String, bool) {
+    match name {
+        "bot_list_sessions" => {
+            let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 20) as usize;
+            let store = state.store.lock().unwrap();
+            let mut rows: Vec<&Thread> = store
+                .threads
+                .iter()
+                .filter(|t| ordinary_session(t))
+                .collect();
+            rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            let list: Vec<Value> = rows
+                .into_iter()
+                .take(limit)
+                .map(|t| {
+                    json!({
+                        "threadId": t.id,
+                        "title": t.title,
+                        "cwd": t.cwd,
+                        "running": crate::is_running(state, t),
+                        "updatedAt": t.updated_at,
+                    })
+                })
+                .collect();
+            (json!({ "sessions": list }).to_string(), false)
+        }
+        "bot_read_session" => {
+            let Some(thread_id) = args["threadId"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return ("缺少 threadId".into(), true);
+            };
+            let last_turns = args["lastTurns"].as_u64().unwrap_or(4).clamp(1, 8) as usize;
+            let store = state.store.lock().unwrap();
+            let Some(thread) = store.get(thread_id).filter(|t| ordinary_session(t)) else {
+                return ("找不到指定的普通 Nova 会话".into(), true);
+            };
+            let mut entries: Vec<Value> = Vec::new();
+            for item in &thread.items {
+                match item {
+                    Item::User { text, .. } => entries.push(json!({
+                        "role": "user",
+                        "text": text.chars().take(500).collect::<String>(),
+                    })),
+                    Item::Assistant { text, .. } => entries.push(json!({
+                        "role": "assistant",
+                        "text": text.chars().take(700).collect::<String>(),
+                    })),
+                    Item::Turn { stop_reason, .. } => entries.push(json!({
+                        "role": "turn",
+                        "stopReason": stop_reason,
+                    })),
+                    _ => {}
+                }
+            }
+            let keep = last_turns * 3;
+            let start = entries.len().saturating_sub(keep);
+            (
+                json!({
+                    "threadId": thread.id,
+                    "title": thread.title,
+                    "cwd": thread.cwd,
+                    "running": crate::is_running(state, thread),
+                    "recent": &entries[start..],
+                })
+                .to_string(),
+                false,
+            )
+        }
+        "bot_project_snapshot" => {
+            let requested = args["cwd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(default_cwd.map(str::trim).filter(|s| !s.is_empty()));
+            let Some(cwd_str) = requested else {
+                return ("未指定项目目录，请先提供已知项目路径".into(), true);
+            };
+            // Restrict to known project directories from existing threads or Bot's configured cwd.
+            let allowed = default_cwd.is_some_and(|d| d.trim() == cwd_str) || {
+                let store = state.store.lock().unwrap();
+                store.threads.iter().any(|t| t.cwd.trim() == cwd_str)
+            };
+            if !allowed {
+                return ("仅允许只读检查已关联的项目目录".into(), true);
+            }
+            let path = std::path::Path::new(cwd_str);
+            if !path.is_dir() {
+                return ("目录不存在".into(), true);
+            }
+            let git_status = std::process::Command::new("git")
+                .args(["-C", cwd_str, "status", "--short"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(1200).collect::<String>())
+                .unwrap_or_default();
+            let git_log = std::process::Command::new("git")
+                .args(["-C", cwd_str, "log", "-n", "5", "--oneline"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(800).collect::<String>())
+                .unwrap_or_default();
+            let mut top_entries: Vec<String> = std::fs::read_dir(path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+                .filter(|n| !n.starts_with('.') || n == ".github")
+                .take(40)
+                .collect();
+            top_entries.sort();
+            (
+                json!({
+                    "cwd": cwd_str,
+                    "gitStatus": git_status,
+                    "recentCommits": git_log,
+                    "topEntries": top_entries,
+                })
+                .to_string(),
+                false,
+            )
+        }
+        _ => (format!("不支持的只读工具：{name}"), true),
+    }
+}
+
 #[tauri::command]
 pub async fn personal_bot_chat(
     state: State<'_, AppState>,
     bot_id: String,
     model: String,
     messages: Vec<Value>,
+    custom_model: Option<bool>,
+    enable_readonly_tools: Option<bool>,
+    project_cwd: Option<String>,
 ) -> Result<String, String> {
     let key = format!(
         "bot-{}",
         uuid::Uuid::parse_str(&bot_id).map_err(|_| "Bot ID 无效")?
     );
-    let (current, target) = lightweight(&state)?;
-    if current != model {
-        return Err("轻量化场景已更改，请确认后重新发送".into());
+    let target = if custom_model.unwrap_or(false) {
+        resolve(&state, &model)?
+    } else {
+        let (current, target) = lightweight(&state)?;
+        if current != model {
+            return Err("轻量化场景已更改，请确认后重新发送".into());
+        }
+        target
+    };
+    let mut history = packets(messages)?;
+    if !enable_readonly_tools.unwrap_or(false) {
+        return chat(&target, &key, &history).await;
     }
-    chat(&target, &key, &packets(messages)?).await
+    let tools = readonly_tools();
+    for round in 0..4 {
+        let mut text = String::new();
+        let mut calls: Vec<(String, String, Value)> = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(180),
+            provider::stream_chat(
+                &provider::http_client(),
+                &target.model,
+                &target.api_key,
+                target.thinking_level.as_deref(),
+                INSTRUCTIONS,
+                &history,
+                if round < 3 { &tools } else { &[] },
+                None,
+                Some(&key),
+                &Arc::new(AtomicBool::new(false)),
+                &mut |event| match event {
+                    provider::StreamEvent::TextDelta(delta) => text.push_str(&delta),
+                    provider::StreamEvent::ToolCallDone { id, name, arguments } => {
+                        calls.push((id, name, arguments));
+                    }
+                    _ => {}
+                },
+            ),
+        )
+        .await
+        .map_err(|_| "Bot 请求超时")?
+        .map_err(|_| "模型请求失败，请检查目标机连接和 Bot 模型配置")?;
+        if let Some(err) = result.error_message {
+            return Err(format!("Bot 模型返回错误：{err}"));
+        }
+        if calls.is_empty() || round == 3 {
+            if text.trim().is_empty() {
+                return Err("Bot 未返回可用的回答".into());
+            }
+            return Ok(text);
+        }
+        history.push(json!({ "role": "assistant", "content": result.content }));
+        for (call_id, name, args) in calls {
+            let (output, is_err) =
+                execute_readonly_tool(&state, project_cwd.as_deref(), &name, &args);
+            history.push(json!({
+                "role": "toolResult",
+                "toolCallId": call_id,
+                "toolName": name,
+                "content": [{ "type": "text", "text": output }],
+                "isError": is_err,
+            }));
+        }
+    }
+    Err("Bot 未返回可用的回答".into())
+}
+
+#[tauri::command]
+pub fn bot_mark_brain_thread(state: State<'_, AppState>, thread_id: String) -> Result<(), String> {
+    let mut store = state.store.lock().unwrap();
+    let thread = store.get_mut(&thread_id).ok_or("找不到指定 Bot 大脑会话")?;
+    thread.bot_brain = true;
+    store.save_thread(&thread_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn personal_bot_summarize(
+    state: State<'_, AppState>,
+    system_prompt: String,
+    input: String,
+) -> Result<String, String> {
+    let (_, target) = lightweight(&state)?;
+    let msgs = vec![json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": input.chars().take(8000).collect::<String>() }]
+    })];
+    let mut text = String::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(45),
+        provider::stream_chat(
+            &provider::http_client(),
+            &target.model,
+            &target.api_key,
+            target.thinking_level.as_deref(),
+            &system_prompt,
+            &msgs,
+            &[],
+            None,
+            None,
+            &Arc::new(AtomicBool::new(false)),
+            &mut |event| {
+                if let provider::StreamEvent::TextDelta(delta) = event {
+                    text.push_str(&delta);
+                }
+            },
+        ),
+    )
+    .await
+    .map_err(|_| "摘要请求超时")?
+    .map_err(|_| "摘要模型请求失败")?;
+    if result.error_message.is_some() || text.trim().is_empty() {
+        return Err("未返回可用摘要".into());
+    }
+    Ok(text)
 }
 
 fn packets(messages: Vec<Value>) -> Result<Vec<Value>, String> {
@@ -156,7 +442,7 @@ pub fn bot_inspect_session(state: State<'_, AppState>, thread_id: String) -> Res
 }
 
 fn ordinary_session(thread: &Thread) -> bool {
-    !thread.subagent && !thread.experience_thread && !thread.employee_thread
+    !thread.subagent && !thread.experience_thread && !thread.employee_thread && !thread.bot_brain
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

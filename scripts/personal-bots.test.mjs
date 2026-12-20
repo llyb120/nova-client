@@ -227,3 +227,38 @@ test("stored human topic can outlive the bounded tail without overriding a newer
   bot.lines.push({id:"new",role:"user",text:"只是闲聊"});
   assert.equal(buildRouting(bot,"刚才那个补充回归检查").target,undefined);
 });
+
+test("v2 dual-format nova-action block, brief/acceptance handoff, and MatterNote receipts", () => {
+  const b = newBot(settings);
+  const replyWithBlock = `好的，我先整理了改动范围。\n\n\`\`\`nova-action\n{"action":"start","title":"修复登录态刷新","brief":"检查 auth.ts 中 token 过期逻辑","acceptance":"单测全部通过"}\n\`\`\``;
+  const d = decide(replyWithBlock, "帮我修复登录态刷新的 bug", b);
+  assert.equal(d.action, "start");
+  assert.equal(d.title, "修复登录态刷新");
+  assert.equal(d.brief, "检查 auth.ts 中 token 过期逻辑");
+  assert.equal(d.acceptance, "单测全部通过");
+
+  const wt = workInput("帮我修复登录态刷新的 bug", d.brief, d.acceptance);
+  assert.match(wt, /任务简报/);
+  assert.match(wt, /检查 auth\.ts 中 token 过期逻辑/);
+  assert.match(wt, /验收标准：单测全部通过/);
+
+  // Plain-text CLI reply without nova-action stays chat
+  const plain = decide("我看过 auth.ts 了，核心问题是 refresh 锁没有释放。", "帮我看下 auth.ts", b);
+  assert.equal(plain.action, "chat");
+  assert.match(plain.reply, /refresh 锁/);
+
+  // applyReport updates task.lastReceipt and bot.matterNotes without polluting bot.context
+  const t = target("t-v2", "修复登录态刷新");
+  t.phase = "running";
+  b.tasks.push(t);
+  applyReport(b, t, { id: 1, reason: "end_turn", answer: "结果：已修复 token 刷新锁\n验证：npm test 全部通过" });
+  assert.equal(b.context.length, 0);
+  assert.equal(t.lastReceipt?.result, "已修复 token 刷新锁");
+  assert.ok(b.matterNotes?.["t-v2"]?.summary.includes("已修复 token 刷新锁"));
+
+  // Next user turn injects matterNotes and recentReceipts into context payload
+  appendInput(b, "顺便检查下登出逻辑");
+  const pkt = JSON.parse(b.context.at(-1).content);
+  assert.ok(Array.isArray(pkt.matterNotes) && pkt.matterNotes.length === 1);
+  assert.ok(Array.isArray(pkt.recentReceipts) && pkt.recentReceipts.length === 1);
+});
