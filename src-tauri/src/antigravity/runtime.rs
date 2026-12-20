@@ -3117,7 +3117,9 @@ fn unconfirmed_tool_is_not_success_and_previous_turn_is_untouched() {
     thread.push_user("继续".into(), vec![]);
     thread.items.extend([tool(3, "in_progress"), tool(4, "completed")]);
     let changed = settle_unconfirmed_tools(&mut thread);
-    assert!(matches!(&changed[..], [Item::Tool { id: 3, call, .. }] if call.status == "failed"));
+    assert!(matches!(&changed[..], [(2, Item::Tool { id: 3, call, .. })] if call.status == "failed"));
+    assert!(matches!(&thread.items[0], Item::Tool { id: 1, call, .. } if call.status == "pending"));
+    assert!(matches!(&thread.items[3], Item::Tool { id: 4, call, .. } if call.status == "completed"));
     assert!(settle_unconfirmed_tools(&mut thread).is_empty());
 }
 

@@ -70,6 +70,11 @@ jobs:
       - name: Setup Rust for compiled SQLite history fixture
         if: runner.os == 'Linux'
         uses: dtolnay/rust-toolchain@stable
+      - name: Use crates.io for the SQLite fixture on GitHub runners
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
       - name: Check migrated history in Chromium and paired Starlink
         if: runner.os == 'Linux'
         run: |
