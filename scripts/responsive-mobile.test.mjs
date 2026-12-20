@@ -138,6 +138,8 @@ let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ t
 let legacyBots = [{ id: "host-bot", name: "配对助手", body: "目标机历史" },
   { id: "second-bot", name: "第二助手", body: "第二段聊天" }];
 let otherBots = [{ id: "host-bot", name: "另一目标机助手", body: "另一目标机正文" }];
+let nativeBrainApproval;
+const nativeBrainId = "paired-bot-native-brain";
 let rejectedBotRead = "";
 let rejectedBotIndex = false;
 let holdBotReply;
@@ -166,17 +168,24 @@ function handleMockCommand(cmd, payload, device) {
         return request;
       }
       if (kind === "send") return true; // Host receipt; tests count writes at the real relay boundary.
+      if (kind === "approval") {
+        assert.deepEqual([device, payload.action.id, payload.action.task], ["A", "host-bot", nativeBrainId]);
+        return nativeBrainApproval ? [nativeBrainApproval] : [];
+      }
       if (kind === "memory") return { items: [{key:"时区", value:"测试地区", scope:"", kind:"fact", version:1}], more:false };
       assert.equal(kind, "read");
       if (rejectedBotRead && rejectedBotRead === payload.action.id) throw Error("Synthetic read error");
       const entry = list.find(b => b.id === payload.action.id) ?? list[0];
-      if (!entry || (revision === 1 && entry.id === payload.action.id)) return { index };
+      const brain = device === "A" && entry?.id === "host-bot" && entry.padded;
+      const waiting = brain && nativeBrainApproval ? [nativeBrainId] : [];
+      if (!entry || (revision === 1 && entry.id === payload.action.id)) return { index, waiting };
       const lines = entry.padded ? Array.from({length:24}, (_,i) => ({
         id:"history-"+i, role:"assistant", text:"长聊天第 " + i + " 条。".repeat(40),
       })) : [];
       lines.push({id:"host-line", role:"assistant", text:entry.body});
-      return { index, lineCount:lines.length, taskCursor:0, bot: {
+      return { index, waiting, lineCount:lines.length, taskCursor:0, bot: {
         id:entry.id, name:entry.name, revision:1, remember:true, tasks:[],
+        ...(brain ? { brainThreadId:nativeBrainId } : {}),
         lines,
       }};
     }
@@ -1304,9 +1313,56 @@ async function testPairedBot(page) {
     assert.deepEqual(hostCalls().filter(p=>p.action.kind === "send").map(p=>[p.session,p.action.text]), [
       ["phone","临时私人草稿"], ["next","断线前新写的草稿"],
     ]);
-  } finally { holdBotReply = undefined; delete legacyBots[0].padded; await original.dispose(); }
+    // The Host gets a native-brain approval while the phone's stream is disconnected.
+    nativeBrainApproval = {
+      threadId:nativeBrainId, requestKey:"paired-native-permission",
+      toolCall:{ title:"测试操作待确认", rawInput:"fixture only" },
+      options:[{ optionId:"once", name:"本次允许", kind:"allow_once" }],
+    };
+    const card = page.locator(".bot-inline-approval");
+    const decisions = () => hostCalls().filter(p => p.action.kind === "respond_approval");
+    const approvalReads = () => hostCalls().filter(p => p.action.kind === "approval");
+    let reconnectRead;
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !reconnectRead) { reconnectRead = reply; return true; }
+      return false;
+    };
+    windowTabs = {...windowTabs, editSession:"brain-pending",revision:4};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => reconnectRead);
+    assert.equal(await card.count(), 0);
+    assert.equal(approvalReads().length, 0, "no approval lookup before the fresh Bot snapshot");
+    reconnectRead(); holdBotReply = undefined;
+    await card.getByText("需要确认 · 测试操作待确认").waitFor();
+    assert.equal(await card.count(), 1, "restore exactly one current Host approval");
+    assert.deepEqual(approvalReads().map(p => p.session), ["brain-pending"]);
+    assert.equal(decisions().length, 0, "reading never answers or replays a permission");
+
+    // Resolve on the desktop while the phone loses its connection again.
+    nativeBrainApproval = undefined;
+    reconnectRead = undefined;
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !reconnectRead) { reconnectRead = reply; return true; }
+      return false;
+    };
+    windowTabs = {...windowTabs, editSession:"brain-resolved",revision:5};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => reconnectRead);
+    await card.waitFor({state:"detached"});
+    await draft.fill("保留这条草稿");
+    assert.equal(await send.isDisabled(), true);
+    reconnectRead(); holdBotReply = undefined;
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="发送给 Bot"]').disabled);
+    assert.equal(await card.count(), 0, "an approval resolved by the Host stays gone after reconnect");
+    assert.deepEqual(approvalReads().map(p => p.session), ["brain-pending"]);
+    assert.equal(decisions().length, 0);
+    assert.equal(await draft.inputValue(), "保留这条草稿");
+  } finally {
+    holdBotReply = undefined; nativeBrainApproval = undefined;
+    delete legacyBots[0].padded; await original.dispose();
+  }
   await button("退出 Bot 模式").tap();
-  console.log("PASS paired phone Bot on-demand reads, BFCache, socket rotation, stable draft and no write replay");
+  console.log("PASS paired phone Bot on-demand reads, BFCache, socket rotation, stable draft, current approval and no write replay");
 }
 
 async function testBotSidebarAndRecovery(page) {

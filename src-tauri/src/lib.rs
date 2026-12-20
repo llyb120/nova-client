@@ -1920,6 +1920,7 @@ async fn create_thread(
     parent_thread_id: Option<String>,
     auto_scene: Option<String>,
     bot_link: Option<personal_bot::SessionLink>,
+    bot_brain: Option<bool>,
 ) -> Result<Thread, String> {
     let dir = std::path::Path::new(&cwd);
     if !dir.is_dir() {
@@ -1948,6 +1949,7 @@ async fn create_thread(
         ephemeral.unwrap_or(false),
     );
     thread.parent_thread_id = parent_thread_id.filter(|id| !id.trim().is_empty());
+    thread.bot_brain = bot_brain.unwrap_or(false);
     if !simple {
         if let Some(value) = auto_scene.as_deref().filter(|v| !v.trim().is_empty()) {
             if settings::Scene::parse(value) != Some(settings::Scene::Computer) {
@@ -2114,13 +2116,15 @@ async fn create_thread(
         personal_bot::insert_session(&mut store, &mut thread, bot_link.as_ref())?;
     }
     state.relay.publish_roaming_stage(&thread);
-    // 临时会话目录不进入最近项目列表
-    if !project_dir.contains(SCRATCH_MARK) {
-        state.projects.lock().unwrap().touch(&project_dir);
-        // 项目列表变化后同步广播，供在线用户漫游选择
-        state.relay.publish_folders();
+    // 临时会话与 Bot 隐藏大脑会话不进入最近项目列表或侧栏
+    if !thread.bot_brain {
+        if !project_dir.contains(SCRATCH_MARK) {
+            state.projects.lock().unwrap().touch(&project_dir);
+            // 项目列表变化后同步广播，供在线用户漫游选择
+            state.relay.publish_folders();
+        }
+        let _ = app.emit(acp::EV_THREADS, json!({}));
     }
-    let _ = app.emit(acp::EV_THREADS, json!({}));
     Ok(thread)
 }
 

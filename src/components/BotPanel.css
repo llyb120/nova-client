@@ -963,3 +963,63 @@
 :root[data-mobile] .bot-panel .bot-composer textarea { max-height: 12dvh; }
 :root[data-mobile] .bot-panel .bot-history { padding: 8px 14px; }
 :root[data-mobile] .home.session-profile { max-height: 92dvh; max-width: 100%; padding: 12px; }
+
+/* Markdown rendering inside Bot message bubbles */
+.bot-msg-body {
+  min-width: 0;
+  word-break: break-word;
+}
+.bot-msg-body .md,
+.bot-msg-body .markdown-body {
+  font-size: inherit;
+  line-height: 1.62;
+  color: inherit;
+}
+.bot-msg-body p {
+  margin: 0 0 8px;
+}
+.bot-msg-body p:last-child {
+  margin-bottom: 0;
+}
+.bot-msg-body ul,
+.bot-msg-body ol {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+}
+.bot-msg-body li {
+  margin: 3px 0;
+}
+.bot-msg-body li:last-child {
+  margin-bottom: 0;
+}
+.bot-msg-body strong {
+  font-weight: 600;
+  color: var(--text);
+}
+.bot-msg-body code {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--surface2) 85%, transparent);
+}
+.bot-msg-body pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  overflow-x: auto;
+  background: color-mix(in srgb, var(--bg) 75%, var(--surface2));
+  border: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.bot-msg-body pre code {
+  padding: 0;
+  background: transparent;
+}
+.bot-msg-body h1,
+.bot-msg-body h2,
+.bot-msg-body h3,
+.bot-msg-body h4 {
+  margin: 10px 0 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+}

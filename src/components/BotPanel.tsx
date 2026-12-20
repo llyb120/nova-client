@@ -3,6 +3,7 @@ import { enabledAgentKinds, ensureModelOptions, modelChoices, refreshThreads, st
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { Portal } from "@solidjs/web";
 import { HomeView } from "./HomeView";
+import { Markdown } from "./Markdown";
 import type { SessionInput, SessionProfile } from "../newSession";
 import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
@@ -25,6 +26,9 @@ import "./BotPanel.css";
 function botNeedsAttention(id: string) {
   const b = getBotView(id);
   if (!b) return false;
+  if (b.brainThreadId && (waiting().includes(b.brainThreadId) || state.permissions.some(p => p.threadId === b.brainThreadId))) {
+    return true;
+  }
   return b.tasks.some(t =>
     t.phase === "waiting"
     || (t.attention && t.attention !== "已排队")
@@ -227,7 +231,7 @@ function Settings(props: { bot?: View; close: () => void }) {
           <button type="button" class={{ active: brainMode() === "cli" }} onClick={() => setBrainMode("cli")}>CLI 会话</button>
         </div>
         <Show when={brainMode() === "lightweight"}>
-          <p>使用{localBots() ? "本机" : "目标机"}轻量化场景模型（当前：{currentScene()}），支持只读检查会话与项目状态。</p>
+          <p>使用{localBots() ? "本机" : "目标机"}轻量化场景模型（当前：{currentScene()}），复用 Nova 原生 Lyra 引擎与工具链。</p>
         </Show>
         <Show when={brainMode() === "lyra"}>
           <label>选择模型
@@ -687,6 +691,15 @@ function Conversation(props: { bot: View }) {
   const requests = () => state.permissions.filter(p =>
     props.bot.tasks.some(t => t.id === p.threadId && active(t))
     || (props.bot.brainThreadId && p.threadId === props.bot.brainThreadId));
+  createEffect(
+    () => {
+      const brainId = props.bot.brainThreadId;
+      return !desktop && readyToWrite(id) && brainId && waiting().includes(brainId) && !state.permissions.some(p => p.threadId === brainId) ? brainId : "";
+    },
+    brainId => {
+      if (brainId) void restoreApproval(id, brainId).catch(() => {});
+    },
+  );
   const filteredMatters = createMemo(() => {
     const f = matterFilter();
     if (f === "all") return matters();
@@ -711,34 +724,6 @@ function Conversation(props: { bot: View }) {
     return byTask;
   });
   return <>
-    <details class="bot-work-options" open={showWork()} onToggle={e => setShowWork(e.currentTarget.open)}>
-      <summary>会话选项</summary>
-      <div class="bot-row">
-        <SessionChoice label="本次新建会话" profile={override() ?? sessionProfile(props.bot)} input={{text:workDraft(), images:attachments()}}
-          change={(p, input) => { setOverride(p); update(input.text); setAttachments(input.images); setShowWork(false); }} />
-        <button type="button" onClick={() => { const next = !sessionPicker(); setSessionPicker(next); if (next) void refreshThreads().catch(notifyError); }}>选择已有会话</button>
-        <Show when={override()}><button aria-label="恢复默认会话配置" onClick={() => setOverride(undefined)}>重置</button></Show>
-      </div>
-            <Show when={selectedTask(props.bot)}>{t =>
-        <div class="bot-row"><small>当前工作 · {t().title}</small>
-          <button onClick={() => void change(id, {kind: "select"}).catch(notifyError)}>取消选中</button></div>
-      }</Show>
-      <Show when={selectedTask(props.bot)}>{t =>
-        <small class="bot-model">请求 · {requestedModel(t())}　执行器确认 · {t().confirmed || "尚未确认"}</small>
-      }</Show>
-      <Show when={sessionPicker()}>
-        <select aria-label="选择要追加的 Nova 会话" value="" onChange={e => {
-          const existing = continuableSessions().find(t => t.id === e.currentTarget.value);
-          if (existing) pickReply({kind: "session", id: existing.id, title: existing.title || "无标题会话"});
-        }}>
-          <option value="">选择已有 Nova 会话</option>
-          <For each={continuableSessions()}>{t =>
-            <option value={t.id}>{t.title || "无标题会话"}{t.cwd ? " · " + t.cwd : ""}</option>
-          }</For>
-        </select>
-      </Show>
-
-    </details>
     <Show when={props.bot.tasks.length > 0}>
       <details class="bot-tasks" open>
         <summary>
@@ -803,7 +788,11 @@ function Conversation(props: { bot: View }) {
               {replyLabel(ref(), props.bot.name)}
             </div>
           }</Show>
-          <div class="bot-msg-body">{l.text}</div>
+          <div class="bot-msg-body">
+            <Show when={l.role !== "user"} fallback={l.text}>
+              <Markdown text={l.text} />
+            </Show>
+          </div>
           <Show when={l.routeChoices}>{choice =>
             <div class="bot-row bot-route-options" aria-label="选择要追加的工作">
               <For each={choice().candidates}>{target =>

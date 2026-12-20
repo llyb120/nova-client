@@ -58,6 +58,7 @@ export function suspendViewer() {
   generation++; indexing++; reading++;
   readingNow = undefined; indexingNow = undefined; directorySession = undefined;
   setConfirmed(undefined);
+  setWaiting([]);
 }
 export function pauseViewer() {
   setConfirmed(undefined);
@@ -130,10 +131,10 @@ export function refreshDirectory(force = false): Promise<boolean> {
 
 export function refresh(id: string, selected: () => boolean): Promise<string | undefined> {
   const session = remoteSession();
-  if (!session) return Promise.resolve(undefined);
+  if (!session || document.hidden) return Promise.resolve(undefined);
   if (readingNow?.session === session && readingNow.id === id) return readingNow.result;
   const ticket = ++reading;
-  const current = () => ticket === reading && session === remoteSession() && selected();
+  const current = () => ticket === reading && session === remoteSession() && !document.hidden && selected();
   const result = readDetail(id, current).finally(() => {
     if (readingNow?.result === result) readingNow = undefined;
   });
@@ -165,9 +166,9 @@ async function readDetail(id: string, current: () => boolean) {
       setDetail(bot);
     } else if (!result.index.length) setDetail(undefined);
     const selectedId = result.bot?.id ?? (result.index.length ? id : "");
+    setWaiting(result.waiting ?? []);
     if (selectedId && (result.bot || fresh)) setConfirmed({session: remoteSession()!, id: selectedId});
     else setConfirmed(undefined);
-    setWaiting(result.waiting ?? []);
     if (!remoteIndexSession()) updateIndex(result.index);
     // Solid commits signals later. Reading detail() here would select the old
     // Bot again and alternate the two IDs on every poll.

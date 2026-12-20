@@ -8,7 +8,7 @@ export type Memory = Subject & {
   createdAt: number; updatedAt: number; expiresAt?: number;
 };
 
-// One book is part of one Bot's IndexedDB record. No project identifier, file
+// One book is part of one Bot's host SQLite record (personal-bots/history.sqlite). No project identifier, file
 // index or worker event is an input. Only the owner transaction can mutate it.
 export type MatterNote = {
   matterId: string;
