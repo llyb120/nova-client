@@ -63,6 +63,11 @@ pub fn personal_bot_lightweight(state: State<'_, AppState>) -> Result<String, St
 }
 
 #[tauri::command]
+pub async fn bot_drive_listing(drive: String, only: String) -> Result<crate::bot_probe::Probe, String> {
+    crate::bot_probe::explicit_drive_root(drive, only).await
+}
+
+#[tauri::command]
 pub fn bot_mark_brain_thread(state: State<'_, AppState>, thread_id: String) -> Result<(), String> {
     let mut store = state.store.lock().unwrap();
     let thread = store.get_mut(&thread_id).ok_or("找不到指定 Bot 大脑会话")?;

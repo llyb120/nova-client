@@ -180,7 +180,7 @@ impl LyraRuntime {
             return false;
         }
         let mut title_job: Option<(String, String)> = None;
-        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work) = {
+        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work, bot_brain) = {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
             let Some(thread) = store.get_mut(&thread_id) else {
@@ -221,6 +221,7 @@ impl LyraRuntime {
                 context,
                 session_id,
                 thread.bot_work.is_some(),
+                thread.bot_brain,
             );
             store.save_thread(&thread_id);
             values
@@ -305,6 +306,7 @@ impl LyraRuntime {
             "lightweightModel": lightweight_model,
             "parts": parts
         });
+        if bot_brain { request["botBrain"] = json!(true); }
         if bot_work { request["botWork"] = json!(true); }
         if let Some(profile) = options.tool_profile.filter(|s| !s.is_empty()) {
             request["toolProfile"] = json!(profile);
@@ -914,6 +916,10 @@ impl LyraRuntime {
                         "cancelled"
                     } else if event.get("pendingConfirmation").is_some_and(Value::is_object) {
                         "needs_confirmation"
+                    } else if event["botHandoff"] == true {
+                        "bot_handoff"
+                    } else if event["botQuickAnswer"] == true {
+                        "bot_quick_answer"
                     } else {
                         "end_turn"
                     };

@@ -116,6 +116,8 @@ pub struct Session {
     pub scenes: Option<crate::lyra::scene::Routing>,
     /// Bot work keeps the explicitly selected effort even during recovery.
     pub bot_work: bool,
+    /// Only the host-created hidden Bot brain has one-shot capabilities.
+    pub bot_probe: Option<crate::bot_probe::Turn>,
     /// 循环内推理预算（高级开关，默认关）；None = 关闭，始终使用用户选的档位。
     pub governor: Option<EffortGovernor>,
     /// 自动化会话单轮最大工具回合数上限；None 表示不限。
@@ -1598,6 +1600,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             let ctf_enabled = s.ctf_enabled;
             for tool in &mut s.tools {
+                if s.bot_probe.is_some() { break; } // No chaining/speculation metadata on the one-shot schema.
                 let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
                     if !ctf_enabled {
@@ -1830,7 +1833,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let spec_browser_headless = crate::browser::is_headless_for(&spec_owner);
-                let mut speculative_open = output_recovery.is_none();
+                let mut speculative_open = s.bot_probe.is_none() && output_recovery.is_none();
                 let mut barrier_seen = false;
                 let mut streamed_calls: Vec<(String, String, Value)> = Vec::new();
                 let actionable = Arc::new(AtomicBool::new(false));
@@ -2142,6 +2145,48 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     if let Some(g) = guide.take() { g.commit(s).await; }
                 }
                 return TurnOutcome::default();
+            }
+            if let Some(phase) = s.bot_probe {
+                use crate::bot_probe::{self, Operation, Probe, Turn};
+                if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
+                // Adapters validate the same schema we exposed. Reject the entire
+                // batch before any call if it contains one unauthorized operation.
+                let mut ops = Vec::with_capacity(calls.len());
+                for (_, name, args) in &calls {
+                    match bot_probe::operation(name, args) {
+                        Ok(op) if op.lexical_allowed(&s.cwd) => ops.push(op),
+                        invalid => {
+                            let message = invalid.err().unwrap_or(bot_probe::OUT_OF_SCOPE);
+                            s.history.close_pending_calls(message);
+                            return TurnOutcome { error: Some(message.into()), ..Default::default() };
+                        }
+                    }
+                }
+                let probe = if phase == Turn::Ready && ops.len() == 1 && !matches!(ops[0], Operation::Delegate) {
+                    let (id, name, args) = &calls[0];
+                    on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
+                    let result = bot_probe::execute(s.cwd.clone(), ops.pop().unwrap()).await;
+                    let (text, failed) = match &result {
+                        Probe::Answer(output) => (output.as_str(), false),
+                        Probe::Blocked(reason) => (reason.as_str(), true),
+                        Probe::Delegate => ("快查已结束，没有得到完整结果。", true),
+                    };
+                    s.history.record(finish(id, name, text_outcome(text.to_owned(), failed), on_event));
+                    result
+                } else {
+                    s.history.close_pending_calls("本轮只允许一次快查，未执行本批工具。");
+                    Probe::Delegate
+                };
+                if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
+                match probe {
+                    Probe::Answer(_) => { s.bot_probe = Some(Turn::Answered); continue; }
+                    Probe::Blocked(reason) => return TurnOutcome { error: Some(reason), ..Default::default() },
+                    Probe::Delegate => {
+                        s.bot_probe = Some(Turn::Handoff);
+                        crate::lyra::provider::reset_response_state(&s.session_id);
+                        return TurnOutcome::default();
+                    }
+                }
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。
             let notice = if calls.iter().any(|(_, name, _)| {
@@ -3700,6 +3745,7 @@ pub(crate) mod tests {
             agents: None,
             scenes: None,
             bot_work: false,
+            bot_probe: None,
             governor: None,
             max_tool_rounds: None,
             stuck_loop_guard: false,
@@ -4943,6 +4989,41 @@ pub(crate) mod tests {
                 5 => assert!(matches!(verdict, StuckVerdict::Trip(_)), "step {step}"),
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_probe_replies_or_hands_off_before_a_second_execution() {
+        use crate::bot_probe::Turn;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.txt"), "first line\nsecond line").unwrap();
+        let call = |name: &str, args: Value| Some(vec![json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":name,"function":{"name":name,"arguments":args.to_string()}}
+        ]},"finish_reason":"tool_calls"}]})]);
+        for (tool, args, next, phase, tool_receipt, error) in [
+            ("read", json!({"path":"one.txt","offset":2,"limit":1}), text_reply("direct"), Turn::Answered, Some("second line"), false),
+            ("file_info", json!({"path":"one.txt"}), text_reply("direct"), Turn::Answered, Some("bytes"), false),
+            ("read", json!({"path":"one.txt"}), call("file_info",json!({"path":"one.txt"})), Turn::Handoff, Some("second line"), false),
+            ("read", json!({"path":"one.txt"}), call("write",json!({"path":"should-not-exist","content":"x"})), Turn::Answered, Some("second line"), true),
+            ("read", json!({"path":"missing.txt"}), None, Turn::Ready, None, true),
+            ("delegate_work", json!({}), None, Turn::Handoff, None, false),
+        ] {
+            let (url, requests) = capturing_server(if let Some(next) = next { vec![call(tool,args),Some(next)] } else { vec![call(tool,args)] }).await;
+            let mut s = test_session(url, dir.path().into());
+            s.bot_probe = Some(Turn::Ready);
+            s.tools = crate::bot_probe::definitions().map(|(name, description, parameters)| crate::lyra::tools::Tool {
+                name, description: description.into(), parameters,
+            }).collect();
+            let mut executed = Vec::new();
+            let outcome = run_turn(&mut s,Some(user_message("test one quick task",&[])),&mut |event|
+                if let TurnEvent::ToolStart{name,..}=event { executed.push(name); }).await;
+            assert_eq!(executed, if tool == "delegate_work" { vec![] } else { vec![tool] });
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if tool_receipt.is_some() { 2 } else { 1 });
+            if let Some(receipt) = tool_receipt { assert!(requests[1].contains(receipt)); }
+            assert!(!dir.path().join("should-not-exist").exists());
+            assert_eq!(outcome.error.is_some(), error);
+            assert_eq!(s.bot_probe, Some(phase));
         }
     }
 

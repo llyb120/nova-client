@@ -1,3 +1,4 @@
+import { explicitDriveRoot, literalDriveListing, forbidsDelegation, type Probe } from "./quickTurn";
 import { hostStore, type Summary } from "./hostStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -9,7 +10,7 @@ import { expire, ingestExtractedMemories, prepareBook, type ExtractedMemoryCandi
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { showToast, state, setState, sendPromptTo, respondPermission, createTerminalThread } from "../store";
+import { ensureModelOptions, showToast, state, setState, sendPromptTo, respondPermission, createTerminalThread } from "../store";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import { enqueuePrompt, failedQueueIds, queuedPrompts, releasePromptQueue } from "../promptQueue";
@@ -55,6 +56,9 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
     return { ...prev, [id]: live };
   });
 }
+const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
+const handoff = Symbol("bot_handoff");
+type BrainReply = string | typeof handoff | { quickAnswer: string };
 const activeTurnCancels = new Map<string, () => Promise<void>>();
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean) {
@@ -450,6 +454,12 @@ async function dispatchSingleTask(
 ) {
   const snapshot = bots().find(b => b.id === id);
   if (!snapshot) return false;
+  const checkStopped = () => {
+    const turn = stopRequested.get(id);
+    if(turn?.stopped) throw Error("对话已停止");
+    if(!localBots() || turn && turn.generation !== hostGeneration) throw Error(stale);
+  };
+  checkStopped();
   const existingBotTask = decision.action === "continue"
     ? snapshot.tasks.find(t => t.id === decision.threadId)
     : undefined;
@@ -467,11 +477,16 @@ async function dispatchSingleTask(
     before = projectTerminal(before, turns, live, tab?.status(), { after: turns.length, phase: "starting" });
   }
   const continuing = !!(existingBotTask || adoptingThread);
+  if (decision.action === "start" && !override && !hasWorkTarget(snapshot) && !state.modelOptions.lyra?.configOptions?.length) {
+    await ensureModelOptions("lyra").catch(() => {});
+    checkStopped();
+  }
   const resolvedProfile = decision.action === "start" ? startProfile(snapshot, override, input, decision.cwd) : undefined;
   const preset = decision.action === "start" && resolvedProfile ? terminalMenu(resolvedProfile.terminalMenuId) : undefined;
   const workText = workInput(input, decision.brief, decision.acceptance);
 
   const saved = await edit(id, bot => {
+    checkStopped();
     if (bot.pending !== request) return false;
     delete bot.pending;
     const respond = (answer: string, configureWork = false) => {
@@ -533,7 +548,7 @@ async function dispatchSingleTask(
     } else {
       if (!resolvedProfile || !hasWorkTarget({ profile: resolvedProfile })) {
         return respond(
-          "还没派发。点「本次新建会话」选目录、模型或终端，再发送原请求；也可以在管理里设置默认会话。",
+          "还没有可用的工作模型或 CLI。请在「管理 → 默认执行器」中选一个；原请求保留在聊天里。",
           true,
         );
       }
@@ -581,6 +596,7 @@ async function dispatchSingleTask(
   if (!localBots()) throw Error("请返回本机");
 
   try {
+    checkStopped();
     if (continuing) {
       const adopt = !!adoptingThread;
       const claimed = await invoke<boolean>(
@@ -590,6 +606,7 @@ async function dispatchSingleTask(
           : { botId: id, threadId: task.id, requestId: request },
       );
       if (!claimed) return true;
+      checkStopped();
       if (!localBots()) throw Error("请返回本机");
       if (task.terminal) {
         enqueueTerminalPrompt(task.id, workText, images, request);
@@ -599,7 +616,7 @@ async function dispatchSingleTask(
         await sendPromptTo(task.id, workText, images).finally(() => releasePromptQueue(task.id));
       }
     } else {
-      const threadId = await startNewSession(resolvedProfile!, { text: workText, images }, { botId: id, requestId: request });
+      const threadId = await startNewSession(resolvedProfile!, { text: workText, images }, { botId: id, requestId: request }, checkStopped);
       if (threadId !== task.id) throw Error("会话登记未确认，请查看工作区");
     }
 
@@ -696,7 +713,7 @@ function buildBrainPrompt(
       `你是「${bot.name}」，用户的长期个人 AI 助手（运行在 Nova ${engine === "cli" ? "AI CLI" : "原生 Lyra"} 会话引擎上）。`,
       "平时像长期默契的个人助手一样直接用自然中文回复，先给结论再补充要点，支持 Markdown 排版。",
       "核心分工原则（一下子就能做的自己做，否则调度工作会话去做）：",
-      "- **自己直接完成**：闲聊、讨论、问答、建议，以及 1~3 步即可完成的小操作（如看目录/读少量文件、查 git status/log、查运行中会话状态、快速校验或简短命令）。直接用你的原生工具查完并给出清晰回答，不要为了简单查看而派单，也不要附带 nova-action。",
+      "- **自己直接完成**：聊天、讨论、问答、建议照常。现有工具一次能安全、快速查到结果，就实际调用后直接回答；不要为了用工具而派单。需要再执行、查很多东西或主动等待的工作交给普通会话，不要在聊天里换工具绕圈。",
       "- **调度独立工作会话（任务）**：凡是涉及写代码、修 Bug、功能开发、重构、多文件改动、清理代码、跑构建/测试套件、提交/合并/发布、或长耗时多步排查，以及需要续接已有工作会话的补充/纠偏，**不要在当前聊天大脑里硬扛**——先用一两句话向用户说明你准备怎么安排，然后在回复末尾附带一个代码块交给工作会话执行：",
       "```nova-action",
       '{"action":"start"|"continue"|"ask","title":"简短标题","cwd":"目标项目绝对路径（若已知）","brief":"基于前文讨论整理的目标、约束、涉及文件与思路","acceptance":"期望的验证或交付标准（可选）","reply":"给用户的简短自然说明（可选）"}',
@@ -794,7 +811,8 @@ async function waitCliBrainReply(botId: string, threadId: string, beforeTurns: n
       await new Promise(r => window.setTimeout(r, 500));
     }
     if (cancelled) throw Error("对话已停止");
-    if (lastText) return lastText;
+    // Timeout does not prove a CLI tool has stopped. Never interpret a partial
+    // reply as authorization to replay the work in a new session.
     throw Error("CLI 大脑响应超时，可打开底层会话查看进度。");
   } finally {
     activeTurnCancels.delete(botId);
@@ -807,7 +825,7 @@ async function waitLyraBrainReply(
   threadId: string,
   afterItemId: number,
   timeoutMs = 180_000,
-): Promise<string> {
+): Promise<BrainReply> {
   let deadline = Date.now() + timeoutMs;
   let cancelled = false;
   activeTurnCancels.set(botId, async () => {
@@ -859,6 +877,10 @@ async function waitLyraBrainReply(
           if (turn.type === "turn" && /^(cancelled|force_cancelled|aborted)$/.test(turn.stopReason ?? "")) {
             throw Error("对话已停止");
           }
+          if (turn.type === "turn" && (turn.stopReason === "needs_confirmation" || pendingPerm)) {
+            throw Error("这轮仍需在原会话确认，未派发工作");
+          }
+          if (turn.type === "turn" && turn.stopReason === "bot_handoff") return handoff;
           if (turn.type === "turn" && turn.stopReason === "error") {
             if (errItem && errItem.type === "system") throw Error(errItem.text);
             throw Error("Bot 执行出错，请稍后重试");
@@ -868,7 +890,7 @@ async function waitLyraBrainReply(
             .map(item => item.text.trim())
             .filter(Boolean)
             .join("\n\n");
-          if (answer) return answer;
+          if (answer) return turn.type === "turn" && turn.stopReason === "bot_quick_answer" ? { quickAnswer: answer } : answer;
           if (errItem && errItem.type === "system") throw Error(errItem.text);
           throw Error("Bot 未返回可用的回答");
         }
@@ -890,7 +912,7 @@ async function runBotBrain(
   images: PromptImage[],
   briefing?: TurnBriefing,
   extraPacket?: Record<string, unknown>,
-): Promise<{ raw: string; modelLabel: string }> {
+): Promise<{ raw: BrainReply; modelLabel: string }> {
   const brain = bot.brain;
 
   if (brain?.mode === "cli") {
@@ -916,6 +938,7 @@ async function runBotBrain(
       const turnPrompt = buildBrainPrompt(bot, input, false, "cli", briefing, extraPacket);
       enqueueTerminalPrompt(threadId, turnPrompt, images, request);
     }
+    if (stopRequested.get(bot.id)?.stopped) { await api.cancelTurn(threadId).catch(() => {}); throw Error("对话已停止"); }
     const raw = await waitCliBrainReply(bot.id, threadId, beforeTurns);
     return { raw, modelLabel: `CLI · ${preset.name}` };
   }
@@ -982,17 +1005,21 @@ async function runBotBrain(
   }
   const promptText = buildBrainPrompt(bot, input, isSeed, "lyra", briefing, extraPacket);
   await api.sendPrompt(threadId, promptText, images);
+  if (stopRequested.get(bot.id)?.stopped) { await api.cancelTurn(threadId).catch(() => {}); throw Error("对话已停止"); }
   const raw = await waitLyraBrainReply(bot.id, threadId, afterItemId);
   return { raw, modelLabel };
 }
 
 async function stopLocalTurn(id: string) {
   if (!localBots()) return false;
+  const active = stopRequested.get(id);
+  if (active) active.stopped = true;
   const cancel = activeTurnCancels.get(id);
   if (cancel) {
     await cancel();
     return true;
   }
+  if (active) return true;
   const b = bots().find(row => row.id === id);
   if (b?.brainThreadId) {
     await api.cancelTurn(b.brainThreadId).catch(() => {});
@@ -1062,18 +1089,15 @@ async function sendLocal(
     if (!bot?.lines.at(-1)?.configureWork || !(override || hasWorkTarget(bot))) return false;
   }
   busy.add(id);
+  const turn = {stopped:false, generation:hostGeneration};
+  stopRequested.set(id,turn);
+  const checkTurn = () => { if(turn.stopped) throw Error("对话已停止"); if(!localBots() || turn.generation !== hostGeneration) throw Error(stale); };
   let request = "";
   let durable = false;
   const initial: { route?: RoutingContext } = {};
   try {
     if(await storage.line(id,requestId)) return false;
     const historical = replyTo?.kind==="message" ? await storage.line(id,replyTo.id) : null;
-    // Pre-check lightweight scene only when the Bot uses the default lightweight brain.
-    const currentBot = bots().find(b => b.id === id);
-    if (!currentBot?.brain || currentBot.brain.mode === "lightweight") {
-      const lw = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
-      if (!lw || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
-    }
     const snapshot = await edit(id, bot => {
       if (bot.lines.some(l => l.id === requestId)) return false;
       if (revision !== undefined) checkRevision(bot, revision);
@@ -1101,18 +1125,53 @@ async function sendLocal(
     if (!referencedId(reference) && (route.named || route.matches.length || route.follows || route.shortAnswer)) {
       extraPacket = { candidateSessions: routePacket(route) };
     }
+    const driveGrant = !images.length && !replyTo && !override ? explicitDriveRoot(input) : undefined;
+    const sendToWork = (): Decision => {
+      if (forbidsDelegation(input)) return {action:"chat",title:"",reply:"这项没能在一次快查里完成。按你的要求，我没另开会话。"};
+      return driveGrant
+        ? {action:"start",title:"查看 "+driveGrant.drive+" 盘一级目录"}
+        : decide(JSON.stringify({action:"start",title:input.slice(0,56)}), input, undefined, reference, route);
+    };
     let model = "";
     let decision: Decision;
+    let sawAttachments = false;
+    let quickAnswer = false;
     if (userLine?.preference) {
       decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
+    } else if (driveGrant) {
+      checkTurn();
+      setBotBrainLive(id, {phase:"正在查看目标机..."});
+      let result: Probe;
+      try { result = await invoke<Probe>("bot_drive_listing", driveGrant); }
+      finally { setBotBrainLive(id, undefined); }
+      checkTurn();
+      quickAnswer = result.kind === "answer";
+      decision = result.kind === "delegate" ? sendToWork() : {action:"chat",title:"",
+        reply:result.kind==="blocked" ? result.text : literalDriveListing(driveGrant.drive, publicText(result.text)) };
     } else {
+      checkTurn();
       const briefing = parseTurnBriefing(snapshot);
       const brainResult = await runBotBrain(snapshot, request, input, images, briefing, extraPacket);
       model = brainResult.modelLabel;
-      decision = decide(brainResult.raw, input, undefined, reference, route);
+      sawAttachments = brainResult.raw !== handoff;
+      checkTurn();
+      if (brainResult.raw === handoff) {
+        decision = sendToWork();
+      } else if (typeof brainResult.raw === "object") {
+        // A verified quick-tool answer is content, not a dispatch packet, even if
+        // the file contained JSON/action fences. Do not extract memory from it.
+        quickAnswer = true;
+        decision = { action:"chat", title:"", reply:publicText(brainResult.raw.quickAnswer) };
+      } else {
+        decision = decide(brainResult.raw, input, undefined, reference, route);
+      }
     }
 
+    if (decision.action !== "chat" && forbidsDelegation(input)) {
+      decision = {action:"chat",title:"",reply:"按你的要求，我没有另开或追加工作会话。"};
+    }
     if (decision.action === "chat") {
+      const reply = decision;
       await edit(id, bot => {
         if (bot.pending !== request) return false;
         delete bot.pending;
@@ -1122,15 +1181,16 @@ async function sendLocal(
         if (decision.form) lastLine.askForm = decision.form;
         if (decision.choices?.length) lastLine.routeChoices = { request, candidates: decision.choices, hasAttachments: images.length > 0 };
         const entry = bot.lines.find(item => item.id === request && item.role === "user");
-        if (entry && images.length) entry.filesForwarded = true;
+        if (entry && images.length && sawAttachments && !reply.choices) entry.filesForwarded = true;
         // Topic references only ground later supplements for this Bot's work.
         if (entry && !decision.choices && !entry.preference) {
           const topic = referencedId(reference) ?? (route.matches.length === 1 ? route.matches[0].id : undefined);
           if (topic && bot.tasks.some(task => task.id === topic && task.linked)) entry.topicTask = topic;
         }
-        bot.context.push({ role: "assistant", content: decision.reply });
+        if (quickAnswer && entry) entry.privateContext = true;
+        bot.context.push({ role: "assistant", content: quickAnswer ? "已反馈目标机快查结果。" : decision.reply });
       });
-      if (!userLine?.preference && snapshot.remember) {
+      if (!quickAnswer && !userLine?.preference && snapshot.remember) {
         void maybeExtractMemories(id, request, input, decision.reply);
       }
       return true;
@@ -1159,7 +1219,7 @@ async function sendLocal(
       }
     });
     return true;
-  } finally { busy.delete(id); }
+  } finally { stopRequested.delete(id); busy.delete(id); }
 }
 
 // Called only after the native one-shot claim, never from event contents.
