@@ -267,7 +267,7 @@ export function appendInput(
 export type Decision =
   | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[] }
   | { action: "continue"; title: string; threadId: string; brief?: string; acceptance?: string; resolved?: RouteChoice }
-  | { action: "start"; title: string; brief?: string; acceptance?: string };
+  | { action: "start"; title: string; brief?: string; acceptance?: string; cwd?: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
   if (typeof v !== "string") return undefined;
@@ -380,6 +380,7 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
   const reply = (typeof output.reply === "string" ? publicText(output.reply).trim() : "") || prose;
   const brief = cleanStr(output.brief, 1200);
   const acceptance = cleanStr(output.acceptance, 400);
+  const cwd = cleanStr(output.cwd, 260);
   const form = parseAskForm(output.form);
   const action = output.action;
   if (/^(?:(?:请|帮我|给我)\s*)*(?:取消(?:这个|当前|此|该)?(?:任务|会话|工作)|停止(?:这个|当前|此|该)?(?:任务|会话|工作)|(?:cancel|stop)\s+(?:this|the|my)\s+(?:task|session|work)\b)/i.test(input)) {
@@ -395,10 +396,10 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
 
   const title = cleanStr(output.title, 56);
   const reference = replyTo?.kind === "message" ? replyTo.task : replyTo?.id;
-  if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56), ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}) };
+  if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56), ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(cwd ? { cwd } : {}) };
   const followUp = supplement.test(input) || route?.follows;
   const answersSelected = action === "continue" && (route?.shortAnswer || selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input));
-  if (!followUp && !answersSelected && !workWords.test(input) && !reference && !brief) return chat("这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
+  if (!followUp && !answersSelected && !workWords.test(input) && !reference && !brief) return chat(reply || "这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
 
   if (route) {
     if (reference) {
@@ -415,7 +416,7 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
         choices: route.choices.length ? route.choices : undefined,
       };
     }
-    return title ? { action: "start", title, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}) } : chat("请说明要交付的目标。");
+    return title ? { action: "start", title, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(cwd ? { cwd } : {}) } : chat("请说明要交付的目标。");
   }
 
   // Never use a model's thread ID. An explicit reply/selection is authority,
@@ -430,7 +431,7 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
     return { action: "continue", title: name || title || "补充工作", threadId, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}) };
   }
   if (!title) return chat("请说明要交付的目标。");
-  return { action: "start", title, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}) };
+  return { action: "start", title, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(cwd ? { cwd } : {}) };
 }
 
 // Do not forward model-generated plans, extra permissions, or private memory.
