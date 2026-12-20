@@ -1,3 +1,4 @@
+import { resolveHandoff, type NativeHandoff } from "./handoff";
 import { explicitDriveRoot, literalDriveListing, forbidsDelegation, type Probe } from "./quickTurn";
 import { hostStore, type Summary } from "./hostStore";
 import { invoke } from "@tauri-apps/api/core";
@@ -20,7 +21,7 @@ import type { PromptImage, PermissionRequest } from "../types";
 import { projectTerminal } from "./terminalStatus";
 import { buildRouting, referencedId, routePacket, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
-  active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText,
+  active, appendInput, applyReport, extractActionPayload, resolveBotDecision, finish, hasWorkTarget, line, newBot, publicText,
   sensitive, stripLiveActionFence, workInput, workUpdate, retireLegacyCoordination, taskMatter,
   type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
@@ -57,8 +58,7 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
   });
 }
 const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
-const handoff = Symbol("bot_handoff");
-type BrainReply = string | typeof handoff | { quickAnswer: string };
+type BrainReply = string | NativeHandoff | { quickAnswer: string };
 const activeTurnCancels = new Map<string, () => Promise<void>>();
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean) {
@@ -714,11 +714,13 @@ function buildBrainPrompt(
       "平时像长期默契的个人助手一样直接用自然中文回复，先给结论再补充要点，支持 Markdown 排版。",
       "核心分工原则（一下子就能做的自己做，否则调度工作会话去做）：",
       "- **自己直接完成**：聊天、讨论、问答、建议照常。现有工具一次能安全、快速查到结果，就实际调用后直接回答；不要为了用工具而派单。需要再执行、查很多东西或主动等待的工作交给普通会话，不要在聊天里换工具绕圈。",
+      ...(engine === "lyra" ? ["本轮明确请你动手（包括礼貌的问句）就按意图处理；只是问“值不值得、有无必要”则给建议。复杂工作只调用 delegate_work：独立目标 start，承接前面已明确的工作 continue，context/acceptance 仅选本事项已讨论的文件、约束、验收原文。缺少关键指代就问具体问题，不要捏造。不要同时再输出派单代码块。"] : [
       "- **调度独立工作会话（任务）**：凡是涉及写代码、修 Bug、功能开发、重构、多文件改动、清理代码、跑构建/测试套件、提交/合并/发布、或长耗时多步排查，以及需要续接已有工作会话的补充/纠偏，**不要在当前聊天大脑里硬扛**——先用一两句话向用户说明你准备怎么安排，然后在回复末尾附带一个代码块交给工作会话执行：",
       "```nova-action",
-      '{"action":"start"|"continue"|"ask","title":"简短标题","cwd":"目标项目绝对路径（若已知）","brief":"基于前文讨论整理的目标、约束、涉及文件与思路","acceptance":"期望的验证或交付标准（可选）","reply":"给用户的简短自然说明（可选）"}',
+      '{"action":"start","title":"简短标题","cwd":"本事项由用户明确指定的目录（可选）","context":["本事项前文中必要的文件名、所需改动、约束原文"],"acceptance":["用户要求的验收原文"],"reply":"简短说明（可选）"}',
       "```",
-      "- 若缺少关键决策信息需要用户勾选/填写，可使用 action=\"ask\" 并可选附带 form 表单字段。",
+      ]),
+      "- 续聊原工作用 continue；缺少关键决策需要用户勾选/填写，可使用 ask 并可选附带 form 表单字段。",
       "- 除上述需调度工作会话或弹窗确认的情况外，直接自然回复，不要输出 JSON 或 nova-action 代码块。",
     );
     if (bot.memory.length) {
@@ -880,7 +882,13 @@ async function waitLyraBrainReply(
           if (turn.type === "turn" && (turn.stopReason === "needs_confirmation" || pendingPerm)) {
             throw Error("这轮仍需在原会话确认，未派发工作");
           }
-          if (turn.type === "turn" && turn.stopReason === "bot_handoff") return handoff;
+          if (turn.type === "turn" && turn.stopReason === "bot_handoff") {
+            // Only the host-validated, isolated native call can carry a packet.
+            // A size/time limit also hands off, but does not carry model output.
+            const call = slice.find(item => item.type === "tool" && item.kind === "bot_dispatch" && item.status === "completed");
+            const p = call?.type === "tool" ? call.rawInput : undefined;
+            return { handoff:true, packet:p && typeof p === "object" && !Array.isArray(p) ? p as Record<string,unknown> : undefined };
+          }
           if (turn.type === "turn" && turn.stopReason === "error") {
             if (errItem && errItem.type === "system") throw Error(errItem.text);
             throw Error("Bot 执行出错，请稍后重试");
@@ -1126,11 +1134,11 @@ async function sendLocal(
       extraPacket = { candidateSessions: routePacket(route) };
     }
     const driveGrant = !images.length && !replyTo && !override ? explicitDriveRoot(input) : undefined;
-    const sendToWork = (): Decision => {
+    const sendToWork = (handoff: NativeHandoff = {handoff:true}): Decision => {
       if (forbidsDelegation(input)) return {action:"chat",title:"",reply:"这项没能在一次快查里完成。按你的要求，我没另开会话。"};
       return driveGrant
         ? {action:"start",title:"查看 "+driveGrant.drive+" 盘一级目录"}
-        : decide(JSON.stringify({action:"start",title:input.slice(0,56)}), input, undefined, reference, route);
+        : resolveHandoff(handoff, snapshot, request, input, reference, route, images.length > 0);
     };
     let model = "";
     let decision: Decision;
@@ -1153,17 +1161,25 @@ async function sendLocal(
       const briefing = parseTurnBriefing(snapshot);
       const brainResult = await runBotBrain(snapshot, request, input, images, briefing, extraPacket);
       model = brainResult.modelLabel;
-      sawAttachments = brainResult.raw !== handoff;
+      sawAttachments = typeof brainResult.raw === "string" || "quickAnswer" in brainResult.raw;
       checkTurn();
-      if (brainResult.raw === handoff) {
-        decision = sendToWork();
+      if (typeof brainResult.raw === "object" && "handoff" in brainResult.raw) {
+        decision = sendToWork(brainResult.raw);
       } else if (typeof brainResult.raw === "object") {
         // A verified quick-tool answer is content, not a dispatch packet, even if
         // the file contained JSON/action fences. Do not extract memory from it.
         quickAnswer = true;
         decision = { action:"chat", title:"", reply:publicText(brainResult.raw.quickAnswer) };
       } else {
-        decision = decide(brainResult.raw, input, undefined, reference, route);
+        const { parsed, prose } = extractActionPayload(brainResult.raw);
+        if (parsed?.action === "start" || parsed?.action === "continue") {
+          // CLI brains use a fenced decision rather than a native tool. Apply
+          // the same grounding/permission rules, including to older brief fields.
+          const legacyQuotes = (value: unknown) => typeof value === "string" ? (value.trim() ? [value.trim()] : []) : value;
+          decision = sendToWork({handoff:true, packet:{...parsed, context:parsed.context ?? legacyQuotes(parsed.brief), acceptance:legacyQuotes(parsed.acceptance)}});
+        } else {
+          decision = resolveBotDecision(parsed, prose, input, undefined, reference, route);
+        }
       }
     }
 

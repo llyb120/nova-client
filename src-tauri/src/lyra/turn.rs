@@ -2162,7 +2162,15 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         }
                     }
                 }
-                let probe = if phase == Turn::Ready && ops.len() == 1 && !matches!(ops[0], Operation::Delegate) {
+                let probe = if phase == Turn::Ready && ops.len() == 1 && matches!(ops[0], Operation::Delegate) {
+                    // A single typed model decision, not executable code. Preserve the
+                    // validated arguments in the host's current-turn tool item. Never
+                    // accept a dispatch payload from a tool output or mixed batch.
+                    let (id, name, args) = &calls[0];
+                    on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
+                    s.history.record(finish(id, name, text_outcome("已交由 Bot 核对本次请求。", false), on_event));
+                    Probe::Delegate
+                } else if phase == Turn::Ready && ops.len() == 1 {
                     let (id, name, args) = &calls[0];
                     on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
                     let result = bot_probe::execute(s.cwd.clone(), ops.pop().unwrap()).await;
@@ -5006,7 +5014,7 @@ pub(crate) mod tests {
             ("read", json!({"path":"one.txt"}), call("file_info",json!({"path":"one.txt"})), Turn::Handoff, Some("second line"), false),
             ("read", json!({"path":"one.txt"}), call("write",json!({"path":"should-not-exist","content":"x"})), Turn::Answered, Some("second line"), true),
             ("read", json!({"path":"missing.txt"}), None, Turn::Ready, None, true),
-            ("delegate_work", json!({}), None, Turn::Handoff, None, false),
+            ("delegate_work", json!({"action":"start","context":["config.json"]}), None, Turn::Handoff, None, false),
         ] {
             let (url, requests) = capturing_server(if let Some(next) = next { vec![call(tool,args),Some(next)] } else { vec![call(tool,args)] }).await;
             let mut s = test_session(url, dir.path().into());
@@ -5017,7 +5025,7 @@ pub(crate) mod tests {
             let mut executed = Vec::new();
             let outcome = run_turn(&mut s,Some(user_message("test one quick task",&[])),&mut |event|
                 if let TurnEvent::ToolStart{name,..}=event { executed.push(name); }).await;
-            assert_eq!(executed, if tool == "delegate_work" { vec![] } else { vec![tool] });
+            assert_eq!(executed, vec![tool]);
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), if tool_receipt.is_some() { 2 } else { 1 });
             if let Some(receipt) = tool_receipt { assert!(requests[1].contains(receipt)); }

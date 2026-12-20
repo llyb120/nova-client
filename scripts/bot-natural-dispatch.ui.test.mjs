@@ -1,0 +1,91 @@
+// Real Nova composer + paired Starlink host request handler. Only native
+// storage, provider replies and the relay transport use deterministic fixtures.
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { chromium } from "playwright-core";
+import { createServer } from "vite";
+import { nativeFixture } from "./bot-entry-fixture.mjs";
+import { testHostStore } from "./bot-store-fixture.mjs";
+const server=await createServer({logLevel:"error",server:{host:"127.0.0.1",port:5198,strictPort:false}});
+const store=testHostStore();
+let browser;
+try {
+  await server.listen();
+  browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||(existsSync("/usr/bin/chromium")?"/usr/bin/chromium":undefined)});
+  const page=await browser.newPage({viewport:{width:1280,height:840}});
+  await page.route("**/*",r=>new URL(r.request().url()).hostname==="127.0.0.1"?r.continue():r.abort());
+  await page.exposeFunction("nativeBotStore",store.run);
+  await page.addInitScript(nativeFixture);
+  await page.goto(server.resolvedUrls.local[0],{waitUntil:"domcontentloaded"});
+  const fileA="app.json", fileB="test.toml", brief="保留原来的超时", accept="现有测试通过";
+  const setup=`配置文件是 ${fileA}、${fileB}；${brief}；${accept}。`;
+  const action="能把这两个配置文件改一下吗？",advice="这两个配置文件有必要改吗？";
+  await page.evaluate(async({fileA,fileB,brief,accept,action,advice})=>{
+    const api=window.__TAURI_INTERNALS__, base=api.invoke;
+    const brains=new Map();
+    api.invoke=async(cmd,a={})=>{
+      if(cmd==="create_thread" && a.botBrain){
+        const t={...await base(cmd,a),id:crypto.randomUUID(),botBrain:true,items:[]};
+        brains.set(t.id,t);return structuredClone(t);
+      }
+      if(cmd==="get_thread" && brains.has(a.threadId))return structuredClone(brains.get(a.threadId));
+      if(cmd==="send_prompt" && brains.has(a.threadId)){
+        const t=brains.get(a.threadId),input=a.text.slice(a.text.lastIndexOf("【用户消息】")).split("\n").at(-1);
+        const push=item=>t.items.push({id:t.items.length+1,...item});
+        if(input===action || input==="能再把默认值统一一下吗？"){
+          push({type:"tool",toolCallId:"typed",kind:"bot_dispatch",title:"Lyra / delegate_work",status:"completed",
+            rawInput:input===action?{action:"start",context:[fileA,fileB,brief],acceptance:[accept]}:{action:"continue"}});
+          push({type:"turn",stopReason:"bot_handoff"});
+        } else {
+          if(input==="按前面讨论的范围，把平台配置也一起改掉吧。"){ push({type:"assistant",text:JSON.stringify({action:"start",context:["old-task-no-longer-in-scope"]})});push({type:"turn",stopReason:"end_turn"});return; }
+          const read=input==="帮我看看这个小配置里写了什么";
+          push({type:"assistant",text:read?"mode=local":input===advice?"没必要改，两个配置现在一致。":"明白。"});
+          push({type:"turn",stopReason:read?"bot_quick_answer":"end_turn"});
+        }
+        return;
+      }
+      return base(cmd,a);
+    };
+  },{fileA,fileB,brief,accept,action,advice});
+  const id=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    await rt.createBot("自然派单测试",id);
+    await rt.saveBot({name:"自然派单测试",remember:false,profile:{cwd:"/synthetic",freshScratch:false,roam:null,quote:"",agentKind:"lyra",model:"test/worker",mode:"build",reasoningEffort:""}},id,rt.bots().find(b=>b.id===id).revision);
+    rt.select(id);return id;
+  });
+  const composer=page.getByLabel("Bot 消息",{exact:true});
+  const sendDesktop=async(s,answer)=>{
+    await composer.fill(s);await composer.press("Enter");
+    if(answer)await page.locator(".bot-panel .bot-history").getByText(answer,{exact:true}).last().waitFor();
+  };
+  await sendDesktop(setup,"明白。");await sendDesktop(advice,"没必要改，两个配置现在一致。");
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.botLink).length),0);
+  await sendDesktop(action);
+  await page.waitForFunction(()=>window.calls.some(c=>c.cmd==="create_thread" && c.botLink));
+  const work=await page.evaluate(()=>window.calls.find(c=>c.botLink).botLink.requestId);
+  await page.waitForFunction(id=>window.calls.some(c=>c.cmd==="send_prompt" && c.threadId===id),work);
+  const start=await page.evaluate(id=>window.calls.find(c=>c.cmd==="send_prompt" && c.threadId===id).text,work);
+  for(const quote of [action,fileA,fileB,brief,accept])assert.ok(start.includes(quote),quote);
+  assert.doesNotMatch(start,/没必要改，两个配置现在一致|明白。/);
+
+  // Start from the mobile transport's claim/ack/read boundary, not sendLocal.
+  const remote=await page.evaluate(async({id,work})=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const idle=async()=>{for(let i=0;i<500;i++){if(!rt.bots().find(b=>b.id===id)?.pending){await new Promise(r=>setTimeout(r,20));return;}await new Promise(r=>setTimeout(r,10));}throw Error("host did not settle");};
+    await idle();
+    const request=crypto.randomUUID(),read=()=>window.viewerBotAction({kind:"read",id});
+    const options={kind:"send",id,request,revision:(await read()).bot.revision,text:"能再把默认值统一一下吗？",images:[{name:"example.txt",mimeType:"text/plain",data:"dGVzdA=="}]};
+    const ack=await window.viewerBotAction(options);await idle();
+    const again=await window.viewerBotAction(options);await idle();
+    const workInputs=window.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===work);
+    const readReq={kind:"send",id,revision:(await read()).bot.revision,request:crypto.randomUUID(),text:"帮我看看这个小配置里写了什么",images:[]};
+    await window.viewerBotAction(readReq);await idle();
+    return {ack,again,workInputs,starts:window.calls.filter(c=>c.botLink).length,tail:(await read()).bot.lines.at(-1).text};
+  },{id,work});
+  assert.equal(remote.ack,true);assert.equal(remote.again,true);assert.equal(remote.starts,1);assert.equal(remote.workInputs.length,2);
+  assert.equal(remote.workInputs[1].images[0].data,"dGVzdA==");assert.match(remote.workInputs[1].text,/能再把默认值统一一下吗/);
+  assert.equal(remote.tail,"mode=local");
+  await sendDesktop("按前面讨论的范围，把平台配置也一起改掉吧。","我还没派单。你具体想做哪一项，或要沿用前面哪条要求？");
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.botLink).length),1,"text fallback must not leak another work brief");
+  console.log("PASS Nova composer: advice/no dispatch + polite request/grounded worker prompt; paired Starlink host: automatic original-session continuation, attachment, replay, direct quick answer");
+} finally {store.close();await browser?.close();await server.close();}
