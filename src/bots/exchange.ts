@@ -7,6 +7,11 @@ import { memoryKinds, type Kind } from "./memory.ts";
 
 export type View = Pick<Bot, "id" | "revision" | "name" | "remember" | "profile" | "brain" | "brainThreadId" |
   "matterNotes" | "worker" | "cwd" | "lines" | "tasks" | "selected" | "pending">;
+export type LiveStatus = {
+  phase?: string;
+  preview?: string;
+  tools?: string[];
+};
 export type Entry = Pick<View, "id" | "name">;
 export type Change =
   | { kind: "select"; task?: string }
@@ -20,6 +25,7 @@ export type Action =
   | (Scoped & { kind: "save"; settings: Pick<BotSettings, "name" | "remember" | "profile" | "brain"> })
   | { kind: "approval"; id: string; task: string }
   | { kind: "respond_approval"; id: string; requestKey: string; optionId: string }
+  | { kind: "stop_turn"; id: string }
   | (Scoped & (Change | { kind: "cancel"; task: string } | { kind: "remove" }
     | { kind: "send"; text: string; override?: SessionProfile; request: string; images: PromptImage[]; replyTo?: ReplyTarget }
     | { kind: "memory"; search: string; offset: number }

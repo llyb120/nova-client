@@ -3,8 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
-import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type View } from "./exchange";
-import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, readyToWrite, remoteSession, visibleRemote, waiting } from "./viewer";
+import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type LiveStatus, type View } from "./exchange";
+import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, readyToWrite, remoteLive, remoteSession, visibleRemote, waiting } from "./viewer";
 import { expire, ingestExtractedMemories, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
@@ -15,12 +15,12 @@ import { startNewSession, terminalMenu, type SessionProfile } from "../newSessio
 import { enqueuePrompt, failedQueueIds, queuedPrompts, releasePromptQueue } from "../promptQueue";
 import { enqueueTerminalPrompt, terminalQueueFailedIds, terminalQueuedPrompts } from "../terminalPromptQueue";
 import { getTerminalGroup } from "../terminalSessions";
-import type { AgentKind, PromptImage, PermissionRequest } from "../types";
+import type { PromptImage, PermissionRequest } from "../types";
 import { projectTerminal } from "./terminalStatus";
 import { buildRouting, referencedId, routePacket, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
   active, appendInput, applyReport, decide, finish, hasWorkTarget, line, newBot, publicText,
-  sensitive, workInput, workUpdate, retireLegacyCoordination, taskMatter,
+  sensitive, stripLiveActionFence, workInput, workUpdate, retireLegacyCoordination, taskMatter,
   type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
@@ -31,18 +31,31 @@ export const [openBotIds, setOpenBotIds] = createSignal<string[]>([]);
 export const [creatingPane, setCreatingPane] = createSignal(false);
 export const [botId, setBotId] = createSignal("");
 export const [collapsed, setCollapsed] = createSignal(false);
-export const [brainLivePhase, setBrainLivePhase] = createSignal<Record<string, string>>({});
-function setBotBrainPhase(id: string, phase?: string) {
-  setBrainLivePhase(prev => {
-    if (!phase) {
+export const [brainLive, setBrainLive] = createSignal<Record<string, LiveStatus>>({});
+export function getBotLive(id: string): LiveStatus | undefined {
+  return localBots() ? brainLive()[id] : (detail()?.id === id ? remoteLive() : undefined);
+}
+function sameLive(a?: LiveStatus, b?: LiveStatus) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.phase === b.phase
+    && a.preview === b.preview
+    && (a.tools?.length ?? 0) === (b.tools?.length ?? 0)
+    && (a.tools ?? []).every((t, i) => t === b.tools?.[i]);
+}
+function setBotBrainLive(id: string, live?: LiveStatus) {
+  setBrainLive(prev => {
+    if (!live || (!live.phase && !live.preview && !live.tools?.length)) {
       if (!(id in prev)) return prev;
       const next = { ...prev };
       delete next[id];
       return next;
     }
-    return prev[id] === phase ? prev : { ...prev, [id]: phase };
+    if (sameLive(prev[id], live)) return prev;
+    return { ...prev, [id]: live };
   });
 }
+const activeTurnCancels = new Map<string, () => Promise<void>>();
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean) {
   if (!open) {
@@ -76,7 +89,6 @@ export const localUnread = (id:string) => Math.max(0,(counts()[id] ?? 0) - (bots
 export const getBotView = (id: string): View | undefined => localBots()
   ? bots().find(b => b.id === id)
   : visibleRemote() && detail()?.id === id ? detail() : undefined;
-export const current = (): View | undefined => getBotView(botId());
 export const notifyError = (e: unknown) => showToast(String(e));
 
 let hostGeneration = 0;
@@ -327,19 +339,22 @@ function inferWorkCwd(bot: Bot, input: string, decisionCwd?: string): string {
   const configured = bot.profile?.cwd?.trim();
   if (configured) return configured;
   const lower = input.toLowerCase();
-  const candidates = [...state.threads]
+  const threadCwds = [...state.threads]
     .filter(t => !t.subagent && !t.botBrain && t.cwd?.trim())
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .map(t => t.cwd.trim());
+  const projectCwds = (state.projects ?? []).map(p => p.path?.trim()).filter((p): p is string => !!p);
+  const candidates = [...new Set([...threadCwds, ...projectCwds])];
   // Match by folder basename or repo keyword in user input (e.g. "nova" -> D:\code\nova-client-master)
-  for (const t of candidates) {
-    const base = t.cwd.trim().replace(/[\\/]+$/, "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  for (const cwd of candidates) {
+    const base = cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
     if (!base) continue;
     const tokens = base.split(/[-_.\s]+/).filter(tok => tok.length >= 3);
     if (lower.includes(base) || tokens.some(tok => lower.includes(tok))) {
-      return t.cwd.trim();
+      return cwd;
     }
   }
-  return candidates[0]?.cwd?.trim() ?? "";
+  return candidates[0] ?? "";
 }
 
 function inferDefaultExecutor(bot: Bot): Partial<SessionProfile> | undefined {
@@ -351,32 +366,33 @@ function inferDefaultExecutor(bot: Bot): Partial<SessionProfile> | undefined {
     }
   }
   if (bot.brain?.mode === "lyra" && brainProfile?.model?.trim()) {
+    const model = brainProfile.model.trim();
     return {
       agentKind: "lyra",
-      model: brainProfile.model.trim(),
-      reasoningEffort: brainProfile.reasoningEffort || "",
-      terminalMenuId: "",
+      model,
+      reasoningEffort: model.includes("/variant/") ? "" : (brainProfile.reasoningEffort || ""),
+      terminalMenuId: undefined,
     };
   }
   if (state.settings?.simpleMode) {
     const managed = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
-    if (managed.model) return { ...managed, simple: true };
+    if (managed.model) return { ...managed, simple: true, terminalMenuId: undefined };
   }
   // Fallback to Nova's currently configured Lyra default model or most recent ordinary Lyra thread
   const lyraOpt = state.modelOptions.lyra?.configOptions?.find(o => o.id === "model");
   const defaultModel = lyraOpt?.currentValue || lyraOpt?.options?.[0]?.value;
   if (defaultModel) {
-    return { agentKind: "lyra", model: defaultModel, terminalMenuId: "" };
+    return { agentKind: "lyra", model: defaultModel, terminalMenuId: undefined };
   }
   const recentLyra = [...state.threads]
     .filter(t => !t.subagent && !t.botBrain && t.agentKind === "lyra" && t.model?.trim())
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
   if (recentLyra?.model) {
-    return { agentKind: "lyra", model: recentLyra.model, terminalMenuId: "" };
+    return { agentKind: "lyra", model: recentLyra.model, terminalMenuId: undefined };
   }
   const lw = state.settings?.sceneModels?.lightweight?.find(m => m.agentKind === "lyra" && m.model?.trim());
   if (lw?.model?.trim()) {
-    return { agentKind: "lyra", model: lw.model.trim(), terminalMenuId: "" };
+    return { agentKind: "lyra", model: lw.model.trim(), terminalMenuId: undefined };
   }
   return undefined;
 }
@@ -546,6 +562,10 @@ async function dispatchSingleTask(
     bot.selected = task.id;
     const entry = bot.lines.find(item => item.id === request && item.role === "user");
     if (entry) entry.topicTask = task.id;
+    if (decision.reply) {
+      line(bot, "assistant", decision.reply);
+      bot.lines[bot.lines.length - 1].chatModel = model;
+    }
     task.request = request;
     task.dispatchedText = workText;
     task.phase = "starting";
@@ -602,7 +622,8 @@ async function dispatchSingleTask(
     });
     return true;
   } catch (error) {
-    const message = publicText(String(error)).slice(0, 180);
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const message = publicText(rawMsg).slice(0, 180);
     const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
     const observed = work && localBots() ? await status(id, work.id, work.after).catch(() => undefined) : undefined;
     await edit(id, bot => {
@@ -624,96 +645,87 @@ const CLI_PHASE_LABELS: Record<string, string> = {
   error: "CLI 大脑遇到异常…",
 };
 
-function buildCliBrainPrompt(bot: Bot, input: string, isSeed: boolean, extraPacket?: Record<string, unknown>) {
-  const parts: string[] = [];
-  if (isSeed) {
-    parts.push(
-      `你是「${bot.name}」，用户的长期个人 Bot 对话大脑。`,
-      "平时直接用自然中文回复用户，先给结论再补充要点。",
-      "如果你判断需要派发新工作会话、续接已有工作会话、或弹出结构化补充表单，请在回复末尾附带一个代码块：",
-      "```nova-action",
-      '{"action":"start"|"continue"|"ask","title":"简短标题","brief":"给执行器的背景和范围","acceptance":"验收标准","threadId":"续接时填","reply":"给用户的简短说明"}',
-      "```",
-      "纯讨论、闲聊、或你已经直接检查并回答完毕时，不需要附带 nova-action 代码块。",
-    );
-    if (bot.memory.length) {
-      const mem = bot.memory.slice(-16).map(m => `- [${m.kind}${m.scope ? "/" + m.scope : ""}] ${m.key}: ${m.value}`).join("\n");
-      parts.push("【已记住的长期偏好与事实】\n" + mem);
-    }
-  }
-  const noteList = bot.matterNotes ? Object.values(bot.matterNotes).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6) : [];
-  if (noteList.length) {
-    const notes = noteList.map(n => `- ${n.title}: ${n.summary}${n.nextStep ? `（下一步：${n.nextStep}）` : ""}`).join("\n");
-    parts.push("【当前事项工作笔记】\n" + notes);
-  }
-  if (extraPacket && Object.keys(extraPacket).length) {
-    parts.push("【上下文线索】\n" + JSON.stringify(extraPacket));
-  }
-  parts.push("【用户消息】\n" + input);
-  return parts.join("\n\n");
-}
+type TurnBriefing = {
+  memory?: { key: string; value: string; kind?: string; scope?: string }[];
+  corrections?: { key: string; scope?: string; value: string | null }[];
+  recentReceipts?: { title: string; phase: string; result: string; verification: string }[];
+  reference?: { kind: string; role?: string; snippet?: string; title?: string };
+};
 
-async function waitCliBrainReply(botId: string, threadId: string, beforeTurns: number, timeoutMs = 180_000): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  let sawRunning = false;
-  let lastText = "";
-  let stableCount = 0;
+function parseTurnBriefing(bot: Bot): TurnBriefing | undefined {
+  const tail = bot.context.at(-1);
+  if (tail?.role !== "user") return undefined;
   try {
-    while (Date.now() < deadline && localBots()) {
-      const [turns, live] = await Promise.all([
-        api.getAgyTerminalTurns(threadId).catch(() => []),
-        api.getTerminalCliState(threadId).catch(() => null),
-      ]);
-      const tab = getTerminalGroup("thread:" + threadId).tabs()[0];
-      const livePhase = live?.phase ?? "";
-      if (livePhase && CLI_PHASE_LABELS[livePhase]) setBotBrainPhase(botId, CLI_PHASE_LABELS[livePhase]);
-      else setBotBrainPhase(botId, "CLI 大脑处理中…");
-
-      const running = !!live && (livePhase === "working" || livePhase === "tool_use" || livePhase === "reviewing");
-      if (running) sawRunning = true;
-
-      const latest = turns.length > beforeTurns ? turns[turns.length - 1] : undefined;
-      const text = (latest?.response ?? "").trim();
-      if (text) {
-        if (text === lastText && !running) {
-          stableCount += 1;
-          if (stableCount >= 2 || livePhase === "idle") return text;
-        } else {
-          lastText = text;
-          stableCount = 0;
-        }
-      } else if (sawRunning && livePhase === "error") {
-        throw Error("CLI 大脑执行失败，可打开底层会话查看详情。");
-      } else if (tab?.status() === "exited" && !text) {
-        throw Error("CLI 大脑会话已退出，请重新发送或切换大脑配置。");
-      }
-      await new Promise(r => window.setTimeout(r, 700));
-    }
-    if (lastText) return lastText;
-    throw Error("CLI 大脑响应超时，可打开底层会话查看进度。");
-  } finally {
-    setBotBrainPhase(botId, undefined);
+    const obj = JSON.parse(tail.content) as Record<string, unknown>;
+    return {
+      memory: Array.isArray(obj.memory) ? obj.memory as TurnBriefing["memory"] : undefined,
+      corrections: Array.isArray(obj.corrections) ? obj.corrections as TurnBriefing["corrections"] : undefined,
+      recentReceipts: Array.isArray(obj.recentReceipts) ? obj.recentReceipts as TurnBriefing["recentReceipts"] : undefined,
+      reference: obj.reference && typeof obj.reference === "object" ? obj.reference as TurnBriefing["reference"] : undefined,
+    };
+  } catch {
+    return undefined;
   }
 }
 
-function buildLyraBrainPrompt(bot: Bot, input: string, isSeed: boolean, extraPacket?: Record<string, unknown>) {
+function knownProjectPaths(bot: Bot): string[] {
+  const paths = [
+    bot.profile?.cwd?.trim(),
+    bot.brain?.profile?.cwd?.trim(),
+    ...(state.projects ?? []).map(p => p.path?.trim()),
+    ...continuableSessions()
+      .slice()
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+      .slice(0, 6)
+      .map(t => t.cwd?.trim()),
+  ].filter((p): p is string => !!p);
+  return [...new Set(paths)].slice(0, 8);
+}
+
+function buildBrainPrompt(
+  bot: Bot,
+  input: string,
+  isSeed: boolean,
+  engine: "lyra" | "cli",
+  briefing?: TurnBriefing,
+  extraPacket?: Record<string, unknown>,
+) {
   const parts: string[] = [];
   if (isSeed) {
     parts.push(
-      `你是「${bot.name}」，用户的长期个人 Bot 对话大脑，直接运行在 Nova 原生 Lyra 会话引擎上。`,
-      "平时直接用自然中文回复用户，先给结论再补充要点，支持 Markdown 排版。",
-      "核心原则（一步到位）：",
-      "- 简单、一步到位的任务（例如看目录/文件、查 git 状态或日志、执行快速检查/简单命令、直接回答问题）请直接使用你原生的工具（read、bash 等）自己完成并给出清晰结果，不要反问“这是要派发的任务还是先讨论”。",
-      "- 只有涉及较复杂的多步代码开发/改造需要独立工作会话，或需要续接已有工作会话、或缺少关键参数需要弹窗确认时，才在回复末尾附带一个代码块：",
+      `你是「${bot.name}」，用户的长期个人 AI 助手（运行在 Nova ${engine === "cli" ? "AI CLI" : "原生 Lyra"} 会话引擎上）。`,
+      "平时像长期默契的个人助手一样直接用自然中文回复，先给结论再补充要点，支持 Markdown 排版。",
+      "核心分工原则（一下子就能做的自己做，否则调度工作会话去做）：",
+      "- **自己直接完成**：闲聊、讨论、问答、建议，以及 1~3 步即可完成的小操作（如看目录/读少量文件、查 git status/log、查运行中会话状态、快速校验或简短命令）。直接用你的原生工具查完并给出清晰回答，不要为了简单查看而派单，也不要附带 nova-action。",
+      "- **调度独立工作会话（任务）**：凡是涉及写代码、修 Bug、功能开发、重构、多文件改动、清理代码、跑构建/测试套件、提交/合并/发布、或长耗时多步排查，以及需要续接已有工作会话的补充/纠偏，**不要在当前聊天大脑里硬扛**——先用一两句话向用户说明你准备怎么安排，然后在回复末尾附带一个代码块交给工作会话执行：",
       "```nova-action",
-      '{"action":"start"|"continue"|"ask","title":"简短标题","cwd":"目标项目绝对路径（若已知）","brief":"给执行器的背景、约束与文件路径","acceptance":"验收标准（可选）","reply":"给用户的简短说明"}',
+      '{"action":"start"|"continue"|"ask","title":"简短标题","cwd":"目标项目绝对路径（若已知）","brief":"基于前文讨论整理的目标、约束、涉及文件与思路","acceptance":"期望的验证或交付标准（可选）","reply":"给用户的简短自然说明（可选）"}',
       "```",
-      "纯讨论、闲聊、或你已经直接检查/执行完毕时，不需要附带 nova-action 代码块。",
+      "- 若缺少关键决策信息需要用户勾选/填写，可使用 action=\"ask\" 并可选附带 form 表单字段。",
+      "- 除上述需调度工作会话或弹窗确认的情况外，直接自然回复，不要输出 JSON 或 nova-action 代码块。",
     );
     if (bot.memory.length) {
       const mem = bot.memory.slice(-16).map(m => `- [${m.kind}${m.scope ? "/" + m.scope : ""}] ${m.key}: ${m.value}`).join("\n");
       parts.push("【已记住的长期偏好与事实】\n" + mem);
     }
+    const projects = knownProjectPaths(bot);
+    if (projects.length) {
+      parts.push("【本机常用项目目录】\n" + projects.map(p => `- ${p}`).join("\n"));
+    }
+  }
+  if (briefing?.corrections?.length) {
+    const corr = briefing.corrections
+      .map(c => `- ${c.scope ? `[${c.scope}] ` : ""}${c.key}: ${c.value === null ? "已忘记（不要再使用旧值）" : `已更新为「${c.value}」`}`)
+      .join("\n");
+    parts.push("【记忆最新变更（严格以此为准）】\n" + corr);
+  }
+  if (!isSeed && briefing?.memory?.length) {
+    const mem = briefing.memory.map(m => `- [${m.kind ?? "fact"}${m.scope ? "/" + m.scope : ""}] ${m.key}: ${m.value}`).join("\n");
+    parts.push("【本轮相关长期记忆】\n" + mem);
+  }
+  if (briefing?.recentReceipts?.length) {
+    const recs = briefing.recentReceipts.map(r => `- 「${r.title}」(${r.phase})：${r.result}${r.verification ? `；验证：${r.verification}` : ""}`).join("\n");
+    parts.push("【最近任务执行回执】\n" + recs);
   }
   const noteList = bot.matterNotes ? Object.values(bot.matterNotes).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6) : [];
   if (noteList.length) {
@@ -728,11 +740,66 @@ function buildLyraBrainPrompt(bot: Bot, input: string, isSeed: boolean, extraPac
   if (recentSessions.length) {
     parts.push("【近期普通 Nova 会话】\n" + JSON.stringify(recentSessions));
   }
+  if (briefing?.reference) {
+    parts.push("【用户本轮引用】\n" + JSON.stringify(briefing.reference));
+  }
   if (extraPacket && Object.keys(extraPacket).length) {
     parts.push("【上下文线索】\n" + JSON.stringify(extraPacket));
   }
   parts.push("【用户消息】\n" + input);
   return parts.join("\n\n");
+}
+
+async function waitCliBrainReply(botId: string, threadId: string, beforeTurns: number, timeoutMs = 180_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let sawRunning = false;
+  let lastText = "";
+  let stableCount = 0;
+  let cancelled = false;
+  activeTurnCancels.set(botId, async () => {
+    cancelled = true;
+    await api.cancelTurn(threadId).catch(() => {});
+  });
+  try {
+    while (Date.now() < deadline && localBots() && !cancelled) {
+      const [turns, live] = await Promise.all([
+        api.getAgyTerminalTurns(threadId).catch(() => []),
+        api.getTerminalCliState(threadId).catch(() => null),
+      ]);
+      if (cancelled) break;
+      const tab = getTerminalGroup("thread:" + threadId).tabs()[0];
+      const livePhase = live?.phase ?? "";
+      const phase = (livePhase && CLI_PHASE_LABELS[livePhase]) || "CLI 大脑处理中…";
+
+      const running = !!live && (livePhase === "working" || livePhase === "tool_use" || livePhase === "reviewing");
+      if (running) sawRunning = true;
+
+      const latest = turns.length > beforeTurns ? turns[turns.length - 1] : undefined;
+      const text = (latest?.response ?? "").trim();
+      const preview = text ? stripLiveActionFence(text).slice(-4000) : undefined;
+      setBotBrainLive(botId, { phase, preview });
+      if (text) {
+        if (text === lastText && !running) {
+          stableCount += 1;
+          if (stableCount >= 2 || livePhase === "idle") return text;
+        } else {
+          lastText = text;
+          stableCount = 0;
+        }
+      } else if (sawRunning && livePhase === "error") {
+        throw Error("CLI 大脑执行失败，可打开底层会话查看详情。");
+      } else if (tab?.status() === "exited" && !text) {
+        throw Error("CLI 大脑会话已退出，请重新发送或切换大脑配置。");
+      }
+      await new Promise(r => window.setTimeout(r, 500));
+    }
+    if (cancelled) throw Error("对话已停止");
+    if (lastText) return lastText;
+    throw Error("CLI 大脑响应超时，可打开底层会话查看进度。");
+  } finally {
+    activeTurnCancels.delete(botId);
+    setBotBrainLive(botId, undefined);
+  }
 }
 
 async function waitLyraBrainReply(
@@ -742,51 +809,77 @@ async function waitLyraBrainReply(
   timeoutMs = 180_000,
 ): Promise<string> {
   let deadline = Date.now() + timeoutMs;
+  let cancelled = false;
+  activeTurnCancels.set(botId, async () => {
+    cancelled = true;
+    await api.cancelTurn(threadId).catch(() => {});
+  });
   try {
-    setBotBrainPhase(botId, "思考中…");
-    while (Date.now() < deadline && localBots()) {
+    setBotBrainLive(botId, { phase: "思考中…" });
+    while (Date.now() < deadline && localBots() && !cancelled) {
       const pendingPerm = state.permissions.find(p => p.threadId === threadId);
+      let phase = pendingPerm
+        ? `等待你确认：${pendingPerm.toolCall?.title || "执行操作"}…`
+        : "思考中…";
       if (pendingPerm) {
-        setBotBrainPhase(botId, `等待你确认：${pendingPerm.toolCall?.title || "执行操作"}…`);
         // Do not time out while waiting on user approval in chat
         deadline = Math.max(deadline, Date.now() + 30_000);
       }
       const thread = await api.getThread(threadId).catch(() => null);
+      if (cancelled) break;
       if (thread) {
         const fresh = thread.items.filter(item => item.id > afterItemId);
+        const toolLabels = fresh
+          .filter((item): item is Extract<typeof item, { type: "tool" }> => item.type === "tool")
+          .map(item => (item.title || item.kind || "工具").slice(0, 48))
+          .slice(-4);
+        const liveRaw = fresh
+          .filter((item): item is Extract<typeof item, { type: "assistant" }> => item.type === "assistant")
+          .map(item => item.text.trim())
+          .filter(Boolean)
+          .join("\n\n");
+        const preview = liveRaw ? stripLiveActionFence(liveRaw).slice(-4000) : undefined;
         if (!pendingPerm && fresh.length) {
           const latest = fresh[fresh.length - 1];
           if (latest.type === "tool") {
-            setBotBrainPhase(botId, `正在执行：${latest.title || latest.kind || "工具"}…`);
+            phase = `正在执行：${latest.title || latest.kind || "工具"}…`;
           } else if (latest.type === "thought") {
-            setBotBrainPhase(botId, "思考中…");
+            phase = "思考中…";
           } else if (latest.type === "assistant") {
-            setBotBrainPhase(botId, "正在整理回复…");
+            phase = "正在回复…";
           }
         }
+        setBotBrainLive(botId, { phase, preview, tools: toolLabels.length ? toolLabels : undefined });
+
         const turnIndex = fresh.findIndex(item => item.type === "turn");
         if (turnIndex >= 0) {
           const turn = fresh[turnIndex];
-          if (turn.type === "turn" && turn.stopReason === "cancelled") {
-            throw Error("对话已取消");
-          }
           const slice = fresh.slice(0, turnIndex);
+          const errItem = [...slice].reverse().find(item => item.type === "system" && item.level === "error");
+          if (turn.type === "turn" && /^(cancelled|force_cancelled|aborted)$/.test(turn.stopReason ?? "")) {
+            throw Error("对话已停止");
+          }
+          if (turn.type === "turn" && turn.stopReason === "error") {
+            if (errItem && errItem.type === "system") throw Error(errItem.text);
+            throw Error("Bot 执行出错，请稍后重试");
+          }
           const answer = slice
             .filter((item): item is Extract<typeof item, { type: "assistant" }> => item.type === "assistant")
             .map(item => item.text.trim())
             .filter(Boolean)
             .join("\n\n");
           if (answer) return answer;
-          const errItem = [...slice].reverse().find(item => item.type === "system" && item.level === "error");
           if (errItem && errItem.type === "system") throw Error(errItem.text);
           throw Error("Bot 未返回可用的回答");
         }
       }
-      await new Promise(r => window.setTimeout(r, 450));
+      await new Promise(r => window.setTimeout(r, 250));
     }
+    if (cancelled) throw Error("对话已停止");
     throw Error("Bot 响应超时，请稍后重试。");
   } finally {
-    setBotBrainPhase(botId, undefined);
+    activeTurnCancels.delete(botId);
+    setBotBrainLive(botId, undefined);
   }
 }
 
@@ -795,6 +888,7 @@ async function runBotBrain(
   request: string,
   input: string,
   images: PromptImage[],
+  briefing?: TurnBriefing,
   extraPacket?: Record<string, unknown>,
 ): Promise<{ raw: string; modelLabel: string }> {
   const brain = bot.brain;
@@ -804,7 +898,7 @@ async function runBotBrain(
     if (!preset || !preset.mode || preset.mode === "command") {
       throw Error("Bot 配置的 CLI 终端预设不可用，请在管理中重新选择大脑。");
     }
-    setBotBrainPhase(bot.id, `正在唤醒 ${preset.name}…`);
+    setBotBrainLive(bot.id, { phase: `正在唤醒 ${preset.name}…` });
     let threadId = bot.brainThreadId;
     let beforeTurns = 0;
     if (threadId) {
@@ -814,12 +908,12 @@ async function runBotBrain(
     }
     if (!threadId) {
       const cwd = brain.profile?.cwd?.trim() || bot.profile?.cwd?.trim() || bot.cwd?.trim() || inferWorkCwd(bot, input) || await api.scratchDir();
-      const seedPrompt = buildCliBrainPrompt(bot, input, true, extraPacket);
+      const seedPrompt = buildBrainPrompt(bot, input, true, "cli", briefing, extraPacket);
       threadId = await createTerminalThread(cwd, preset, { text: seedPrompt, images }, null, null, undefined);
       await invoke("bot_mark_brain_thread", { threadId }).catch(() => {});
       await edit(bot.id, b => { b.brainThreadId = threadId; }).catch(() => {});
     } else {
-      const turnPrompt = buildCliBrainPrompt(bot, input, false, extraPacket);
+      const turnPrompt = buildBrainPrompt(bot, input, false, "cli", briefing, extraPacket);
       enqueueTerminalPrompt(threadId, turnPrompt, images, request);
     }
     const raw = await waitCliBrainReply(bot.id, threadId, beforeTurns);
@@ -832,7 +926,7 @@ async function runBotBrain(
   let modelLabel = "";
   if (brain?.mode === "lyra" && brain.profile?.model?.trim()) {
     model = brain.profile.model.trim();
-    reasoningEffort = brain.profile.reasoningEffort?.trim() || null;
+    reasoningEffort = model.includes("/variant/") ? null : (brain.profile.reasoningEffort?.trim() || null);
     modelLabel = reasoningEffort ? `${model} · ${reasoningEffort}` : model;
   } else {
     model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
@@ -886,10 +980,37 @@ async function runBotBrain(
       b.brainThreadId = threadId;
     }).catch(() => {});
   }
-  const promptText = buildLyraBrainPrompt(bot, input, isSeed, extraPacket);
+  const promptText = buildBrainPrompt(bot, input, isSeed, "lyra", briefing, extraPacket);
   await api.sendPrompt(threadId, promptText, images);
   const raw = await waitLyraBrainReply(bot.id, threadId, afterItemId);
   return { raw, modelLabel };
+}
+
+async function stopLocalTurn(id: string) {
+  if (!localBots()) return false;
+  const cancel = activeTurnCancels.get(id);
+  if (cancel) {
+    await cancel();
+    return true;
+  }
+  const b = bots().find(row => row.id === id);
+  if (b?.brainThreadId) {
+    await api.cancelTurn(b.brainThreadId).catch(() => {});
+  }
+  if (b?.pending && !busy.has(id)) {
+    await edit(id, bot => {
+      if (!bot.pending) return false;
+      delete bot.pending;
+      line(bot, "assistant", "已停止本轮回复。");
+    }).catch(() => {});
+  }
+  setBotBrainLive(id, undefined);
+  return true;
+}
+
+export async function stopBotTurn(id: string) {
+  if (localBots()) return stopLocalTurn(id);
+  await remote<boolean>({ kind: "stop_turn", id });
 }
 
 async function maybeExtractMemories(botId: string, sourceLineId: string, userText: string, assistantText: string) {
@@ -985,7 +1106,8 @@ async function sendLocal(
     if (userLine?.preference) {
       decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
     } else {
-      const brainResult = await runBotBrain(snapshot, request, input, images, extraPacket);
+      const briefing = parseTurnBriefing(snapshot);
+      const brainResult = await runBotBrain(snapshot, request, input, images, briefing, extraPacket);
       model = brainResult.modelLabel;
       decision = decide(brainResult.raw, input, undefined, reference, route);
     }
@@ -1019,7 +1141,9 @@ async function sendLocal(
     return await dispatchSingleTask(id, request, input, model, decision, override, images, dispatchReference);
   } catch (error) {
     if (!durable) throw error;
-    const message = publicText(String(error)).slice(0, 180);
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const stopped = rawMsg === "对话已停止";
+    const message = publicText(rawMsg).slice(0, 180);
     const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
     const observed = work && localBots() ? await status(id, work.id, work.after).catch(() => undefined) : undefined;
     await edit(id, bot => {
@@ -1031,7 +1155,7 @@ async function sendLocal(
         else finish(bot, task, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       } else if (bot.pending === request) {
         delete bot.pending;
-        line(bot, "assistant", message + "。未派发工作。");
+        line(bot, "assistant", stopped ? "已停止本轮回复。" : message + "。未派发工作。");
       }
     });
     return true;
@@ -1044,13 +1168,14 @@ async function serve(a: Action) {
   if (a.kind === "index") return visibleIndex();
   if (a.kind === "read") {
     const index=visibleIndex(), id=(index.find(row=>row.id===a.id) ?? index[0])?.id;
-    if (!id) return {index,waiting:[]};
+    if (!id) return {index,waiting:[],live:null};
     const owner=bots().find(b=>b.id===id) ?? await storage.read(id);
     if(!owner) throw Error(stale);
     const result=snapshot([owner],id,a.id===id?a.revision:undefined);
     const waiting=state.permissions.filter(p=>owner.tasks.some(t=>t.id===p.threadId && active(t)) || (owner.brainThreadId && p.threadId===owner.brainThreadId));
-    return {...result,index,...(result.bot ? {lineCount:counts()[id]} : {}),waiting:waiting.map(p=>p.threadId)};
+    return {...result,index,...(result.bot ? {lineCount:counts()[id]} : {}),waiting:waiting.map(p=>p.threadId),live:brainLive()[id] ?? null};
   }
+  if (a.kind === "stop_turn") return stopLocalTurn(a.id);
   if (a.kind === "create") return createLocal(a.name, a.request);
   if (a.kind === "save") {
     if (!a.id) throw Error("请更新目标机并另开网页，再创建 Bot");
@@ -1225,7 +1350,9 @@ export function watchRemote() {
     const ok = await sync();
     if (disposed) return;
     failures = ok ? 0 : Math.min(4, failures + 1);
-    const delay = Math.max(document.hidden ? 8000 : 1800, Math.min(30000, 1800 * 2 ** failures));
+    const fast = !document.hidden && !failures && (!!detail()?.pending || !!remoteLive());
+    const base = document.hidden ? 8000 : fast ? 650 : 1800;
+    const delay = Math.max(base, Math.min(30000, base * 2 ** failures));
     timer = window.setTimeout(poll, delay);
   };
   void poll();
@@ -1317,5 +1444,5 @@ export function watchBots() {
       if (disposed) { off?.(); offRoutine?.(); return; }
       void poll();
   }).catch(notifyError);
-  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); off?.(); offRoutine?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
+  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); activeTurnCancels.clear(); setBrainLive({}); off?.(); offRoutine?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); };
 }

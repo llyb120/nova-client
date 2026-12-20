@@ -196,16 +196,19 @@ impl LyraRuntime {
             let session_id = thread.acp_session_id.clone();
             let item = show_user.then(|| thread.push_user(text.clone(), images.clone()));
             if show_user && thread.title == "新会话" {
-                if thread.bot_work.is_some() {
+                if thread.bot_brain {
+                    thread.title = "Bot 大脑".into();
+                } else if thread.bot_work.is_some() {
                     // Keep delegated input out of the optional title provider.
                     let goal = text.lines().nth(1).unwrap_or(&text);
                     thread.title = format!("Bot · {}", derive_title(goal, !images.is_empty()));
+                    let _ = self.app.emit(EV_THREADS, json!({}));
                 } else {
                     let fallback = derive_title(&text, !images.is_empty());
                     thread.title = fallback.clone();
                     title_job = Some((text.clone(), fallback));
+                    let _ = self.app.emit(EV_THREADS, json!({}));
                 }
-                let _ = self.app.emit(EV_THREADS, json!({}));
             }
             if let Some(item) = &item {
                 let _ = self.emit_update(&thread_id, item);
@@ -1164,7 +1167,17 @@ impl LyraRuntime {
             EV_TURN,
             json!({ "threadId": thread_id, "running": running, "stopReason": stop_reason }),
         );
-        let _ = self.app.emit(EV_THREADS, json!({}));
+        let is_bot_brain = self
+            .app
+            .state::<AppState>()
+            .store
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .is_some_and(|t| t.bot_brain);
+        if !is_bot_brain {
+            let _ = self.app.emit(EV_THREADS, json!({}));
+        }
     }
 
     pub(crate) fn publish_usage(&self, thread_id: &str, raw: &Value) {

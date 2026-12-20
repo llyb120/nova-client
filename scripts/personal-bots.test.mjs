@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, decide, forget, line, newBot, publicText, remember, workInput, retireLegacyCoordination, taskMatter, workMatters,
+  appendInput, applyReport, decide, forget, line, newBot, publicText, remember, stripLiveActionFence, workInput, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
 
 import { buildRouting, latestVisibleHumanTurn } from "../src/bots/routing.ts";
@@ -261,4 +261,28 @@ test("v2 dual-format nova-action block, brief/acceptance handoff, and MatterNote
   const pkt = JSON.parse(b.context.at(-1).content);
   assert.ok(Array.isArray(pkt.matterNotes) && pkt.matterNotes.length === 1);
   assert.ok(Array.isArray(pkt.recentReceipts) && pkt.recentReceipts.length === 1);
+});
+
+test("ask action, polite action questions, short approvals, trailing prose, and DSML stripping work cleanly", () => {
+  const askRaw = `先确认一下分支。\n\n\`\`\`nova-action\n{"action":"ask","reply":"请选择目标分支","form":{"title":"确认分支","fields":[{"id":"branch","label":"分支","kind":"radio","options":["develop","main"]}]}}\n\`\`\``;
+  const asked = decide(askRaw, "帮我发布一下");
+  assert.equal(asked.action, "chat");
+  assert.equal(asked.reply, "请选择目标分支");
+  assert.equal(asked.form?.fields[0]?.id, "branch");
+
+  const startWithProse = `这个问题涉及多处改动，我开个工作会话专门处理。\n\n\`\`\`nova-action\n{"action":"start","title":"修复 Bot 派单","brief":"修 terminalMenuId 与审批白名单"}\n\`\`\`\n\n完成后我会把结果发回来。`;
+  for (const input of ["做", "行", "好的", "OK", "用deepseek", "能帮我把这个问题修一下吗？", "可以帮我重构一下这里吗？"]) {
+    const d = decide(startWithProse, input);
+    assert.equal(d.action, "start", input);
+    assert.equal(d.title, "修复 Bot 派单");
+    assert.match(d.reply ?? "", /我开个工作会话专门处理/);
+    assert.match(d.reply ?? "", /完成后我会把结果发回来/);
+  }
+
+  // Raw DSML markup and in-progress nova-action fences must never leak into chat text or live preview.
+  const leaked = "先读下配置。\n< | | DSML | | calls>\n< | | DSML | | invoke name=\"bot_read_file\">\n< | | DSML | | parameter name=\"path\" string=\"true\">package.json</ | | DSML | | parameter>\n</ | | DSML | | invoke>\n</ | | DSML | | calls>";
+  assert.equal(publicText(leaked), "先读下配置。");
+
+  const streaming = "好的，我来安排一个工作会话。\n\n```nova-action\n{\"action\":\"start\",\"title\":\"未写完";
+  assert.equal(stripLiveActionFence(streaming), "好的，我来安排一个工作会话。");
 });

@@ -9,16 +9,16 @@ import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
-  available, botId, bots, brainLivePhase, change, closeBotPane, collapsed, continuableSessions, createBot, creatingPane, directory, getBotView,
+  available, botId, bots, change, closeBotPane, collapsed, createBot, creatingPane, directory, getBotLive, getBotView,
   localBots, localDirectoryReady, storedUserLine, localUnread, loadLocalHistory, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
   clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select, send, sessionProfile, setBotId, setCollapsed,
-  setCreatingPane, setPanel, sync, toggleBotPane, watchBots, watchRemote,
+  setCreatingPane, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
 import { PermissionCard } from "./PermissionCard";
 import { ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, pairedBotTarget, readyToWrite, refreshDirectory, retainedTarget, retainTarget, suspendViewer, remoteIndexSession, remoteSession, unreadLines, waiting } from "../bots/viewer";
 import { mobileNavOpen } from "../responsive";
 import { matching, type memoryPage, type View } from "../bots/exchange";
-import { active, phases, selectedTask, sensitive, workMatters, type AskForm, type BotBrainConfig, type BrainMode, type ReplyTarget, type Task } from "../bots/conversation";
+import { active, phases, sensitive, workMatters, type AskForm, type BotBrainConfig, type BrainMode, type ReplyTarget, type Task } from "../bots/conversation";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { IconChat, IconPaperclip, IconPlus, IconSend, IconX } from "./icons";
 import "./BotPanel.css";
@@ -130,7 +130,7 @@ function SessionChoice(props: {
   const [open, setOpen] = createSignal(false);
   const name = () => {
     const id = props.profile.terminalMenuId;
-    if (id === undefined) return props.profile.model || "配置工作会话";
+    if (!id || !id.trim()) return props.profile.model || "配置工作会话";
     return state.settings?.terminalMenuItems.find(m => m.id === id)?.name || "终端已移除";
   };
   return <>
@@ -551,11 +551,11 @@ function Conversation(props: { bot: View }) {
   const attachments = attach.images, setAttachments = attach.set;
   const [replyMenu, setReplyMenu] = createSignal("");
   const [sent, setSent] = createSignal<{key: string; text: string; files: SessionInput["images"]; model?: SessionProfile; target?: ReplyTarget}>();
-  const [showWork, setShowWork] = createSignal(false);
   const [replyTo, setReplyTo] = createSignal<ReplyTarget | undefined>(undefined);
-  const [sessionPicker, setSessionPicker] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
+  const [stopping, setStopping] = createSignal(false);
   const [sendError, setSendError] = createSignal("");
+  const live = () => getBotLive(id);
   let composerInput: HTMLTextAreaElement | undefined;
   const update = (v: string) => {
     if (draft() !== v) requestId = uuid();
@@ -577,16 +577,9 @@ function Conversation(props: { bot: View }) {
   if(desktop && restoredText) void storedUserLine(id,restoredRequest).then(committed=>{
     if(committed && requestId===restoredRequest && draft()===restoredText) update("");
   }).catch(()=>{/* a storage error must not erase the draft */});
-  const workDraft = () => {
-    if (draft() || !props.bot.lines.at(-1)?.configureWork) return draft();
-    const original = props.bot.lines.at(-2);
-    return original?.role === "user" ? original.text : "";
-  };
   const pickReply = (target: ReplyTarget) => {
     setReplyMenu("");
-    setShowWork(false);
     setReplyTo(target);
-    setSessionPicker(false);
     composerInput?.focus();
   };
   const submit = async () => {
@@ -660,7 +653,7 @@ function Conversation(props: { bot: View }) {
   });
   const rows = createMemo(() => props.bot.lines.slice(startAt()));
   const moreLines = () => !!(startAt() || (desktop ? localUnread(id) : unreadLines()));
-  createEffect(() => props.bot.lines.at(-1)?.id, () => {
+  createEffect(() => [props.bot.lines.at(-1)?.id, live()?.preview?.length, live()?.phase] as const, () => {
     if (stick) requestAnimationFrame(() => { if (history?.isConnected && stick && !pageBusy()) history.scrollTop = history.scrollHeight; });
   });
   const older = async () => {
@@ -835,9 +828,19 @@ function Conversation(props: { bot: View }) {
         </article>
       }</For>
       <Show when={props.bot.pending}>
+        <Show when={live()?.preview}>
+          <article class="bot-assistant bot-live-stream" aria-live="polite">
+            <div class="bot-msg-body"><Markdown text={live()!.preview!} /></div>
+          </article>
+        </Show>
         <div class="bot-pending-pill" aria-live="polite">
           <span class="bot-pulse-dot" />
-          <span>{brainLivePhase()[id] || "正在思考与回复…"}</span>
+          <span>{live()?.phase || "正在思考与回复…"}</span>
+          <Show when={live()?.tools?.length}>
+            <span class="bot-live-tools">
+              <For each={live()!.tools}>{tool => <span class="bot-live-tool-chip">{tool}</span>}</For>
+            </span>
+          </Show>
         </div>
       </Show>
     </div>
@@ -894,7 +897,21 @@ function Conversation(props: { bot: View }) {
         }} />
       <div class="bot-row">
         <button type="button" aria-label="添加附件" title="添加图片或文件" onClick={() => void attach.pickFiles().catch(notifyError)}><IconPaperclip size={16} /></button>
-        <button class="bot-primary" aria-label="发送给 Bot" disabled={(!desktop && !readyToWrite(id)) || (!draft().trim() && !attachments().length) || submitting() || !!sent() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
+        <Show when={props.bot.pending} fallback={
+          <button class="bot-primary" aria-label="发送给 Bot" disabled={(!desktop && !readyToWrite(id)) || (!draft().trim() && !attachments().length) || submitting() || !!sent() || !!props.bot.pending} onClick={() => void submit()}><IconSend size={15} /></button>
+        }>
+          <button
+            type="button"
+            class="bot-stop-btn"
+            aria-label="停止回复"
+            disabled={(!desktop && !readyToWrite(id)) || stopping()}
+            onClick={() => {
+              if (stopping()) return;
+              setStopping(true);
+              void stopBotTurn(id).catch(notifyError).finally(() => setStopping(false));
+            }}
+          >{stopping() ? "停止中…" : "停止"}</button>
+        </Show>
       </div>
     </div>
   </>;

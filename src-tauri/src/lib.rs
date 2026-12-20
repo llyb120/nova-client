@@ -6088,7 +6088,6 @@ pub fn run() {
             create_thread,
             personal_bot::personal_bot_lightweight,
             bot_history::personal_bot_store,
-            personal_bot::personal_bot_chat,
             personal_bot::claim_bot_input,
             personal_bot::bot_work_status,
             personal_bot::bot_inspect_session,

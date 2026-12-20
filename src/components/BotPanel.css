@@ -315,25 +315,6 @@
   min-height: 0;
 }
 
-/* Session options collapsible */
-.bot-work-options {
-  margin: 8px 12px 4px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-panel) 72%, transparent);
-  border: 1px solid color-mix(in srgb, var(--border-light) 75%, transparent);
-  font-size: 12px;
-  color: var(--text-dim);
-}
-.bot-work-options > summary {
-  cursor: pointer;
-  font-weight: 500;
-  user-select: none;
-}
-.bot-work-options[open] > summary {
-  margin-bottom: 8px;
-}
-
 /* Matters & Tasks card */
 .bot-tasks {
   margin: 4px 12px 6px;
@@ -607,18 +588,48 @@
   opacity: 1;
 }
 
-/* Pending / live CLI phase indicator */
+/* Live streaming bubble & phase indicator */
+.bot-live-stream {
+  opacity: 0.92;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  padding-left: 10px;
+}
 .bot-pending-pill {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  border-radius: 999px;
+  border-radius: 14px;
   background: var(--bg-panel);
   border: 1px solid var(--border-light);
   font-size: 12px;
   color: var(--text-dim);
   margin-bottom: 8px;
+}
+.bot-live-tools {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.bot-live-tool-chip {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text-dim);
+}
+.bot-panel .bot-stop-btn {
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #e5534b 14%, transparent);
+  border: 1px solid color-mix(in srgb, #e5534b 42%, transparent);
+  color: #e5534b;
+  font-size: 12px;
+  font-weight: 600;
+}
+.bot-panel .bot-stop-btn:hover {
+  background: color-mix(in srgb, #e5534b 22%, transparent);
 }
 .bot-pulse-dot {
   width: 7px;

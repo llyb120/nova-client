@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { createSignal } from "solid-js";
 import { starlinkStatus } from "../starlink/bridge";
 import { hostTabSession, hostWindowTabs } from "../starlink/windowTabs";
-import { stale, type Action, type View, type Entry, type snapshot, type earlier } from "./exchange";
+import { stale, type Action, type LiveStatus, type View, type Entry, type snapshot, type earlier } from "./exchange";
 
 export function remoteSession() {
   const status = starlinkStatus();
@@ -40,6 +40,7 @@ export function outdatedHost() {
 // No browser storage. Even late replies belong to exactly one paired socket.
 export const [entries, setEntries] = createSignal<Entry[]>([]);
 export const [detail, setDetail] = createSignal<View>();
+export const [remoteLive, setRemoteLive] = createSignal<LiveStatus | undefined>(undefined);
 export const [unreadLines, setUnreadLines] = createSignal(0);
 export const [olderTasks, setOlderTasks] = createSignal(0);
 export const [waiting, setWaiting] = createSignal<string[]>([]);
@@ -59,6 +60,7 @@ export function suspendViewer() {
   readingNow = undefined; indexingNow = undefined; directorySession = undefined;
   setConfirmed(undefined);
   setWaiting([]);
+  setRemoteLive(undefined);
 }
 export function pauseViewer() {
   setConfirmed(undefined);
@@ -66,6 +68,7 @@ export function pauseViewer() {
   readingNow = undefined;
   setWaiting([]);
   setDetail(undefined);
+  setRemoteLive(undefined);
   setNotice("");
   setUnreadLines(0);
   setOlderTasks(0);
@@ -147,7 +150,7 @@ async function readDetail(id: string, current: () => boolean) {
   const fresh = readyToWrite(id);
   const revision = fresh && cached?.id === id ? cached.revision : undefined;
   try {
-    const result = await ask<ReturnType<typeof snapshot> & { waiting?: string[] }>({kind: "read", id, revision});
+    const result = await ask<ReturnType<typeof snapshot> & { waiting?: string[]; live?: LiveStatus | null }>({kind: "read", id, revision});
     if (!current()) return;
     const prev = detail();
     if (!Array.isArray(result.index) || (!result.bot && result.index.length && (!fresh || prev?.id !== id))) {
@@ -167,6 +170,7 @@ async function readDetail(id: string, current: () => boolean) {
     } else if (!result.index.length) setDetail(undefined);
     const selectedId = result.bot?.id ?? (result.index.length ? id : "");
     setWaiting(result.waiting ?? []);
+    setRemoteLive(result.live ?? undefined);
     if (selectedId && (result.bot || fresh)) setConfirmed({session: remoteSession()!, id: selectedId});
     else setConfirmed(undefined);
     if (!remoteIndexSession()) updateIndex(result.index);

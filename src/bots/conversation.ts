@@ -266,8 +266,8 @@ export function appendInput(
 
 export type Decision =
   | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[] }
-  | { action: "continue"; title: string; threadId: string; brief?: string; acceptance?: string; resolved?: RouteChoice }
-  | { action: "start"; title: string; brief?: string; acceptance?: string; cwd?: string };
+  | { action: "continue"; title: string; threadId: string; brief?: string; acceptance?: string; reply?: string; resolved?: RouteChoice }
+  | { action: "start"; title: string; brief?: string; acceptance?: string; cwd?: string; reply?: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
   if (typeof v !== "string") return undefined;
@@ -332,25 +332,40 @@ export function parseAskForm(raw: unknown): AskForm | undefined {
 
 const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
 const supplement = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:补充|更正|纠正|改为|继续|接着|顺便|改成|追加|再把|同一个|follow[- ]?up|continue\b)/i;
-const workWords = /(?:实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|跑|写|做|改|处理|派|开|移除|删除|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上)|\b(?:run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy)\b/i;
+const workWords = /(?:实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
+const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
 const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
-const actionRequestPrefix = /^(?:请|帮我|给我|帮忙|麻烦)(?:去|先)?(?:查|排查|调查|修|改|测|跑|看下|检查|实现|优化|处理|定位|解决)/;
+const actionRequestPrefix = /^(?:请|帮我|给我|帮忙|麻烦)(?:去|先|直接)?(?:查|排查|调查|修|改|测|跑|看下|检查|实现|优化|处理|定位|解决|重构|清理|部署|发布|提交|合并)/;
+const politeActionRequest = /^(?:(?:能(?:不能)?|可以|麻烦|请|你)\s*)*(?:帮我|给我|直接|去|派(?:个|一个)?(?:会话|任务)|开(?:个|一个)?(?:会话|任务))\s*(?:去|先|直接|把)?[\s\S]{0,24}?(?:实现|修复|修一下|修掉|修改|改一下|改掉|重构|开发|编码|排查|定位|解决|清理|部署|发布|提交|合并|测试|构建|打包|处理|执行|做一下|做了|派发)/;
+const pureQuestionPrefix = /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
 const discussionOnly = (input: string) => {
   if (explicitRefusal.test(input)) return true;
-  if (actionRequestPrefix.test(input)) return false;
+  if (pureQuestionPrefix.test(input) && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
+  if (actionRequestPrefix.test(input) || politeActionRequest.test(input)) return false;
   const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
     !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
   return discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
-    /(?:[吗呢么]|如何|怎么样|可行|合适)[？?。 ]*$/.test(input) ||
-    /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i.test(input);
+    /(?:[吗呢么]|如何|怎么样|可行|合适)[？?。 ]*$/.test(input);
 };
+
+export function stripLiveActionFence(raw: string): string {
+  const cleaned = publicText(raw);
+  if (!cleaned) return "";
+  return cleaned
+    .replace(/\x60{3}nova-action\b[\s\S]*?\x60{3}/gi, "")
+    .replace(/\x60{3}nova-action\b[\s\S]*$/i, "")
+    .trim();
+}
 
 export function extractActionPayload(raw: string): { parsed?: Record<string, unknown>; prose: string } {
   const cleaned = publicText(raw).trim();
   if (!cleaned) return { prose: "" };
-  const fenced = cleaned.match(/\x60{3}nova-action\s*([\s\S]*?)\x60{3}\s*$/i);
-  if (fenced) {
-    const prose = cleaned.slice(0, fenced.index).trim();
+  const matches = [...cleaned.matchAll(/\x60{3}nova-action\s*([\s\S]*?)\x60{3}/gi)];
+  const fenced = matches.at(-1);
+  if (fenced && fenced.index !== undefined) {
+    const before = cleaned.slice(0, fenced.index).trim();
+    const after = cleaned.slice(fenced.index + fenced[0].length).trim();
+    const prose = [before, after].filter(Boolean).join("\n\n");
     try {
       const obj = JSON.parse(fenced[1].trim());
       if (obj && typeof obj === "object" && !Array.isArray(obj)) {
@@ -386,29 +401,31 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
   if (/^(?:(?:请|帮我|给我)\s*)*(?:取消(?:这个|当前|此|该)?(?:任务|会话|工作)|停止(?:这个|当前|此|该)?(?:任务|会话|工作)|(?:cancel|stop)\s+(?:this|the|my)\s+(?:task|session|work)\b)/i.test(input)) {
     return chat("请打开原工作会话停止任务；我不会替你中止运行。");
   }
-  if (action === "chat") return chat(reply || (form ? "请补充以下信息：" : "请说明想讨论或交付的内容。"), form);
+  if (action === "chat" || action === "ask") return chat(reply || (form ? "请补充以下信息：" : "请说明想讨论或交付的内容。"), form);
   if (discussionOnly(input) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) {
-    return chat("这次没有派发工作。");
+    return chat(reply || "这次没有派发工作。");
   }
   if (action !== "start" && action !== "continue") {
-    return chat("没有派发工作。可以让我把这项工作交给一个 Nova 会话，或明确指定要追加的会话。");
+    return chat(reply || "没有派发工作。可以让我把这项工作交给一个 Nova 会话，或明确指定要追加的会话。");
   }
 
   const title = cleanStr(output.title, 56);
   const reference = replyTo?.kind === "message" ? replyTo.task : replyTo?.id;
-  if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56), ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(cwd ? { cwd } : {}) };
+  const meta = { ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(reply ? { reply } : {}) };
+  if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56), ...meta, ...(cwd ? { cwd } : {}) };
   const followUp = supplement.test(input) || route?.follows;
   const answersSelected = action === "continue" && (route?.shortAnswer || selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input));
-  if (!followUp && !answersSelected && !workWords.test(input) && !reference && !brief) return chat(reply || "这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
+  const authorized = followUp || answersSelected || workWords.test(input) || shortApproval.test(input) || !!reference || !!brief;
+  if (!authorized) return chat(reply || "这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
 
   if (route) {
     if (reference) {
       const name = replyTo && replyTo.kind !== "message" ? replyTo.title : undefined;
-      return { action: "continue", title: name || title || "补充工作", threadId: reference, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}) };
+      return { action: "continue", title: name || title || "补充工作", threadId: reference, ...meta };
     }
     if (route.named || route.matches.length || followUp || action === "continue") {
       const target = route.target ?? (!route.named && !route.matches.length && (followUp || answersSelected) ? route.uniqueWork : undefined);
-      if (target) return { action: "continue", title: target.title, threadId: target.id, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), resolved: target };
+      if (target) return { action: "continue", title: target.title, threadId: target.id, ...meta, resolved: target };
       return {
         action: "chat", title: "",
         reply: route.choices.length ? "这条要追加到哪项工作？我还没发出去。"
@@ -416,7 +433,7 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
         choices: route.choices.length ? route.choices : undefined,
       };
     }
-    return title ? { action: "start", title, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(cwd ? { cwd } : {}) } : chat("请说明要交付的目标。");
+    return title ? { action: "start", title, ...meta, ...(cwd ? { cwd } : {}) } : chat(reply || "请说明要交付的目标。");
   }
 
   // Never use a model's thread ID. An explicit reply/selection is authority,
@@ -428,10 +445,10 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
       return chat("要追加的会话不明确，请点该工作的「回复」或选择已有会话。");
     }
     const name = replyTo && replyTo.kind !== "message" ? replyTo.title : selected?.title;
-    return { action: "continue", title: name || title || "补充工作", threadId, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}) };
+    return { action: "continue", title: name || title || "补充工作", threadId, ...meta };
   }
-  if (!title) return chat("请说明要交付的目标。");
-  return { action: "start", title, ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(cwd ? { cwd } : {}) };
+  if (!title) return chat(reply || "请说明要交付的目标。");
+  return { action: "start", title, ...meta, ...(cwd ? { cwd } : {}) };
 }
 
 // Do not forward model-generated plans, extra permissions, or private memory.
