@@ -155,3 +155,17 @@ test("a mistaken new-session proposal can be narrowed to the current task or a d
   const chat={action:"chat",title:"",reply:"hello"};
   assert.equal(await check({intent:"new"},chat),chat);
 });
+
+test("an offered choice expires on a new human turn and cannot be used for a different candidate",async()=>{
+  const {pendingRouteChoice}=await import("../src/bots/routing.ts");
+  const target={kind:"task",id:"A",title:"Résumé"};
+  const request=line("user","Apply the revised typography");
+  const offer=line("assistant","Which one?",{routeChoices:{request:request.id,candidates:[target],hasAttachments:true}});
+  const answer=line("user","Résumé");
+  const lines=[request,offer,line("assistant","background receipt",{workUpdate:"done"}),answer];
+  assert.deepEqual(pendingRouteChoice({lines},answer.id,target),{text:request.text,needsFiles:true});
+  assert.equal(pendingRouteChoice({lines},answer.id,{...target,id:"B"}),undefined);
+  assert.equal(pendingRouteChoice({lines},answer.id,{...target,kind:"session"}),undefined);
+  lines.splice(2,0,line("user","Never mind"));
+  assert.equal(pendingRouteChoice({lines},answer.id,target),undefined);
+});

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { formatTerminalPromptWithPaths } from "../src/agyTerminalPrompt.ts";
-import { projectTerminal } from "../src/bots/terminalStatus.ts";
+import { matchingTerminalTurn, projectTerminal } from "../src/bots/terminalStatus.ts";
 import { applyReport, newBot, workInput } from "../src/bots/conversation.ts";
 
 const input = workInput("实现独立导出");
@@ -52,4 +52,12 @@ test("review, cancellation, missing executables and model mismatches are not suc
   applyReport(bot, t, receipt.report);
   assert.equal(t.phase, "failed");
   assert.match(bot.lines[0].text, /不一致/);
+});
+
+test("CLI brain ignores interleaved manual turns, even when they contain a plausible response",()=>{
+  const prompt="【用户消息】\nPlease check the draft";
+  const turns=[{prompt}, {prompt:"an unrelated question",response:"wrong reply"},
+    {prompt:formatTerminalPromptWithPaths(prompt,["a b.txt"])}, {prompt:"another user message"}];
+  assert.equal(matchingTerminalTurn(turns,1,prompt),2);
+  assert.equal(matchingTerminalTurn(turns,3,prompt),-1);
 });

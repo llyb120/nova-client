@@ -43,7 +43,7 @@ export function resolveHandoff(raw: NativeHandoff, bot: Bot, request: string, in
   if (ref?.kind === "message" && ref.role === "user" && !sensitive(ref.snippet) &&
       (!ref.task || (result.action === "continue" && ref.task === result.threadId))) scope.push({text:ref.snippet, role:"user"});
   const texts = [input, ...scope.map(source => source.text)];
-  const ask = (): Decision => ({action:"chat",title:"",reply:"我还没派单。你具体想做哪一项，或要沿用前面哪条要求？"});
+  const ask = (): Decision => ({action:"chat",title:"",reply:"我没能确定你指的是哪一项。能给我一个关键词吗？"});
   const quotes = (v: unknown, n: number, lenientExplicitContinue = false): string[] | undefined => {
     if (v === undefined) return [];
     if (!Array.isArray(v) || v.length > n) return;

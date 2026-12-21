@@ -97,3 +97,18 @@ export function routePacket(route: RoutingContext) {
 }
 
 export const sessionTitleMatches = (title: string, named: string) => normalize(title) === named;
+
+// An option belongs to one unanswered request. Autonomous receipts may land
+// in between, but another human message (even on the same topic) expires it.
+export function pendingRouteChoice(bot: Pick<Bot, "lines">, request: string, target?: RouteChoice) {
+  if (!target) return;
+  const end = bot.lines.findIndex(l => l.id === request && l.role === "user");
+  if (end <= 0) return;
+  const earlier = bot.lines.slice(0, end);
+  const index = earlier.findLastIndex(l => l.role === "user");
+  if (index < 0) return;
+  const original = earlier[index];
+  const choice = earlier.slice(index + 1).findLast(l => l.role === "assistant" && l.routeChoices)?.routeChoices;
+  if (!choice || choice.request !== original.id || !choice.candidates.some(c => c.id === target.id && c.kind === target.kind)) return;
+  return { text:original.text, needsFiles:!!choice.hasAttachments };
+}

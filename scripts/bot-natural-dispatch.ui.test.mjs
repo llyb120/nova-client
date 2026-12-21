@@ -32,7 +32,10 @@ try {
       if(cmd==="send_prompt" && brains.has(a.threadId)){
         const t=brains.get(a.threadId),input=a.text.slice(a.text.lastIndexOf("【用户消息】")).split("\n").at(-1);
         const push=item=>t.items.push({id:t.items.length+1,...item});
-        if(input===action || input==="能再把默认值统一一下吗？"){
+        if(["继续补上边界测试","配置文件","继续核查附带的文档"].includes(input)){
+          push({type:"tool",kind:"bot_dispatch",status:"completed",rawInput:{action:"continue"}});
+          push({type:"turn",stopReason:"bot_handoff"});
+        } else if(input===action || input==="能再把默认值统一一下吗？"){
           push({type:"tool",toolCallId:"typed",kind:"bot_dispatch",title:"Lyra / delegate_work",status:"completed",
             rawInput:input===action?{action:"start",context:[fileA,fileB,brief],acceptance:[accept]}:{action:"continue"}});
           push({type:"turn",stopReason:"bot_handoff"});
@@ -100,7 +103,26 @@ try {
   assert.equal(remote.ack,true);assert.equal(remote.again,true);assert.equal(remote.starts,1);assert.equal(remote.workInputs.length,2);
   assert.equal(remote.workInputs[1].images[0].data,"dGVzdA==");assert.match(remote.workInputs[1].text,/能再把默认值统一一下吗/);
   assert.equal(remote.tail,"mode=local");
-  await sendDesktop("按前面讨论的范围，把平台配置也一起改掉吧。","我还没派单。你具体想做哪一项，或要沿用前面哪条要求？");
+  await sendDesktop("按前面讨论的范围，把平台配置也一起改掉吧。","我没能确定你指的是哪一项。能给我一个关键词吗？");
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.botLink).length),1,"text fallback must not leak another work brief");
+  const choices = await page.evaluate(async({id,work})=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const inputs=()=>window.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===work);
+    const tail=()=>rt.bots().find(b=>b.id===id).lines.at(-1);
+    await rt.send(id,"先聊下天文学");
+    await rt.send(id,"继续补上边界测试");
+    const question=tail();
+    await rt.send(id,"配置文件");
+    const forwarded=inputs().at(-1);
+    await rt.send(id,"换个话题");
+    await rt.send(id,"继续核查附带的文档",undefined,crypto.randomUUID(),[{name:"sample.txt",mimeType:"text/plain",data:"YQ=="}]);
+    const opt=tail().routeChoices.candidates[0];
+    await rt.send(id,"继续核查附带的文档",undefined,crypto.randomUUID(),[],opt);
+    return {question, forwarded, count:inputs().length, missing:tail()};
+  },{id,work});
+  assert.equal(choices.question.routeChoices.candidates[0].id,work);
+  assert.equal(choices.forwarded.displayText,"继续补上边界测试","a named choice forwards the unresolved goal, not the name");
+  assert.equal(choices.count,3);
+  assert.match(choices.missing.text,/附件/);
   console.log("PASS Nova composer: advice/no dispatch + polite request/grounded worker prompt; paired Starlink host: automatic original-session continuation, attachment, replay, direct quick answer");
 } finally {store.close();await browser?.close();await server.close();}
