@@ -41,8 +41,18 @@ pub async fn headless_browser_control(
     let parsed: cdp_direct::ManualBrowserAction =
         serde_json::from_value(action).map_err(|error| format!("无效的操作：{error}"))?;
     let client = cdp_direct::current_client(&app).ok_or("无头浏览器未启动")?;
-    cdp_direct::touch(&app);
-    let result = client.manual_control(&tab_tag, &parsed).await?;
+    let result = match client.manual_control(&tab_tag, &parsed).await {
+        Ok(res) => {
+            cdp_direct::touch(&app);
+            res
+        }
+        Err(err) => {
+            if !client.is_alive() {
+                cdp_direct::stop_headless(&app);
+            }
+            return Err(err);
+        }
+    };
     // 只有可能改变标签/导航/标题的动作才需要前端重拉视图；
     // 拖拽 move 与滚轮一秒几十次，每次全量刷新会把侧栏卡死。
     let needs_refresh = matches!(
@@ -72,6 +82,7 @@ pub async fn headless_browser_new_tab(
         return Err("仅 Nova 主界面可用".into());
     }
     let tab = cdp_direct::open_manual_tab(&app, &thread_id, url.as_deref()).await?;
+    engine::clear_thread_real_binding(&app, &thread_id);
     Ok(json!({
         "tag": tab.tag,
         "title": tab.title,
@@ -300,7 +311,6 @@ pub async fn headless_browser_view(
     let Some(client) = cdp_direct::current_client(&app) else {
         return Ok(json!({ "enabled": true, "running": false }));
     };
-    cdp_direct::touch(&app);
     let all = client.list_tabs();
     let live: HashSet<String> = all.iter().map(|t| t.tag.clone()).collect();
     cdp_direct::prune_dead_tabs(&app, &live);
@@ -357,8 +367,17 @@ pub async fn headless_browser_view(
     let (image, image_error) = match client.ensure_screencast(&tag, thread_id).await {
         Ok(Some(b64)) => (Some(format!("data:image/jpeg;base64,{b64}")), Value::Null),
         Ok(None) => (None, Value::Null),
-        Err(err) => (None, json!(err)),
+        Err(err) => {
+            if !client.is_alive() {
+                cdp_direct::stop_headless(&app);
+                return Ok(json!({ "enabled": true, "running": false }));
+            }
+            (None, json!(err))
+        }
     };
+    if client.is_alive() {
+        cdp_direct::touch(&app);
+    }
 
     // 视口尺寸 + 焦点是否在输入框：手动点击的坐标换算与输入提示都靠它。
     // 查询都带短超时，失败就回退到窗口常量，绝不让面板卡在白屏。
@@ -461,7 +480,7 @@ pub async fn headless_browser_open(
             let _ = tauri::Emitter::emit(
                 &app,
                 "headless:switched-headed",
-                json!({ "threadId": tid, "fromTab": tab_tag, "toTab": rt, "url": url }),
+                json!({ "threadId": tid, "fromTab": tab_tag, "toTab": rt, "realTabTag": rt, "url": url }),
             );
         }
     }

@@ -112,6 +112,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
         addressEditing = false;
       }
       setView(next);
+      if (next.running === false) setLiveFrame(null);
       setError(next.error ?? "");
       if (!addressEditing) setAddress(next.url ?? "");
       const list = next.tabs ?? [];
@@ -579,10 +580,11 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       if (disposed) fn();
       else unlistenManual = fn;
     });
-    void listen<{ threadId?: string | null; realTabTag?: string | null }>("headless:switched-headed", (e) => {
+    void listen<{ threadId?: string | null; realTabTag?: string | null; toTab?: string | null }>("headless:switched-headed", (e) => {
       if (disposed) return;
       if (e.payload?.threadId !== props.threadId) return;
-      if (e.payload?.realTabTag) setSwitchedRealTag(e.payload.realTabTag);
+      const realTag = e.payload?.realTabTag ?? e.payload?.toTab;
+      if (realTag) setSwitchedRealTag(realTag);
     }).then((fn) => {
       if (disposed) fn();
       else unlistenSwitched = fn;

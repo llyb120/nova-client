@@ -815,6 +815,20 @@ pub(crate) fn bind_thread_to_real_tab(app: &AppHandle, thread_id: &str, real_tag
         .insert(thread_id.to_string(), real_tag.to_string());
 }
 
+/// Clears any pending or active Real Chrome handoff binding for `thread_id` (e.g. when the user
+/// explicitly opens a new headless tab in the sidebar to resume headless control).
+pub(crate) fn clear_thread_real_binding(app: &AppHandle, thread_id: &str) {
+    if thread_id.trim().is_empty() {
+        return;
+    }
+    let Some(state) = app.try_state::<EngineState>() else { return };
+    let roots = cdp_direct::thread_roots(app, thread_id);
+    state.active_tabs.lock().unwrap().retain(|k, binding| {
+        !(binding.tag.starts_with('C') && key_matches_thread_or_roots(k, thread_id, &roots))
+    });
+    state.thread_handoffs.lock().unwrap().remove(thread_id);
+}
+
 pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     if thread_id.trim().is_empty() {
         return;
@@ -2253,7 +2267,38 @@ async fn exec_tabs<L>(
     let guard = tab_mutex.lock().await;
 
     if headless {
-        let url_hint = matches!(action, "open" | "goto").then(|| args["url"].as_str()).flatten();
+        if action == "open" {
+            let norm_url = normalize_open_url(args["url"].as_str())?;
+            let url = norm_url.as_deref().unwrap_or("about:blank");
+            let (client, tab) = cdp_direct::open_tab_resilient(app, url, false).await?;
+            let epoch = cdp_direct::headless_epoch(app);
+            let tag = tab.tag.clone();
+            bind_tab(state, skey, &tag, epoch);
+            cdp_direct::claim_tab(app, owner, &tag);
+            cdp_direct::mark_active_tab(app, owner, &tag);
+            let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
+            let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
+            let view_res = if with_view && !url.eq_ignore_ascii_case("about:blank") {
+                Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
+            } else {
+                None
+            };
+            drop(guard);
+            if let Some(res) = view_res {
+                match res {
+                    Ok(raw) => {
+                        let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
+                        merge_object(&mut out, formatted);
+                    }
+                    Err(e) => out["viewError"] = json!(e),
+                }
+            }
+            if let Some(notice) = cdp_direct::notice(app) {
+                out["authSyncWarning"] = json!(notice);
+            }
+            return Ok(out);
+        }
+        let url_hint = (action == "goto").then(|| args["url"].as_str()).flatten();
         let client = cdp_direct::ensure_headless_for_url(app, url_hint).await?;
         let epoch = cdp_direct::headless_epoch(app);
         match action {
@@ -2297,36 +2342,6 @@ async fn exec_tabs<L>(
                 }
                 Ok(json!({ "tabs": compact_tabs(&all_tabs), "mode": "headless" }))
             }
-            "open" => {
-                let norm_url = normalize_open_url(args["url"].as_str())?;
-                let url = norm_url.as_deref().unwrap_or("about:blank");
-                let tab = client.open_tab(url).await?;
-                let tag = tab.tag.clone();
-                bind_tab(state, skey, &tag, epoch);
-                cdp_direct::claim_tab(app, owner, &tag);
-                cdp_direct::mark_active_tab(app, owner, &tag);
-                let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
-                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
-                let view_res = if with_view && !url.eq_ignore_ascii_case("about:blank") {
-                    Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
-                } else {
-                    None
-                };
-                drop(guard);
-                if let Some(res) = view_res {
-                    match res {
-                        Ok(raw) => {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                            merge_object(&mut out, formatted);
-                        }
-                        Err(e) => out["viewError"] = json!(e),
-                    }
-                }
-                if let Some(notice) = cdp_direct::notice(app) {
-                    out["authSyncWarning"] = json!(notice);
-                }
-                Ok(out)
-            }
             "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
                 let explicit_tab = args["tab"].as_str();
                 let resolved = resolve_or_auto_bind_tab(
@@ -2351,15 +2366,16 @@ async fn exec_tabs<L>(
                             && err.starts_with("尚未绑定标签页") =>
                     {
                         let url = args["url"].as_str().ok_or("goto 需要 url")?;
-                        let tab = client.open_tab(url).await?;
+                        let (fresh_client, tab) = cdp_direct::open_tab_resilient(app, url, false).await?;
+                        let fresh_epoch = cdp_direct::headless_epoch(app);
                         let tag = tab.tag.clone();
-                        bind_tab(state, skey, &tag, epoch);
+                        bind_tab(state, skey, &tag, fresh_epoch);
                         cdp_direct::claim_tab(app, owner, &tag);
                         cdp_direct::mark_active_tab(app, owner, &tag);
-                        let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
+                        let session_tabs = cdp_direct::list_tabs_for_owner(app, &fresh_client, owner, Some(&tag));
                         let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
                         let view_res = if with_view {
-                            Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
+                            Some(fresh_client.view_cancellable(&tag, &view_opts, cancelled).await)
                         } else {
                             None
                         };

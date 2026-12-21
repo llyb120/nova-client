@@ -592,7 +592,9 @@ fn bridge(app: &AppHandle) -> Arc<ExtBridge> {
 }
 
 pub(crate) fn set_prefer_headless(app: &AppHandle, enabled: bool) {
-    bridge(app).prefer_headless.store(enabled, Ordering::Relaxed);
+    let b = bridge(app);
+    b.prefer_headless.store(enabled, Ordering::Relaxed);
+    b.session_headless.lock().unwrap().clear();
 }
 
 pub(crate) fn prefers_headless(app: &AppHandle) -> bool {
@@ -2762,5 +2764,17 @@ mod tests {
         ws_server.abort();
         legacy_task.abort();
         modern_task.abort();
+    }
+
+    #[test]
+    fn toggling_prefer_headless_clears_cached_session_preference() {
+        let bridge = ExtBridge::new();
+        bridge.prefer_headless.store(false, Ordering::Relaxed);
+        assert!(!bridge.session_prefer("owner-1"));
+
+        // Simulating set_prefer_headless(true) must clear stale cached false for existing owners!
+        bridge.prefer_headless.store(true, Ordering::Relaxed);
+        bridge.session_headless.lock().unwrap().clear();
+        assert!(bridge.session_prefer("owner-1"));
     }
 }

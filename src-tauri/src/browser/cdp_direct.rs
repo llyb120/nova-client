@@ -13,8 +13,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -35,6 +35,10 @@ const STORAGE_RESYNC_AFTER: Duration = Duration::from_secs(300);
 const DEVTOOLS_LIMIT: usize = 500;
 const XHR_META_LIMIT: usize = 100;
 const NET_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
+const MAX_ACTIVE_SCREENCASTS: usize = 4;
+const CDP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const CDP_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CDP_TIMEOUTS_BEFORE_PROBE: u32 = 2;
 
 #[derive(Clone)]
 struct InFlightXhr {
@@ -547,9 +551,9 @@ struct SessionMeta {
 }
 
 struct ScreencastState {
-    session_id: String,
     tab_tag: String,
     thread_id: Option<String>,
+    started: bool,
     last_heartbeat: Instant,
     last_emit: Instant,
     last_frame_hash: u64,
@@ -560,6 +564,8 @@ struct CdpInner {
     tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     alive: AtomicBool,
+    consecutive_timeouts: AtomicU32,
+    shutdown: Arc<Notify>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     /// Per-target idempotent `ensure_session` locks.
     attaching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -582,11 +588,42 @@ struct CdpInner {
     net_notify: Notify,
     frame_notify: Notify,
     fc_notify: Notify,
-    screencast: Mutex<Option<ScreencastState>>,
+    /// Concurrent per-tab screencast streams (`cdp_session_id -> ScreencastState`) so desktop Nova
+    /// and remote Starlink clients watching different threads/tabs never hijack or kill each other.
+    screencasts: Mutex<HashMap<String, ScreencastState>>,
+    /// Serializes `Page.startScreencast` / `Page.stopScreencast` transitions against lock-drop races.
+    screencast_op: tokio::sync::Mutex<()>,
     downloads: Mutex<VecDeque<Value>>,
     download_dir: PathBuf,
     ua_override: Mutex<Option<Value>>,
     app: Option<AppHandle>,
+}
+
+impl Drop for CdpInner {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
+    }
+}
+
+fn invalidate_inner(inner: &CdpInner) {
+    inner.alive.store(false, Ordering::SeqCst);
+    inner.shutdown.notify_waiters();
+    if let Ok(mut pending) = inner.pending.lock() {
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err("无头浏览器 CDP 连接已断开".into()));
+        }
+    }
+}
+
+struct CdpTaskGuard(Weak<CdpInner>);
+
+impl Drop for CdpTaskGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            invalidate_inner(&inner);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -616,10 +653,13 @@ impl CdpClient {
             .unwrap_or_else(|| std::env::temp_dir().join("nova-headless-downloads"));
         let _ = std::fs::create_dir_all(&download_dir);
 
+        let shutdown = Arc::new(Notify::new());
         let inner = Arc::new(CdpInner {
             tx,
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
+            consecutive_timeouts: AtomicU32::new(0),
+            shutdown: shutdown.clone(),
             pending: Mutex::new(HashMap::new()),
             attaching: Mutex::new(HashMap::new()),
             targets: Mutex::new(HashMap::new()),
@@ -635,33 +675,66 @@ impl CdpClient {
             net_notify: Notify::new(),
             frame_notify: Notify::new(),
             fc_notify: Notify::new(),
-            screencast: Mutex::new(None),
+            screencasts: Mutex::new(HashMap::new()),
+            screencast_op: tokio::sync::Mutex::new(()),
             downloads: Mutex::new(VecDeque::new()),
             download_dir: download_dir.clone(),
             ua_override: Mutex::new(None),
             app,
         });
 
-        // Writer task
-        let write_inner = inner.clone();
+        // Writer task (holds Weak<CdpInner> + shutdown Notify to avoid Arc cycle & exit cleanly on drop/panic)
+        let write_weak = Arc::downgrade(&inner);
+        let write_shutdown = shutdown.clone();
         tauri::async_runtime::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if sink.send(Message::Text(msg.into())).await.is_err() {
+            let _guard = CdpTaskGuard(write_weak.clone());
+            loop {
+                let stop = write_shutdown.notified();
+                tokio::pin!(stop);
+                stop.as_mut().enable();
+                if write_weak.upgrade().is_none_or(|i| !i.alive.load(Ordering::SeqCst)) {
                     break;
                 }
+                let msg = tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    item = rx.recv() => match item {
+                        Some(m) => m,
+                        None => break,
+                    },
+                };
+                match tokio::time::timeout(CDP_WRITE_TIMEOUT, sink.send(Message::Text(msg.into()))).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
+                }
             }
-            write_inner.alive.store(false, Ordering::SeqCst);
         });
 
-        // Reader & event router task
-        let read_inner = inner.clone();
+        // Reader & event router task (Weak<CdpInner> + CdpTaskGuard guarantees alive=false even on panic)
+        let read_weak = Arc::downgrade(&inner);
+        let read_shutdown = shutdown;
         tauri::async_runtime::spawn(async move {
-            while let Some(Ok(msg)) = source.next().await {
+            let _guard = CdpTaskGuard(read_weak.clone());
+            loop {
+                let stop = read_shutdown.notified();
+                tokio::pin!(stop);
+                stop.as_mut().enable();
+                if read_weak.upgrade().is_none_or(|i| !i.alive.load(Ordering::SeqCst)) {
+                    break;
+                }
+                let next_msg = tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    item = source.next() => item,
+                };
+                let Some(Ok(msg)) = next_msg else { break };
+                let Some(read_inner) = read_weak.upgrade() else { break };
                 let text = match msg {
                     Message::Text(t) => t,
                     Message::Close(_) => break,
                     _ => continue,
                 };
+                read_inner.consecutive_timeouts.store(0, Ordering::Relaxed);
                 let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else { continue };
                 if let Some(id) = val.get("id").and_then(Value::as_u64) {
                     if let Some(sender) = read_inner.pending.lock().unwrap().remove(&id) {
@@ -678,11 +751,6 @@ impl CdpClient {
                     let params = val.get("params").unwrap_or(&Value::Null);
                     handle_event(&read_inner, session_id, method, params);
                 }
-            }
-            read_inner.alive.store(false, Ordering::SeqCst);
-            let mut pending = read_inner.pending.lock().unwrap();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("无头浏览器 CDP 连接已断开".into()));
             }
         });
 
@@ -761,12 +829,61 @@ impl CdpClient {
         self.inner.alive.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn invalidate(&self) {
+        invalidate_inner(&self.inner);
+    }
+
     pub(crate) async fn call(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Value, String> {
         self.call_opts(method, params, session_id, None, false, Duration::from_secs(12))
             .await
     }
 
     async fn call_opts(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+        abort_on_dialog: bool,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        match self
+            .call_raw(method, params, session_id, cancelled, abort_on_dialog, timeout)
+            .await
+        {
+            Ok(v) => {
+                self.inner.consecutive_timeouts.store(0, Ordering::Relaxed);
+                Ok(v)
+            }
+            Err(err) if err.ends_with("超时") && !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) => {
+                let timeouts = self.inner.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+                if session_id.is_none() {
+                    // Browser-level CDP command (e.g. Target.createTarget / Browser.getVersion) timed out:
+                    // the headless Chrome process or CDP channel is wedged — invalidate so callers self-heal.
+                    self.invalidate();
+                } else if timeouts >= CDP_TIMEOUTS_BEFORE_PROBE {
+                    // Tab-level timeouts could just be a slow page; probe browser-level liveness before
+                    // invalidating so healthy tabs in other threads are never disturbed unnecessarily.
+                    match self
+                        .call_raw("Browser.getVersion", json!({}), None, cancelled, false, CDP_HEALTH_PROBE_TIMEOUT)
+                        .await
+                    {
+                        Ok(_) => {
+                            self.inner.consecutive_timeouts.store(0, Ordering::Relaxed);
+                        }
+                        Err(_) if !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) => {
+                            self.invalidate();
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn call_raw(
         &self,
         method: &str,
         params: Value,
@@ -1252,10 +1369,29 @@ impl CdpClient {
         } else {
             normalized_url(url)?.to_string()
         };
-        // Create as about:blank first so Page.enable and loading tracking are active before navigation starts.
-        let created = self
-            .call("Target.createTarget", json!({"url": "about:blank"}), None)
-            .await?;
+        // Create each tab in its own headless window so concurrent viewers (desktop Nova + Starlink
+        // across different threads) stay active foreground surfaces and never starve each other's
+        // `Page.startScreencast` stream; fall back to same-window target if unsupported.
+        let created = match self
+            .call(
+                "Target.createTarget",
+                json!({
+                    "url": "about:blank",
+                    "newWindow": true,
+                    "width": HEADLESS_WINDOW_WIDTH,
+                    "height": HEADLESS_WINDOW_HEIGHT,
+                }),
+                None,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if self.is_alive() && !err.contains("超时") => {
+                self.call("Target.createTarget", json!({"url": "about:blank"}), None)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         let target_id = created["targetId"].as_str().ok_or("创建标签失败")?.to_string();
         // Register immediately even before Target.targetCreated arrives.
         let tag = upsert_target(
@@ -1483,12 +1619,12 @@ impl CdpClient {
         }
     }
 
-    fn has_active_screencast(&self) -> bool {
+    fn has_active_screencast_for(&self, sid: &str) -> bool {
         self.inner
-            .screencast
+            .screencasts
             .lock()
             .unwrap()
-            .as_ref()
+            .get(sid)
             .is_some_and(|s| s.last_heartbeat.elapsed() <= Duration::from_secs(7))
     }
 
@@ -3677,7 +3813,7 @@ impl CdpClient {
         let mut last_interactive_at: Option<Instant> = None;
         let mut last_pointer_target: Option<LastPointerTarget> = None;
 
-        let active_cast = self.has_active_screencast();
+        let active_cast = self.has_active_screencast_for(&sid);
         let glide_ms = if !active_cast { 0 } else if steps.len() > 2 { 35 } else { 100 };
         let scroll_glide_ms = if active_cast { 45 } else { 0 };
 
@@ -5352,37 +5488,59 @@ impl CdpClient {
     }
 
     /// Ensure smooth Page.startScreencast is running on `tag` for the sidebar preview.
+    /// Supports up to `MAX_ACTIVE_SCREENCASTS` concurrent tabs (e.g. desktop Nova + Starlink
+    /// watching different threads) without killing each other's stream or racing stop/start.
     pub(crate) async fn ensure_screencast(&self, tag: &str, thread_id: Option<String>) -> Result<Option<String>, String> {
+        let target_id = self.resolve_target_id(tag)?;
         let sid = self.ensure_session(tag).await?;
-        let (need_start, old_sid, existing_frame) = {
-            let mut sc = self.inner.screencast.lock().unwrap();
-            match sc.as_mut() {
-                Some(state) if state.session_id == sid => {
-                    state.last_heartbeat = Instant::now();
-                    state.thread_id = thread_id;
+        let _op = self.inner.screencast_op.lock().await;
+        let (need_start, evict_sid, existing_frame) = {
+            let mut sc = self.inner.screencasts.lock().unwrap();
+            if let Some(state) = sc.get_mut(&sid) {
+                state.last_heartbeat = Instant::now();
+                state.tab_tag = tag.to_string();
+                if thread_id.is_some() {
+                    state.thread_id = thread_id.clone();
+                }
+                if state.started {
                     (false, None, state.latest_b64.clone())
+                } else {
+                    (true, None, state.latest_b64.clone())
                 }
-                other => {
-                    let prev = other.as_ref().map(|s| s.session_id.clone());
-                    *sc = Some(ScreencastState {
-                        session_id: sid.clone(),
-                        tab_tag: tag.to_string(),
-                        thread_id,
-                        last_heartbeat: Instant::now(),
-                        last_emit: Instant::now() - Duration::from_secs(1),
-                        last_frame_hash: 0,
-                        latest_b64: None,
-                    });
-                    (true, prev, None)
+            } else {
+                let evict = if sc.len() >= MAX_ACTIVE_SCREENCASTS {
+                    sc.iter()
+                        .min_by_key(|(_, s)| s.last_heartbeat)
+                        .map(|(k, _)| k.clone())
+                } else {
+                    None
+                };
+                if let Some(ref old) = evict {
+                    sc.remove(old);
                 }
+                (true, evict, None)
             }
         };
-        if let Some(prev) = old_sid {
-            let _ = self.call("Page.stopScreencast", json!({}), Some(&prev)).await;
+        if let Some(prev) = evict_sid {
+            let _ = self
+                .call_opts("Page.stopScreencast", json!({}), Some(&prev), None, false, Duration::from_secs(2))
+                .await;
         }
         if need_start {
+            // Ensure this target is the active tab within its window (essential for same-window
+            // popups or fallback tabs; separate-window tabs never disturb other threads' windows).
             let _ = self
-                .call(
+                .call_opts(
+                    "Target.activateTarget",
+                    json!({"targetId": target_id}),
+                    None,
+                    None,
+                    false,
+                    Duration::from_secs(3),
+                )
+                .await;
+            let started = self
+                .call_opts(
                     "Page.startScreencast",
                     json!({
                         "format": "jpeg",
@@ -5392,46 +5550,77 @@ impl CdpClient {
                         "everyNthFrame": 1
                     }),
                     Some(&sid),
+                    None,
+                    false,
+                    Duration::from_secs(5),
                 )
-                .await;
+                .await
+                .is_ok();
+            let mut sc = self.inner.screencasts.lock().unwrap();
+            if let Some(state) = sc.get_mut(&sid) {
+                state.started = started;
+                state.last_heartbeat = Instant::now();
+                state.tab_tag = tag.to_string();
+                if thread_id.is_some() {
+                    state.thread_id = thread_id;
+                }
+            } else {
+                sc.insert(
+                    sid.clone(),
+                    ScreencastState {
+                        tab_tag: tag.to_string(),
+                        thread_id,
+                        started,
+                        last_heartbeat: Instant::now(),
+                        last_emit: Instant::now() - Duration::from_secs(1),
+                        last_frame_hash: 0,
+                        latest_b64: existing_frame.clone(),
+                    },
+                );
+            }
         }
         if existing_frame.is_some() {
             return Ok(existing_frame);
         }
         // Return an immediate frame on first open without waiting for next repaint.
         let shot = self
-            .call(
+            .call_opts(
                 "Page.captureScreenshot",
                 json!({"format": "jpeg", "quality": 72, "fromSurface": true}),
                 Some(&sid),
+                None,
+                false,
+                Duration::from_secs(8),
             )
             .await?;
         let b64 = shot["data"].as_str().map(str::to_string);
         if let Some(ref data) = b64 {
-            if let Some(state) = self.inner.screencast.lock().unwrap().as_mut() {
-                if state.session_id == sid {
-                    state.latest_b64 = Some(data.clone());
-                }
+            if let Some(state) = self.inner.screencasts.lock().unwrap().get_mut(&sid) {
+                state.latest_b64 = Some(data.clone());
             }
         }
         Ok(b64)
     }
 
     pub(crate) async fn stop_idle_screencast(&self) {
-        let stop_sid = {
-            let mut sc = self.inner.screencast.lock().unwrap();
-            match sc.as_ref() {
+        let Ok(_op) = self.inner.screencast_op.try_lock() else { return };
+        let expired: Vec<String> = {
+            let mut sc = self.inner.screencasts.lock().unwrap();
+            let stale: Vec<String> = sc
+                .iter()
                 // 侧栏 6s 一次 poll 续期；20s 给足够的容错，避免短暂卡顿就停帧后再重拍。
-                Some(s) if s.last_heartbeat.elapsed() > Duration::from_secs(20) => {
-                    let sid = s.session_id.clone();
-                    *sc = None;
-                    Some(sid)
-                }
-                _ => None,
+                .filter(|(_, s)| s.last_heartbeat.elapsed() > Duration::from_secs(20))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for sid in &stale {
+                sc.remove(sid);
             }
+            stale
         };
-        if let Some(sid) = stop_sid {
-            let _ = self.call("Page.stopScreencast", json!({}), Some(&sid)).await;
+        for sid in expired {
+            let _ = self
+                .call_opts("Page.stopScreencast", json!({}), Some(&sid), None, false, Duration::from_secs(2))
+                .await;
         }
     }
 
@@ -5709,10 +5898,7 @@ fn remove_target(inner: &CdpInner, target_id: &str) -> Option<String> {
     if let Some(sid) = inner.target_sessions.lock().unwrap().remove(target_id) {
         inner.sessions.lock().unwrap().remove(&sid);
         inner.child_to_tab.lock().unwrap().retain(|_, root| root != &sid);
-        let mut sc = inner.screencast.lock().unwrap();
-        if sc.as_ref().is_some_and(|s| s.session_id == sid) {
-            *sc = None;
-        }
+        inner.screencasts.lock().unwrap().remove(&sid);
     }
     removed_tag
 }
@@ -6113,8 +6299,8 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
             let Some(data) = params["data"].as_str() else { return };
             let frame_hash = hash_str_fast(data);
             let emit_info = {
-                let mut sc = inner.screencast.lock().unwrap();
-                let Some(state) = sc.as_mut().filter(|s| s.session_id == sid) else { return };
+                let mut sc = inner.screencasts.lock().unwrap();
+                let Some(state) = sc.get_mut(sid) else { return };
                 state.latest_b64 = Some(data.to_string());
                 // Cap at ~9 FPS (110ms) AND skip duplicate frames via content hash!
                 if frame_hash != state.last_frame_hash && state.last_emit.elapsed() >= Duration::from_millis(110) {
@@ -6328,6 +6514,8 @@ fn record_devtools(log: &mut DevtoolsLog, method: &str, params: &Value) {
 
 pub(crate) struct HeadlessManager {
     child: Mutex<Option<Child>>,
+    #[cfg(windows)]
+    job: Mutex<Option<HeadlessJob>>,
     client: Mutex<Option<CdpClient>>,
     epoch: AtomicU64,
     start: tokio::sync::Mutex<()>,
@@ -6352,6 +6540,8 @@ pub(crate) fn init_headless(app: &AppHandle) {
     let profile = app.state::<crate::AppState>().config_dir.join("headless-browser");
     app.manage(HeadlessManager {
         child: Mutex::new(None),
+        #[cfg(windows)]
+        job: Mutex::new(None),
         client: Mutex::new(None),
         epoch: AtomicU64::new(0),
         start: tokio::sync::Mutex::new(()),
@@ -6416,14 +6606,24 @@ pub(crate) fn touch(app: &AppHandle) {
     }
 }
 
-pub(crate) fn stop_headless(app: &AppHandle) {
-    let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
-    *mgr.client.lock().unwrap() = None;
-    mgr.epoch.fetch_add(1, Ordering::Release);
+fn terminate_headless_process(mgr: &HeadlessManager) {
+    if let Some(old_client) = mgr.client.lock().unwrap().take() {
+        old_client.invalidate();
+    }
+    #[cfg(windows)]
+    if let Some(mut job) = mgr.job.lock().unwrap().take() {
+        job.terminate();
+    }
     if let Some(mut child) = mgr.child.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+pub(crate) fn stop_headless(app: &AppHandle) {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
+    terminate_headless_process(&mgr);
+    mgr.epoch.fetch_add(1, Ordering::Release);
     mgr.tabs.lock().unwrap().clear();
     mgr.active_by_thread.lock().unwrap().clear();
     *mgr.failure.lock().unwrap() = None;
@@ -6477,6 +6677,12 @@ pub(crate) fn thread_roots(app: &AppHandle, thread_id: &str) -> Vec<String> {
 
 pub(crate) fn require_headed(app: &AppHandle, thread_id: &str) {
     app.state::<HeadlessManager>().headed_threads.lock().unwrap().insert(thread_id.to_owned());
+}
+
+pub(crate) fn clear_headed(app: &AppHandle, thread_id: &str) {
+    if let Some(mgr) = app.try_state::<HeadlessManager>() {
+        mgr.headed_threads.lock().unwrap().remove(thread_id);
+    }
 }
 
 pub(crate) fn requires_headed(app: &AppHandle, owner: &str) -> bool {
@@ -6886,14 +7092,44 @@ pub(crate) enum ManualBrowserAction {
     Reload,
 }
 
-/// 手动模式新建标签页：归属当前会话并通知侧栏。
+fn is_headless_transport_failure(client: &CdpClient, err: &str) -> bool {
+    !client.is_alive()
+        || err.contains("已断开")
+        || err.contains("已关闭")
+        || err.contains("响应中断")
+        || err.contains("超时")
+}
+
+/// Opens a headless tab with automatic one-shot recovery if the existing headless Chrome process
+/// died or became unresponsive on the CDP channel.
+pub(crate) async fn open_tab_resilient(
+    app: &AppHandle,
+    url: &str,
+    force_retry: bool,
+) -> Result<(CdpClient, TabInfo), String> {
+    let url_hint = (!url.eq_ignore_ascii_case("about:blank")).then_some(url);
+    let client = ensure_headless_for_url_opts(app, url_hint, force_retry).await?;
+    match client.open_tab(url).await {
+        Ok(tab) => Ok((client, tab)),
+        Err(err) if is_headless_transport_failure(&client, &err) => {
+            eprintln!("[headless] 打开标签遇连接异常（{err}），自动重启无头实例重试一次");
+            stop_headless(app);
+            let fresh = ensure_headless_for_url_opts(app, url_hint, true).await?;
+            let tab = fresh.open_tab(url).await?;
+            Ok((fresh, tab))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 手动模式新建标签页：归属当前会话并通知侧栏；若当前会话曾切到有头，则恢复无头控制。
 pub(crate) async fn open_manual_tab(app: &AppHandle, thread_id: &str, url: Option<&str>) -> Result<TabInfo, String> {
     if !crate::browser::ext_ws::prefers_headless(app) {
         return Err("请先开启无头浏览器开关".into());
     }
-    let client = ensure_headless_for_url(app, url).await?;
     let target_url = url.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("about:blank");
-    let tab = client.open_tab(target_url).await?;
+    let (_client, tab) = open_tab_resilient(app, target_url, true).await?;
+    clear_headed(app, thread_id);
     let Some(mgr) = app.try_state::<HeadlessManager>() else {
         return Ok(tab);
     };
@@ -6935,6 +7171,14 @@ pub(crate) async fn ensure_headless_for_url(
     app: &AppHandle,
     target_url: Option<&str>,
 ) -> Result<CdpClient, String> {
+    ensure_headless_for_url_opts(app, target_url, false).await
+}
+
+async fn ensure_headless_for_url_opts(
+    app: &AppHandle,
+    target_url: Option<&str>,
+    force_retry: bool,
+) -> Result<CdpClient, String> {
     let priority_host = target_url
         .and_then(|raw| normalized_url(raw).ok())
         .and_then(|u| u.host_str().map(str::to_string));
@@ -6949,16 +7193,15 @@ pub(crate) async fn ensure_headless_for_url(
         maybe_resync_cookies(app, &c, priority_host.as_deref()).await;
         return Ok(c);
     }
-    if let Some((err, at)) = mgr.failure.lock().unwrap().as_ref() {
-        if at.elapsed() < RETRY_AFTER {
-            return Err(err.clone());
+    if !force_retry {
+        if let Some((err, at)) = mgr.failure.lock().unwrap().as_ref() {
+            if at.elapsed() < RETRY_AFTER {
+                return Err(err.clone());
+            }
         }
     }
-    // Kill any leftover dead process and clear stale tab ownership before launching a fresh process!
-    if let Some(mut old) = mgr.child.lock().unwrap().take() {
-        let _ = old.kill();
-        let _ = old.wait();
-    }
+    // Kill any leftover dead process tree and clear stale tab ownership before launching a fresh process!
+    terminate_headless_process(&mgr);
     mgr.tabs.lock().unwrap().clear();
     mgr.active_by_thread.lock().unwrap().clear();
     match launch_headless(app, &mgr).await {
@@ -7180,47 +7423,66 @@ async fn prepare_origin_storage_preload_script(app: &AppHandle, href: &str) -> O
 }
 
 #[cfg(windows)]
-fn headless_job_handle() -> Option<isize> {
-    use std::sync::OnceLock;
-    use windows_sys::Win32::System::JobObjects::{
-        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    struct JobHandle(isize);
-    unsafe impl Send for JobHandle {}
-    unsafe impl Sync for JobHandle {}
-    static JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
-    JOB.get_or_init(|| unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return None;
+struct HeadlessJob(isize);
+
+#[cfg(windows)]
+unsafe impl Send for HeadlessJob {}
+
+#[cfg(windows)]
+unsafe impl Sync for HeadlessJob {}
+
+#[cfg(windows)]
+impl HeadlessJob {
+    fn create_and_assign(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job as isize))
         }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        if ok == 0 {
-            return None;
+    }
+
+    fn terminate(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if self.0 != 0 {
+            unsafe {
+                let _ = TerminateJobObject(self.0 as _, 1);
+                CloseHandle(self.0 as _);
+            }
+            self.0 = 0;
         }
-        Some(JobHandle(job as isize))
-    })
-    .as_ref()
-    .map(|h| h.0)
+    }
 }
 
 #[cfg(windows)]
-fn assign_to_headless_job(child: &Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-    if let Some(job) = headless_job_handle() {
-        let handle = child.as_raw_handle();
-        unsafe {
-            AssignProcessToJobObject(job as _, handle as _);
-        }
+impl Drop for HeadlessJob {
+    fn drop(&mut self) {
+        self.terminate();
     }
 }
 
@@ -7543,7 +7805,9 @@ async fn launch_headless(app: &AppHandle, mgr: &HeadlessManager) -> Result<CdpCl
     }
     let child = cmd.spawn().map_err(|e| format!("启动无头 Chrome 失败：{e}"))?;
     #[cfg(windows)]
-    assign_to_headless_job(&child);
+    {
+        *mgr.job.lock().unwrap() = HeadlessJob::create_and_assign(&child);
+    }
     *mgr.child.lock().unwrap() = Some(child);
 
     let started = Instant::now();
@@ -10298,5 +10562,141 @@ document.addEventListener('mountCross', window.__mountCrossOrigin);
         let _ = child.wait();
         s1.abort();
         s2.abort();
+    }
+
+    #[tokio::test]
+    async fn cdp_browser_timeout_invalidates_client_while_healthy_browser_survives_tab_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hang_browser = Arc::new(AtomicBool::new(false));
+        let hang_browser_srv = hang_browser.clone();
+
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                let Some(id) = val.get("id").and_then(Value::as_u64) else { continue };
+                let method = val["method"].as_str().unwrap_or_default();
+                let result = match method {
+                    "Target.setDiscoverTargets" | "Browser.setDownloadBehavior" => json!({}),
+                    "Target.getTargets" => json!({ "targetInfos": [] }),
+                    "Browser.getVersion" => {
+                        if hang_browser_srv.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        json!({ "product": "Chrome/130.0.0.0", "userAgent": "Mozilla/5.0 Chrome/130.0.0.0" })
+                    }
+                    "Target.createTarget" => {
+                        // Simulate a wedged browser-level command (never replies).
+                        continue;
+                    }
+                    "Runtime.evaluate" => {
+                        // Simulate a slow tab call (never replies).
+                        continue;
+                    }
+                    _ => json!({}),
+                };
+                let _ = ws.send(Message::Text(json!({ "id": id, "result": result }).to_string().into())).await;
+            }
+        });
+
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/test"), None)
+            .await
+            .unwrap();
+        assert!(client.is_alive());
+
+        // 1. Two tab-level timeouts while Browser.getVersion still replies -> browser stays alive!
+        for _ in 0..2 {
+            let err = client
+                .call_opts("Runtime.evaluate", json!({}), Some("tab-sid-1"), None, false, Duration::from_millis(80))
+                .await
+                .unwrap_err();
+            assert!(err.contains("超时"), "err={err}");
+        }
+        assert!(client.is_alive(), "healthy browser must survive slow tab timeouts when probe succeeds");
+
+        // 2. Browser-level timeout (session_id=None) -> immediately invalidates client so callers recover!
+        hang_browser.store(true, Ordering::SeqCst);
+        let err = client
+            .call_opts("Target.createTarget", json!({"url": "about:blank"}), None, None, false, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(err.contains("超时"), "err={err}");
+        assert!(!client.is_alive(), "browser-level CDP timeout must invalidate wedged client");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_multi_tab_screencast_preserves_independent_threads_without_hijack() {
+        let Some(chrome) = crate::browser::ext_ws::find_chrome() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&chrome);
+        cmd.arg("--headless=new")
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(format!("--window-size={HEADLESS_WINDOW_WIDTH},{HEADLESS_WINDOW_HEIGHT}"))
+            .arg("--force-device-scale-factor=1")
+            .arg("--remote-debugging-port=0")
+            .arg("about:blank");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().unwrap();
+        #[cfg(windows)]
+        let mut job = HeadlessJob::create_and_assign(&child);
+
+        let (ws_port, ws_path) = wait_debug_port(dir.path(), Instant::now()).await.unwrap();
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{ws_port}{ws_path}"), None)
+            .await
+            .unwrap();
+
+        let tab_starlink = client.open_tab("about:blank").await.unwrap();
+        let tab_desktop = client.open_tab("about:blank").await.unwrap();
+
+        let img_a = client
+            .ensure_screencast(&tab_starlink.tag, Some("thread-starlink".into()))
+            .await
+            .unwrap();
+        let img_b = client
+            .ensure_screencast(&tab_desktop.tag, Some("thread-desktop".into()))
+            .await
+            .unwrap();
+        assert!(img_a.as_deref().is_some_and(|s| !s.is_empty()), "Starlink tab must return immediate frame");
+        assert!(img_b.as_deref().is_some_and(|s| !s.is_empty()), "Desktop tab must return immediate frame");
+
+        // Re-heartbeat Starlink tab (simulating 6s poll while Starlink stays open):
+        // desktop tab's screencast entry MUST remain active & started!
+        let _ = client
+            .ensure_screencast(&tab_starlink.tag, Some("thread-starlink".into()))
+            .await
+            .unwrap();
+        let sid_a = client.ensure_session(&tab_starlink.tag).await.unwrap();
+        let sid_b = client.ensure_session(&tab_desktop.tag).await.unwrap();
+        {
+            let sc = client.inner.screencasts.lock().unwrap();
+            let st_a = sc.get(&sid_a).expect("Starlink screencast kept");
+            let st_b = sc.get(&sid_b).expect("Desktop screencast must NOT be evicted by Starlink heartbeat");
+            assert!(st_a.started, "Starlink screencast started");
+            assert!(st_b.started, "Desktop screencast started");
+            assert_eq!(st_a.thread_id.as_deref(), Some("thread-starlink"));
+            assert_eq!(st_b.thread_id.as_deref(), Some("thread-desktop"));
+        }
+        assert!(client.has_active_screencast_for(&sid_a));
+        assert!(client.has_active_screencast_for(&sid_b));
+
+        client.invalidate();
+        #[cfg(windows)]
+        if let Some(ref mut j) = job {
+            j.terminate();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

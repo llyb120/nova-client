@@ -820,7 +820,58 @@ struct ChannelBinding {
 
 struct EventSub {
     clients: HashSet<String>,
-    event_id: tauri::EventId,
+    event_id: Option<tauri::EventId>,
+    listening: bool,
+}
+
+/// Latest-wins coalescing queue for high-frequency `headless:frame` events forwarded over Starlink
+/// so slow mobile links never backlog hundreds of megabytes of stale JPEGs or starve `high_tx` RPCs.
+#[derive(Default)]
+struct HeadlessFrameQueue {
+    latest: HashMap<(String, String), Value>,
+    order: VecDeque<(String, String)>,
+}
+
+impl HeadlessFrameQueue {
+    const MAX_KEYS: usize = 64;
+
+    fn enqueue(&mut self, client_id: &str, scope: &str, frame: Value) {
+        let key = (client_id.to_string(), scope.to_string());
+        if let Some(slot) = self.latest.get_mut(&key) {
+            *slot = frame;
+            return;
+        }
+        if self.latest.len() >= Self::MAX_KEYS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.latest.remove(&evicted);
+            }
+        }
+        self.latest.insert(key.clone(), frame);
+        self.order.push_back(key);
+    }
+
+    fn pop_next(&mut self) -> Option<Value> {
+        while let Some(key) = self.order.pop_front() {
+            if let Some(frame) = self.latest.remove(&key) {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    fn is_empty(&self) -> bool {
+        self.latest.is_empty()
+    }
+
+    fn remove_client(&mut self, client_id: &str) {
+        self.latest.retain(|(cid, _), _| cid != client_id);
+        self.order.retain(|(cid, _)| cid != client_id);
+    }
+
+    fn clear(&mut self) {
+        self.latest.clear();
+        self.order.clear();
+    }
 }
 
 /// 确实由 `register_channel` 分配过、随后被移除的合成 channel。
@@ -1127,6 +1178,8 @@ pub struct StarlinkHost {
     pairing: Mutex<Option<String>>,
     notify: tokio::sync::Notify,
     batch_notify: tokio::sync::Notify,
+    headless_frames: Mutex<HeadlessFrameQueue>,
+    headless_frame_notify: tokio::sync::Notify,
     relay_binary: AtomicBool,
     status: Mutex<HostStatus>,
     channels: Mutex<HashMap<u32, ChannelBinding>>,
@@ -1149,6 +1202,8 @@ impl StarlinkHost {
             pairing: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
             batch_notify: tokio::sync::Notify::new(),
+            headless_frames: Mutex::new(HeadlessFrameQueue::default()),
+            headless_frame_notify: tokio::sync::Notify::new(),
             relay_binary: AtomicBool::new(false),
             status: Mutex::new(HostStatus::default()),
             channels: Mutex::new(HashMap::new()),
@@ -1255,6 +1310,39 @@ impl StarlinkHost {
     fn emit_status(&self, app: &AppHandle) {
         let status = self.status(app);
         let _ = app.emit_to("main", EVENT_HOST_STATUS, status);
+    }
+
+    fn enqueue_headless_frame(&self, client_id: &str, payload: Value) {
+        if self.conn.lock().unwrap().is_none() {
+            return;
+        }
+        let scope = payload
+            .get("threadId")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("tabTag").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        let frame = json!({
+            "op": "event",
+            "event": crate::browser::cdp_direct::EV_FRAME,
+            "id": 0,
+            "payload": payload,
+            "clientId": client_id,
+        });
+        self.headless_frames.lock().unwrap().enqueue(client_id, &scope, frame);
+        self.headless_frame_notify.notify_one();
+    }
+
+    fn take_next_headless_frame(&self) -> Option<HostOutMsg> {
+        let (frame, has_more) = {
+            let mut q = self.headless_frames.lock().unwrap();
+            let next = q.pop_next();
+            (next, !q.is_empty())
+        };
+        if has_more {
+            self.headless_frame_notify.notify_one();
+        }
+        frame.map(HostOutMsg::Json)
     }
 
     fn send(&self, client_id: &str, mut frame: Value) -> bool {
@@ -1474,6 +1562,7 @@ impl StarlinkHost {
             terminals.detach_by_channel_ids(&dropped);
         }
         self.channel_batches.lock().unwrap().remove(client_id);
+        self.headless_frames.lock().unwrap().remove_client(client_id);
         self.client_active_threads.lock().unwrap().remove(client_id);
         let stale: Vec<String> = {
             let mut events = self.events.lock().unwrap();
@@ -1488,8 +1577,8 @@ impl StarlinkHost {
         };
         for event in stale {
             if let Some(sub) = self.events.lock().unwrap().remove(&event) {
-                if sub.event_id != 0 {
-                    app.unlisten(sub.event_id);
+                if let Some(id) = sub.event_id {
+                    app.unlisten(id);
                 }
             }
         }
@@ -1508,10 +1597,16 @@ impl StarlinkHost {
             let mut events = self.events.lock().unwrap();
             let sub = events.entry(event.to_string()).or_insert_with(|| EventSub {
                 clients: HashSet::new(),
-                event_id: 0,
+                event_id: None,
+                listening: false,
             });
             sub.clients.insert(client_id.to_string());
-            sub.event_id == 0
+            if !sub.listening {
+                sub.listening = true;
+                true
+            } else {
+                false
+            }
         };
         if needs_listen {
             let host = self.clone();
@@ -1527,14 +1622,31 @@ impl StarlinkHost {
                     .map(|sub| sub.clients.iter().cloned().collect())
                     .unwrap_or_default();
                 for client_id in targets {
-                    let _ = host.send(
-                        &client_id,
-                        json!({"op": "event", "event": name, "id": 0, "payload": payload}),
-                    );
+                    if name == crate::browser::cdp_direct::EV_FRAME {
+                        host.enqueue_headless_frame(&client_id, payload.clone());
+                    } else {
+                        let _ = host.send(
+                            &client_id,
+                            json!({"op": "event", "event": name, "id": 0, "payload": payload}),
+                        );
+                    }
                 }
             });
-            if let Some(sub) = self.events.lock().unwrap().get_mut(event) {
-                sub.event_id = event_id;
+            let unlisten_orphan = {
+                let mut events = self.events.lock().unwrap();
+                match events.get_mut(event) {
+                    Some(sub) if !sub.clients.is_empty() => {
+                        sub.event_id = Some(event_id);
+                        false
+                    }
+                    _ => {
+                        events.remove(event);
+                        true
+                    }
+                }
+            };
+            if unlisten_orphan {
+                app.unlisten(event_id);
             }
         }
         true
@@ -1547,7 +1659,7 @@ impl StarlinkHost {
                 Some(sub) => {
                     sub.clients.remove(client_id);
                     if sub.clients.is_empty() {
-                        events.remove(event).map(|removed| removed.event_id).unwrap_or(0)
+                        events.remove(event).and_then(|removed| removed.event_id)
                     } else {
                         return;
                     }
@@ -1555,8 +1667,8 @@ impl StarlinkHost {
                 None => return,
             }
         };
-        if event_id != 0 {
-            app.unlisten(event_id);
+        if let Some(id) = event_id {
+            app.unlisten(id);
         }
     }
 
@@ -1614,10 +1726,11 @@ impl StarlinkHost {
         }
         self.client_active_threads.lock().unwrap().clear();
         self.channel_batches.lock().unwrap().clear();
+        self.headless_frames.lock().unwrap().clear();
         let stale: Vec<EventSub> = self.events.lock().unwrap().drain().map(|(_, sub)| sub).collect();
         for sub in stale {
-            if sub.event_id != 0 {
-                app.unlisten(sub.event_id);
+            if let Some(id) = sub.event_id {
+                app.unlisten(id);
             }
         }
         self.set_connected(app, false, "");
@@ -1844,6 +1957,17 @@ impl StarlinkHost {
                         .await
                         .map_err(|_| "Starlink 发送超时".to_string())?
                         .map_err(|error| format!("Starlink 发送失败：{error}"))?;
+                }
+                // 无头浏览器实时预览帧：最低优先级 + 最新帧覆写合帧，绝不阻塞交互 RPC 或无限堆积内存。
+                _ = self.headless_frame_notify.notified() => {
+                    if let Some(msg) = self.take_next_headless_frame() {
+                        let zero_decompress = self.relay_binary.load(Ordering::Relaxed);
+                        let message = encode_out_msg(&msg, zero_decompress)?;
+                        timeout(WRITE_TIMEOUT, sink.send(message))
+                            .await
+                            .map_err(|_| "Starlink 发送超时".to_string())?
+                            .map_err(|error| format!("Starlink 发送失败：{error}"))?;
+                    }
                 }
             }
         }
@@ -3411,5 +3535,37 @@ mod tests {
         assert_eq!(read_disk_web_asset(&dist, "chat/123").unwrap().path, "index.html");
         assert_eq!(read_disk_web_asset(&dist, "assets/missing.js").unwrap_err().0, 404);
         assert!(read_disk_web_asset(&dist, "../other.js").is_err());
+    }
+
+    #[test]
+    fn headless_frame_queue_coalesces_latest_per_client_and_scope_without_starving_high_lane() {
+        let host = StarlinkHost::new();
+        let (high_tx, mut high_rx) = mpsc::unbounded_channel();
+        let (low_tx, mut low_rx) = mpsc::unbounded_channel();
+        *host.conn.lock().unwrap() = Some(HostConn { high_tx, low_tx });
+
+        host.enqueue_headless_frame("c1", json!({ "threadId": "t1", "tabTag": "H2", "image": "old-1" }));
+        host.enqueue_headless_frame("c1", json!({ "threadId": "t1", "tabTag": "H2", "image": "latest-1" }));
+        host.enqueue_headless_frame("c1", json!({ "threadId": "t2", "tabTag": "H3", "image": "latest-2" }));
+        host.enqueue_headless_frame("c2", json!({ "threadId": "t1", "tabTag": "H2", "image": "c2-frame" }));
+
+        // Must never push headless:frame onto high_tx or low_tx!
+        assert!(high_rx.try_recv().is_err());
+        assert!(low_rx.try_recv().is_err());
+
+        // Removing c2 drops only c2's pending frame.
+        host.headless_frames.lock().unwrap().remove_client("c2");
+
+        let Some(HostOutMsg::Json(f1)) = host.take_next_headless_frame() else { panic!("expected first frame") };
+        assert_eq!(f1["clientId"], "c1");
+        assert_eq!(f1["payload"]["threadId"], "t1");
+        assert_eq!(f1["payload"]["image"], "latest-1");
+
+        let Some(HostOutMsg::Json(f2)) = host.take_next_headless_frame() else { panic!("expected second frame") };
+        assert_eq!(f2["clientId"], "c1");
+        assert_eq!(f2["payload"]["threadId"], "t2");
+        assert_eq!(f2["payload"]["image"], "latest-2");
+
+        assert!(host.take_next_headless_frame().is_none());
     }
 }
