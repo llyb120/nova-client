@@ -1,3 +1,4 @@
+import { VegaHandoff } from "./VegaHandoff";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { isWebStarlinkMode } from "../starlink/env";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
@@ -68,7 +69,7 @@ export interface ComposerSessionUsage {
   badgeRef?: (el: HTMLSpanElement) => void;
 }
 
-export function Composer(props: { threadId?: string; focused?: boolean; sessionUsage?: ComposerSessionUsage } = {}) {
+export function Composer(props: { threadId?: string; focused?: boolean; vegaSource?: string; sessionUsage?: ComposerSessionUsage } = {}) {
   const threadId = () => props.threadId ?? state.currentId ?? "";
   const isFocused = () => props.focused !== false;
   const view = createThreadViewAccessor(threadId);
@@ -958,6 +959,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
           </Show>
         </Show>
         <div class="composer-actions">
+          <Show when={props.vegaSource}><VegaHandoff source={props.vegaSource} /></Show>
           <Show when={isWebStarlinkMode()}>
             <button
               type="button"

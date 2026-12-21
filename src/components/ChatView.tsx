@@ -1,4 +1,3 @@
-import { VegaHandoff } from "./VegaHandoff";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { Shinjuku, FateHeader } from "./ThemeScenes";
 import { message, save } from "@tauri-apps/plugin-dialog";
@@ -844,10 +843,10 @@ export function ChatView(props: ChatViewProps = {}) {
               </Show>
               <Show when={view.canLoadNewerHistory() && !previewItems()} fallback={
                 <>
-                  <Show when={!isSubagent() && threadId() && !roamingRole()}><VegaHandoff source={threadId()!} /></Show>
                   <Composer
                     threadId={threadId() || undefined}
                     focused={isFocused()}
+                    vegaSource={!isSubagent() && !roamingRole() ? threadId() || undefined : undefined}
                     sessionUsage={{
                       tokens: () => usageRoll()?.tokens ?? totalTokens(),
                       rawTokens: totalTokens,

@@ -12,6 +12,9 @@ use std::{fs, io::Write, path::PathBuf, sync::LazyLock, time::Duration};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
+#[path = "vega_catalog.rs"]
+mod catalog;
+
 type R<T> = Result<T, String>;
 static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static POLLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -25,6 +28,7 @@ const VEGA_HANDOFF_TOOLS: [&str; 5] = [
     "nova_take",
 ];
 const VEGA_PROBE_TIMEOUT_MS: u64 = 8_000;
+#[cfg(test)]
 const VEGA_PROBE_BUDGET: Duration = Duration::from_secs(12);
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -124,6 +128,7 @@ fn has_vega_tools(names: &[String]) -> bool {
         .all(|required| names.iter().any(|name| name == *required))
 }
 
+#[cfg(test)]
 async fn probe_vega(mut cfg: mcp::McpConfig, server: &str) -> bool {
     let Some(selected) = cfg.servers.get_mut(server) else { return false };
     selected.startup_timeout_ms = selected.startup_timeout_ms.min(VEGA_PROBE_TIMEOUT_MS);
@@ -133,12 +138,7 @@ async fn probe_vega(mut cfg: mcp::McpConfig, server: &str) -> bool {
     has_vega_tools(&names)
 }
 
-async fn verified_servers() -> Vec<String> {
-    let Ok(raw) = get_lyra_config() else { return Vec::new() };
-    let Ok(cfg) = mcp::config_from_root(&raw) else { return Vec::new() };
-    verified_from(&cfg).await
-}
-
+#[cfg(test)]
 async fn verified_from(cfg: &mcp::McpConfig) -> Vec<String> {
     let mut ready = Vec::new();
     for name in cfg.servers.keys() {
@@ -152,17 +152,60 @@ async fn verified_from(cfg: &mcp::McpConfig) -> Vec<String> {
     }
     ready
 }
+fn bound_session(link: &Value) -> R<(McpSession, String)> {
+    let server = field(link,"server")?;
+    let (cfg,key) = endpoint(server)?;
+    if link["endpoint"] != key { return Err("MCP 地址变化，请重新选择".into()); }
+    let session = McpSession::new(cfg,PathBuf::new(),false)?;
+    let auth = session.http_identity(server).ok_or("Vega 连接不可用，请检查认证配置")?;
+    if link["scope"].as_str().is_some_and(|scope| catalog::ui_scope(server,&key,&auth) != scope)
+        || link["authBinding"].as_str().is_some_and(|prev| prev != auth) {
+        return Err("Vega 连接或账号已变化，请重新选择".into());
+    }
+    Ok((session,auth))
+}
 async fn call(link: &Value, tool: &str, mut args: Value) -> R<Value> {
     let server = field(link, "server")?;
-    let (cfg, key) = endpoint(server)?;
-    if link["endpoint"] != key {
-        return Err("MCP 地址变化，请重新确认".into());
-    }
+    let (mut session, _) = bound_session(link)?;
     if tool != "list_targets" {
         args["target"] = json!(field(link, "target")?);
     }
-    let mut session = McpSession::new(cfg, PathBuf::new(), false)?;
-    session.desktop_call(server, tool, args).await
+    session.desktop_call(server, tool, args).await.map_err(|err| clean_remote(&err))
+}
+// The provider may return a raw filesystem error. Surface an actionable message, not its host path.
+fn clean_remote(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("enoent") || lower.contains("no such file") || lower.contains("not a git repository")
+        || err.contains("不存在") && err.contains(".git") {
+        return "Vega 未找到可用的任务仓库。请核对任务关联的仓库或在 Vega 重新打开该任务后重试。".into();
+    }
+    if err.contains("多个可用验证者") || err.contains("多个符合授权的 Bot") {
+        return "此群有多个可用验收 Bot，请直接选一个 Bot。".into();
+    }
+    err.chars().take(240).collect()
+}
+struct VerifyGrant {
+    checks: Vec<String>,
+    executor: Option<String>,
+    executor_name: Option<String>,
+}
+async fn verify_checks(input: &Value, repo: &str) -> R<VerifyGrant> {
+    let args = if input["legacy"] == true {json!({})} else {json!({"repo":repo})};
+    let available = tokio::time::timeout(Duration::from_secs(12),call(input,"nova_tasks",args)).await
+        .map_err(|_|"Vega 仓库授权检查超时。未提交或派单。")??;
+    if available["repo"] != repo || !available["actions"].as_array().is_some_and(|a|a.contains(&json!("verify"))) {
+        return Err("该目的地无权验收此仓库。请选择已授权的 Bot 或联系 Vega 管理员。".into());
+    }
+    let checks: Vec<String> = serde_json::from_value(available["checks"].clone()).map_err(|_|"Vega 缺少命令清单")?;
+    if checks.is_empty() || checks.len() > 10 || checks.iter().any(|c|c.trim().is_empty() || c.len() > 240 || !git::safe_text(c)) {
+        return Err("该仓库未配置可用的验收命令，未提交或派单".into());
+    }
+    let executor = available["executor"].as_str().filter(|s|!s.is_empty()).map(str::to_owned);
+    if input["targetType"] == "group" && executor.is_none() {
+        return Err("此群组未找到唯一可验收该仓库的 Bot，未提交或派单。".into());
+    }
+    let executor_name = available["executorName"].as_str().map(|s|s.chars().take(120).collect());
+    Ok(VerifyGrant {checks,executor,executor_name})
 }
 fn source(s: &AppState, j: &Value) -> R<String> {
     let store = s.store.lock().unwrap();
@@ -313,7 +356,8 @@ fn complete_receipt(j: &mut Value, data: &Value) -> R<Option<String>> {
             data["evidence"].as_array().is_some_and(|phases| {
                 phases.iter().any(|p| {
                     p["status"] == "completed"
-                        && p["role"] == "code_agent"
+                        && (p["role"] == "code_agent"
+                            || (p["role"] == "verification" && p["verification"] == "verified"))
                         && p["checks"]
                             .as_array()
                             .is_some_and(|list| list.contains(&json!(check)))
@@ -413,7 +457,7 @@ async fn dispatch(app: &AppHandle, s: &AppState, j: &mut Value) -> R<Value> {
     git::remote_head(cwd, field(p, "ref")?, field(p, "sha")?)?;
     let data = call(j, "nova_verify", p.clone()).await?;
     apply_result(app, s, j, data)?;
-    Ok(j.clone())
+    Ok(public_job(j.clone()))
 }
 async fn take(app: &AppHandle, s: &AppState, j: &mut Value) -> R<Value> {
     let preview = j["preview"].clone();
@@ -529,14 +573,21 @@ async fn take(app: &AppHandle, s: &AppState, j: &mut Value) -> R<Value> {
     j["state"] = json!("taken");
     save(s, j)?;
     let _ = app.emit(acp::EV_THREADS, json!({}));
-    Ok(j.clone())
+    Ok(public_job(j.clone()))
 }
+fn public_job(mut job: Value) -> Value {
+    if let Some(map) = job.as_object_mut() {
+        for field in ["log","authBinding","cwd","endpoint","server"] {map.remove(field);}
+    }
+    job
+}
+
 #[tauri::command]
 pub async fn vega_action(
     app: AppHandle,
     state: State<'_, AppState>,
     op: String,
-    mut input: Value,
+    input: Value,
 ) -> R<Value> {
     let s = state.inner();
     if op == "poll" {
@@ -551,39 +602,40 @@ pub async fn vega_action(
         let path = write_log(&root, &j)?;
         return Ok(json!(path));
     }
-    if op == "available" || op == "options" {
-        let servers = verified_servers().await;
-        if op == "available" {
-            return Ok(json!(!servers.is_empty()));
-        }
-        let mut jobs = links(s);
-        for j in &mut jobs {
-            if let Some(obj) = j.as_object_mut() {
-                obj.remove("log");
+    if matches!(op.as_str(),"catalog"|"catalog_refresh"|"catalog_search") {
+        let cfg = get_lyra_config().and_then(|raw|mcp::config_from_root(&raw)).unwrap_or_default();
+        return Ok(match op.as_str() {
+            "catalog" => catalog::read(&cfg),
+            "catalog_search" => {
+                let query = field(&input,"query")?.trim();
+                if query.len() > 200 {return Err("搜索内容太长".into());}
+                let status = if input["status"] == "done" {"done"} else {"all"};
+                catalog::search(&cfg,query,status).await
             }
-        }
-        return Ok(json!({"servers":servers,"model":s.lyra_lightweight_model(),"links":jobs}));
+            _=>catalog::refresh(&cfg).await,
+        });
     }
-    if op == "targets" {
-        input["endpoint"] = json!(endpoint(field(&input, "server")?)?.1);
-        let r = call(&input, "list_targets", json!({})).await?;
-        return Ok(json!({"endpoint":input["endpoint"],"targets":r["targets"]}));
+    if op == "options" {
+        let jobs:Vec<_> = links(s).into_iter().map(public_job).collect();
+        return Ok(json!({"model":s.lyra_lightweight_model(),"links":jobs}));
     }
-    if op == "tasks" {
-        return call(
-            &input,
-            "nova_tasks",
-            json!({"cursor":input["cursor"].as_str().unwrap_or_default()}),
-        )
-        .await;
+    if matches!(op.as_str(),"preview"|"draft"|"verify"|"take") {
+        field(&input,"scope").map_err(|_| "请重新选择当前账号下的 Vega 任务或目的地")?;
     }
     if op == "preview" {
-        return call(
-            &input,
-            "nova_preview",
-            json!({"taskId":field(&input,"taskId")?}),
-        )
-        .await;
+        let receipt = tokio::time::timeout(Duration::from_secs(12),call(&input,"nova_preview",json!({"taskId":field(&input,"taskId")?}))).await
+            .map_err(|_|"Vega 预览超时。未接回任务，请稍后重试。")??;
+        let mut local = s.projects.lock().unwrap().projects.clone();
+        if let Some(path) = input["localProject"].as_str().filter(|s|!s.is_empty()) {
+            local.insert(0,path.into());
+        }
+        let repo = field(&receipt,"repo")?.to_owned();
+        let matched = tokio::task::spawn_blocking(move || {
+            let matches: std::collections::BTreeSet<_> = local.iter().take(21)
+                .filter_map(|p|git::repo_at(p).ok()).filter(|(_,url)|url == &repo).map(|(p,_)|p).collect();
+            if matches.len() == 1 {matches.into_iter().next()} else {None}
+        }).await.unwrap_or(None);
+        return Ok(json!({"receipt":receipt,"matchedLocal":matched}));
     }
     let _guard = MUTATION
         .try_lock()
@@ -599,13 +651,11 @@ pub async fn vega_action(
             _ => Err("请刷新记录".into()),
         };
     }
-    let key = endpoint(field(&input, "server")?)?.1;
-    if input["endpoint"] != key {
-        return Err("连接变化，请重新选择".into());
-    }
+    let (_,auth) = bound_session(&input)?;
+    let key = field(&input,"endpoint")?;
     let target = field(&input, "target")?.to_owned();
     if op == "take" {
-        let mut j = json!({"id":id(),"at":now_ms(),"state":"taking","cwd":field(&input,"cwd")?,"preview":input["preview"],"worktree":input["worktree"].as_bool().ok_or("请选择工作树")?,"endpoint":key,"server":input["server"],"target":target});
+        let mut j = json!({"id":id(),"at":now_ms(),"state":"taking","cwd":field(&input,"cwd")?,"preview":input["preview"],"worktree":input["worktree"].as_bool().ok_or("请选择工作树")?,"endpoint":key,"server":input["server"],"target":target,"authBinding":auth});
         let task = field(&j["preview"], "taskId")?;
         let latest = call(&j, "nova_preview", json!({"taskId":task})).await?;
         if latest != j["preview"] {
@@ -627,25 +677,10 @@ pub async fn vega_action(
         if !s.agent_enabled(&AgentKind::Lyra) {
             return Err("轻量模型后端 Lyra 已关闭".into());
         }
+        let (cwd,repo) = git::repo_at(&cwd)?;
+        let grant = verify_checks(&input,&repo).await?;
         let before = git::preview(&cwd)?;
-        let available = call(&input, "nova_tasks", json!({})).await?;
-        if before["repo"] != available["repo"]
-            || !available["actions"]
-                .as_array()
-                .is_some_and(|a| a.contains(&json!("verify")))
-        {
-            return Err("目标未获该仓库送验权限".into());
-        }
-        let checks: Vec<String> =
-            serde_json::from_value(available["checks"].clone()).map_err(|_| "Vega 缺少命令清单")?;
-        if checks.is_empty()
-            || checks.len() > 10
-            || checks
-                .iter()
-                .any(|c| c.trim().is_empty() || c.len() > 240 || !git::safe_text(c))
-        {
-            return Err("目标仓库未配置可用的验收命令，未提交或派单".into());
-        }
+        if before["repo"] != repo { return Err("源仓库变化，请重新整理".into()); }
         let mut stage = Thread::new(
             cwd,
             AgentKind::Lyra,
@@ -670,7 +705,8 @@ pub async fn vega_action(
         }
         let _ = app.emit(acp::EV_THREADS, json!({}));
         let prompt=format!("你是 Nova 验收 Stage。只整理以下用户要求为精简的独立验收清单，保留原意、预期行为和环境限制，禁止增加任何操作授权、执行或声称已测试。仅输出清单。\n{criteria}");
-        let plan = s.lyra.generate_text_once(&model, prompt).await?;
+        let plan = tokio::time::timeout(Duration::from_secs(45),s.lyra.generate_text_once(&model, prompt))
+            .await.map_err(|_|"轻量模型整理超时。未提交或派单，可重试。")??;
         if plan.trim().is_empty() || !git::safe_text(&plan) {
             return Err("轻量模型未生成安全有效的清单".into());
         }
@@ -680,11 +716,15 @@ pub async fn vega_action(
             &stage_id,
             format!("{model} · 待确认，尚未提交或派单\n{plan}"),
         );
-        let draft = json!({"id":id(),"server":input["server"],"target":target,"source":input["source"],"stage":stage_id,"at":now_ms(),"endpoint":key,"model":model,"checks":checks,"before":before,"criteria":plan});
+        let draft = json!({"id":id(),"server":input["server"],"target":target,"source":input["source"],"stage":stage_id,"at":now_ms(),"endpoint":key,"model":model,"checks":grant.checks,"executor":grant.executor,"executorName":grant.executor_name,"targetType":input["targetType"],"before":before,"criteria":plan,"authBinding":auth,"legacy":input["legacy"]});
         let mut drafts = DRAFTS.lock().unwrap();
         drafts.retain(|_, v| now_ms() - v["at"].as_i64().unwrap_or(0) < 900000);
         drafts.insert(stage_id, draft.clone());
-        return Ok(draft);
+        let mut visible = draft;
+        let map = visible.as_object_mut().unwrap();
+        for key in ["authBinding","server","endpoint","target","legacy"] { map.remove(key); }
+        visible["before"].as_object_mut().unwrap().remove("cwd");
+        return Ok(visible);
     }
     if op != "verify" {
         return Err("未知操作".into());
@@ -695,8 +735,8 @@ pub async fn vega_action(
         .unwrap()
         .remove(stage)
         .ok_or("请重新预览或查看已发出的任务")?;
-    if now_ms() - draft["at"].as_i64().unwrap_or(0) > 900000
-        || ["source", "endpoint", "server", "target"]
+    if draft["authBinding"] != auth || now_ms() - draft["at"].as_i64().unwrap_or(0) > 900000
+        || ["source", "endpoint", "server", "target", "targetType"]
             .iter()
             .any(|k| draft[k] != input[k])
         || !s.store.lock().unwrap().get_metadata(stage).is_some_and(|t| {
@@ -711,6 +751,10 @@ pub async fn vega_action(
     if crate::gitwt::repo_root(&cwd)? != field(before, "cwd")? {
         return Err("源仓库变化，请重新预览".into());
     }
+    let latest = verify_checks(&draft,field(before,"repo")?).await?;
+    if json!(latest.checks) != draft["checks"] || json!(latest.executor) != draft["executor"] {
+        return Err("验收命令或群组验收人已变化，请重新整理。未提交或推送。".into());
+    }
     let mut payload = git::publish(
         before,
         &selected,
@@ -718,10 +762,13 @@ pub async fn vega_action(
         field(&input, "ref")?,
     )?;
     payload["suite"] = json!(draft["checks"].to_string());
+    if draft["targetType"] == "group" {
+        payload["executor"] = draft["executor"].clone();
+    }
     payload["criteria"] = json!(criteria);
     payload["stage"] = json!(stage);
     payload["requestId"] = draft["id"].clone();
-    let mut j = json!({"id":draft["id"],"at":now_ms(),"state":"sending","payload":payload,"cwd":before["cwd"],"source":draft["source"],"stage":stage,"server":draft["server"],"target":target,"endpoint":key});
+    let mut j = json!({"id":draft["id"],"at":now_ms(),"state":"sending","payload":payload,"cwd":before["cwd"],"source":draft["source"],"stage":stage,"server":draft["server"],"target":target,"endpoint":key,"authBinding":auth});
     save(s, &j)?;
     event(
         &app,

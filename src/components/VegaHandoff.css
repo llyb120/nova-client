@@ -1,17 +1,29 @@
 .vega-trigger {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-elev);
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  gap: 5px;
+  width: max-content;
+  height: 30px;
+  padding-inline: 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
   color: var(--text-muted);
   cursor: pointer;
-  padding: 5px 10px;
-  margin: 5px 0;
   font: inherit;
   font-size: 12px;
+  white-space: nowrap;
 }
-.vega-trigger:hover {
-  color: var(--accent);
-  border-color: currentColor;
+.vega-trigger:hover, .vega-trigger:focus-visible {
+  color: var(--text);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+@media (max-width: 560px) {
+  .vega-trigger { width: 30px; padding: 0; }
+  .vega-trigger span { display: none; }
 }
 .modal.vega-dialog {
   width: min(680px, 94vw);
@@ -75,4 +87,36 @@
 .vega-error {
   color: var(--danger, #d96550);
   white-space: pre-wrap;
+}
+
+.vega-filters { grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); }
+.vega-task-list {
+  display: grid;
+  gap: 3px;
+  max-height: min(39vh, 320px);
+  overflow: auto;
+  padding: 2px;
+}
+.vega-task {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  gap: 1px 8px;
+  width: 100%;
+  min-width: 0;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+.vega-task:hover, .vega-task[aria-pressed="true"] {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.vega-task small { color: var(--text-muted); }
+@media (max-width: 430px) {
+  .vega-dialog .modal-foot { flex-wrap: wrap; gap: 6px; }
+  .vega-filters { grid-template-columns: minmax(0, 3fr) minmax(85px, 2fr); }
 }

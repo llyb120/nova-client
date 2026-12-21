@@ -102,7 +102,7 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
         let mut log = records.lock().unwrap();
         log.push(json!({"method":m["method"],"id":m["id"],"session":headers.get("mcp-session-id"),
             "version":headers.get("mcp-protocol-version"),"authorized":headers.get("authorization").is_some_and(|v| v == "Bearer private-http-token"),
-            "workspace":headers.get("x-workspace"),"desktopHeader":headers.get("x-nova-desktop"),
+            "tool":m["params"]["name"],"arguments":m["params"]["arguments"],"workspace":headers.get("x-workspace"),"desktopHeader":headers.get("x-nova-desktop"),
             "validReply":m["id"] == "from-server" && m["error"]["code"] == -32601 && m.get("result").is_none()}));
         log.iter().filter(|v| v["method"] == m["method"]).count()
     };
@@ -184,6 +184,29 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
         } else {
             json!({"tools":[{"name":"lookup","description":"HTTP lookup","inputSchema":{"type":"object","description":"HTTP_SCHEMA_ONLY"}}],"nextCursor":"second"})
         }
+    } else if matches!(mode,"handoff_catalog"|"handoff_legacy") {
+        let args = &m["params"]["arguments"];
+        let mode_unknown = mode == "handoff_legacy" && args["mode"].is_string();
+        let payload = if mode_unknown {
+            json!({"error":"unsupported"})
+        } else if m["params"]["name"] == "list_targets" {
+            json!({"targets":[{"id":"bot","name":"Legacy Bot","type":"employee"}]})
+        } else if args["mode"] == "destinations" {
+            json!({"targets":[{"id":"bot","type":"employee","name":"Fixture","canVerify":true,"cwd":"/secret/local-path"}]})
+        } else if args["mode"] == "catalog" {
+            if args["query"] == "old" {
+                json!({"tasks":[{"taskId":"archive","title":"old","source":"employee","target":"bot","status":"done","canTake":false}]})
+            } else if args["cursor"] != "next" {
+                json!({"tasks":[],"nextCursor":"next"})
+            } else {
+                json!({"tasks":[{"taskId":"done","title":"done","source":"employee","target":"bot","status":"done","canTake":false,"cwd":"/secret/local-path"}]})
+            }
+        } else if args["cursor"] != "next" {
+            json!({"repo":"https://example.test/repo","checks":["npm test"],"actions":["read","verify","take"],"tasks":[],"cursor":"next"})
+        } else {
+            json!({"tasks":[{"taskId":"legacy-done","title":"done","status":"done"}]})
+        };
+        json!({"content":[{"type":"text","text":payload.to_string()}],"isError":mode_unknown})
     } else if mode == "handoff" && m["params"]["name"] == "nova_tasks" {
         json!({"content":[{"type":"text","text":json!({"tasks":[]}).to_string()}]})
     } else {
