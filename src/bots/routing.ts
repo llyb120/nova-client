@@ -29,7 +29,7 @@ export function latestVisibleHumanTurn(bot: Pick<Bot, "tasks" | "lines">): Bot["
 }
 
 function taskChoice(task: Task): RouteChoice {
-  return { kind: "task", id: task.id, title: publicText(task.title).slice(0, 100), phase: task.phase };
+  return { kind: "task", id: task.id, title: publicText(task.matter?.title ?? task.title).slice(0, 100), phase: task.phase };
 }
 
 const genericShortInput = /^(?:看看|看下|查一下|查下|再查下|查查|实现|修复|修改|测试|处理|确认|好的?|可以|行|继续|补充|追加|开始|结束|完成|什么|怎么|为什么|帮我|请)$/;
@@ -49,8 +49,16 @@ export function buildRouting(
   input: string,
   namedMatches: RouteChoice[] = [],
 ) {
-  const own = bot.tasks.filter(t => t.linked).map(taskChoice);
-  const byId = new Map(own.map(t => [t.id, t]));
+  // A matter is one routing choice, regardless of how many sessions ran.
+  const steps = bot.tasks.filter(t => t.linked || t.phase === "starting");
+  const key = (t: Task) => t.matter?.id ?? t.chain?.id ?? t.id;
+  const latest = new Map<string, RouteChoice>();
+  for (const t of steps) {
+    latest.delete(key(t));
+    latest.set(key(t), taskChoice(t));
+  }
+  const own = [...latest.values()];
+  const byId = new Map(steps.map(t => [t.id, latest.get(key(t))!]));
   const named = sessionNameInInput(input);
   const comparable = normalize(input);
   let matches = own.filter(t => {

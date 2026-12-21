@@ -108,7 +108,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "仅在用户要求执行复杂工作时调用。询问进展、讨论、简单查询、寒暄、对助手的反馈都直接回答。context / acceptance 仅摘录本事项最近对话中的必要文件、约束和验收原文；不传记忆、回执、其他任务或工具输出。不得绕过权限或把咨询当成动手。",
+            Self::Delegate => "用户要求调查原因、核对多个来源、运行工具或实际改动时，立即单独调用。只读调查用 delivery=answer。咨询、反馈、进度和单次快查不派发。context / acceptance 仅摘录本事项最近对话中的必要文件、约束和验收原文；不传记忆、回执、其他任务或工具输出。不得绕过权限或把咨询当成动手。",
         }
     }
     fn schema(self) -> Value {
@@ -160,11 +160,50 @@ pub fn definitions() -> impl Iterator<Item = (&'static str, &'static str, Value)
         .map(|&kind| (kind.name(), kind.description(), kind.schema()))
 }
 
+pub fn brain_tools() -> Vec<crate::lyra::tools::Tool> {
+    use crate::lyra::tools::Tool;
+    let mut tools: Vec<_> = definitions().map(|(name, description, parameters)| Tool {
+        name, description: description.into(), parameters,
+    }).collect();
+    tools.push(Tool {
+        name: "query_history",
+        description: "查询 Nova 历史会话的公开消息与标题。用用户提到的关键词，空字符串表示最近会话。单独调用，结果由客户端直接展示。".into(),
+        parameters: json!({"type":"object","properties":{"query":{"type":"string","maxLength":120}},
+            "required":["query"],"additionalProperties":false}),
+    });
+    tools.push(Tool {
+        name: "ask_user",
+        description: "只有缺少会影响执行的关键决定时才单独调用，提出一个简短问题，可给出选项。不要询问密码或令牌。".into(),
+        parameters: json!({"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":360},
+            "options":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":100}}},
+            "required":["question"],"additionalProperties":false}),
+    });
+    tools
+}
+
+#[cfg(test)]
 pub fn delegate_tool() -> crate::lyra::tools::Tool {
     crate::lyra::tools::Tool {
         name: Kind::Delegate.name(),
         description: Kind::Delegate.description().into(),
         parameters: Kind::Delegate.schema(),
+    }
+}
+
+pub fn conversational_action(name: &str) -> bool {
+    matches!(name, "delegate_work" | "query_history" | "ask_user")
+}
+
+pub fn validate_action(name: &str, args: &Value) -> Result<(), &'static str> {
+    let Some(obj) = args.as_object() else { return Err("需要结构化参数"); };
+    match name {
+        "delegate_work" => validate_delegate(args),
+        "query_history" if obj.len() == 1 && args["query"].as_str().is_some_and(|q| q.chars().count() <= 120) => Ok(()),
+        "ask_user" if obj.keys().all(|k| matches!(k.as_str(), "question" | "options"))
+            && args["question"].as_str().is_some_and(|q| !q.trim().is_empty() && q.chars().count() <= 360)
+            && obj.get("options").is_none_or(|v| v.as_array().is_some_and(|a| a.len() <= 6 &&
+                a.iter().all(|o| o.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 100)))) => Ok(()),
+        _ => Err("请核对查询或提问的参数，不要添加其他指令。"),
     }
 }
 
@@ -596,6 +635,15 @@ pub async fn explicit_drive_root(drive: String, only: String) -> Result<Probe, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conversation_actions_cannot_name_a_thread_or_run_a_command() {
+        assert!(validate_action("ask_user", &json!({"question":"格式？","options":["CSV","JSON"]})).is_ok());
+        assert!(validate_action("ask_user", &json!({"question":"  "})).is_err());
+        assert!(validate_action("query_history", &json!({"query":"配置"})).is_ok());
+        assert!(validate_action("query_history", &json!({"query":"","threadId":"other"})).is_err());
+        assert!(validate_action("bash", &json!({"command":"echo"})).is_err());
+    }
+
     #[test]
     fn schemas_only_allow_typed_operations() {
         let advertised = definitions().map(|(name, _, _)| name).collect::<Vec<_>>();

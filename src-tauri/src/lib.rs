@@ -6176,6 +6176,7 @@ pub fn run() {
             bot_history::personal_bot_store,
             personal_bot::claim_bot_input,
             personal_bot::bot_work_status,
+            personal_bot::bot_brain_turn,
             personal_bot::bot_inspect_session,
             personal_bot::bot_mark_brain_thread,
             personal_bot::bot_rollback_brain_turn,

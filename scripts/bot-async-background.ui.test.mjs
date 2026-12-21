@@ -218,7 +218,7 @@ try {
     const afterFast = structuredClone(rt.bots().find(b => b.id === id));
 
     // 2. A deliberate research delegation frees the persistent brain.
-    //    and silently hands off to a brand-new work session using the INFERRED history executor!
+    //    and acknowledges a new work session using the inferred history executor.
     const liveObserved = [];
     const pollLive = setInterval(() => {
       const l = rt.getBotLive(id);
@@ -278,7 +278,7 @@ try {
   // 2. Explicit delegation does not cancel or rewrite the original turn.
   assert.equal(result.rollbacks.length, 0);
   assert.equal(result.afterHandoff.brainThreadId, brainId, "Bot keeps the EXACT SAME persistent brainThreadId (no fork!)");
-  assert.equal(result.afterHandoff.pending, undefined, "Bot must be unblocked after silent handoff");
+  assert.equal(result.afterHandoff.pending, undefined, "Bot must be unblocked after handoff");
   assert.equal(result.workerCreates.length, 1);
   assert.equal(result.workerCreates[0].model, "test/override/variant/high", "background worker uses inferred history executor, NOT Bot's lightweight brain model");
   assert.equal(result.workerPrompts.length, 1);
@@ -286,9 +286,10 @@ try {
   assert.equal(result.workerPrompts[0].uiItems[0].text, "扫描整个D盘占用空间", "background work session shows raw user input only");
   assert.match(result.workerPrompts[0].text, /重新列出d盘目录/);
   assert.doesNotMatch(result.workerPrompts[0].text, /D 盘一级目录|code|tmp/);
-  // Silent UX: no transition notice bubble and zero tool calls exposed in Bot live status
-  assert.equal(result.afterHandoff.lines.length, result.afterFast.lines.length + 1);
-  assert.equal(result.afterHandoff.lines.at(-1).role, "user");
+  assert.equal(result.afterHandoff.lines.length, result.afterFast.lines.length + 2);
+  assert.equal(result.afterHandoff.lines.at(-2).role, "user");
+  assert.equal(result.afterHandoff.lines.at(-1).workUpdate, "dispatch");
+  assert.equal(result.afterHandoff.lines.at(-1).task, result.afterHandoff.tasks[0].id);
   assert.ok(result.liveObserved.every(l => !l.tools?.length && !/正在执行|bash|扫描/.test(l.phase || "")), "Bot live status must never expose tool calls");
 
   // 3. Concurrent chat message reuses the EXACT SAME persistent brainThreadId without re-seeding
@@ -306,7 +307,7 @@ try {
   const doneLine = result.afterComplete.lines.at(-1);
   assert.equal(doneLine.workUpdate, undefined, "completed background reply looks like a natural assistant bubble");
   assert.equal(doneLine.task, undefined, "completed silent background reply hides '打开工作会话' link");
-  assert.equal(doneLine.replyTo.id, result.afterHandoff.lines.at(-1).id, "late answer quotes its own request");
+  assert.equal(doneLine.replyTo.id, result.afterHandoff.lines.at(-2).id, "late answer quotes its own request");
   assert.match(doneLine.text, /42 GB/);
   assert.match(doneLine.text, /3 GB/);
   assert.doesNotMatch(doneLine.text, /· 完成|验证：未报告/);

@@ -31,7 +31,8 @@ try {
         const t={...await base(cmd,a), id:crypto.randomUUID(),botBrain:true,items:[]}; brains.set(t.id,t);log.push(["brain"]);return structuredClone(t);
       }
       if(cmd==="send_prompt" && brains.has(a.threadId)){
-        const t=brains.get(a.threadId),n=t.items.length;
+        const t=brains.get(a.threadId);
+        const n=t.items.push({id:t.items.length+1,type:"user",text:a.text});
         log.push(["model",a.text.slice(a.text.lastIndexOf("【用户消息】"))]);
         const request=a.text.slice(a.text.lastIndexOf("【用户消息】")).split("\n").at(-1);
         const deny=request==="检查模拟授权失败";

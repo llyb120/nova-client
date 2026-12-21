@@ -250,7 +250,7 @@ impl LyraRuntime {
         // `/team:<name>`：显式追加团队 skill 到本会话（仅本会话生效）。
         // 开头引用的技能找不到（未配置中转站/已关闭团队 Skills/不存在）就直接报错，不白跑模型。
         let requested_team = crate::lyra::prompt::extract_team_skill_names(&text);
-        if !requested_team.is_empty() {
+        if !bot_brain && !requested_team.is_empty() {
             let leading_team = crate::lyra::prompt::leading_team_skill_names(&text);
             // 先全部校验/落地，任一开头的 /team: 失败就整体放弃，一条也不追加（原子性）。
             let mut resolved: Vec<crate::lyra::prompt::Skill> = Vec::new();
@@ -1442,7 +1442,9 @@ fn map_tool_call(value: &Value) -> ToolCall {
         kind: match tool {
             "bash" | "shell" => "execute",
             "delegate_work" => "bot_dispatch",
-            "read" | "load_skill" => "read",
+            "query_history" => "bot_history",
+            "ask_user" => "bot_ask",
+            "read" | "load_skill" | "file_info" | "list_directory" | "git_head" => "read",
             "edit" | "write" => "edit",
             "grep" | "find" | "ls" | "glob" => "search",
             _ => "other",

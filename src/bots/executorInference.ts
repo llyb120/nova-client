@@ -1,4 +1,4 @@
-import type { BotBrainConfig } from "./conversation.ts";
+import type { BotBrainConfig, Task } from "./conversation.ts";
 import type { Memory } from "./memory.ts";
 import { publicText, sensitive } from "./privacy.ts";
 import type { SessionProfile } from "../newSession";
@@ -289,7 +289,9 @@ function sessionToExecutor(
     const byId = session.terminalConfig?.menuItemId
       ? cliPresets.find(p => p.id === session.terminalConfig?.menuItemId)
       : undefined;
-    const preset = byId ?? (mode ? cliPresets.find(p => p.mode === mode) : undefined);
+    if (session.terminalConfig?.menuItemId && !byId) return undefined;
+    const compatible = cliPresets.filter(p => p.mode === mode);
+    const preset = byId ?? (compatible.length === 1 ? compatible[0] : undefined);
     if (!preset) return undefined;
     return {
       key: `cli:${preset.id}`,
@@ -335,7 +337,8 @@ function pickFromHistoryBucket(
     if (rank >= 20) break;
     const mapped = sessionToExecutor(s, cliPresets, availableModelSet, reason);
     if (!mapped) continue;
-    const baseWeight = s.personalWork ? 0.6 : 1.0;
+    // A Bot must not teach itself that its own default is a user habit.
+    const baseWeight = s.personalWork ? 0.1 : 1.0;
     const delta = baseWeight / (1 + rank * 0.45) + (rank === 0 ? 0.25 * baseWeight : 0);
     const prev = scores.get(mapped.key);
     if (prev) prev.score += delta;
@@ -349,7 +352,25 @@ function pickFromHistoryBucket(
   return best?.executor;
 }
 
-export function inferWorkExecutor(ctx: ExecutorInferenceContext, targetCwd = ""): InferredExecutor | undefined {
+// Match the current instruction independently of memory and prior turns.
+// For an ambiguous CLI family, prefer the preset the user uses in this project.
+export function requestedExecutor(ctx: ExecutorInferenceContext, cwd = "") {
+  if (ctx.simpleMode) return;
+  const presets = ctx.terminalMenuItems.filter(m => m.name.trim() && m.mode && m.mode !== "command");
+  const matches = presets.filter(p => matchExecutorInText(ctx.input, [p], [], true, "context"));
+  if (matches.length > 1) {
+    const named = matches.filter(p => findTokenMatch(ctx.input, p.name.trim()));
+    if (named.length === 1) return matchExecutorInText(ctx.input, named, [], true, "context");
+    const ids = new Set(matches.map(p => p.id));
+    const history = ordinarySessions(ctx.sessions).filter(t => t.terminalThread && ids.has(t.terminalConfig?.menuItemId ?? ""));
+    const project = history.filter(t => cwd && normPath(t.cwd) === normPath(cwd));
+    const preferred = pickFromHistoryBucket(project.length ? project : history, matches, new Set(), "project_history");
+    if (preferred) return { ...preferred, reason: "context" as const };
+  }
+  return matchExecutorInText(ctx.input, presets, ctx.availableModels, true, "context");
+}
+
+export function inferWorkExecutor(ctx: ExecutorInferenceContext, targetCwd = "", previous?: Task): InferredExecutor | undefined {
   if (ctx.simpleMode && ctx.simpleTarget?.model?.trim()) {
     return {
       agentKind: ctx.simpleTarget.agentKind === "antigravity" ? "antigravity" : "lyra",
@@ -363,11 +384,15 @@ export function inferWorkExecutor(ctx: ExecutorInferenceContext, targetCwd = "")
   const cliPresets = ctx.terminalMenuItems.filter(m => m.name.trim() && m.mode && m.mode !== "command");
   const availableModelSet = new Set(ctx.availableModels.map(m => m.value).filter(Boolean));
 
-  // 1. Explicit executor mention in current input or recent user context.
-  const contextTexts = [ctx.input, ...(ctx.recentUserLines ?? []).slice(-2).reverse()].filter(Boolean);
-  for (const text of contextTexts) {
-    const matched = matchExecutorInText(text, cliPresets, ctx.availableModels, true, "context");
-    if (matched) return matched;
+  // An executor named in an unrelated previous message is not a preference.
+  const requested = requestedExecutor(ctx, targetCwd);
+  if (requested) return requested;
+  if (previous) {
+    const same = sessionToExecutor({
+      id: previous.id, ...previous.target, terminalThread: !!previous.terminal,
+      terminalConfig: { menuItemId: previous.menuId, mode: previous.terminal },
+    }, cliPresets, availableModelSet, "project_history");
+    if (same) return same.executor;
   }
 
   // 2. User habits recorded in Bot memory (project-scoped first, then global).

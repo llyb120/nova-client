@@ -2487,7 +2487,7 @@ export async function createTerminalThread(
     if (typeof noteNewRemoteTerminal === "function") noteNewRemoteTerminal(t.id);
     if (typeof prestartTerminalThread === "function") prestartTerminalThread(meta, { allowRemote: true });
   }
-  const stayFocused = state.currentId === initialCurrentId;
+  const stayFocused = !background && state.currentId === initialCurrentId;
   if (stayFocused) {
     ++openThreadRequest;
     flush(() => {
@@ -2528,7 +2528,7 @@ export async function createTerminalThread(
         }
         s.running[t.id] = false;
       });
-      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+      if (!background) createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
         activateColumnFocus: false,
       });
     });

@@ -87,6 +87,23 @@ export function nativeFixture() {
           const action = chat ? "chat" : input.startsWith("用 CSV") ? "continue" : "start";
           return JSON.stringify({ action, title: input.slice(0, 20), reply: chat ? "这是讨论回复。" + "示例\n".repeat(20) : "" });
         }
+        case "bot_brain_turn": {
+          const brain = await window.__TAURI_INTERNALS__.invoke("get_thread", { threadId: args.threadId });
+          if (!brain?.botBrain || brain.terminalThread) return null;
+          const items = [];
+          let matched = false;
+          for (const item of brain.items.filter(i => i.id > args.after)) {
+            if (item.type === "user") {
+              if (matched || !item.text.endsWith("【用户消息】\n" + args.expected)) return null;
+              matched = true;
+            } else if (item.type !== "thought") items.push(item);
+            if (item.type === "turn") {
+              if (!matched) return null;
+              break;
+            }
+          }
+          return { running: brain.running, items };
+        }
         case "bot_inspect_session": {
           return t ? { cursor: t.items.length, running: t.running, target: {agentKind:t.agentKind,model:t.model}, report:null } : null;
         }

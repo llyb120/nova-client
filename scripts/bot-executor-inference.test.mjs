@@ -163,3 +163,20 @@ test("simpleMode enforces managed target and read-only tool classifier blocks mu
   assert.doesNotMatch(clues, /sk-1234567890/);
   assert.doesNotMatch(clues, /mutated/);
 });
+
+test("a new step keeps a valid executor but an explicit change follows project preset history", () => {
+  const project = "/projects/app";
+  const alternate = { ...cliItems[1], id: "agy-work", name: "Work" };
+  const previous = { id: "one", terminal: "codex", menuId: "cli-codex", target: {agentKind:"lyra",model:"gpt-5.4"} };
+  const ctx = baseCtx({
+    input: "再查一下",
+    terminalMenuItems: [...cliItems, alternate],
+    sessions: [
+      { id: "elsewhere", cwd: "/projects/docs", updatedAt: 10, terminalThread: true, terminalConfig: {mode:"antigravity", menuItemId:"cli-agy"} },
+      { id: "here", cwd: project, updatedAt: 5, terminalThread: true, terminalConfig: {mode:"antigravity", menuItemId:"agy-work"} },
+    ],
+  });
+  assert.equal(inferWorkExecutor(ctx, project, previous).terminalMenuId, "cli-codex");
+  assert.equal(inferWorkExecutor({...ctx,input:"用反重力cli做，再查一下"}, project, previous).terminalMenuId, "agy-work");
+  assert.equal(inferWorkExecutor(ctx, project, {...previous,menuId:"retired"}).terminalMenuId, "agy-work");
+});

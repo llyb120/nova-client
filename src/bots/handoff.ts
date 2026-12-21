@@ -59,7 +59,7 @@ export function resolveHandoff(raw: NativeHandoff, bot: Bot, request: string, in
       if (ref && ref.kind !== "message" && ref.title.includes(quote)) continue;
       if (!texts.some(s => s.includes(quote))) {
         // On an explicit user-confirmed continuation (e.g. clicking a task choice or quote-replying a task),
-        // the target session already has its own transcript; drop benign model paraphrases unless they touch
+        // the host supplies the original goal; drop benign model paraphrases unless they touch
         // private/other-task data, instead of refusing the user's explicit continuation.
         if (lenientExplicitContinue && !forbidden.some(f => f.includes(quote))) continue;
         return;
@@ -86,7 +86,7 @@ export function resolveHandoff(raw: NativeHandoff, bot: Bot, request: string, in
       (/^(?:做|就这么做|按方案来|行|好的?|可以|确认|do (?:it|that)|go ahead|ok(?:ay)?)[。！!. ]*$/i.test(input) ||
        /(?:[这那](?:两|几|个|些|份|组)(?:个|份)?(?:配置)?(?:文件|设置|需求|改动)|\b(?:those|these) (?:two |three )?(?:files|configs|changes)\b)/i.test(input)) &&
       !/[\w-]+\.[a-z][\w-]*/i.test(input)) return ask();
-  if (result.action === "start" && p.delivery === "answer") result.background = true;
+  if (p.delivery === "answer") result.background = true;
   if (context.length) result.brief = context.join("\n");
   if (acceptance.length) result.acceptance = acceptance.join("\n");
   if (result.action === "start" && typeof p.cwd === "string" && p.cwd) {
@@ -109,10 +109,10 @@ export async function checkNewGoal(
   check: (context: string) => Promise<string>,
 ): Promise<Decision> {
   if (proposed.action !== "start" || standalone.test(input) ||
-      (bot.brain && bot.brain.mode !== "lightweight")) return proposed;
+      bot.brain?.mode === "lyra") return proposed;
   const previous = route.previous;
   if (!previous && workWords.test(input)) return proposed;
-  const task = previous && bot.tasks.find(t => t.id === previous.id && t.linked);
+  const task = previous && bot.tasks.find(t => t.id === previous.id && (t.linked || t.phase === "starting"));
   const context = sources(bot, request, task?.id).slice(0, 4).reverse()
     .map(s => ({role:s.role, text:s.text.slice(0, 360)}));
   const focus = task && {

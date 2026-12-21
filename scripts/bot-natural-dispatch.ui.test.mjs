@@ -32,6 +32,7 @@ try {
       if(cmd==="send_prompt" && brains.has(a.threadId)){
         const t=brains.get(a.threadId),input=a.text.slice(a.text.lastIndexOf("【用户消息】")).split("\n").at(-1);
         const push=item=>t.items.push({id:t.items.length+1,...item});
+        push({type:"user",text:a.text});
         if(["继续补上边界测试","配置文件","继续核查附带的文档"].includes(input)){
           push({type:"tool",kind:"bot_dispatch",status:"completed",rawInput:{action:"continue"}});
           push({type:"turn",stopReason:"bot_handoff"});
@@ -95,19 +96,23 @@ try {
     const options={kind:"send",id,request,revision:(await read()).bot.revision,text:"能再把默认值统一一下吗？",images:[{name:"example.txt",mimeType:"text/plain",data:"dGVzdA=="}]};
     const ack=await window.viewerBotAction(options);await idle();
     const again=await window.viewerBotAction(options);await idle();
-    const workInputs=window.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===work);
+    const workInputs=window.calls.filter(c=>c.cmd==="send_prompt" && window.calls.some(t=>t.botLink?.requestId===c.threadId));
     const readReq={kind:"send",id,revision:(await read()).bot.revision,request:crypto.randomUUID(),text:"帮我看看这个小配置里写了什么",images:[]};
     await window.viewerBotAction(readReq);await idle();
-    return {ack,again,workInputs,starts:window.calls.filter(c=>c.botLink).length,tail:(await read()).bot.lines.at(-1).text};
+    return {ack,again,workInputs,tasks:(await read()).bot.tasks,starts:window.calls.filter(c=>c.botLink).length,tail:(await read()).bot.lines.at(-1).text};
   },{id,work});
-  assert.equal(remote.ack,true);assert.equal(remote.again,true);assert.equal(remote.starts,1);assert.equal(remote.workInputs.length,2);
+  assert.equal(remote.ack,true);assert.equal(remote.again,true);assert.equal(remote.starts,2);assert.equal(remote.workInputs.length,2);
+  assert.notEqual(remote.workInputs[1].threadId,work);
+  assert.deepEqual(remote.tasks.map(t=>t.matter.id),[work,work]);
+  for(const value of [action,fileA,fileB,brief,accept]) assert.ok(remote.workInputs[1].text.includes(value),value);
+  assert.ok(remote.tasks.every(t=>!("sourceNotes" in t)),"host-only handoff notes stay on the host");
   assert.equal(remote.workInputs[1].images[0].data,"dGVzdA==");assert.match(remote.workInputs[1].text,/能再把默认值统一一下吗/);
   assert.equal(remote.tail,"mode=local");
   await sendDesktop("按前面讨论的范围，把平台配置也一起改掉吧。","我没能确定你指的是哪一项。能给我一个关键词吗？");
-  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.botLink).length),1,"text fallback must not leak another work brief");
+  assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.botLink).length),2,"text fallback must not leak another work brief");
   const choices = await page.evaluate(async({id,work})=>{
     const rt=await import("/src/bots/runtime.ts");
-    const inputs=()=>window.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===work);
+    const inputs=()=>window.calls.filter(c=>c.cmd==="send_prompt" && window.calls.some(t=>t.botLink?.requestId===c.threadId));
     const tail=()=>rt.bots().find(b=>b.id===id).lines.at(-1);
     await rt.send(id,"先聊下天文学");
     await rt.send(id,"继续补上边界测试");
@@ -120,9 +125,10 @@ try {
     await rt.send(id,"继续核查附带的文档",undefined,crypto.randomUUID(),[],opt);
     return {question, forwarded, count:inputs().length, missing:tail()};
   },{id,work});
-  assert.equal(choices.question.routeChoices.candidates[0].id,work);
+  assert.equal(choices.question.routeChoices.candidates.length,1);
+  assert.equal(choices.question.routeChoices.candidates[0].id,remote.workInputs[1].threadId);
   assert.equal(choices.forwarded.displayText,"继续补上边界测试","a named choice forwards the unresolved goal, not the name");
   assert.equal(choices.count,3);
   assert.match(choices.missing.text,/附件/);
-  console.log("PASS Nova composer: advice/no dispatch + polite request/grounded worker prompt; paired Starlink host: automatic original-session continuation, attachment, replay, direct quick answer");
+  console.log("PASS Nova composer: advice/no dispatch + polite request/grounded worker prompt; paired Starlink host: new sessions grouped into one matter, attachment, replay, direct quick answer");
 } finally {store.close();await browser?.close();await server.close();}

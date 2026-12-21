@@ -68,7 +68,7 @@ export async function startNewSession(
     }
     assertActive?.(); // Checking a terminal preset can be asynchronous.
     const preset = terminalMenu(terminalMenuId)!;
-    return createTerminalThread(cwd, preset, { text: quote ? prompt : input.text, images }, delegate, null, link);
+    return createTerminalThread(cwd, preset, { text: quote ? prompt : input.text, images }, delegate, null, link, !!options?.background && preset.mode !== "command");
   }
   if (!isSupportedAgentKind(agentKind)) throw Error("此后端已移除，请先选择其他后端后再发送");
   const branch = seed.branch?.trim() ?? "", base = seed.base?.trim() ?? "";
