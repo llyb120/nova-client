@@ -618,6 +618,7 @@ export interface Settings {
   ponytailLevel: "lite" | "full" | "ultra";
   /** Lyra 循环内推理预算：连续低价值长思考自动降档，出错/收尾回原档；默认关闭。 */
   effortGovernorEnabled: boolean;
+  interleavedToolsEnabled: boolean;
   /** Lyra 工具调度器。缺省使用原生工具并发与依赖图。 */
   lyraScheduler?: "default" | "ctf";
   /** 穿越世界线时间线时是否还原 checkpoint 中的工作目录文件 */

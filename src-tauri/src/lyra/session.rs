@@ -725,6 +725,7 @@ fn child_session(
         stuck_loop_guard: parent.stuck_loop_guard,
         confirm_policy: parent.confirm_policy.clone(),
         ctf_enabled: parent.ctf_enabled,
+        interleaved_tools_enabled: false,
     })
 }
 

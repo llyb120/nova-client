@@ -66,7 +66,7 @@ pub struct LyraRuntime {
     turn_started: Mutex<HashMap<String, Instant>>,
     /// 最近已结算的本轮用量，异常出口没有 done 帧时仍能存入 Turn。
     turn_usage: Mutex<HashMap<String, Value>>,
-    pending_permissions: Mutex<HashMap<String, (String, String)>>,
+    pending_permissions: Mutex<HashMap<String, (String, String, bool)>>,
     /// 后台 MCP 暂停等待确认的高风险操作，按 threadId 存储，供 `automation_mcp` 读取返回 `needs_confirmation`。
     pending_confirmations: Mutex<HashMap<String, Value>>,
     model_options: Mutex<Option<Value>>,
@@ -905,6 +905,11 @@ impl LyraRuntime {
                 }
                 Some("plan") => self.apply_plan(thread_id, &event["plan"]),
                 Some("permission") => self.emit_permission(thread_id, &event["permission"]),
+                Some("permission_resolved") => {
+                    if let Some(id) = event["id"].as_str() {
+                        self.clear_permission(thread_id, id);
+                    }
+                }
                 Some("usage") => self.publish_usage(thread_id, &event["usage"]),
                 Some("done") => {
                     let usage = event.get("usage").cloned();
@@ -1088,10 +1093,18 @@ impl LyraRuntime {
         // Provider tool IDs may repeat across turns. A stale click must never
         // resolve a later tool with the same provider ID.
         let request_key = format!("lyr-perm-{thread_id}-{}", uuid::Uuid::new_v4());
+        let one_shot = permission["metadata"]["interleavedOneShot"] == true;
         self.pending_permissions.lock().unwrap().insert(
             request_key.clone(),
-            (thread_id.to_string(), request_id.to_string()),
+            (thread_id.to_string(), request_id.to_string(), one_shot),
         );
+        let once = json!({ "optionId": "once", "name": "允许一次", "kind": "allow_once" });
+        let reject = json!({ "optionId": "reject", "name": "拒绝", "kind": "reject_once" });
+        let options = if one_shot {
+            vec![once, reject]
+        } else {
+            vec![once, json!({ "optionId": "session", "name": "本会话信任", "kind": "allow_always" }), reject]
+        };
         let _ = self.app.emit(crate::acp::EV_PERMISSION, json!({
             "threadId": thread_id,
             "agentKind": "lyra",
@@ -1101,12 +1114,20 @@ impl LyraRuntime {
                 "kind": "other",
                 "rawInput": permission.get("metadata").cloned().unwrap_or(Value::Null)
             },
-            "options": [
-                { "optionId": "once", "name": "允许一次", "kind": "allow_once" },
-                { "optionId": "session", "name": "本会话信任", "kind": "allow_always" },
-                { "optionId": "reject", "name": "拒绝", "kind": "reject_once" }
-            ]
+            "options": options
         }));
+    }
+
+    fn clear_permission(&self, thread_id: &str, request_id: &str) {
+        let mut removed = Vec::new();
+        self.pending_permissions.lock().unwrap().retain(|key, (owner, id, _)| {
+            let matched = owner == thread_id && id == request_id;
+            if matched { removed.push(key.clone()); }
+            !matched
+        });
+        for key in removed {
+            let _ = self.app.emit(crate::acp::EV_PERMISSION_RESOLVED, json!({ "requestKey": key }));
+        }
     }
 
     pub async fn respond_permission(
@@ -1114,7 +1135,7 @@ impl LyraRuntime {
         request_key: &str,
         option_id: &str,
     ) -> Result<(), String> {
-        let (thread_id, request_id) = self
+        let (thread_id, request_id, one_shot) = self
             .pending_permissions
             .lock()
             .unwrap()
@@ -1128,8 +1149,9 @@ impl LyraRuntime {
             .map(|bridge| bridge.control.clone())
             .ok_or("Lyra 会话已结束")?;
         let reply = match option_id {
-            "once" | "allow_once" => "once",
-            "session" | "allow_always" => "session",
+            "once" => "once",
+            "allow_once" if !one_shot => "once",
+            "session" | "allow_always" if !one_shot => "session",
             _ => "reject",
         };
         write_control(&control, &json!({ "action": "permission", "requestId": request_id, "reply": reply })).await?;
@@ -1166,7 +1188,7 @@ impl LyraRuntime {
         } else {
             self.running.lock().unwrap().remove(thread_id);
             let mut expired = Vec::new();
-            self.pending_permissions.lock().unwrap().retain(|key, (owner, _)| {
+            self.pending_permissions.lock().unwrap().retain(|key, (owner, _, _)| {
                 if owner == thread_id { expired.push(key.clone()); }
                 owner != thread_id
             });

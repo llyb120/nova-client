@@ -4,6 +4,9 @@
 //! 抖动，总退避时长与原 5 次一致），上下文超限按出站预算有界恢复，只有实际腾出空间才继续。失败的 assistant 占位从不入史，重试无需回滚。
 
 pub(super) mod ctf;
+mod interleaved;
+#[cfg(test)]
+mod interleaved_tests;
 
 use crate::lyra::config::Resolved;
 use crate::lyra::context::{ContextWindow, Receipt, Trigger, SUMMARY_OUTPUT_MAX_TOKENS};
@@ -49,6 +52,7 @@ pub enum TurnEvent {
     Retry { attempt: usize, error: String, context_recovery: bool },
     Compacted(Receipt),
     /// 高风险不可逆操作需要交互式确认（UI 弹确认卡片，经 `reply` 回传 `"once" | "session" | "reject"`）。
+    PermissionResolved { id: String },
     PermissionRequest {
         id: String,
         permission: String,
@@ -128,6 +132,7 @@ pub struct Session {
     pub confirm_policy: ConfirmPolicy,
     /// 仅在编译态事务流（CTF）模式下启用。
     pub ctf_enabled: bool,
+    pub interleaved_tools_enabled: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1541,9 +1546,28 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
         }
         let mut guard = Restore { session: s, completed: false, keep_agents: false, was_cancelled: false };
         let diagnostic_scope = guard.session.sessions_root.clone().map(|root| (root, guard.session.session_id.clone()));
-        let outcome = crate::session_diagnostics::SESSION.scope(
-            diagnostic_scope, run_turn_inner(&mut *guard.session, input, on_event),
-        ).await;
+        let s = &mut *guard.session;
+        let outcome = crate::session_diagnostics::SESSION.scope(diagnostic_scope, async move {
+            if !interleaved::supported(s) || input.as_ref().is_none_or(|m| m["role"] != "user") {
+                return run_turn_inner(s,input,on_event,None).await;
+            }
+            // Keep permission cards responsive while the ordinary scheduler is
+            // busy. The inactive path does not allocate a channel or alter a prompt.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let wire = tx.clone();
+            let mut emit = move |e| {let _ = tx.send(e);};
+            let run = run_turn_inner(s,input,&mut emit,Some(wire));
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    res = &mut run => {
+                        while let Ok(e) = rx.try_recv() {on_event(e);}
+                        return res;
+                    }
+                    Some(e) = rx.recv() => on_event(e),
+                }
+            }
+        }).await;
         guard.completed = true;
         guard.was_cancelled = outcome.cancelled;
         if outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none() {
@@ -1553,8 +1577,10 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
     })
 }
 
-fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
+fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>,
+    ui: Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
+        let mut interleave = ui.as_ref().map(|_|interleaved::Turn::new());
         let mut evidence_view = s.ctf_enabled.then(ctf::EvidenceView::default);
         let mut guide = None;
         // An existing transcript (including one from the legacy scheduler)
@@ -1566,6 +1592,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             if s.ctf_enabled {
                 guide = ctf::Guide::begin(s, &mut input).await;
+            }
+            if let Some(protocol) = &interleave {
+                let prior = input["dynamicPromptAfter"].as_str().unwrap_or("");
+                input["dynamicPromptAfter"] = json!(format!("{prior}\n{}", protocol.hint()));
             }
             s.history.record(input);
             if s.ctf_enabled {
@@ -1586,6 +1616,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 return s.cancel();
             }
             let steered: Vec<Value> = s.steer.lock().unwrap().drain(..).collect();
+            if !steered.is_empty() {
+                // New user intent invalidates even an already-approved queued frame.
+                interleave = None;
+            }
             for message in steered {
                 on_event(TurnEvent::Steer(message.clone()));
                 s.history.record(message);
@@ -1813,10 +1847,37 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     None => executed,
                 }));
             }
-            on_event(TurnEvent::MessageStart { model, effort_only });
+            if interleave.as_ref().is_none_or(|p| p.active.is_none()) {
+                on_event(TurnEvent::MessageStart { model, effort_only });
+            }
             let request_started = std::time::Instant::now();
             let mut speculative = SpeculativePool::default();
-            let (result, recovery_timed_out) = {
+            let mut marked = false;
+            let (result, recovery_timed_out) = if interleave.as_ref().is_some_and(|p| p.active.is_some() || p.remaining())
+                && output_recovery.is_none() && interleaved::supported(s)
+            {
+                let protocol = interleave.as_mut().unwrap();
+                if protocol.active.is_none() {
+                    protocol.start(s, wire_messages, effort.as_deref(), ui.as_ref().unwrap().clone());
+                }
+                match protocol.active.as_mut().unwrap().next(&s.cancelled, &s.steer).await {
+                    interleaved::Next::Superseded => {
+                        if let Some(active)=protocol.active.take(){active.stop().await;}
+                        continue;
+                    }
+                    interleaved::Next::Marked(result, prefetch) => {
+                        if !s.steer.lock().unwrap().is_empty() { protocol.active=None; continue; }
+                        speculative = prefetch;
+                        marked = true;
+                        (Ok(result), false)
+                    }
+                    interleaved::Next::Native(result) => { protocol.active = None; (result,false) }
+                    interleaved::Next::Blocked(error) => {
+                        if s.cancelled.load(Ordering::SeqCst) {return s.cancel();}
+                        return TurnOutcome {error:Some(error), ..Default::default()};
+                    }
+                }
+            } else {
                 let http = s.http();
                 let model = output_recovery.as_ref().unwrap_or(&s.model);
                 let allowed_tools: HashSet<&'static str> = s.tools.iter().map(|t| t.name).collect();
@@ -1961,7 +2022,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                 };
                                 (outcome, started.elapsed().as_millis() as u64)
                             });
-                            speculative.runs.insert(id, SpeculativeRun { handle, cancel: call_cancel });
+                            speculative.runs.insert(id, SpeculativeRun { handle, cancel: call_cancel, scoped: false });
                         }
                         _ => {}
                     },
@@ -2091,6 +2152,14 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     part.get("arguments").cloned().unwrap_or_else(|| json!({})),
                 ));
             }
+            if let Some(protocol) = interleave.as_mut() {
+                let mut this_batch = HashSet::new();
+                if calls.iter().any(|(_,name,args)| protocol.duplicate(name,args) ||
+                    (marked && !this_batch.insert(normalized_call_signature(name,args)))) {
+                    return TurnOutcome {error:Some("同一轮重复了已接受的交错工具操作，本批未再次执行。".into()),..Default::default()};
+                }
+                if marked { protocol.remember(&calls); }
+            }
             let aborted = result.stop_reason == "aborted";
             let truncated = result.stop_reason == "length";
             let text_chars: usize = content.iter()
@@ -2200,9 +2269,27 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let notice = if calls.iter().any(|(_, name, _)| {
                 name == crate::lyra::scene::TOOL || name == "compress"
             }) { None } else { s.context.budget_notice(s.history.items()) };
+            if marked && !s.steer.lock().unwrap().is_empty() {
+                s.history.close_pending_calls("新用户指令替代了旧的交错请求，未执行");
+                if let Some(active)=interleave.as_mut().and_then(|p|p.active.take()){active.stop().await;}
+                continue;
+            }
             let (mut results, pending_confirmation) =
                 run_tools_with_speculative(s, &calls, &mut speculative, on_event).await;
             speculative.abort_all();
+            if marked {
+                if let Some(protocol) = interleave.as_mut() {
+                    // When the last accepted tool settles, stop the old network
+                    // request before building the next request. A scope-changing
+                    // action or steering invalidates queued intents.
+                    let scope_changed = calls.iter().any(|(_,n,_)| tool_barrier(n))
+                        || !s.steer.lock().unwrap().is_empty() || pending_confirmation.is_some()
+                        || results.iter().any(desktop_taken_over);
+                    if scope_changed || protocol.active.as_mut().is_some_and(|a| a.seal_if_idle()) {
+                        if let Some(active)=protocol.active.take(){active.stop().await;}
+                    }
+                }
+            }
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
                 && result["isError"] == false && result["details"]["workingDirectory"].is_string()) {
                 // A user message cannot split the tool results belonging to one assistant call.
@@ -2459,6 +2546,7 @@ fn idle_bash_poll(calls: &[(String, String, Value)], results: &[Value], pending:
 }
 
 struct SpeculativeRun {
+    scoped: bool,
     handle: tokio::task::JoinHandle<(ToolOutcome, u64)>,
     cancel: Arc<AtomicBool>,
 }
@@ -3058,7 +3146,9 @@ async fn run_tools_with_speculative(
             let can_use_spec = deps[i].as_ref().is_ok_and(|d| d.is_empty())
                 && is_speculative_readonly_for(&calls[i].1, &calls[i].2, shared.ctf_enabled)
                 && !(start..i).any(|j| tools_conflict_with_headless(&shared.cwd, &calls[j], &calls[i], browser_headless));
-            if can_use_spec {
+            if can_use_spec || speculative.runs.get(&calls[i].0).is_some_and(|r| r.scoped) {
+                // A confined read is never downgraded to the ordinary path.
+                // The dependency and conflict scheduler still controls delivery.
                 batch_speculative[i] = speculative.take(&calls[i].0);
             }
         }
@@ -3215,7 +3305,7 @@ async fn run_tools_with_speculative(
                             spec.handle.abort();
                         }
                         text_outcome(CANCELLED_TEXT, true)
-                    } else if let Some(SpeculativeRun { mut handle, cancel }) = spec_run {
+                    } else if let Some(SpeculativeRun { mut handle, cancel, scoped }) = spec_run {
                         let joined = tokio::select! {
                             res = &mut handle => Some(res),
                             _ = crate::lyra::provider::wait_cancelled(&shared.cancelled) => {
@@ -3226,8 +3316,12 @@ async fn run_tools_with_speculative(
                         };
                         match joined {
                             Some(Ok((outcome, duration_ms))) => {
+                                let outcome=if scoped {crate::lyra::tools::govern(outcome,name,id,shared.archive_dir.as_deref())} else {outcome};
                                 record_tool_metric(name, duration_ms, 0, &outcome, true);
                                 outcome
+                            }
+                            Some(Err(_)) if scoped => {
+                                text_outcome("提前读取已中断，不使用更宽的路径规则重试",true)
                             }
                             Some(Err(_)) => {
                                 call_tool(shared, id, name, &effective_args, Some(&progress), &suffix).await
@@ -3759,6 +3853,7 @@ pub(crate) mod tests {
             stuck_loop_guard: false,
             confirm_policy: ConfirmPolicy::Off,
             ctf_enabled: false,
+            interleaved_tools_enabled: false,
         }
     }
 
