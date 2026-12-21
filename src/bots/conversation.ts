@@ -64,9 +64,13 @@ export type ChatLine = {
   task?: string;
   replyTo?: ReplyTarget;
   askForm?: AskForm;
+  askSource?: string;
+  historyMatches?: { id: string; title: string; snippet: string }[];
   chatModel?: string;
   configureWork?: boolean;
+  retryRequest?: string;
   filesForwarded?: boolean;
+  attachmentCount?: number;
   preference?: boolean;
   privateContext?: boolean;
   workUpdate?: WorkUpdate;
@@ -82,8 +86,6 @@ export type BrainMode = "lightweight" | "lyra" | "cli";
 export type BotBrainConfig = {
   mode: BrainMode;
   profile?: SessionProfile;
-  /** Only applies when mode === "cli": allow direct workspace edits from the brain session. */
-  allowDirectWrite?: boolean;
 };
 export type WorkReceipt = {
   taskId: string;
@@ -99,12 +101,14 @@ export type Task = {
   request: string; after: number; started: number; linked: boolean; approval?: boolean;
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   matter?: { id: string; title: string };
+  project?: string;
   lastReceipt?: WorkReceipt;
+  updates?: { at: number; stage: WorkUpdate; text: string }[];
   question?: string;
 };
 export type BotSettings = {
   profile?: SessionProfile;
-  /** Per-Bot brain configuration (lightweight, custom Lyra model, or CLI session). */
+  /** A historical CLI profile may only supply a worker preference. */
   brain?: BotBrainConfig;
   name: string; remember: boolean;
   /** Historical chat selection only. Never send it to the provider. */
@@ -115,8 +119,15 @@ export type BotSettings = {
 export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
   selected?: string; pending?: string; context: Packet[];
+  inbox?: { id: string; text: string; replyTo?: ReplyTarget; needsPayload?: boolean }[];
+  // Host-only checkpoint for observing an already submitted turn after reload.
+  // Never persist the prompt, uploads, or one-off executor credentials here.
+  pendingTurn?: {
+    request: string; threadId: string; after: number;
+    model: string; route: RoutingContext; needsFiles: boolean; needsProfile: boolean;
+  };
   conciergeContextStart?: number;
-  /** Dedicated backing session ID for the Bot's native Lyra or CLI brain. */
+  /** Dedicated restricted conversation session. */
   brainThreadId?: string;
   /** Schema version of the active brainThreadId; bumped when tool contracts change. */
   brainVersion?: number;
@@ -193,7 +204,7 @@ export function workMatters(tasks: Task[]) {
     if (group) group.tasks.push(task);
     else groups.set(matter.id, { ...matter, tasks: [task] });
   }
-  return [...groups.values()].reverse();
+  return [...groups.values()].reverse().sort((a, b) => b.tasks.at(-1)!.started - a.tasks.at(-1)!.started);
 }
 
 // Persist the exact user packet before the HTTP call. A correction is a new
@@ -209,6 +220,7 @@ export function appendInput(
   expire(bot);
   const replyTo = options?.replyTo;
   const source = line(bot, "user", input, undefined, requestId, replyTo);
+  if (options?.attachmentCount) bot.lines[bot.lines.length - 1].attachmentCount = options.attachmentCount;
   const captured = capture(bot, input, source);
   if (captured.local || captured.learned) bot.lines[bot.lines.length - 1].preference = true;
   if (captured.local) {
@@ -277,7 +289,7 @@ export function appendInput(
 
 export type Decision =
   | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[] }
-  | { action: "continue"; title: string; threadId: string; brief?: string; acceptance?: string; reply?: string; resolved?: RouteChoice }
+  | { action: "continue"; title: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; resolved?: RouteChoice }
   | { action: "start"; title: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
@@ -346,7 +358,7 @@ const supplement = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:补充
 export const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|看一下|看下|查一下|查查|查下|实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:scan|list|search|run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
 const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
 const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
-const pureQuestionPrefix = /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
+const pureQuestionPrefix = /^(?:为啥|为何|为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
 const discussionOnly = (input: string) => {
   if (explicitRefusal.test(input) || isProgressQuestion(input)) return true;
   if (pureQuestionPrefix.test(input) && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
@@ -511,9 +523,24 @@ export function workInput(input: string, brief?: string, acceptance?: string, ba
     "\n\n请将日志留在此工作会话。需要用户补充时请仅回复「待补充：具体问题」。结束时用两行简述「结果：…」或「失败：…」和「验证：实际检查或未验证」，不含密钥或推理。");
 }
 
+export function questionForm(options: string[] = []): AskForm {
+  const choices = [...new Set(options.map(o => publicText(o).trim()).filter(o => o && o !== "__custom__"))];
+  return { submitLabel: "发送回答", fields: [{
+    id: "answer", label: "你的回答", placeholder: "输入回答…", required: true, defaultValue: "",
+    kind: choices.length ? "radio" : "text",
+    options: choices.map(value => ({ label: value, value })),
+  }] };
+}
+
 export type WorkUpdate = "dispatch" | keyof typeof phases;
 
+function recordUpdate(task: Task, stage: WorkUpdate, text: string) {
+  const summary = publicText(text).trim().slice(0, 360);
+  task.updates = [...(task.updates ?? []).slice(-31), { at: Date.now(), stage, text: summary }];
+}
+
 export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string) {
+  recordUpdate(task, stage, text);
   line(bot, "assistant", text, task.id);
   bot.lines[bot.lines.length - 1].workUpdate = stage;
 }
@@ -549,6 +576,9 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     finish(bot, task, "cancelled", "已停止。验证未完成。");
   } else if (report.reason === "end_turn" && question) {
     finish(bot, task, "waiting", question[1].slice(0, 360));
+    const ask = bot.lines[bot.lines.length - 1];
+    ask.askSource = task.request;
+    ask.askForm = questionForm();
   } else if (task.background) {
     const body = stripLiveActionFence(text).trim();
     const failed = report.reason !== "end_turn" || !body;
@@ -565,6 +595,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       verification: failed ? "未完成" : "未报告",
       at: Date.now(),
     };
+    recordUpdate(task, phase, summaryLine);
     const matter = taskMatter(task);
     bot.matterNotes = upsertMatterNote(bot.matterNotes, matter.id, matter.title, {
       summary: `${phases[phase]}：${summaryLine}`,

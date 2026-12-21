@@ -6,7 +6,7 @@ import { forget, remember, type Bot, type BotSettings, type ReplyTarget, type Ta
 import { memoryKinds, type Kind } from "./memory.ts";
 
 export type View = Pick<Bot, "id" | "revision" | "name" | "remember" | "profile" | "brain" | "brainThreadId" |
-  "matterNotes" | "worker" | "cwd" | "lines" | "tasks" | "selected" | "pending">;
+  "matterNotes" | "worker" | "cwd" | "lines" | "tasks" | "selected" | "pending" | "inbox">;
 export type LiveStatus = {
   phase?: string;
   preview?: string;
@@ -88,7 +88,7 @@ export function snapshot(bots: Bot[], id: string, revision?: number) {
   const visible = tasks.filter((t, i) => i >= tasks.length - 32 || t.id === selected || links.has(t.id) ||
     ["running","waiting","starting","cancelling"].includes(t.phase));
   const bot: View = { id: b.id, revision: b.revision, name, profile, brain, brainThreadId, matterNotes, worker, cwd, remember,
-    selected, pending, lines: recent, tasks: visible.map(taskView) };
+    selected, pending, ...(b.inbox?.length ? { inbox: b.inbox } : {}), lines: recent, tasks: visible.map(taskView) };
   return { index, bot, lineCount: lines.length, taskCursor: Math.max(0, tasks.length - 32) };
 }
 

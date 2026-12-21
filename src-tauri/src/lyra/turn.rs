@@ -1611,6 +1611,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         let mut output_recovery = s.context.take_output_exhausted(&exhaustion_key(&s.model))
             .then(|| if s.bot_work { s.model.clone() } else { output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()) });
         let mut tool_rounds: usize = 0;
+        let mut brain_calls = 0;
         let mut ctf_shell_read_nudged = false;
         let mut stuck_detector = StuckLoopDetector::default();
         loop {
@@ -1635,7 +1636,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // R3 协同升级：对界面工具开放带 `_when` 条件守卫的 `_after` 跨端流水线、`$N.<path>` / `_bind` 绑定，
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             let ctf_enabled = s.ctf_enabled;
+            let brain = s.bot_brain_active.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
             for tool in &mut s.tools {
+                if brain { break; }
                 if tool.name == "delegate_work" { continue; } // Keep typed dispatch schema strict.
                 let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
@@ -1896,7 +1899,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let spec_browser_headless = crate::browser::is_headless_for(&spec_owner);
-                let mut speculative_open = output_recovery.is_none();
+                let mut speculative_open = !brain && output_recovery.is_none();
                 let mut barrier_seen = false;
                 let mut streamed_calls: Vec<(String, String, Value)> = Vec::new();
                 let actionable = Arc::new(AtomicBool::new(false));
@@ -2217,13 +2220,44 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 }
                 return TurnOutcome::default();
             }
-            if calls.iter().any(|(_, name, _)| name == "delegate_work") {
+            if brain {
+                // The model may emit a tool that was not advertised. Authorize
+                // at execution too, before the ordinary tool runner or retries.
+                speculative.abort_all();
+                brain_calls += 1;
+                let delegate = calls.len() == 1 && crate::bot_probe::conversational_action(&calls[0].1);
+                if brain_calls > 3 || (brain_calls == 3 && !delegate) {
+                    s.history.close_pending_calls("已超出聊天快查范围，未执行");
+                    return TurnOutcome { error: Some("快查未能得出结果，也没有收到有效委托".into()), ..Default::default() };
+                }
+                if !delegate {
+                    use crate::bot_probe::{operation, execute as probe, Probe};
+                    for (id, name, args) in &calls {
+                        if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
+                        let operation = operation(name, args);
+                        if calls.len() != 1 || brain_calls != 1 || operation.is_err() {
+                            s.history.close_pending_calls("超出单次查询范围，未执行。实际工作请单独调用 delegate_work，否则直接回答。");
+                            break;
+                        }
+                        on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
+                        let result = probe(s.cwd.clone(), operation.unwrap()).await;
+                        let outcome = match result {
+                            Probe::Answer(value) => text_outcome(value, false),
+                            Probe::Blocked(reason) => text_outcome(reason, true),
+                            Probe::Delegate => text_outcome("超出单次快查范围。需要实际调查或执行时单独调用 delegate_work，否则直接答复。", true),
+                        };
+                        s.history.record(finish(id, name, outcome, on_event));
+                    }
+                    continue;
+                }
+            }
+            if calls.iter().any(|(_, name, _)| name == "delegate_work" || (brain && crate::bot_probe::conversational_action(name))) {
                 speculative.abort_all();
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
                 let active_brain = s.bot_brain_active.as_ref().is_some_and(|f| f.load(Ordering::Acquire));
                 if active_brain && calls.len() == 1 {
                     let (id, name, args) = &calls[0];
-                    match crate::bot_probe::validate_delegate(args) {
+                    match crate::bot_probe::validate_action(name, args) {
                         Ok(()) => {
                             on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
                             s.history.record(finish(id, name, text_outcome("已交由 Bot 核对本次请求。", false), on_event));
@@ -5083,7 +5117,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn bot_brain_uses_ordinary_lyra_tools_and_handles_delegate_work_and_promotion() {
+    async fn bot_brain_limits_probes_and_handles_delegate_work_and_promotion() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("one.txt"), "first line\nsecond line").unwrap();
         std::fs::write(dir.path().join("two.txt"), "third line").unwrap();
@@ -5091,11 +5125,11 @@ pub(crate) mod tests {
             {"index":0,"id":name,"function":{"name":name,"arguments":args.to_string()}}
         ]},"finish_reason":"tool_calls"}]})]);
 
-        // 1. Multi-round ordinary Lyra tools execute without one-shot bot_probe caps.
+        // An investigation cannot turn into a private loop in the Bot.
         let (url, requests) = capturing_server(vec![
             call("read", json!({"path":"one.txt"})),
             call("read", json!({"path":"two.txt"})),
-            text_reply("read both files"),
+            call("delegate_work", json!({"action":"start","delivery":"answer"})),
         ]).await;
         let mut s = test_session(url, dir.path().into());
         s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
@@ -5106,9 +5140,27 @@ pub(crate) mod tests {
             if let TurnEvent::ToolStart { name, .. } = event { executed.push(name); }
         }).await;
         assert!(outcome.error.is_none());
+        assert!(s.bot_handoff);
+        assert_eq!(executed, vec!["read", "delegate_work"]);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].contains("first line"));
+            assert!(!requests[2].contains("third line"));
+        }
+
+        let (url, _) = capturing_server(vec![
+            call("write", json!({"path":"surprise.txt", "content":"side effect"})),
+            text_reply("没有执行"),
+        ]).await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::bot_probe::brain_tools();
+        assert!(!s.tools.iter().any(|tool| matches!(tool.name, "mcp" | "write" | "bash")));
+        let result = run_turn(&mut s, Some(user_message("讨论一下", &[])), &mut |_| {}).await;
+        assert!(result.error.is_none());
         assert!(!s.bot_handoff);
-        assert_eq!(executed, vec!["read", "read"]);
-        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert!(!dir.path().join("surprise.txt").exists());
 
         // 2. Valid delegate_work ends cleanly with bot_handoff = true.
         let (url, _) = capturing_server(vec![

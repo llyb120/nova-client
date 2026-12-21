@@ -67,6 +67,55 @@ pub async fn bot_drive_listing(drive: String, only: String) -> Result<crate::bot
     crate::bot_probe::explicit_drive_root(drive, only).await
 }
 
+// A WebView can disappear while the backing turn is still running. Read only
+// that turn, never the previous answer or a later command on the same thread.
+// Do not copy accumulated history, attachments or tool outputs on every poll.
+fn brain_turn(items: &[Item], after: u64, expected: &str, running: bool) -> Value {
+    let start = items.partition_point(|item| item.id() <= after);
+    let mut rows = Vec::new();
+    let mut matched = false;
+    for item in &items[start..] {
+        match item {
+            Item::User { text, .. } => {
+                if matched || !text.ends_with(&format!("【用户消息】\n{expected}")) {
+                    return Value::Null;
+                }
+                matched = true;
+            }
+            Item::Turn { .. } => {
+                if !matched {
+                    return Value::Null;
+                }
+                rows.push(json!(item));
+                break;
+            }
+            Item::Assistant { .. } | Item::System { .. } => rows.push(json!(item)),
+            Item::Tool { id, call, .. } => rows.push(json!({
+                "type": "tool", "id": id, "kind": call.kind, "title": call.title,
+                "status": call.status, "rawInput": call.raw_input,
+            })),
+            Item::Thought { .. } => {}
+        }
+    }
+    json!({ "running": running, "items": rows })
+}
+
+#[tauri::command]
+pub fn bot_brain_turn(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    thread_id: String,
+    after: u64,
+    expected: String,
+) -> Result<Value, String> {
+    crate::workspace_terminal::require_main(&webview)?;
+    let store = state.store.lock().unwrap();
+    let Some(thread) = store.get(&thread_id).filter(|t| t.bot_brain && !t.terminal_thread) else {
+        return Ok(Value::Null);
+    };
+    Ok(brain_turn(&thread.items, after, &expected, crate::is_running(&state, thread)))
+}
+
 #[tauri::command]
 pub fn bot_mark_brain_thread(state: State<'_, AppState>, thread_id: String) -> Result<(), String> {
     let mut store = state.store.lock().unwrap();
@@ -592,6 +641,26 @@ pub fn bot_work_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn brain_receipts_are_bound_to_the_user_after_the_saved_cursor() {
+        let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        thread.push_user("【用户消息】\n重复".into(), vec![]);
+        let after = thread.push_turn(1, None, "bot_handoff", false).id();
+        let waiting = brain_turn(&thread.items, after, "重复", true);
+        assert_eq!(waiting["running"], true);
+        assert_eq!(waiting["items"], json!([]));
+        thread.push_user("context\n\n【用户消息】\n重复".into(), vec![]);
+        thread.items.push(Item::Thought { id: after + 2, text: "private".into(), ts: 0 });
+        thread.push_turn(1, None, "end_turn", false);
+        thread.push_user("【用户消息】\n另一轮".into(), vec![]);
+        thread.push_turn(1, None, "bot_handoff", false);
+        let receipt = brain_turn(&thread.items, after, "重复", false);
+        assert_eq!(receipt["items"].as_array().unwrap().len(), 1);
+        assert_eq!(receipt["items"][0]["stopReason"], "end_turn");
+        assert!(brain_turn(&thread.items, after, "另一轮", false).is_null());
+        assert!(brain_turn(&thread.items, after + 1, "重复", false).is_null());
+    }
+
     #[test]
     fn linked_terminal_uses_only_the_current_preset_and_cannot_be_created_twice() {
         use crate::{
