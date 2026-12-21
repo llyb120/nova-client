@@ -93,7 +93,7 @@ unsafe fn terminate_pid(pid: u32) {
 }
 
 #[cfg(windows)]
-fn wait_pid_exit(pid: u32, timeout_ms: u32) {
+pub(crate) fn wait_pid_exit(pid: u32, timeout_ms: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -103,6 +103,29 @@ fn wait_pid_exit(pid: u32, timeout_ms: u32) {
             let _ = WaitForSingleObject(handle, timeout_ms);
             CloseHandle(handle);
         }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn wait_pid_exit(pid: u32, timeout_ms: u32) {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        while std::time::Instant::now() < deadline {
+            let alive = unsafe { libc::kill(pid as i32, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, timeout_ms);
     }
 }
 

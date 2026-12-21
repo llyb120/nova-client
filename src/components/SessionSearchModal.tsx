@@ -79,6 +79,7 @@ function fmtTime(ts: number): string {
 export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void>; onClose: () => void }) {
   const [query, setQuery] = createSignal("");
   const [closing, setClosing] = createSignal(false);
+  const [manageMode, setManageMode] = createSignal(false);
   let disposed = false;
   const [activeTab, setActiveTab] = createSignal<AllSessionsTab>(untrack(allSessionsInitialTab));
   const [results, setResults] = createSignal<Result[]>([]);
@@ -242,6 +243,14 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     () => [activeTab(), query().trim(), allSessionsProjectFilter(), filteredResults().length] as const,
     () => {
       scheduleNavSync(true);
+    },
+  );
+
+  // 移动端切换页签、输入搜索或切回桌面视口时退出管理模式，确保默认仅用于安全切换标签。
+  createEffect(
+    () => [isMobileViewport(), activeTab(), !!query().trim()] as const,
+    () => {
+      setManageMode(false);
     },
   );
 
@@ -445,6 +454,17 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     }
   };
 
+  const confirmStop = async (thread: ThreadMeta) => {
+    if (isMobileViewport()) {
+      const ok = await confirm(
+        `停止会话「${thread.title || "未命名会话"}」当前正在执行的任务？`,
+        { title: "停止任务", kind: "warning", okLabel: "停止任务", cancelLabel: "取消" },
+      );
+      if (!ok || disposed) return;
+    }
+    await stopThreadTask(thread.id);
+  };
+
   const confirmDelete = async (thread: ThreadMeta) => {
     const members = chainMembersOf(visible(), thread.id);
     const childCount = Math.max(0, members.length - 1);
@@ -466,6 +486,26 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
       setClosing(false);
     }
   };
+
+  const showMobileManageBar = createMemo(() => {
+    if (!isMobileViewport() || query().trim()) return false;
+    switch (activeTab()) {
+      case "open":
+        return openList().length > 0 && (!hostWindowTabs() || hostWindowTabs()?.canClose === true);
+      case "all":
+        return allRoots().length > 0;
+      case "starred":
+        return starredList().length > 0;
+      case "running":
+        return runningList().length > 0;
+      case "unread":
+        return unreadList().length > 0;
+      case "closed":
+        return closedList().length > 0;
+      default:
+        return false;
+    }
+  });
 
   // 使用分屏的实际活动线程，避免点回正在查看的子阶段时跳到根会话。
   const mobileOpenRow = (t: ThreadMeta) => {
@@ -494,7 +534,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           <button type="button" class="mobile-tab-action" aria-label="当前标签操作" aria-haspopup="menu"
             onClick={() => { props.onClose(); setMobileTabMenu(t.id); }}><IconMoreHorizontal size={18} /></button>
         </Show>
-        <Show when={!hostWindowTabs() || hostWindowTabs()?.canClose === true}>
+        <Show when={manageMode() && (!hostWindowTabs() || hostWindowTabs()?.canClose === true)}>
           <button type="button" class="mobile-tab-action mobile-tab-close" aria-label={`关闭标签 ${title()}`}
             disabled={closing() || (!!hostWindowTabs() && isTabPinned(t.id))}
             onClick={() => void closeMobileTab(t.id)}><IconX size={18} /></button>
@@ -569,79 +609,86 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
 
         <span class="session-search-count">{fmtTime(t.updatedAt)}</span>
 
-        <div class="session-manager-actions" onClick={(e) => e.stopPropagation()}>
-          <Show when={st().running}>
+        <Show when={!isMobileViewport() || manageMode()}>
+          <div class="session-manager-actions" onClick={(e) => e.stopPropagation()}>
+            <Show when={st().running}>
+              <button
+                type="button"
+                class="session-manager-act danger"
+                title="停止任务"
+                aria-label={`停止任务 ${threadById().get(target())?.title || t.title || "未命名会话"}`}
+                onClick={() => void confirmStop(t)}
+              >
+                <IconStop size={12} />
+              </button>
+            </Show>
+            <Show
+              when={
+                !isMobileViewport() && canAddNewColumn() &&
+                openTabIds().length > 0 &&
+                (!opened() || canSplitTabToNewColumn(t.id).allowed)
+              }
+            >
+              <button
+                type="button"
+                class="session-manager-act"
+                title="在右侧分屏打开"
+                onClick={() => {
+                  props.onClose();
+                  void splitColumn({
+                    anchorColumnId: focusedColumnId(),
+                    side: "right",
+                    openThreadId: t.id,
+                  });
+                }}
+              >
+                <IconSplitRight size={12} />
+              </button>
+            </Show>
+            <Show when={canStar()}>
+              <button
+                type="button"
+                class={["session-manager-act", { starred: starred() }]}
+                title={starred() ? "取消收藏" : "收藏会话"}
+                aria-label={starred() ? "取消收藏" : "收藏会话"}
+                onClick={() => void toggleStar(t)}
+              >
+                <IconStar size={12} filled={starred()} />
+              </button>
+            </Show>
+            <Show when={!hostWindowTabs() || (hostTabSession() && opened())}>
+              <button
+                type="button"
+                class={["session-manager-act", { active: pinned() }]}
+                title={pinned() ? "取消固定标签" : "固定到标签栏"}
+                aria-label={pinned() ? "取消固定标签" : "固定到标签栏"}
+                onClick={() => togglePinTab(t.id)}
+              >
+                <IconPin size={12} filled={pinned()} />
+              </button>
+            </Show>
+            <Show when={opened() && (!hostWindowTabs() || (hostWindowTabs()?.canClose && !pinned()))}>
+              <button
+                type="button"
+                class="session-manager-act"
+                title="关闭标签（保留会话）"
+                aria-label={`关闭标签 ${threadById().get(target())?.title || t.title || "未命名会话"}`}
+                onClick={() => void closeTab(t.id, { force: true })}
+              >
+                <IconX size={12} />
+              </button>
+            </Show>
             <button
               type="button"
               class="session-manager-act danger"
-              title="停止任务"
-              onClick={() => void stopThreadTask(t.id)}
+              title="删除会话"
+              aria-label={`删除会话 ${threadById().get(target())?.title || t.title || "未命名会话"}`}
+              onClick={() => void confirmDelete(t)}
             >
-              <IconStop size={12} />
+              <IconTrash size={12} />
             </button>
-          </Show>
-          <Show
-            when={
-              !isMobileViewport() && canAddNewColumn() &&
-              openTabIds().length > 0 &&
-              (!opened() || canSplitTabToNewColumn(t.id).allowed)
-            }
-          >
-            <button
-              type="button"
-              class="session-manager-act"
-              title="在右侧分屏打开"
-              onClick={() => {
-                props.onClose();
-                void splitColumn({
-                  anchorColumnId: focusedColumnId(),
-                  side: "right",
-                  openThreadId: t.id,
-                });
-              }}
-            >
-              <IconSplitRight size={12} />
-            </button>
-          </Show>
-          <Show when={canStar()}>
-            <button
-              type="button"
-              class={["session-manager-act", { starred: starred() }]}
-              title={starred() ? "取消收藏" : "收藏会话"}
-              onClick={() => void toggleStar(t)}
-            >
-              <IconStar size={12} filled={starred()} />
-            </button>
-          </Show>
-          <Show when={!hostWindowTabs() || (hostTabSession() && opened())}>
-            <button
-              type="button"
-              class={["session-manager-act", { active: pinned() }]}
-              title={pinned() ? "取消固定标签" : "固定到标签栏"}
-              onClick={() => togglePinTab(t.id)}
-            >
-              <IconPin size={12} filled={pinned()} />
-            </button>
-          </Show>
-          <Show when={opened() && (!hostWindowTabs() || (hostWindowTabs()?.canClose && !pinned()))}>
-            <button
-              type="button"
-              class="session-manager-act"
-              title="关闭标签（保留会话）"
-              onClick={() => void closeTab(t.id, { force: true })}
-            >
-              <IconX size={12} />
-            </button>
-          </Show>
-          <button
-            type="button"
-            class="session-manager-act danger"
-            title="删除会话"
-            onClick={() => void confirmDelete(t)}
-          >
-            <IconTrash size={12} />
-          </button>
-        </div>
+          </div>
+        </Show>
       </div>
     );
   };
@@ -757,6 +804,24 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                 {allProjectsCollapsed() ? "全部展开" : "全部折叠"}
               </button>
             </Show>
+          </div>
+        </Show>
+
+        <Show when={showMobileManageBar()}>
+          <div class="mobile-session-manage-bar">
+            <span class="mobile-session-manage-hint">
+              {manageMode()
+                ? (activeTab() === "open" ? "管理模式 · 点击 × 关闭标签" : "管理模式 · 可停止任务、关闭标签或删除会话")
+                : (activeTab() === "open" ? "点击切换标签" : "点击切换会话")}
+            </span>
+            <button
+              type="button"
+              class={["mobile-manage-toggle", { active: manageMode() }]}
+              aria-pressed={manageMode() ? "true" : "false"}
+              onClick={() => setManageMode((v) => !v)}
+            >
+              {manageMode() ? "完成" : "管理"}
+            </button>
           </div>
         </Show>
 

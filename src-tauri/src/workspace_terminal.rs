@@ -174,6 +174,9 @@ pub(crate) struct Session {
     pid: Option<u32>,
     last_activity_ms: AtomicI64,
     last_output_ms: AtomicI64,
+    last_resize_ms: AtomicI64,
+    last_cancel_ms: AtomicI64,
+    last_control_reply_ms: AtomicI64,
     output_seq: AtomicU64,
     watcher_notify: tokio::sync::Notify,
     output: Mutex<OutputHub>,
@@ -181,6 +184,10 @@ pub(crate) struct Session {
     size: Mutex<(u16, u16)>,
     /// 防并发重复 nudge（`terminal_redraw`）。
     redrawing: AtomicBool,
+    /// 当前是否正在执行提示词写入事务（防止并发重绘/焦点回报穿插吞字或吞回车）。
+    prompt_in_flight: AtomicBool,
+    /// 同一终端会话内的提示词写入互斥锁（跨桌面与 Starlink 多视图串行化）。
+    prompt_tx: tokio::sync::Mutex<()>,
     /// Antigravity CLI 外部编辑器快速提示词注入通道（`Ctrl+G` + `--agy-prompt-editor`）。
     prompt_editor: OnceLock<Arc<AgyPromptEditorChannel>>,
 }
@@ -233,6 +240,42 @@ impl Session {
     fn last_output_ms(&self) -> i64 {
         self.last_output_ms.load(Ordering::Relaxed)
     }
+    fn mark_resize(&self) {
+        self.last_resize_ms
+            .store(crate::threads::now_ms(), Ordering::Relaxed);
+    }
+    fn mark_cancel_sent(&self) {
+        self.last_cancel_ms
+            .store(crate::threads::now_ms(), Ordering::Relaxed);
+    }
+    fn mark_control_reply_sent(&self) {
+        self.last_control_reply_ms
+            .store(crate::threads::now_ms(), Ordering::Relaxed);
+    }
+    fn is_prompt_in_flight(&self) -> bool {
+        self.prompt_in_flight.load(Ordering::Acquire)
+    }
+    fn write_guard_remaining_ms(&self, now_ms: i64) -> u64 {
+        const ESC_GUARD_MS: i64 = 160;
+        const RESIZE_GUARD_MS: i64 = 150;
+        const CONTROL_REPLY_GUARD_MS: i64 = 60;
+        let wait_since = |ts: i64, guard: i64| -> u64 {
+            if ts > 0 {
+                (ts.saturating_add(guard).saturating_sub(now_ms)).max(0) as u64
+            } else {
+                0
+            }
+        };
+        wait_since(self.last_cancel_ms.load(Ordering::Relaxed), ESC_GUARD_MS)
+            .max(wait_since(
+                self.last_resize_ms.load(Ordering::Relaxed),
+                RESIZE_GUARD_MS,
+            ))
+            .max(wait_since(
+                self.last_control_reply_ms.load(Ordering::Relaxed),
+                CONTROL_REPLY_GUARD_MS,
+            ))
+    }
     fn touch_input_activity(&self) {
         self.touch_activity();
         self.watcher_notify.notify_waiters();
@@ -267,6 +310,7 @@ impl Session {
     }
     #[cfg(windows)]
     fn finish_cursor_handshake(&self) {
+        self.mark_control_reply_sent();
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let _ = writer.write_all(b"\x1b[1;1R").and_then(|_| writer.flush());
     }
@@ -659,6 +703,12 @@ impl TerminalManager {
         states
             .values()
             .any(|s| s.thread_id == thread_id && s.coordinator_busy)
+    }
+    pub(crate) fn is_session_coordinator_busy(&self, session_id: &str) -> Option<bool> {
+        let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+        states
+            .get(session_id)
+            .map(|s| s.phase.is_running() && s.coordinator_busy)
     }
     pub fn thread_has_swarm(&self, thread_id: &str) -> bool {
         let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
@@ -1417,7 +1467,16 @@ fn try_consume_staged_agy_prompt(
     std::fs::write(target_path, combined.as_bytes())
         .map_err(|e| format!("写入提示词编辑文件失败：{e}"))?;
     if let Some(ack) = ack_path {
-        let _ = std::fs::write(ack, b"ok");
+        let payload = format!("{}\n", std::process::id());
+        let mut tmp_os = ack.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
+        if std::fs::write(&tmp_path, payload.as_bytes()).is_err()
+            || std::fs::rename(&tmp_path, ack).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::write(ack, payload.as_bytes());
+        }
     }
     Ok(true)
 }
@@ -7197,12 +7256,17 @@ where
         pid,
         last_activity_ms: AtomicI64::new(crate::threads::now_ms()),
         last_output_ms: AtomicI64::new(crate::threads::now_ms()),
+        last_resize_ms: AtomicI64::new(0),
+        last_cancel_ms: AtomicI64::new(0),
+        last_control_reply_ms: AtomicI64::new(0),
         output_seq: AtomicU64::new(0),
         watcher_notify: tokio::sync::Notify::new(),
         output: Mutex::new(OutputHub::default()),
         ready: Condvar::new(),
         size: Mutex::new((size.cols, size.rows)),
         redrawing: AtomicBool::new(false),
+        prompt_in_flight: AtomicBool::new(false),
+        prompt_tx: tokio::sync::Mutex::new(()),
         prompt_editor: OnceLock::new(),
     });
     // Publish only after the initial subscriber owns viewer 1. A concurrent
@@ -8200,6 +8264,69 @@ async fn create_terminal_pty(
         rows: Some(size.rows),
     })
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalWriteByteKind {
+    BareEsc,
+    FocusReport,
+    ControlReply,
+    Other,
+}
+
+fn classify_terminal_write_bytes(data: &[u8]) -> TerminalWriteByteKind {
+    if data == [0x1b] {
+        return TerminalWriteByteKind::BareEsc;
+    }
+    if data == b"\x1b[I" || data == b"\x1b[O" {
+        return TerminalWriteByteKind::FocusReport;
+    }
+    if data.len() < 2 || data[0] != 0x1b {
+        return TerminalWriteByteKind::Other;
+    }
+    // OSC / DCS 自动应答（颜色查询、DECRQSS 等）
+    if data[1] == b']' || data[1] == b'P' {
+        return TerminalWriteByteKind::ControlReply;
+    }
+    if data[1] != b'[' || data.len() < 3 {
+        return TerminalWriteByteKind::Other;
+    }
+    let end = data.len() - 1;
+    let is_digits = |slice: &[u8]| !slice.is_empty() && slice.iter().all(u8::is_ascii_digit);
+    let is_num_list = |slice: &[u8], need_semicolon: bool| -> bool {
+        if slice.is_empty() {
+            return false;
+        }
+        let mut semicolons = 0usize;
+        for &b in slice {
+            if b == b';' {
+                semicolons += 1;
+            } else if !b.is_ascii_digit() {
+                return false;
+            }
+        }
+        !need_semicolon || semicolons > 0
+    };
+    let private_num_list = |slice: &[u8], need_semicolon: bool| -> bool {
+        let trimmed = match slice.first() {
+            Some(b'?' | b'>') => &slice[1..],
+            _ => slice,
+        };
+        is_num_list(trimmed, need_semicolon)
+    };
+    let is_reply = match data[end] {
+        b'R' | b't' => is_num_list(&data[2..end], true),
+        b'n' => is_digits(&data[2..end]),
+        b'c' => private_num_list(&data[2..end], false),
+        b'y' => end >= 3 && data[end - 1] == b'$' && private_num_list(&data[2..end - 1], false),
+        b'u' => data[2] == b'?' && is_num_list(&data[3..end], false),
+        _ => false,
+    };
+    if is_reply {
+        TerminalWriteByteKind::ControlReply
+    } else {
+        TerminalWriteByteKind::Other
+    }
+}
+
 #[tauri::command]
 pub async fn terminal_write(
     webview: Webview,
@@ -8212,6 +8339,23 @@ pub async fn terminal_write(
         return Err("单次终端输入不能超过 64 KiB".into());
     }
     let session = manager.get(&id)?;
+    match classify_terminal_write_bytes(&data) {
+        TerminalWriteByteKind::FocusReport => {
+            // 焦点回报（ESC[I / ESC[O）为非必需通知；若正在向 PTY 注入提示词，直接忽略，
+            // 避免多视图切窗焦点切换向 ConPTY 插入转义序列导致吞字或吞回车。
+            if session.is_prompt_in_flight() {
+                return Ok(());
+            }
+            session.mark_control_reply_sent();
+        }
+        TerminalWriteByteKind::BareEsc => {
+            session.mark_cancel_sent();
+        }
+        TerminalWriteByteKind::ControlReply => {
+            session.mark_control_reply_sent();
+        }
+        TerminalWriteByteKind::Other => {}
+    }
     session.touch_input_activity();
     tauri::async_runtime::spawn_blocking(move || {
         let mut writer = session.writer.lock().map_err(|e| e.to_string())?;
@@ -8238,12 +8382,46 @@ pub(crate) fn should_use_agy_prompt_editor(normalized: &str) -> bool {
             || normalized.bytes().filter(|&b| b == b'\n').count() >= AGY_PROMPT_EDITOR_MIN_NEWLINES)
 }
 
-fn encode_soft_multiline_chunks_fast(text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+/// 清洗写入 CLI 输入框的纯文本：统一换行为 `\n`，剥离 `\x1b` / NUL / C0 控制符（保留 `\n` 与 `\t`）及 DEL，
+/// 防止粘贴日志或代码中的转义/控制字节被 ConPTY 或 TUI 解析为快捷键导致吞字、清行或误取消。
+pub(crate) fn sanitize_terminal_prompt_text(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.is_empty() {
+    normalized
+        .chars()
+        .filter(|&ch| ch == '\n' || ch == '\t' || (ch >= '\x20' && ch != '\x7f'))
+        .collect()
+}
+
+fn split_utf8_chunks(text: &str, max_chunk_bytes: usize) -> Vec<&str> {
+    if text.is_empty() {
         return Vec::new();
     }
     let limit = max_chunk_bytes.max(4);
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut end = (start + limit).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = text[start..]
+                .chars()
+                .next()
+                .map(|c| start + c.len_utf8())
+                .unwrap_or(text.len());
+        }
+        parts.push(&text[start..end]);
+        start = end;
+    }
+    parts
+}
+
+fn encode_soft_multiline_chunks_fast(text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+    let normalized = sanitize_terminal_prompt_text(text);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
     let mut chunks = Vec::new();
     for (idx, line) in normalized.split('\n').enumerate() {
         if idx > 0 {
@@ -8252,33 +8430,36 @@ fn encode_soft_multiline_chunks_fast(text: &str, max_chunk_bytes: usize) -> Vec<
         if line.is_empty() {
             continue;
         }
-        let mut start = 0usize;
-        while start < line.len() {
-            let mut end = (start + limit).min(line.len());
-            while end > start && !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == start {
-                end = line[start..]
-                    .chars()
-                    .next()
-                    .map(|c| start + c.len_utf8())
-                    .unwrap_or(line.len());
-            }
-            chunks.push(line.as_bytes()[start..end].to_vec());
-            start = end;
+        for part in split_utf8_chunks(line, max_chunk_bytes) {
+            chunks.push(part.as_bytes().to_vec());
         }
     }
     chunks
 }
 
-fn write_bracketed_paste_sync(session: &Session, normalized: &str) -> Result<(), String> {
-    let cleaned = normalized.replace('\x1b', "");
-    let frame = format!("\x1b[200~{cleaned}\x1b[201~");
-    for chunk in frame.as_bytes().chunks(4096) {
-        session.write_bytes(chunk)?;
+/// 构造 UTF-8 字符边界安全的 bracketed paste 分块（永不在多字节中文字符或 `\x1b[200~`/`\x1b[201~` 中间截断）。
+fn encode_bracketed_paste_chunks(text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+    let cleaned = sanitize_terminal_prompt_text(text);
+    if cleaned.is_empty() {
+        return Vec::new();
     }
-    Ok(())
+    let parts = split_utf8_chunks(&cleaned, max_chunk_bytes);
+    let total = parts.len();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let mut buf = Vec::with_capacity(part.len() + 12);
+            if i == 0 {
+                buf.extend_from_slice(b"\x1b[200~");
+            }
+            buf.extend_from_slice(part.as_bytes());
+            if i + 1 == total {
+                buf.extend_from_slice(b"\x1b[201~");
+            }
+            buf
+        })
+        .collect()
 }
 
 fn try_paste_via_agy_prompt_editor_sync(
@@ -8318,7 +8499,7 @@ fn try_paste_via_agy_prompt_editor_sync(
 
     session.write_bytes(&[0x07])?;
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
     let mut acked = false;
     while std::time::Instant::now() < deadline {
         if session.is_closed() {
@@ -8335,7 +8516,7 @@ fn try_paste_via_agy_prompt_editor_sync(
         // 避免主进程误判超时后重复注入；若成功撤回，则落盘短时 abort 标记抑制迟到进程弹窗。
         let removed_unclaimed = std::fs::remove_file(&channel.stage_path).is_ok();
         if !removed_unclaimed {
-            let grace = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            let grace = std::time::Instant::now() + std::time::Duration::from_millis(800);
             while std::time::Instant::now() < grace {
                 if session.is_closed() {
                     return Err("终端已关闭".into());
@@ -8350,42 +8531,86 @@ fn try_paste_via_agy_prompt_editor_sync(
         if !acked {
             if removed_unclaimed {
                 let _ = std::fs::write(&abort_path, b"abort");
+                // 给 Ctrl+G 可能引发的响铃或迟到子进程短暂静默窗口，避免紧接着回退写入的文字被吞。
+                let settle_end = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                while std::time::Instant::now() < settle_end {
+                    if session.is_closed() {
+                        return Err("终端已关闭".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
             }
             return Ok(false);
         }
     }
 
-    // 必须在看到 ack 之后才采样 output_seq：Ctrl+G 触发 TUI 挂起时本身会产生输出，
-    // 这里等待的是子进程退出后 agy 恢复 TUI 并把提示词重绘到输入框的那一帧。
+    // 关键：ack 落盘时子进程尚未完全退出（Windows 进程退出与 DLL 卸载需数十至数百毫秒）。
+    // 先等待子进程真正退出，再等待 agy 恢复 altscreen/raw mode 与输入框重绘趋稳，
+    // 否则 Enter（0x0d）会在 TUI 尚未恢复 stdin 读取前送出并被直接吞掉。
+    let ack_pid = std::fs::read_to_string(&channel.ack_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&pid| pid != 0 && pid != std::process::id());
     let seq_at_ack = session.output_seq();
-    let redraw_deadline = std::time::Instant::now() + std::time::Duration::from_millis(260);
-    let mut saw_resume_output = false;
+    if let Some(pid) = ack_pid {
+        crate::acp::wait_pid_exit(pid, 2500);
+    }
+    if session.is_closed() {
+        return Err("终端已关闭".into());
+    }
+    let exit_done_ms = crate::threads::now_ms();
+    let seq_after_exit = session.output_seq();
+    let output_changed_during_exit = seq_after_exit != seq_at_ack;
+    let redraw_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut saw_post_exit_output = false;
     while std::time::Instant::now() < redraw_deadline {
         if session.is_closed() {
             return Err("终端已关闭".into());
         }
-        if session.output_seq() != seq_at_ack {
-            saw_resume_output = true;
-            break;
+        if session.output_seq() != seq_after_exit {
+            saw_post_exit_output = true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    if saw_resume_output {
-        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
-        while std::time::Instant::now() < settle_deadline {
-            if session.is_closed() {
-                return Err("终端已关闭".into());
-            }
-            let quiet_ms = crate::threads::now_ms()
-                .saturating_sub(session.last_output_ms())
-                .max(0);
-            if quiet_ms >= 45 {
+        let now = crate::threads::now_ms();
+        let elapsed_since_exit = now.saturating_sub(exit_done_ms).max(0) as u64;
+        let quiet_ms = now
+            .saturating_sub(session.last_output_ms().max(exit_done_ms))
+            .max(0) as u64;
+        if saw_post_exit_output {
+            if elapsed_since_exit >= 120 && quiet_ms >= 90 {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(8));
+        } else if output_changed_during_exit && elapsed_since_exit >= 220 && quiet_ms >= 90 {
+            // 若 agy 已在 wait_pid_exit 尾部完成了恢复重绘，多观察 220ms 无新输出即可安全提交。
+            break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(8));
     }
     Ok(true)
+}
+
+async fn wait_for_session_write_guard(session: &Session) -> Result<(), String> {
+    let deadline = crate::threads::now_ms().saturating_add(400);
+    let redraw_deadline = crate::threads::now_ms().saturating_add(250);
+    loop {
+        if session.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        let now = crate::threads::now_ms();
+        if now >= deadline {
+            return Ok(());
+        }
+        let redraw_busy = session.redrawing.load(Ordering::Acquire) && now < redraw_deadline;
+        let guard_ms = session.write_guard_remaining_ms(now);
+        if !redraw_busy && guard_ms == 0 {
+            return Ok(());
+        }
+        let step = if redraw_busy {
+            15
+        } else {
+            guard_ms.min(25).max(5)
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(step)).await;
+    }
 }
 
 async fn wait_for_session_idle_settle(
@@ -8414,11 +8639,28 @@ async fn wait_for_session_idle_settle(
     }
 }
 
+fn resolve_effective_submit_mode(
+    requested: TerminalPromptSubmitMode,
+    is_antigravity: bool,
+    coordinator_busy: Option<bool>,
+) -> TerminalPromptSubmitMode {
+    if requested == TerminalPromptSubmitMode::Steer
+        && is_antigravity
+        && coordinator_busy == Some(false)
+    {
+        // Antigravity 在空闲或蜂群停泊态不接受 Alt+M 提交：自动降级为 Enter，避免内容停在输入框未发出。
+        TerminalPromptSubmitMode::Enter
+    } else {
+        requested
+    }
+}
+
 /// 单次统一向运行中的终端写入完整提示词并可选提交：
-/// - `Codex`：直接走后端单次 4KB 分块 bracketed paste + 输出稳态等待后 Enter；
+/// - 同一会话内通过 `session.prompt_tx` 跨多视图串行化，并在写入前后等待 `resize`/`redraw`/`Esc`/控制应答冷却；
+/// - `Codex`：走 UTF-8 字符边界安全的分块 bracketed paste（Windows ConPTY 256B + 6ms 节拍）+ 输出稳态等待后 Enter；
 /// - `Antigravity`（长文本/多行且具备外部编辑器通道时）：通过 `Ctrl+G` + `--agy-prompt-editor`
-///   百毫秒级原子注入（保留已有草稿前缀，未收到 ack 时自动回退到后端 PTY 分块写入）；
-/// - 其他终端或回退路径：在 Rust 侧以 2KB/4KB 分块直接写 PTY，免除前端数百次 IPC 与 15.6ms 定时器节流。
+///   原子注入，等待子进程退出与 TUI 恢复重绘趋稳后再 Enter；
+/// - 其他终端或回退路径：按 Windows ConPTY 256B / Unix 4KB 分块直写 PTY，并在 CLI 提交前等待输出稳态。
 pub(crate) async fn write_prompt_to_session(
     session: Arc<Session>,
     text: String,
@@ -8426,25 +8668,77 @@ pub(crate) async fn write_prompt_to_session(
     use_bracketed_paste: bool,
     allow_editor_fast_path: bool,
 ) -> Result<(), String> {
+    write_prompt_to_session_inner(
+        session,
+        text,
+        submit,
+        use_bracketed_paste,
+        allow_editor_fast_path,
+        None,
+    )
+    .await
+}
+
+async fn write_prompt_to_session_inner(
+    session: Arc<Session>,
+    text: String,
+    submit: TerminalPromptSubmitMode,
+    use_bracketed_paste: bool,
+    allow_editor_fast_path: bool,
+    coordinator_busy_check: Option<Box<dyn Fn() -> Option<bool> + Send>>,
+) -> Result<(), String> {
     if session.is_closed() {
         return Err("终端已关闭".into());
     }
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = sanitize_terminal_prompt_text(&text);
     if normalized.len() > PROMPT_INPUT_LIMIT {
         return Err("单次终端提示词不能超过 2 MiB".into());
     }
 
+    let _tx_guard = session.prompt_tx.lock().await;
+    if session.is_closed() {
+        return Err("终端已关闭".into());
+    }
+    struct PromptInFlightGuard<'a>(&'a Session);
+    impl Drop for PromptInFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.0.prompt_in_flight.store(false, Ordering::Release);
+        }
+    }
+    session.prompt_in_flight.store(true, Ordering::Release);
+    let _in_flight = PromptInFlightGuard(&session);
+
+    wait_for_session_write_guard(&session).await?;
+
+    let initial_effective_submit = resolve_effective_submit_mode(
+        submit,
+        session.is_antigravity(),
+        coordinator_busy_check.as_ref().and_then(|f| f()),
+    );
+    let is_conpty = cfg!(windows);
     let mut used_editor_fast_path = false;
     if !normalized.is_empty() {
-        if session.is_codex() || (!cfg!(windows) && use_bracketed_paste) {
-            let s = session.clone();
-            let payload = normalized.clone();
-            tauri::async_runtime::spawn_blocking(move || write_bracketed_paste_sync(&s, &payload))
-                .await
-                .map_err(|e| e.to_string())??;
+        if session.is_codex() || (!is_conpty && use_bracketed_paste) {
+            let chunks = encode_bracketed_paste_chunks(
+                &normalized,
+                if is_conpty { 256 } else { 4096 },
+            );
+            let total = chunks.len();
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                if session.is_closed() {
+                    return Err("终端已关闭".into());
+                }
+                let s = session.clone();
+                tauri::async_runtime::spawn_blocking(move || s.write_bytes(&chunk))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                if is_conpty && i + 1 < total {
+                    tokio::time::sleep(std::time::Duration::from_millis(6)).await;
+                }
+            }
         } else {
             if allow_editor_fast_path
-                && submit != TerminalPromptSubmitMode::Steer
+                && initial_effective_submit != TerminalPromptSubmitMode::Steer
                 && session.is_antigravity()
                 && should_use_agy_prompt_editor(&normalized)
             {
@@ -8459,10 +8753,9 @@ pub(crate) async fn write_prompt_to_session(
                 }
             }
             if !used_editor_fast_path {
-                let is_conpty = cfg!(windows);
                 let chunks = encode_soft_multiline_chunks_fast(
                     &normalized,
-                    if is_conpty { 2048 } else { 4096 },
+                    if is_conpty { 256 } else { 4096 },
                 );
                 let total = chunks.len();
                 for (i, chunk) in chunks.into_iter().enumerate() {
@@ -8471,7 +8764,7 @@ pub(crate) async fn write_prompt_to_session(
                     }
                     let is_soft_newline = chunk.as_slice() == [0x1b, 0x0d];
                     if is_soft_newline && i > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                         if session.is_closed() {
                             return Err("终端已关闭".into());
                         }
@@ -8482,9 +8775,9 @@ pub(crate) async fn write_prompt_to_session(
                         .map_err(|e| e.to_string())??;
                     if i + 1 < total {
                         let pause_ms = if is_soft_newline {
-                            16
+                            24
                         } else if is_conpty {
-                            4
+                            8
                         } else {
                             0
                         };
@@ -8498,17 +8791,37 @@ pub(crate) async fn write_prompt_to_session(
     }
 
     if submit != TerminalPromptSubmitMode::None {
-        if (session.is_devin() || session.is_codex()) && !normalized.is_empty() {
-            wait_for_session_idle_settle(&session, 120, 90, 900).await?;
-        } else if !used_editor_fast_path {
-            let settle_ms = (100 + (normalized.len() / 2000) * 20).min(240) as u64;
-            tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+        let effective_submit = resolve_effective_submit_mode(
+            submit,
+            session.is_antigravity(),
+            coordinator_busy_check.as_ref().and_then(|f| f()),
+        );
+        if !used_editor_fast_path && !normalized.is_empty() {
+            if session.is_devin() || session.is_codex() || session.is_antigravity() {
+                if effective_submit == TerminalPromptSubmitMode::Steer {
+                    wait_for_session_idle_settle(&session, 100, 75, 320).await?;
+                } else {
+                    wait_for_session_idle_settle(&session, 120, 90, 900).await?;
+                }
+            } else {
+                let settle_ms = (100 + (normalized.len() / 2000) * 20).min(240) as u64;
+                tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+            }
         }
+        // 在真正送出 Enter/Alt+M 前再次避开刚刚到达的 resize / 控制应答（如编辑器恢复触发的 CPR）。
+        wait_for_session_write_guard(&session).await?;
         if session.is_closed() {
             return Err("终端已关闭".into());
         }
+        let final_submit = resolve_effective_submit_mode(
+            submit,
+            session.is_antigravity(),
+            coordinator_busy_check.as_ref().and_then(|f| f()),
+        );
         let submit_bytes: &'static [u8] =
-            if submit == TerminalPromptSubmitMode::Steer && !session.is_devin() && !session.is_codex()
+            if final_submit == TerminalPromptSubmitMode::Steer
+                && !session.is_devin()
+                && !session.is_codex()
             {
                 &[0x1b, 0x6d]
             } else {
@@ -8534,12 +8847,15 @@ pub async fn terminal_write_prompt(
 ) -> Result<(), String> {
     require_main(&webview)?;
     let session = manager.get(&id)?;
-    write_prompt_to_session(
+    let manager_ref = manager.inner().clone();
+    let session_id = id.clone();
+    write_prompt_to_session_inner(
         session,
         text,
         submit,
         use_bracketed_paste.unwrap_or(false),
         allow_editor_fast_path.unwrap_or(true),
+        Some(Box::new(move || manager_ref.is_session_coordinator_busy(&session_id))),
     )
     .await
 }
@@ -8564,6 +8880,7 @@ pub async fn terminal_resize(
             .resize(size)
             .map_err(|e| e.to_string())?;
         session.set_size(size.cols, size.rows);
+        session.mark_resize();
         Ok(())
     })
     .await
@@ -8666,7 +8983,7 @@ pub async fn terminal_redraw(
         Ok(session) => session,
         Err(_) => return Ok(()),
     };
-    if session.is_closed() {
+    if session.is_closed() || session.is_prompt_in_flight() {
         return Ok(());
     }
     if session
@@ -8701,7 +9018,9 @@ pub async fn terminal_redraw(
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        live.mark_resize();
+        Ok::<(), String>(())
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -8726,7 +9045,9 @@ pub async fn terminal_redraw(
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        live.mark_resize();
+        Ok::<(), String>(())
     })
     .await;
     Ok(())
@@ -13335,6 +13656,10 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             "PREFIX_DRAFT 第一行\n第二行\n第三行"
         );
         assert!(ack.exists());
+        assert_eq!(
+            std::fs::read_to_string(&ack).unwrap().trim().parse::<u32>().unwrap(),
+            std::process::id()
+        );
         assert!(!stage.exists());
 
         // 同一暂存不会二次消费。
@@ -13410,6 +13735,59 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert_eq!(
             String::from_utf8(flat).unwrap(),
             "你好世界\x1b\r第二行\x1b\r第三行"
+        );
+    }
+
+    #[test]
+    fn sanitize_and_bracketed_paste_chunks_preserve_utf8_and_strip_control_bytes() {
+        assert_eq!(
+            sanitize_terminal_prompt_text("a\x1b[31mb\x00\x03\x08\x15\x7fc\td\r\ne"),
+            "a[31mbc\td\ne"
+        );
+        // 确认多字节中文字符不会被切碎，且首尾 bracketed paste 标记完整无拆断。
+        let text = "中文测试🚀第一行\n第二行\x1b[32m绿色";
+        let chunks = encode_bracketed_paste_chunks(text, 7);
+        assert!(chunks.len() > 2);
+        for chunk in &chunks {
+            assert!(std::str::from_utf8(chunk).is_ok(), "chunk must stay valid UTF-8");
+        }
+        let flat: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(
+            String::from_utf8(flat).unwrap(),
+            "\x1b[200~中文测试🚀第一行\n第二行[32m绿色\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn classify_terminal_write_bytes_and_effective_submit_mode() {
+        assert_eq!(classify_terminal_write_bytes(b"\x1b"), TerminalWriteByteKind::BareEsc);
+        assert_eq!(classify_terminal_write_bytes(b"\x1b[I"), TerminalWriteByteKind::FocusReport);
+        assert_eq!(classify_terminal_write_bytes(b"\x1b[O"), TerminalWriteByteKind::FocusReport);
+        assert_eq!(classify_terminal_write_bytes(b"\x1b[12;40R"), TerminalWriteByteKind::ControlReply);
+        assert_eq!(
+            classify_terminal_write_bytes(b"\x1b]11;rgb:1414/1818/2121\x1b\\"),
+            TerminalWriteByteKind::ControlReply
+        );
+        assert_eq!(classify_terminal_write_bytes(b"\x1b[?1;2c"), TerminalWriteByteKind::ControlReply);
+        assert_eq!(classify_terminal_write_bytes(b"\x1b[A"), TerminalWriteByteKind::Other);
+        assert_eq!(classify_terminal_write_bytes("你好".as_bytes()), TerminalWriteByteKind::Other);
+
+        // Antigravity 空闲或蜂群停泊态下 Steer 自动降级为 Enter；运行中保持 Steer。
+        assert_eq!(
+            resolve_effective_submit_mode(TerminalPromptSubmitMode::Steer, true, Some(false)),
+            TerminalPromptSubmitMode::Enter
+        );
+        assert_eq!(
+            resolve_effective_submit_mode(TerminalPromptSubmitMode::Steer, true, Some(true)),
+            TerminalPromptSubmitMode::Steer
+        );
+        assert_eq!(
+            resolve_effective_submit_mode(TerminalPromptSubmitMode::Steer, true, None),
+            TerminalPromptSubmitMode::Steer
+        );
+        assert_eq!(
+            resolve_effective_submit_mode(TerminalPromptSubmitMode::Enter, true, Some(false)),
+            TerminalPromptSubmitMode::Enter
         );
     }
 

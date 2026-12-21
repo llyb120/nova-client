@@ -248,6 +248,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   let lastScrollTop = 0;
   let scrollQueued = false;
   const [optimisticByThread, setOptimisticByThread] = createSignal<Record<string, OptimisticAgyTurn[]>>({});
+  const [restoredDraft, setRestoredDraft] = createSignal<{ seq: number; threadId: string; text: string } | null>(null);
   const [submittingAskKey, setSubmittingAskKey] = createSignal<string | null>(null);
   const [touchedAskKey, setTouchedAskKey] = createSignal<string | null>(null);
   let pipHostRef: HTMLDivElement | undefined;
@@ -257,6 +258,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   let turnRequestSeq = 0;
   let swarmRequestSeq = 0;
   let optimisticSeq = 0;
+  let restoredDraftSeq = 0;
   let optimisticPruneTimer: number | undefined;
   let optimisticStaleTimer: number | undefined;
   let askSubmitTimer: number | undefined;
@@ -364,9 +366,54 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     optimisticStaleTimer = window.setTimeout(() => {
       optimisticStaleTimer = undefined;
       if (disposedView || untrack(() => props.threadId) !== tid) return;
-      if (!isRunningAgyPhase(untrack(agyPhase)) && !untrack(() => !!state.running[tid])) {
+      if (isRunningAgyPhase(untrack(agyPhase)) || untrack(() => !!state.running[tid])) return;
+      const pending = reconcileOptimisticTurns(
+        untrack(agyTurns),
+        untrack(optimisticByThread)[tid] ?? [],
+      );
+      if (pending.length === 0) return;
+      const tab = untrack(activeTerminalTab);
+      void (async () => {
+        // 先向后端复核最新轮次与运行态，避免仅因 Starlink 事件延迟而误判未发出去。
+        const [freshTurns, freshState] = await Promise.all([
+          api.getAgyTerminalTurns(tid).catch(() => null),
+          tab && tab.status() === "running"
+            ? api.getTerminalCliState(tid, tab.id).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (disposedView || untrack(() => props.threadId) !== tid) return;
+        if (freshTurns) {
+          setAgyTurns(freshTurns);
+          setTurnsLoadedThreadId(tid);
+          pruneOptimisticForThread(tid, freshTurns);
+        }
+        const livePhase = freshState?.phase;
+        if (
+          livePhase === "working" ||
+          livePhase === "tool_use" ||
+          livePhase === "reviewing"
+        ) {
+          setPhaseSessionId(tab?.id);
+          setAgyPhase(livePhase);
+          clearOptimisticTimers();
+          return;
+        }
+        if (isRunningAgyPhase(untrack(agyPhase)) || untrack(() => !!state.running[tid])) return;
+        const remaining = reconcileOptimisticTurns(
+          untrack(agyTurns),
+          untrack(optimisticByThread)[tid] ?? [],
+        );
+        if (remaining.length === 0) return;
+        const dropped = remaining[remaining.length - 1];
         clearOptimisticForThread(tid);
-      }
+        const restoreText = dropped?.prompt?.trim() ?? "";
+        if (restoreText) {
+          setRestoredDraft({ seq: ++restoredDraftSeq, threadId: tid, text: restoreText });
+          showToast("未检测到终端开始执行，消息已退回输入框，请打开终端确认后重发");
+        } else {
+          showToast("未检测到终端开始执行，请打开终端确认消息是否已提交");
+        }
+      })();
     }, delayMs);
   };
 
@@ -1899,6 +1946,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                 threadId={props.threadId}
                 mobileStatus={agentState()?.label || (isComposerRunning() ? "执行中" : "就绪")}
                 mobileTerminal={showTerminal() ? handleFocusTerminal : undefined}
+                restoreDraft={restoredDraft()?.threadId === props.threadId ? restoredDraft() : null}
                 barSlot={
                   <>
                     <Show when={isMobileViewport() && (isAgySession() || isCodexSession())}>

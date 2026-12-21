@@ -1680,8 +1680,17 @@ export function SessionTabs(props: SessionTabsProps) {
                   onClick={() => {
                     const snap = m();
                     setCtxMenu(null);
-                    if (snap.activeBridge?.stopTask) snap.activeBridge.stopTask();
-                    else void stopThreadTask(snap.root.id);
+                    void (async () => {
+                      if (isMobileViewport()) {
+                        const ok = await confirm(
+                          `停止会话「${snap.root.title || "未命名会话"}」当前正在执行的任务？`,
+                          { title: "停止任务", kind: "warning", okLabel: "停止任务", cancelLabel: "取消" },
+                        );
+                        if (!ok) return;
+                      }
+                      if (snap.activeBridge?.stopTask) snap.activeBridge.stopTask();
+                      else await stopThreadTask(snap.root.id);
+                    })();
                   }}
                 >
                   <IconStop size={13} />
@@ -1823,6 +1832,23 @@ export function SessionTabs(props: SessionTabsProps) {
                 >
                   <IconFolder size={13} />
                   资源管理器打开目录
+                </button>
+              </Show>
+
+              <Show when={isMobileViewport() && hostWindowTabs()?.canClose === true && !m().pinned}>
+                <div class="tab-ctx-divider" />
+                <button
+                  type="button"
+                  class="ctx-item"
+                  onClick={() => {
+                    const id = m().root.id;
+                    const ownerId = m().ownerColumnId;
+                    setCtxMenu(null);
+                    void closeTab(id, { force: true, columnId: ownerId });
+                  }}
+                >
+                  <IconX size={13} />
+                  关闭标签
                 </button>
               </Show>
 

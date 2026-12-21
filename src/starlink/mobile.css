@@ -28,6 +28,11 @@
 :root[data-web="1"] .titlebar-window-controls {
   display: none;
 }
+@media (pointer: coarse) {
+  :root[data-web="1"] .session-tab:not(.active):not(.pinned) .session-tab-close {
+    display: none;
+  }
+}
 
 /* 首页：移动端允许纵向滚动、紧凑卡片与 16px 防缩放输入框 */
 :root[data-mobile="1"] .home {
@@ -335,6 +340,42 @@
 .mobile-history-view { display: flex; align-items: center; gap: 8px; padding: 4px 8px; font-size: 13px; }
 .mobile-history-view span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mobile-history-view button { min-height: 42px; }
+.mobile-session-manage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-light);
+  background: var(--bg-panel);
+  flex: none;
+}
+.mobile-session-manage-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mobile-manage-toggle {
+  flex: none;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+}
+.mobile-manage-toggle.active {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.mobile-manage-toggle:active { background: var(--bg-hover); }
 .mobile-tab-note { color: var(--text-muted); padding: 8px; font-size: 12px; }
 .mobile-tab-row .mobile-tab-action:disabled { opacity: .35; }
 .mobile-tab-main > span { min-width: 0; }

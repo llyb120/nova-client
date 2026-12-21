@@ -163,6 +163,17 @@ test("encodeSoftMultilineTerminalChunks uses atomic ESC+CR soft newlines and pre
   );
 });
 
+test("sanitizeTerminalPromptText strips stray ESC and C0 control bytes without losing text", () => {
+  const { sanitizeTerminalPromptText, encodeSoftMultilineTerminalChunks } = loadModule(new Map());
+  assert.equal(
+    sanitizeTerminalPromptText("hello\x1b[31m\x00\x03\x08\x15\x7f\tworld\r\n下一行"),
+    "hello[31m\tworld\n下一行",
+  );
+  const chunks = encodeSoftMultilineTerminalChunks("测试\x1b内容\n第二行", 16);
+  const decoded = new TextDecoder().decode(Uint8Array.from(chunks.flatMap((c) => Array.from(c))));
+  assert.equal(decoded, "测试内容\x1b\r第二行");
+});
+
 function summarizeSteps(steps) {
   return steps.map((step) => {
     if (step.kind === "text") {

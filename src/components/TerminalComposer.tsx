@@ -73,6 +73,7 @@ export function TerminalComposer(props: {
   barSlot?: JSX.Element;
   mobileStatus?: string;
   mobileTerminal?: () => void;
+  restoreDraft?: { seq: number; text: string } | null;
 }) {
   let draftThreadId = untrack(() => props.threadId);
   let autoSendDraft = takeSessionDraft(terminalDraftKey(draftThreadId));
@@ -187,6 +188,20 @@ export function TerminalComposer(props: {
   };
 
   createEffect(text, () => resizeInput());
+
+  let lastRestoreSeq = 0;
+  createEffect(
+    () => props.restoreDraft,
+    (restore) => {
+      if (!restore || restore.seq === lastRestoreSeq || !restore.text.trim()) return;
+      lastRestoreSeq = restore.seq;
+      if (untrack(text).trim() || untrack(sending)) return;
+      cancelAutoPending();
+      setText(restore.text);
+      saveSessionDraft(terminalDraftKey(draftThreadId), restore.text, untrack(attach.images), false);
+      resizeInput(true);
+    },
+  );
 
   onSettled(() => {
     if (!textareaRef) return;
@@ -405,6 +420,9 @@ export function TerminalComposer(props: {
 
   const submit = async (autoSubmit: boolean, fromHome = false) => {
     cancelAutoPending();
+    if (!fromHome && textareaRef && textareaRef.value !== text()) {
+      setText(textareaRef.value);
+    }
     if (disabled()) return;
     const threadId = props.threadId;
     const currentText = text();
@@ -982,6 +1000,13 @@ export function TerminalComposer(props: {
               cancelAutoPending();
               setText(e.currentTarget.value);
               updateSlashState(e.currentTarget, true);
+            }}
+            onCompositionEnd={(e) => {
+              cancelAutoPending();
+              if (e.currentTarget.value !== text()) {
+                setText(e.currentTarget.value);
+                updateSlashState(e.currentTarget, true);
+              }
             }}
             onClick={(e) => updateSlashState(e.currentTarget, false)}
             onKeyUp={(e) => {

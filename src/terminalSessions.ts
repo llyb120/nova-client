@@ -19,6 +19,7 @@ import {
   formatAgyPromptAfterImagePaste,
   isAgySlashUiCommand,
   isTerminalAutoReplyBytes,
+  sanitizeTerminalPromptText,
   TERMINAL_CONTROL_REPLY_GUARD_MS,
   TERMINAL_ESC_GUARD_MS,
   type AgyAskSubmissionItem,
@@ -1476,7 +1477,7 @@ export async function closeTerminalGroup(key: string): Promise<void> {
 
 function encodeBracketedPasteChunks(text: string, maxCharsPerChunk = 1024): Uint8Array[] {
   const enc = new TextEncoder();
-  const chars = Array.from(text);
+  const chars = Array.from(sanitizeTerminalPromptText(text));
   if (chars.length === 0) return [];
   const total = Math.ceil(chars.length / maxCharsPerChunk);
   const chunks: Uint8Array[] = [];
@@ -1559,14 +1560,18 @@ export async function sendTerminalInput(
     const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
     if (normalized.length > 0) {
       if (tab.cliKind === "codex") {
-        const chunks = encodeBracketedPasteChunks(normalized);
+        const chunks = encodeBracketedPasteChunks(normalized, isWindowsConpty ? 128 : 1024);
         for (let i = 0; i < chunks.length; i++) {
           tab.sendBytes(chunks[i]);
           await tab.input;
           if (!ready()) return false;
+          if (isWindowsConpty && i < chunks.length - 1) {
+            await sleep(6);
+            if (!ready()) return false;
+          }
         }
       } else if (options?.useTerminalPaste || (!isWindowsConpty && tab.terminal.modes.bracketedPasteMode)) {
-        tab.terminal.paste(normalized);
+        tab.terminal.paste(sanitizeTerminalPromptText(normalized));
       } else {
         const chunks = encodeSoftMultilineTerminalChunks(normalized, isWindowsConpty ? 256 : 4096);
         for (let i = 0; i < chunks.length; i++) {
@@ -1592,9 +1597,13 @@ export async function sendTerminalInput(
     await tab.input;
     if (!ready()) return false;
     if (options?.submit !== false) {
-      if ((tab.cliKind === "devin" || tab.cliKind === "codex") && normalized) {
-        // PTY 写完不代表 CLI 已消费粘贴；等输入框重绘趋稳，再单独发一次 Enter（空闲提交与运行中引导均为 Enter）。
-        if (!await waitForTerminalIdleSettle(tab, { isCancelled: () => !ready() })) return false;
+      if ((tab.cliKind === "devin" || tab.cliKind === "codex" || tab.cliKind === "antigravity") && normalized) {
+        // PTY 写完不代表 CLI 已消费粘贴；等输入框重绘趋稳，再单独发一次 Enter/Alt+M。
+        const settleOpts =
+          options?.submit === "steer"
+            ? { minDelayMs: 100, quietMs: 75, maxWaitMs: 320, isCancelled: () => !ready() }
+            : { minDelayMs: 120, quietMs: 90, maxWaitMs: 900, isCancelled: () => !ready() };
+        if (!await waitForTerminalIdleSettle(tab, settleOpts)) return false;
       } else {
         await sleep(Math.min(240, 100 + Math.floor(normalized.length / 2000) * 20));
       }

@@ -156,6 +156,14 @@ export function saveAgySplitRatio(ratio: number): void {
   }
 }
 
+/** 清洗写入终端 CLI 输入框的纯文本：统一换行为 `\n`，剥离 `\x1b`/NUL/其他 C0 控制符（保留 `\n` 与 `\t`）及 DEL，避免转义/控制字节吞字或清行。 */
+export function sanitizeTerminalPromptText(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
 /**
  * 将多行文本编码为适合 Windows ConPTY / 非 bracketed-paste TUI 的字节分块：
  * 每行文本按 UTF-8 字符安全切分，行与行之间输出独立的 2 字节软换行块 `ESC + CR`
@@ -165,7 +173,7 @@ export function encodeSoftMultilineTerminalChunks(
   text: string,
   maxChunkBytes = 32768,
 ): Uint8Array[] {
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const normalized = sanitizeTerminalPromptText(text);
   if (!normalized) return [];
   const limit = Math.max(4, Math.floor(maxChunkBytes));
   const encoder = new TextEncoder();

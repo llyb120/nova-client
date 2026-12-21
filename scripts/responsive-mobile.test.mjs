@@ -1183,10 +1183,13 @@ async function testCloseHostTab(page) {
   const button = name => page.getByRole("button", { name, exact: true });
   await button("已打开标签").tap();
   const close = t => button("关闭标签 " + t.title);
+  // 默认切换模式下不展示关闭按钮，避免单手切换标签时误点关闭/终止会话。
+  assert.equal(await page.locator(".mobile-tab-close").count(), 0);
+  await button("管理").tap();
   assert.ok(await close(c).isDisabled());
   assert.equal(await page.getByRole("tab", { name: /最近关闭/ }).count(), 0);
   await button("刷新标签").tap();
-  assert.deepEqual(await page.locator(".session-manager-tabs,.mobile-tab-row").evaluateAll(els =>
+  assert.deepEqual(await page.locator(".session-manager-tabs,.mobile-tab-row,.mobile-session-manage-bar").evaluateAll(els =>
     els.filter(e => e.scrollWidth > e.clientWidth).map(e => e.className)), []);
   await close(b).tap();
   await button("取消").waitFor();
@@ -1208,18 +1211,44 @@ async function testCloseHostTab(page) {
     await button("关闭标签").tap();
     await close(t).waitFor({ state: "detached" });
   }
+  await button("完成").tap();
+  assert.equal(await page.locator(".mobile-tab-close").count(), 0);
   await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
   assert.equal(await page.evaluate(() => history.length), depth, "Host close must not duplicate the manager's history entry");
   await page.goBack();
   await page.locator(".session-search-modal").waitFor({ state: "hidden" });
   await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
   await button("搜索会话").tap();
+  // 移动端全部会话列表默认隐藏行内操作条（停止任务/关闭标签/删除会话），防切会话时误触。
+  assert.equal(await page.locator(".session-manager-actions").count(), 0);
   await page.locator(".session-manager-row").filter({ hasText: a.title }).locator(".session-search-recent-main").tap();
   await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
   assert.equal(await input.inputValue(), "保留未发送的内容");
   await button("已打开标签").tap();
   await button("结束查看").tap();
   await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
+  // 验证移动端运行中会话在切换列表里默认隐藏停止按钮，进入管理模式点停止也需二次确认。
+  const runningThread = { ...c, running: true };
+  listedThreads = [a, b, runningThread];
+  await page.reload();
+  await page.locator(`[data-pane-thread-id="${c.id}"]`).waitFor();
+  await button("搜索会话").tap();
+  await page.getByRole("tab", { name: /^运行中/ }).tap();
+  assert.equal(await page.locator(".session-manager-actions").count(), 0);
+  await button("管理").tap();
+  const stopBtn = button("停止任务 " + runningThread.title);
+  await stopBtn.waitFor();
+  const beforeStop = calls.length;
+  await stopBtn.tap();
+  await button("取消").tap();
+  assert.equal(calls.slice(beforeStop).some(([cmd]) => cmd === "cancel_turn"), false);
+  await stopBtn.tap();
+  await button("停止任务").tap();
+  for (let i = 0; i < 40 && !calls.slice(beforeStop).some(([cmd]) => cmd === "cancel_turn"); i++) await page.waitForTimeout(50);
+  assert.ok(calls.slice(beforeStop).some(([cmd, p]) => cmd === "cancel_turn" && p.threadId === runningThread.id));
+  await page.goBack();
+  await page.locator(".session-search-modal").waitFor({ state: "hidden" });
+  listedThreads = [a, b, c];
   assert.deepEqual(calls.slice(before).filter(([cmd]) => cmd === "close_host_window_tab").map(([,p]) => p.rootId), [b.id, a.id]);
   assert.ok(!calls.slice(before).some(([cmd]) => ["delete_thread", "terminal_close"].includes(cmd)));
   console.log("PASS confirmed close of inactive and active target tabs, stale/cancel/pin safeguards, draft and history");
@@ -1251,10 +1280,14 @@ async function testWritableHostTabs(page) {
   await button("固定标签").tap();
   await button("已打开标签").tap();
   await row.filter({ hasText: "已固定" }).waitFor();
+  assert.equal(await page.locator(".mobile-tab-close").count(), 0);
+  await button("管理").tap();
   assert.ok(await button("关闭标签 " + c.title).isDisabled());
   await button("当前标签操作").tap();
   await button("取消固定标签").tap();
   await button("已打开标签").tap();
+  assert.equal(await page.locator(".mobile-tab-close").count(), 0);
+  await button("管理").tap();
   await button("关闭标签 " + c.title).tap();
   await button("关闭标签").tap();
   await current(a);
