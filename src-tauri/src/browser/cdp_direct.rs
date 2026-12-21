@@ -585,6 +585,7 @@ struct CdpInner {
     screencast: Mutex<Option<ScreencastState>>,
     downloads: Mutex<VecDeque<Value>>,
     download_dir: PathBuf,
+    ua_override: Mutex<Option<Value>>,
     app: Option<AppHandle>,
 }
 
@@ -637,6 +638,7 @@ impl CdpClient {
             screencast: Mutex::new(None),
             downloads: Mutex::new(VecDeque::new()),
             download_dir: download_dir.clone(),
+            ua_override: Mutex::new(None),
             app,
         });
 
@@ -685,10 +687,12 @@ impl CdpClient {
         });
 
         let client = Self { inner };
-        // Pipeline target discovery, initial target list, and headless download tracking.
-        let (disc_res, list_res, _) = tokio::join!(
+        // Pipeline target discovery, initial target list, browser version (for normal UA/Client Hints),
+        // and headless download tracking.
+        let (disc_res, list_res, ver_res, _) = tokio::join!(
             client.call("Target.setDiscoverTargets", json!({"discover": true}), None),
             client.call("Target.getTargets", json!({}), None),
+            client.call("Browser.getVersion", json!({}), None),
             client.call(
                 "Browser.setDownloadBehavior",
                 json!({
@@ -700,6 +704,11 @@ impl CdpClient {
             ),
         );
         disc_res?;
+        if let Ok(ver) = ver_res {
+            if let Some(ov) = build_ua_override_from_version(&ver) {
+                *client.inner.ua_override.lock().unwrap() = Some(ov);
+            }
+        }
         if let Ok(list) = list_res {
             if let Some(infos) = list["targetInfos"].as_array() {
                 for info in infos {
@@ -915,13 +924,20 @@ impl CdpClient {
             .as_str()
             .ok_or("无法附加到无头标签")?
             .to_string();
+        let ua_override = self.inner.ua_override.lock().unwrap().clone();
         // Pipeline Page.enable, FileChooser interception, Runtime.enable, lightweight Network.enable,
-        // upfront Target.setAutoAttach (C-06), stamped runtime registration, and Page.getFrameTree.
-        let (_, _, _, _, _, _, tree_res) = tokio::join!(
+        // normal Chrome UA/Client Hints override, upfront Target.setAutoAttach (C-06),
+        // stamped runtime registration, and Page.getFrameTree.
+        let (_, _, _, _, _, _, _, tree_res) = tokio::join!(
             self.call("Page.enable", json!({}), Some(&sid)),
             self.call("Page.setInterceptFileChooserDialog", json!({"enabled": true}), Some(&sid)),
             self.call("Runtime.enable", json!({}), Some(&sid)),
             self.call("Network.enable", json!({"maxTotalBufferSize": 4 * 1024 * 1024, "maxResourceBufferSize": 1024 * 1024}), Some(&sid)),
+            async {
+                if let Some(ov) = ua_override {
+                    let _ = self.call("Emulation.setUserAgentOverride", ov, Some(&sid)).await;
+                }
+            },
             self.call(
                 "Target.setAutoAttach",
                 json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
@@ -5807,6 +5823,15 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                             inner.frame_notify.notify_waiters();
                             inner.child_to_tab.lock().unwrap().insert(csid.to_string(), root_sid);
                             // Enable full Page/FileChooser/Runtime/Network/OnNewDocument & recursive autoAttach on child OOPIFs (C-06)!
+                            if let Some(ov) = inner.ua_override.lock().unwrap().clone() {
+                                let cmd = json!({
+                                    "id": inner.next_id.fetch_add(1, Ordering::Relaxed),
+                                    "method": "Emulation.setUserAgentOverride",
+                                    "params": ov,
+                                    "sessionId": csid,
+                                });
+                                let _ = inner.tx.send(cmd.to_string());
+                            }
                             for (m_name, m_params) in [
                                 ("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true})),
                                 ("Page.enable", json!({})),
@@ -7199,9 +7224,283 @@ fn assign_to_headless_job(child: &Child) {
     }
 }
 
+fn extract_chrome_version(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut parts = 0usize;
+        let mut major: Option<u32> = None;
+        let mut ok = true;
+        loop {
+            let pstart = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == pstart {
+                ok = false;
+                break;
+            }
+            if parts == 0 {
+                major = text[pstart..i].parse::<u32>().ok();
+            }
+            parts += 1;
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if ok && parts == 4 && major.unwrap_or(0) > 0 {
+            return Some(text[start..i].to_string());
+        }
+    }
+    None
+}
+
+fn parse_version_tuple(v: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut it = v.split('.');
+    let a = it.next()?.parse().ok()?;
+    let b = it.next()?.parse().ok()?;
+    let c = it.next()?.parse().ok()?;
+    let d = it.next()?.parse().ok()?;
+    if it.next().is_some() || a == 0 {
+        return None;
+    }
+    Some((a, b, c, d))
+}
+
+#[allow(dead_code)]
+fn parse_windows_manifest_version(xml: &str) -> Option<String> {
+    for attr in ["Square150x150Logo='", "Square150x150Logo=\""] {
+        if let Some(pos) = xml.find(attr) {
+            let rest = &xml[pos + attr.len()..];
+            if let Some(end) = rest.find(['\\', '/']) {
+                let candidate = &rest[..end];
+                if parse_version_tuple(candidate).is_some() {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn parse_macos_plist_version(plist: &str) -> Option<String> {
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        let needle = format!("<key>{key}</key>");
+        if let Some(pos) = plist.find(&needle) {
+            let rest = &plist[pos + needle.len()..];
+            if let Some(s) = rest.find("<string>") {
+                let val_rest = &rest[s + "<string>".len()..];
+                if let Some(e) = val_rest.find("</string>") {
+                    let candidate = val_rest[..e].trim();
+                    if let Some(v) = extract_chrome_version(candidate) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_chrome_version_in_dir(chrome_path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let dir = chrome_path.parent()?;
+        if let Ok(xml) = std::fs::read_to_string(dir.join("chrome.VisualElementsManifest.xml")) {
+            if let Some(v) = parse_windows_manifest_version(&xml) {
+                return Some(v);
+            }
+        }
+        let mut best: Option<((u32, u32, u32, u32), String)> = None;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(tuple) = parse_version_tuple(&name) {
+                    if best.as_ref().is_none_or(|(b, _)| tuple > *b) {
+                        best = Some((tuple, name));
+                    }
+                }
+            }
+        }
+        best.map(|(_, v)| v)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = chrome_path.parent()?.parent()?.join("Info.plist");
+        let plist = std::fs::read_to_string(plist_path).ok()?;
+        parse_macos_plist_version(&plist)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let out = Command::new(chrome_path).arg("--version").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        extract_chrome_version(&stdout)
+    }
+}
+
+fn normal_chrome_ua_for_version(full_version: &str) -> Option<String> {
+    let major: u32 = full_version.split('.').next()?.parse().ok()?;
+    if major == 0 {
+        return None;
+    }
+    let platform_token = if cfg!(windows) {
+        "Windows NT 10.0; Win64; x64".to_string()
+    } else if cfg!(target_os = "macos") {
+        "Macintosh; Intel Mac OS X 10_15_7".to_string()
+    } else if cfg!(target_arch = "aarch64") {
+        "X11; Linux aarch64".to_string()
+    } else {
+        "X11; Linux x86_64".to_string()
+    };
+    Some(format!(
+        "Mozilla/5.0 ({platform_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    ))
+}
+
+fn normalize_headless_ua(raw_ua: &str) -> String {
+    raw_ua.replace("HeadlessChrome/", "Chrome/")
+}
+
+#[cfg(windows)]
+fn detect_os_platform_version() -> String {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    let build = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber").ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if build >= 26100 {
+        "19.0.0".into()
+    } else if build >= 22000 {
+        "15.0.0".into()
+    } else {
+        "10.0.0".into()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_os_platform_version() -> String {
+    let Ok(plist) = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist") else {
+        return String::new();
+    };
+    let needle = "<key>ProductVersion</key>";
+    if let Some(pos) = plist.find(needle) {
+        let rest = &plist[pos + needle.len()..];
+        if let Some(s) = rest.find("<string>") {
+            let val_rest = &rest[s + "<string>".len()..];
+            if let Some(e) = val_rest.find("</string>") {
+                return val_rest[..e].trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn detect_os_platform_version() -> String {
+    String::new()
+}
+
+fn host_ua_platform() -> (&'static str, String, &'static str, &'static str) {
+    let platform = if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+    let bitness = if cfg!(target_pointer_width = "64") { "64" } else { "32" };
+    (platform, detect_os_platform_version(), arch, bitness)
+}
+
+/// Builds Chromium's exact brand/fullVersionList order matching `GenerateBrandVersionList`.
+fn build_chrome_brand_lists(major: u32, full_version: &str) -> (Value, Value) {
+    const GREASEY_CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+    const GREASEY_VERSIONS: [&str; 3] = ["8", "99", "24"];
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let seed = major as usize;
+    let grease_brand = format!(
+        "Not{}A{}Brand",
+        GREASEY_CHARS[seed % GREASEY_CHARS.len()],
+        GREASEY_CHARS[(seed + 1) % GREASEY_CHARS.len()]
+    );
+    let grease_ver = GREASEY_VERSIONS[seed % GREASEY_VERSIONS.len()];
+    let grease_full = format!("{grease_ver}.0.0.0");
+    let major_str = major.to_string();
+
+    let base = [
+        (grease_brand.as_str(), grease_ver, grease_full.as_str()),
+        ("Chromium", major_str.as_str(), full_version),
+        ("Google Chrome", major_str.as_str(), full_version),
+    ];
+    let perm = PERMS[seed % PERMS.len()];
+    let mut brands = [Value::Null, Value::Null, Value::Null];
+    let mut full_list = [Value::Null, Value::Null, Value::Null];
+    for i in 0..3 {
+        let (brand, ver, fver) = base[i];
+        brands[perm[i]] = json!({ "brand": brand, "version": ver });
+        full_list[perm[i]] = json!({ "brand": brand, "version": fver });
+    }
+    (Value::Array(brands.to_vec()), Value::Array(full_list.to_vec()))
+}
+
+fn build_ua_override_from_version(version_result: &Value) -> Option<Value> {
+    let raw_ua = version_result["userAgent"].as_str().filter(|s| !s.is_empty())?;
+    let user_agent = normalize_headless_ua(raw_ua);
+    let product = version_result["product"].as_str().unwrap_or_default();
+    let full_version = extract_chrome_version(product)
+        .or_else(|| extract_chrome_version(&user_agent));
+    let mut params = json!({ "userAgent": user_agent });
+    if let Some(fv) = full_version {
+        if let Some(major) = fv.split('.').next().and_then(|s| s.parse::<u32>().ok()).filter(|m| *m > 0) {
+            let (brands, full_version_list) = build_chrome_brand_lists(major, &fv);
+            let (platform, platform_version, architecture, bitness) = host_ua_platform();
+            params["userAgentMetadata"] = json!({
+                "brands": brands,
+                "fullVersionList": full_version_list,
+                "fullVersion": fv,
+                "platform": platform,
+                "platformVersion": platform_version,
+                "architecture": architecture,
+                "model": "",
+                "mobile": false,
+                "bitness": bitness,
+                "wow64": false,
+            });
+        }
+    }
+    Some(params)
+}
+
 async fn launch_headless(app: &AppHandle, mgr: &HeadlessManager) -> Result<CdpClient, String> {
     let chrome = crate::browser::ext_ws::find_chrome()
         .ok_or("未找到 Google Chrome：无头浏览器需要本机安装 Chrome")?;
+    let normal_ua = detect_chrome_version_in_dir(&chrome)
+        .and_then(|v| normal_chrome_ua_for_version(&v));
     let profile = mgr.profile.clone();
     let chrome_for_seed = chrome.clone();
     // Run filesystem profile seeding off the async runtime thread so Tokio workers never block!
@@ -7224,8 +7523,11 @@ async fn launch_headless(app: &AppHandle, mgr: &HeadlessManager) -> Result<CdpCl
         .arg(format!("--disable-features={HEADLESS_DISABLED_FEATURES}"))
         .arg(format!("--window-size={HEADLESS_WINDOW_WIDTH},{HEADLESS_WINDOW_HEIGHT}"))
         .arg("--force-device-scale-factor=1")
-        .arg("--remote-debugging-port=0")
-        .arg("about:blank");
+        .arg("--remote-debugging-port=0");
+    if let Some(ref ua) = normal_ua {
+        cmd.arg(format!("--user-agent={ua}"));
+    }
+    cmd.arg("about:blank");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -9782,5 +10084,219 @@ document.addEventListener('mountCross', window.__mountCrossOrigin);
         assert_eq!(ev["ok"], true, "eval(frame_id) must refresh all_frames on cache miss: {ev}");
 
         server.abort();
+    }
+
+    #[test]
+    fn headless_ua_helpers_normalize_and_build_chrome_metadata() {
+        assert_eq!(
+            normalize_headless_ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36"),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+        );
+        assert_eq!(extract_chrome_version("Chrome/158.0.8127.110"), Some("158.0.8127.110".into()));
+        assert_eq!(extract_chrome_version("Google Chrome 131.0.6778.86\n"), Some("131.0.6778.86".into()));
+        assert_eq!(extract_chrome_version("no version here"), None);
+        assert_eq!(
+            parse_windows_manifest_version("<VisualElements Square150x150Logo='158.0.8127.110\\VisualElements\\Logo.png'/>"),
+            Some("158.0.8127.110".into())
+        );
+        assert_eq!(
+            parse_macos_plist_version("<dict><key>CFBundleShortVersionString</key><string>131.0.6778.86</string></dict>"),
+            Some("131.0.6778.86".into())
+        );
+        assert_eq!(build_ua_override_from_version(&json!({})), None);
+
+        let ov = build_ua_override_from_version(&json!({
+            "product": "Chrome/158.0.8127.110",
+            "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36"
+        })).unwrap();
+        let ua = ov["userAgent"].as_str().unwrap();
+        assert!(!ua.contains("Headless"), "UA leaked Headless: {ua}");
+        assert!(ua.contains("Chrome/158.0.0.0"), "UA missing Chrome version: {ua}");
+        let meta = &ov["userAgentMetadata"];
+        assert_eq!(meta["fullVersion"], "158.0.8127.110");
+        assert_eq!(
+            meta["brands"],
+            json!([
+                { "brand": "Chromium", "version": "158" },
+                { "brand": "Not.A/Brand", "version": "24" },
+                { "brand": "Google Chrome", "version": "158" }
+            ])
+        );
+        assert_eq!(
+            meta["fullVersionList"],
+            json!([
+                { "brand": "Chromium", "version": "158.0.8127.110" },
+                { "brand": "Not.A/Brand", "version": "24.0.0.0" },
+                { "brand": "Google Chrome", "version": "158.0.8127.110" }
+            ])
+        );
+        assert_eq!(meta["mobile"], false);
+    }
+
+    #[tokio::test]
+    async fn headless_browser_reports_normal_chrome_ua_and_client_hints() {
+        let Some(chrome) = crate::browser::ext_ws::find_chrome() else {
+            return;
+        };
+        let launch_ua = detect_chrome_version_in_dir(&chrome)
+            .and_then(|v| normal_chrome_ua_for_version(&v));
+        assert!(
+            launch_ua.as_deref().is_some_and(|u| u.contains("Chrome/") && !u.contains("Headless")),
+            "expected normal launch UA, got: {launch_ua:?}"
+        );
+
+        let logs = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let make_server = |label: &'static str, logs: Arc<Mutex<Vec<Value>>>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let logs = logs.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let header = |name: &str| -> String {
+                            req.lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case(name) {
+                                        Some(v.trim().to_string())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_default()
+                        };
+                        logs.lock().unwrap().push(json!({
+                            "srv": label,
+                            "path": path,
+                            "ua": header("user-agent"),
+                            "secChUa": header("sec-ch-ua"),
+                            "secChUaFullVersionList": header("sec-ch-ua-full-version-list"),
+                            "secChUaPlatform": header("sec-ch-ua-platform"),
+                            "secChUaPlatformVersion": header("sec-ch-ua-platform-version"),
+                            "secChUaArch": header("sec-ch-ua-arch"),
+                            "secChUaBitness": header("sec-ch-ua-bitness"),
+                        }));
+                        let body = match path.as_str() {
+                            "/iframe" => "<script>window.parent.postMessage({kind:'iframe',ua:navigator.userAgent},'*');</script>",
+                            "/popup" => "<script>window.opener?.postMessage({kind:'popup',ua:navigator.userAgent},'*');</script>",
+                            _ => "<html><body data-ua-msgs='[]'><script>const _uaMsgs=[];window.addEventListener('message',e=>{_uaMsgs.push(e.data);document.body.dataset.uaMsgs=JSON.stringify(_uaMsgs);});</script></body></html>",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccept-CH: Sec-CH-UA, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform, Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Bitness\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (port, handle)
+        };
+        let (p1, s1) = make_server("s1", logs.clone()).await;
+        let (p2, s2) = make_server("s2", logs.clone()).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&chrome);
+        cmd.arg("--headless=new")
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(format!("--user-agent={}", launch_ua.as_deref().unwrap()))
+            .arg("--remote-debugging-port=0")
+            .arg("about:blank");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let (ws_port, ws_path) = wait_debug_port(dir.path(), Instant::now()).await.unwrap();
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{ws_port}{ws_path}"), None).await.unwrap();
+
+        let ver = client.call("Browser.getVersion", json!({}), None).await.unwrap();
+        let browser_ua = ver["userAgent"].as_str().unwrap_or_default();
+        assert!(browser_ua.contains("Chrome/") && !browser_ua.contains("Headless"), "Browser.getVersion leaked: {browser_ua}");
+
+        let tab = client.open_tab(&format!("http://127.0.0.1:{p1}/main1")).await.unwrap();
+        client.goto(&tab.tag, &format!("http://127.0.0.1:{p1}/main2")).await.unwrap();
+
+        let js = client
+            .eval(
+                &tab.tag,
+                "(async () => ({ ua: navigator.userAgent, appVersion: navigator.appVersion, brands: navigator.userAgentData?.brands, hi: await navigator.userAgentData?.getHighEntropyValues(['fullVersionList','platform','platformVersion','architecture','bitness']) }))()",
+                false,
+            )
+            .await
+            .unwrap();
+        let val = &js["value"];
+        let nav_ua = val["ua"].as_str().unwrap_or_default();
+        assert!(nav_ua.contains("Chrome/") && !nav_ua.contains("Headless"), "navigator.userAgent leaked: {nav_ua}");
+        assert!(!val["appVersion"].as_str().unwrap_or_default().contains("Headless"));
+        assert!(!val["brands"].as_array().unwrap_or(&vec![]).is_empty(), "brands empty: {val}");
+        assert!(!val["hi"]["fullVersionList"].as_array().unwrap_or(&vec![]).is_empty(), "fullVersionList empty: {val}");
+        assert!(!val["hi"]["architecture"].as_str().unwrap_or_default().is_empty(), "arch empty: {val}");
+        assert!(!val["hi"]["bitness"].as_str().unwrap_or_default().is_empty(), "bitness empty: {val}");
+
+        // Cross-origin iframe (localhost vs 127.0.0.1) + popup (window.open with userGesture)
+        let sid = client.ensure_session(&tab.tag).await.unwrap();
+        let _ = client
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("(() => {{ const f = document.createElement('iframe'); f.src = 'http://localhost:{p2}/iframe'; document.body.appendChild(f); window.open('http://127.0.0.1:{p1}/popup', '_blank'); return true; }})()"),
+                    "userGesture": true,
+                    "returnByValue": true
+                }),
+                Some(&sid),
+            )
+            .await
+            .unwrap();
+        let mut msgs = Vec::<Value>::new();
+        for _ in 0..30 {
+            let m = client.eval(&tab.tag, "JSON.parse(document.body.dataset.uaMsgs || '[]')", false).await.unwrap();
+            if let Some(arr) = m["value"].as_array() {
+                msgs = arr.clone();
+                if msgs.len() >= 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(msgs.iter().any(|m| m["kind"] == "iframe"), "missing iframe message: {msgs:?}");
+        assert!(msgs.iter().any(|m| m["kind"] == "popup"), "missing popup message: {msgs:?}");
+        for m in &msgs {
+            let u = m["ua"].as_str().unwrap_or_default();
+            assert!(u.contains("Chrome/") && !u.contains("Headless"), "child UA leaked: {m}");
+        }
+
+        let captured = logs.lock().unwrap().clone();
+        for req in &captured {
+            let ua = req["ua"].as_str().unwrap_or_default();
+            assert!(ua.contains("Chrome/") && !ua.contains("Headless"), "HTTP UA leaked on {req}");
+        }
+        let main2 = captured.iter().find(|r| r["path"] == "/main2").expect("main2 request logged");
+        assert!(!main2["secChUa"].as_str().unwrap_or_default().is_empty(), "sec-ch-ua missing: {main2}");
+        assert!(!main2["secChUaFullVersionList"].as_str().unwrap_or_default().is_empty(), "sec-ch-ua-full-version-list missing: {main2}");
+        assert!(main2["secChUaFullVersionList"].as_str().unwrap_or_default() != "\"\"");
+        assert!(!main2["secChUaArch"].as_str().unwrap_or_default().is_empty() && main2["secChUaArch"] != "\"\"", "sec-ch-ua-arch missing: {main2}");
+        assert!(!main2["secChUaBitness"].as_str().unwrap_or_default().is_empty() && main2["secChUaBitness"] != "\"\"", "sec-ch-ua-bitness missing: {main2}");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        s1.abort();
+        s2.abort();
     }
 }
