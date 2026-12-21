@@ -46,4 +46,20 @@ test("continuation follows human topic, not model-supplied IDs, latest receipt, 
   assert.equal(d.threadId,"a");
   assert.equal(run("接着改一下",[],{action:"continue"},tasks).action,"chat");
   assert.equal(run("在「无此会话」会话里继续测试",[],{action:"continue"},tasks).action,"chat");
+
+  // Explicit task reference must not fail closed when the model quotes the referenced task title
+  // or paraphrases context, while still rejecting private/other-task data.
+  const lyraTasks = [own("t-vega", "Bot · 你查下vega的项目"), own("t-lyra", "Bot · 看看lyra怎么实现的")];
+  const lyraRef = { kind: "task", id: "t-lyra", title: "Bot · 看看lyra怎么实现的", phase: "done" };
+  const continued = run("lyra", [], { action: "continue", context: ["看看lyra怎么实现的", "重新查看实现细节"] }, lyraTasks, lyraRef);
+  assert.equal(continued.action, "continue");
+  assert.equal(continued.threadId, "t-lyra");
+  const leakedOnContinue = run(
+    "lyra",
+    [line("user", "secret-project-note", { preference: true })],
+    { action: "continue", context: ["secret-project-note"] },
+    lyraTasks,
+    lyraRef,
+  );
+  assert.equal(leakedOnContinue.action, "chat");
 });

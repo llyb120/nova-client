@@ -26,6 +26,18 @@ function taskChoice(task: Task): RouteChoice {
   return { kind: "task", id: task.id, title: publicText(task.title).slice(0, 100), phase: task.phase };
 }
 
+const genericShortInput = /^(?:看看|看下|查一下|查下|再查下|查查|实现|修复|修改|测试|处理|确认|好的?|可以|行|继续|补充|追加|开始|结束|完成|什么|怎么|为什么|帮我|请)$/;
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function keywordMatchesTitle(title: string, query: string): boolean {
+  const cleanTitle = title.replace(/^bot\s*[·:：-]\s*/i, "");
+  if (!cleanTitle || query.length < 2 || query.length > 24) return false;
+  if (/^[a-z0-9_-]+$/i.test(query)) {
+    return new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(query)}(?:$|[^a-z0-9_-])`, "i").test(cleanTitle);
+  }
+  return cleanTitle.includes(query);
+}
+
 export function buildRouting(
   bot: Pick<Bot, "tasks" | "lines" | "lastHumanTurn">,
   input: string,
@@ -44,6 +56,10 @@ export function buildRouting(
   const visibleId = (latestVisibleHumanTurn(bot) ?? bot.lastHumanTurn)?.task;
   const previous = visibleId ? byId.get(visibleId) : undefined;
   const follows = follow.test(input) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
+  // Short distinctive keyword replies (e.g. "lyra" for "Bot · 看看lyra怎么实现的") match matching titles directly.
+  if (!named && !matches.length && !follows && !contextual.test(input) && !genericShortInput.test(comparable)) {
+    matches = own.filter(t => keywordMatchesTitle(normalize(t.title), comparable));
+  }
   const shortAnswer = answer.test(input) && (!!previous || own.some(t => t.kind === "task" && t.phase === "waiting"));
   // Autonomous receipts must not move the human conversational focus.
   const target = matches.length === 1 ? matches[0]

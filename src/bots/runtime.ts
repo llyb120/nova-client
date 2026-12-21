@@ -1430,8 +1430,26 @@ async function sendLocal(
     let decision: Decision;
     let sawAttachments = false;
     let quickAnswer = false;
+    const routeTarget = reference && (reference.kind === "task" || reference.kind === "session") ? reference : undefined;
+    const beforeCurrent = snapshot.lines.slice(0, -1);
+    const prevUserIdx = beforeCurrent.findLastIndex(l => l.role === "user");
+    const confirmingRouteChoice = !!(
+      routeTarget
+      && !forbidsDelegation(input)
+      && beforeCurrent
+        .slice(prevUserIdx + 1)
+        .some(l => l.role === "assistant" && l.routeChoices?.candidates.some(c => c.id === routeTarget.id))
+    );
     if (userLine?.preference) {
       decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
+    } else if (confirmingRouteChoice && routeTarget) {
+      // User directly clicked one of the offered disambiguation route options -> execute immediately without re-asking.
+      decision = {
+        action: "continue",
+        title: routeTarget.title,
+        threadId: routeTarget.id,
+        resolved: routeTarget,
+      };
     } else {
       checkTurn();
       const briefing = parseTurnBriefing(snapshot);

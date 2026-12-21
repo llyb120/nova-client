@@ -571,7 +571,7 @@ function MattersPanel(props: { bot: View; close: () => void; onReply: (target: R
       <div class="bot-row bot-form-head">
         <div class="bot-row bot-matters-head-title">
           <h3>事项</h3>
-          <Show when={matters().length > 0}><span class="bot-tasks-count">{matters().length}</span></Show>
+          <Show when={matters().length > 0}><span class="bot-tasks-count"><span>{matters().length}</span></span></Show>
         </div>
         <button type="button" onClick={props.close}>返回聊天</button>
       </div>
@@ -726,6 +726,69 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
       if (session === remoteSession() && !cleared) setSendError(e instanceof Error ? e.message : String(e));
     } finally { setSubmitting(false); }
   };
+  const routeChoiceResolution = (lineId: string) => {
+    const idx = props.bot.lines.findIndex(m => m.id === lineId);
+    if (idx < 0) return { answered: false, chosenId: "" };
+    const laterUser = props.bot.lines.slice(idx + 1).find(m => m.role === "user");
+    if (!laterUser) return { answered: false, chosenId: "" };
+    const chosenId = laterUser.replyTo && laterUser.replyTo.kind !== "message" ? laterUser.replyTo.id : "";
+    return { answered: true, chosenId };
+  };
+  const chooseRouteOption = async (
+    choice: NonNullable<View["lines"][number]["routeChoices"]>,
+    target: ReplyTarget,
+  ) => {
+    const session = remoteSession();
+    if (!desktop && (targetScope !== pairedBotTarget() || !readyToWrite(id))) return;
+    const origIdx = props.bot.lines.findIndex(m => m.id === choice.request && m.role === "user");
+    const original = origIdx >= 0 ? props.bot.lines[origIdx] : undefined;
+    const files = attachments();
+    if (choice.hasAttachments && !files.length) {
+      if (!draft() && original) update(original.text);
+      setSendError("如需包含原附件，请重新添加后发送。");
+      pickReply(target);
+      return;
+    }
+    if (submitting() || sent() || props.bot.pending) return;
+    const typed = draft().trim();
+    let text = typed || original?.text?.trim() || "继续处理";
+    // If the paused user message was just a short keyword picking this target (e.g. "lyra" after "再查下"),
+    // carry the preceding user intent so the worker gets the actual request.
+    if (!typed && original && target.kind !== "message") {
+      const cleanOrig = original.text.trim().toLowerCase();
+      if (cleanOrig.length <= 24 && target.title.toLowerCase().includes(cleanOrig)) {
+        const prevUser = props.bot.lines.slice(0, origIdx).findLast(m => m.role === "user" && !m.preference);
+        if (prevUser?.text.trim()) text = prevUser.text.trim();
+      }
+    }
+    const model = override();
+    const key = uuid();
+    setSubmitting(true);
+    setSendError("");
+    let cleared = false;
+    const handleAccepted = () => {
+      if (cleared) return;
+      cleared = true;
+      stick = true;
+      if (files.length) {
+        setSent({ key, text, model, files, target });
+      } else {
+        if (typed && draft().trim() === typed && session === remoteSession()) update("");
+        if (override() === model) setOverride(undefined);
+        setReplyTo(undefined);
+      }
+      requestAnimationFrame(() => scrollToBottom(true));
+    };
+    try {
+      if (await send(id, text, model, key, files, target, handleAccepted)) {
+        handleAccepted();
+      }
+    } catch (e) {
+      if (session === remoteSession() && !cleared) setSendError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  };
   // A remote acknowledgement only means that the Host saved the message.
   // Drop the attachment draft only after the work session acknowledges handoff.
   createEffect(() => {
@@ -875,19 +938,22 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
               <Markdown text={l.text} />
             </Show>
           </div>
-          <Show when={l.routeChoices}>{choice =>
-            <div class="bot-row bot-route-options" aria-label="选择要追加的工作">
-              <For each={choice().candidates}>{target =>
-                <button type="button" onClick={() => {
-                  const original = props.bot.lines.find(m => m.id === choice().request && m.role === "user");
-                  if (!draft() && original) update(original.text);
-                  if (choice().hasAttachments) setSendError(attachments().length
-                    ? "" : "如需包含原附件，请重新添加后发送。");
-                  pickReply(target);
-                }}>{target.title}</button>
-              }</For>
-            </div>
-          }</Show>
+          <Show when={l.routeChoices}>{choice => {
+            const state = () => routeChoiceResolution(l.id);
+            const busyNow = () => submitting() || !!sent() || !!props.bot.pending || (!desktop && !readyToWrite(id));
+            return (
+              <div class="bot-route-options" aria-label="选择要追加的工作">
+                <For each={choice().candidates}>{target =>
+                  <button
+                    type="button"
+                    class={{ "is-chosen": state().chosenId === target.id }}
+                    disabled={state().answered || busyNow()}
+                    onClick={() => void chooseRouteOption(choice(), target)}
+                  >{target.title}</button>
+                }</For>
+              </div>
+            );
+          }}</Show>
           <Show when={l.askForm}>{form =>
             <AskFormCard
               form={form()}
@@ -1080,15 +1146,21 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
 
   const navTabs = () => (
     <div class="bot-nav-tabs" role="group" aria-label="Bot 视图">
-      <button type="button" aria-pressed={view() === "chat" ? "true" : "false"} class={{ active: view() === "chat" }} onClick={() => setView("chat")}>聊天</button>
+      <button type="button" aria-pressed={view() === "chat" ? "true" : "false"} class={{ active: view() === "chat" }} onClick={() => setView("chat")}>
+        <span class="bot-nav-label">聊天</span>
+      </button>
       <button type="button" aria-pressed={view() === "matters" ? "true" : "false"} class={{ active: view() === "matters" }} onClick={() => setView("matters")}>
-        事项
+        <span class="bot-nav-label">事项</span>
         <Show when={matterCount() > 0}>
-          <span class={["bot-nav-badge", { "is-waiting": hasWaitingMatter() }]} aria-hidden="true">{matterCount()}</span>
+          <span class={["bot-nav-badge", { "is-waiting": hasWaitingMatter() }]} aria-hidden="true"><span>{matterCount()}</span></span>
         </Show>
       </button>
-      <button type="button" aria-pressed={view() === "memory" ? "true" : "false"} class={{ active: view() === "memory" }} onClick={() => setView("memory")}>记忆</button>
-      <button type="button" aria-pressed={view() === "settings" ? "true" : "false"} class={{ active: view() === "settings" }} onClick={() => setView("settings")}>管理</button>
+      <button type="button" aria-pressed={view() === "memory" ? "true" : "false"} class={{ active: view() === "memory" }} onClick={() => setView("memory")}>
+        <span class="bot-nav-label">记忆</span>
+      </button>
+      <button type="button" aria-pressed={view() === "settings" ? "true" : "false"} class={{ active: view() === "settings" }} onClick={() => setView("settings")}>
+        <span class="bot-nav-label">管理</span>
+      </button>
     </div>
   );
 

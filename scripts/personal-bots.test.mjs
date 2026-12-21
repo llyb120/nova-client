@@ -314,3 +314,16 @@ test("promoted background brain tasks preserve full Markdown reports and surface
   assert.equal(b.lines.at(-1).workUpdate, undefined);
   assert.match(b.lines.at(-1).text, /上游超时/);
 });
+
+test("short distinctive keyword matches a single linked Bot task title without requiring full 'Bot · ' prefix", () => {
+  const b = newBot(settings);
+  b.tasks.push(
+    { ...task(), id: "t-vega", title: "Bot · 你查下vega的项目，看看现在是咋样的", linked: true, phase: "done" },
+    { ...task(), id: "t-lyra", title: "Bot · 看看lyra怎么实现的", linked: true, phase: "done" },
+  );
+  assert.equal(buildRouting(b, "lyra").target?.id, "t-lyra");
+  assert.equal(buildRouting(b, "vega").target?.id, "t-vega");
+  // Generic action phrases or ambiguous tokens must not falsely pick one task
+  assert.equal(buildRouting(b, "再查下").target, undefined);
+  assert.equal(buildRouting(b, "继续").target, undefined);
+});

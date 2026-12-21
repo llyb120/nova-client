@@ -41,26 +41,41 @@ export function resolveHandoff(raw: NativeHandoff, bot: Bot, request: string, in
       (!ref.task || (result.action === "continue" && ref.task === result.threadId))) scope.push({text:ref.snippet, role:"user"});
   const texts = [input, ...scope.map(source => source.text)];
   const ask = (): Decision => ({action:"chat",title:"",reply:"我还没派单。你具体想做哪一项，或要沿用前面哪条要求？"});
-  const quotes = (v: unknown, n: number): string[] | undefined => {
+  const quotes = (v: unknown, n: number, lenientExplicitContinue = false): string[] | undefined => {
     if (v === undefined) return [];
     if (!Array.isArray(v) || v.length > n) return;
     const list: string[] = [];
+    const forbidden = bot.lines
+      .filter(l => l.preference || l.privateContext || l.workUpdate || (l.task && l.task !== (result.action === "continue" ? result.threadId : undefined)) || (l.topicTask && l.topicTask !== (result.action === "continue" ? result.threadId : undefined)))
+      .map(l => l.text);
     for (const q of v) {
       if (typeof q !== "string" || !q.trim() || [...q].length > 240 || sensitive(q) ||
-          publicText(q) !== q.trim() || !texts.some(s => s.includes(q.trim()))) return;
-      if (input.includes(q.trim())) continue;
+          publicText(q) !== q.trim()) return;
+      const quote = q.trim();
+      if (input.includes(quote)) continue;
+      if (ref && ref.kind !== "message" && ref.title.includes(quote)) continue;
+      if (!texts.some(s => s.includes(quote))) {
+        // On an explicit user-confirmed continuation (e.g. clicking a task choice or quote-replying a task),
+        // the target session already has its own transcript; drop benign model paraphrases unless they touch
+        // private/other-task data, instead of refusing the user's explicit continuation.
+        if (lenientExplicitContinue && !forbidden.some(f => f.includes(quote))) continue;
+        return;
+      }
       // Forward the containing clause, not a model-selected substring that
       // could turn “do not publish” into “publish”. Reject oversized context
       // rather than truncating a condition or serializing a conversation.
-      const quote = q.trim();
       const clause = scope.flatMap(s => s.text.split(/[。！？；;\n]+/))
         .find(part => part.includes(quote))?.trim();
-      if (!clause || clause.length > 360) return;
+      if (!clause || clause.length > 360) {
+        if (lenientExplicitContinue) continue;
+        return;
+      }
       if (!list.includes(clause)) list.push(clause);
     }
     return list;
   };
-  const context = quotes(p.context, 6), acceptance = quotes(p.acceptance, 3);
+  const explicitContinue = result.action === "continue" && !!ref && ref.kind !== "message";
+  const context = quotes(p.context, 6, explicitContinue), acceptance = quotes(p.acceptance, 3, explicitContinue);
   if (!context || !acceptance || context.join("\n").length > 1200 || acceptance.join("\n").length > 400) return ask();
   if (result.action === "start" && typeof p.title === "string" && p.title.trim() && p.title.length <= 56 &&
       texts.some(s => s.includes(p.title as string))) result.title = p.title.trim();
