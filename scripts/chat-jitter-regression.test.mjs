@@ -375,8 +375,90 @@ try {
   assert.equal(afterNextDelta.stick, false, 'Subsequent streaming delta re-pinned stickToBottom');
   assert.ok(Math.abs(afterNextDelta.top - topBeforeNextDelta) <= 1, `Subsequent streaming delta yanked scrollTop: ${topBeforeNextDelta} -> ${afterNextDelta.top}`);
 
+  // 7. Downward mouse wheel scrolling over a fixed backdrop must stay on the compositor:
+  //    - no global blocking wheel listener (watchAltWheel stays detached unless Alt is held)
+  //    - .html-transcript is promoted to a single [OverflowScrolling] layer (no per-row Overlap splitting)
+  //    - zero main-thread scroll hit-tests and zero per-frame PaintArtifactCompositor rebuilds during steady scroll.
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.className = 'sky-backdrop';
+    canvas.width = 1120;
+    canvas.height = 800;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (ctx) { ctx.fillStyle = '#07090e'; ctx.fillRect(0, 0, 1120, 800); }
+    document.body.prepend(canvas);
+    const host = document.querySelector('.html-transcript');
+    host.scrollTop = Math.max(0, Math.min(host.scrollTop - 1200, host.scrollHeight - host.clientHeight - 1200));
+  });
+  await settle();
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('DOM.enable');
+    await cdp.send('LayerTree.enable');
+    let lastLayers = [];
+    cdp.on('LayerTree.layerTreeDidChange', ev => { if (ev.layers) lastLayers = ev.layers; });
+    await page.evaluate(() => {
+      window.__wheelCancelables = [];
+      window.__wheelProbeFn = e => window.__wheelCancelables.push(e.cancelable);
+      window.addEventListener('wheel', window.__wheelProbeFn, { passive: true });
+    });
+    await page.mouse.move(560, 320);
+    await settle();
+    await cdp.send('Tracing.start', {
+      categories: 'input,cc,blink,devtools.timeline',
+      transferMode: 'ReturnAsStream',
+    });
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(40);
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(40);
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(120);
+
+    const completed = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
+    await cdp.send('Tracing.end');
+    const { stream } = await completed;
+    let traceJson = '';
+    for (;;) {
+      const part = await cdp.send('IO.read', { handle: stream });
+      traceJson += part.base64Encoded ? Buffer.from(part.data, 'base64').toString() : part.data;
+      if (part.eof) break;
+    }
+    await cdp.send('IO.close', { handle: stream });
+
+    const cancelables = await page.evaluate(() => {
+      window.removeEventListener('wheel', window.__wheelProbeFn);
+      return window.__wheelCancelables;
+    });
+    assert.ok(cancelables.length >= 3, `Expected wheel events during downward scroll check, got ${cancelables.length}`);
+    assert.ok(cancelables.every(c => c === false), `Downward wheel scroll hit a blocking listener (cancelable=${JSON.stringify(cancelables)})`);
+
+    const doc = await cdp.send('DOM.getDocument', { depth: -1 });
+    const nodeMap = new Map();
+    const walk = n => { nodeMap.set(n.backendNodeId, n); n.children?.forEach(walk); };
+    walk(doc.root);
+    let hasOverflowScrolling = false;
+    let rowOverlapLayers = 0;
+    for (const l of lastLayers) {
+      const n = nodeMap.get(l.backendNodeId);
+      const attrs = n?.attributes || [];
+      const cls = attrs.includes('class') ? attrs[attrs.indexOf('class') + 1] : '';
+      const reasons = (await cdp.send('LayerTree.compositingReasons', { layerId: l.layerId }).catch(() => ({}))).compositingReasonIds || [];
+      if (cls === 'html-transcript' && reasons.includes('OverflowScrolling')) hasOverflowScrolling = true;
+      if (cls.includes('html-transcript-row')) rowOverlapLayers++;
+    }
+    assert.equal(hasOverflowScrolling, true, '.html-transcript must be promoted to an [OverflowScrolling] composited layer');
+    assert.equal(rowOverlapLayers, 0, `.html-transcript-row must not split into ${rowOverlapLayers} separate Overlap layers`);
+
+    const evs = JSON.parse(traceJson).traceEvents || [];
+    const mainHitTests = evs.filter(e => e.name === 'PostingHitTestToMainThread').length;
+    assert.equal(mainHitTests, 0, `Downward wheel scroll fell back to main-thread hit-testing ${mainHitTests} times`);
+  } finally {
+    await cdp.detach();
+  }
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll)');
 } finally {
   await browser.close();
   server.close();

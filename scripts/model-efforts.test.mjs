@@ -8,7 +8,7 @@ const js = ts.transpileModule(
   readFileSync(new URL("../src/modelEfforts.ts", import.meta.url), "utf8"),
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
 ).outputText;
-const { stepEffort, foldEfforts, acpVariants } = new Function("exports", `${js}\nreturn { stepEffort, foldEfforts, acpVariants };`)({});
+const { stepEffort, foldEfforts, acpVariants, watchAltWheel } = new Function("exports", `${js}\nreturn { stepEffort, foldEfforts, acpVariants, watchAltWheel };`)({});
 
 test("ACP parenthesized effort levels fold without changing wire IDs", () => {
   const base = 'gemini-4-hydrogen';
@@ -69,4 +69,65 @@ test("没有强度档、只有一档或不是当前模型时不切换", () => {
   assert.equal(stepEffort("x/y", single, 1), null);
   assert.equal(stepEffort("x/y", [], 1), null);
   assert.equal(stepEffort("other/model", [model("M · high")], 1), null);
+});
+
+test("watchAltWheel 仅在按住 Alt 期间挂载非 passive wheel 监听，松开或失焦立即卸载", () => {
+  const listeners = new Map();
+  const rootListeners = new Map();
+  const makeTarget = (map) => ({
+    addEventListener(type, fn, opts) {
+      if (!map.has(type)) map.set(type, []);
+      map.get(type).push({ fn, opts });
+    },
+    removeEventListener(type, fn) {
+      const list = map.get(type);
+      if (!list) return;
+      map.set(type, list.filter((entry) => entry.fn !== fn));
+    },
+    emit(type, event) {
+      for (const entry of [...(map.get(type) ?? [])]) entry.fn(event);
+    },
+  });
+  const fakeWindow = makeTarget(listeners);
+  const fakeRoot = makeTarget(rootListeners);
+  const fakeDoc = {
+    hidden: false,
+    documentElement: fakeRoot,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  try {
+    const steps = [];
+    const dispose = watchAltWheel((delta) => steps.push(delta));
+    assert.equal((listeners.get("wheel") ?? []).length, 0, "未按 Alt 时不得挂载阻塞式 wheel 监听");
+
+    fakeWindow.emit("keydown", { key: "Alt", altKey: true });
+    assert.equal((listeners.get("wheel") ?? []).length, 1, "按下 Alt 后应挂载 wheel 监听");
+    assert.equal(listeners.get("wheel")[0].opts?.passive, false);
+
+    let prevented = false;
+    fakeWindow.emit("wheel", { altKey: true, deltaMode: 0, deltaY: 100, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.deepEqual(steps, [1]);
+
+    fakeWindow.emit("keyup", { key: "Alt", altKey: false });
+    assert.equal((listeners.get("wheel") ?? []).length, 0, "松开 Alt 后应立即卸载 wheel 监听");
+
+    fakeWindow.emit("keydown", { key: "Alt", altKey: true });
+    assert.equal((listeners.get("wheel") ?? []).length, 1);
+    fakeWindow.emit("blur", {});
+    assert.equal((listeners.get("wheel") ?? []).length, 0, "窗口失焦时应卸载 wheel 监听");
+
+    fakeRoot.emit("pointerenter", { altKey: true });
+    assert.equal((listeners.get("wheel") ?? []).length, 1, "按住 Alt 移入窗口应挂载 wheel 监听");
+    dispose();
+    assert.equal((listeners.get("wheel") ?? []).length, 0);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
 });

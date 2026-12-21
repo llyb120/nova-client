@@ -41,15 +41,18 @@ export function stepEffort(
 }
 
 /** 按住 Alt 转动滚轮时逐档回调 delta（1 = 更强）；触摸板的小步累积到一格才回调。
+ *  仅在 Alt 按下期间临时挂非 passive 的 wheel 监听，避免常驻阻塞合成器滚轮滚动。
  *  enabled 为 false 时不拦截，交给原本的滚动。返回注销函数，供 onSettled 返回。 */
 export function watchAltWheel(
   onStep: (delta: number) => void,
   enabled: () => boolean = () => true,
 ): () => void {
   let acc = 0;
+  let wheelAttached = false;
   const onWheel = (event: WheelEvent) => {
     if (!event.altKey || !enabled()) {
       acc = 0;
+      if (!event.altKey) detachWheel();
       return;
     }
     // Alt+滚轮没有需要保留的默认行为，拦下来免得同时滚 transcript。
@@ -62,8 +65,48 @@ export function watchAltWheel(
     acc = 0;
     onStep(delta);
   };
-  window.addEventListener("wheel", onWheel, { passive: false, capture: true });
-  return () => window.removeEventListener("wheel", onWheel, { capture: true });
+  const attachWheel = () => {
+    if (wheelAttached) return;
+    wheelAttached = true;
+    window.addEventListener("wheel", onWheel, { passive: false, capture: true });
+  };
+  const detachWheel = () => {
+    acc = 0;
+    if (!wheelAttached) return;
+    wheelAttached = false;
+    window.removeEventListener("wheel", onWheel, { capture: true });
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Alt" || event.altKey) attachWheel();
+  };
+  const onKeyUp = (event: KeyboardEvent) => {
+    if (event.key === "Alt" || !event.altKey) detachWheel();
+  };
+  const onPointerEnter = (event: PointerEvent) => {
+    if (event.altKey) attachWheel();
+    else detachWheel();
+  };
+  const onVisibility = () => {
+    if (typeof document !== "undefined" && document.hidden) detachWheel();
+  };
+  window.addEventListener("keydown", onKeyDown, { capture: true });
+  window.addEventListener("keyup", onKeyUp, { capture: true });
+  window.addEventListener("blur", detachWheel);
+  const root = typeof document !== "undefined" ? document.documentElement : null;
+  root?.addEventListener("pointerenter", onPointerEnter, { passive: true });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+  return () => {
+    detachWheel();
+    window.removeEventListener("keydown", onKeyDown, { capture: true });
+    window.removeEventListener("keyup", onKeyUp, { capture: true });
+    window.removeEventListener("blur", detachWheel);
+    root?.removeEventListener("pointerenter", onPointerEnter);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+  };
 }
 
 /** agy 的显示名与 ID 同时标明档位才折叠；例如 Orchestrator (Neon) 不是强度。 */

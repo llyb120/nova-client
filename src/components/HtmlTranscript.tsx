@@ -513,7 +513,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         if (!disposed) updateWindow(host.scrollTop);
       });
     }
-    schedule();
+    if ((keepBottom && max - top > 1) || unmeasured.size || measurements.size || match) schedule();
   }
 
   function browseDetail(event: MouseEvent) {

@@ -9,6 +9,8 @@
   overflow-anchor: none;
   overscroll-behavior: none;
   scrollbar-gutter: stable;
+  /* 透明底覆盖在固定背景画布之上，显式提升为独立合成滚动层，避免逐行拆层与滚轮每帧重建层树引起撕裂感。 */
+  will-change: scroll-position;
   color: var(--canvas-text, var(--text));
   /* Use the same brighter foreground as the former canvas, including nested Markdown. */
   --text: var(--canvas-text, #eaedf5);
