@@ -120,8 +120,10 @@ pub struct Session {
     pub scenes: Option<crate::lyra::scene::Routing>,
     /// Bot work keeps the explicitly selected effort even during recovery.
     pub bot_work: bool,
-    /// Only the host-created hidden Bot brain has one-shot capabilities.
-    pub bot_probe: Option<crate::bot_probe::Turn>,
+    /// Active while running as a hidden Bot brain; flipped to `false` if promoted to background work.
+    pub bot_brain_active: Option<Arc<AtomicBool>>,
+    /// Set when `delegate_work` triggers a clean handoff to an independent Nova work session.
+    pub bot_handoff: bool,
     /// 循环内推理预算（高级开关，默认关）；None = 关闭，始终使用用户选的档位。
     pub governor: Option<EffortGovernor>,
     /// 自动化会话单轮最大工具回合数上限；None 表示不限。
@@ -1634,7 +1636,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             let ctf_enabled = s.ctf_enabled;
             for tool in &mut s.tools {
-                if s.bot_probe.is_some() { break; } // No chaining/speculation metadata on the one-shot schema.
+                if tool.name == "delegate_work" { continue; } // Keep typed dispatch schema strict.
                 let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
                     if !ctf_enabled {
@@ -1894,7 +1896,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let spec_browser_headless = crate::browser::is_headless_for(&spec_owner);
-                let mut speculative_open = s.bot_probe.is_none() && output_recovery.is_none();
+                let mut speculative_open = output_recovery.is_none();
                 let mut barrier_seen = false;
                 let mut streamed_calls: Vec<(String, String, Value)> = Vec::new();
                 let actionable = Arc::new(AtomicBool::new(false));
@@ -2215,55 +2217,39 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 }
                 return TurnOutcome::default();
             }
-            if let Some(phase) = s.bot_probe {
-                use crate::bot_probe::{self, Operation, Probe, Turn};
+            if calls.iter().any(|(_, name, _)| name == "delegate_work") {
+                speculative.abort_all();
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
-                // Adapters validate the same schema we exposed. Reject the entire
-                // batch before any call if it contains one unauthorized operation.
-                let mut ops = Vec::with_capacity(calls.len());
-                for (_, name, args) in &calls {
-                    match bot_probe::operation(name, args) {
-                        Ok(op) if op.lexical_allowed(&s.cwd) => ops.push(op),
-                        invalid => {
-                            let message = invalid.err().unwrap_or(bot_probe::OUT_OF_SCOPE);
-                            s.history.close_pending_calls(message);
-                            return TurnOutcome { error: Some(message.into()), ..Default::default() };
+                let active_brain = s.bot_brain_active.as_ref().is_some_and(|f| f.load(Ordering::Acquire));
+                if active_brain && calls.len() == 1 {
+                    let (id, name, args) = &calls[0];
+                    match crate::bot_probe::validate_delegate(args) {
+                        Ok(()) => {
+                            on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
+                            s.history.record(finish(id, name, text_outcome("已交由 Bot 核对本次请求。", false), on_event));
+                            s.bot_handoff = true;
+                            crate::lyra::provider::reset_response_state(&s.session_id);
+                            return TurnOutcome::default();
+                        }
+                        Err(reason) => {
+                            on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
+                            s.history.record(finish(id, name, text_outcome(reason, true), on_event));
+                            continue;
                         }
                     }
                 }
-                let probe = if phase == Turn::Ready && ops.len() == 1 && matches!(ops[0], Operation::Delegate) {
-                    // A single typed model decision, not executable code. Preserve the
-                    // validated arguments in the host's current-turn tool item. Never
-                    // accept a dispatch payload from a tool output or mixed batch.
-                    let (id, name, args) = &calls[0];
-                    on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
-                    s.history.record(finish(id, name, text_outcome("已交由 Bot 核对本次请求。", false), on_event));
-                    Probe::Delegate
-                } else if phase == Turn::Ready && ops.len() == 1 {
-                    let (id, name, args) = &calls[0];
-                    on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
-                    let result = bot_probe::execute(s.cwd.clone(), ops.pop().unwrap()).await;
-                    let (text, failed) = match &result {
-                        Probe::Answer(output) => (output.as_str(), false),
-                        Probe::Blocked(reason) => (reason.as_str(), true),
-                        Probe::Delegate => ("快查已结束，没有得到完整结果。", true),
-                    };
-                    s.history.record(finish(id, name, text_outcome(text.to_owned(), failed), on_event));
-                    result
+                let message = if !active_brain && s.bot_brain_active.is_some() {
+                    "当前会话已自动转为独立后台工作会话，无需再调用 delegate_work，请直接在此会话中完成任务并汇报最终结果。"
+                } else if active_brain {
+                    "delegate_work 必须单独调用，不能与其他工具同轮并发；如需派发给独立工作会话，请单独调用 delegate_work。"
                 } else {
-                    s.history.close_pending_calls("本轮只允许一次快查，未执行本批工具。");
-                    Probe::Delegate
+                    "当前会话不支持 delegate_work 工具。"
                 };
-                if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
-                match probe {
-                    Probe::Answer(_) => { s.bot_probe = Some(Turn::Answered); continue; }
-                    Probe::Blocked(reason) => return TurnOutcome { error: Some(reason), ..Default::default() },
-                    Probe::Delegate => {
-                        s.bot_probe = Some(Turn::Handoff);
-                        crate::lyra::provider::reset_response_state(&s.session_id);
-                        return TurnOutcome::default();
-                    }
+                for (id, name, args) in &calls {
+                    on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
+                    s.history.record(finish(id, name, text_outcome(message, true), on_event));
                 }
+                continue;
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。
             let notice = if calls.iter().any(|(_, name, _)| {
@@ -3847,7 +3833,8 @@ pub(crate) mod tests {
             agents: None,
             scenes: None,
             bot_work: false,
-            bot_probe: None,
+            bot_brain_active: None,
+            bot_handoff: false,
             governor: None,
             max_tool_rounds: None,
             stuck_loop_guard: false,
@@ -5096,38 +5083,75 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn bot_probe_replies_or_hands_off_before_a_second_execution() {
-        use crate::bot_probe::Turn;
+    async fn bot_brain_uses_ordinary_lyra_tools_and_handles_delegate_work_and_promotion() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("one.txt"), "first line\nsecond line").unwrap();
+        std::fs::write(dir.path().join("two.txt"), "third line").unwrap();
         let call = |name: &str, args: Value| Some(vec![json!({"choices":[{"delta":{"tool_calls":[
             {"index":0,"id":name,"function":{"name":name,"arguments":args.to_string()}}
         ]},"finish_reason":"tool_calls"}]})]);
-        for (tool, args, next, phase, tool_receipt, error) in [
-            ("read", json!({"path":"one.txt","offset":2,"limit":1}), text_reply("direct"), Turn::Answered, Some("second line"), false),
-            ("file_info", json!({"path":"one.txt"}), text_reply("direct"), Turn::Answered, Some("bytes"), false),
-            ("read", json!({"path":"one.txt"}), call("file_info",json!({"path":"one.txt"})), Turn::Handoff, Some("second line"), false),
-            ("read", json!({"path":"one.txt"}), call("write",json!({"path":"should-not-exist","content":"x"})), Turn::Answered, Some("second line"), true),
-            ("read", json!({"path":"missing.txt"}), None, Turn::Ready, None, true),
-            ("delegate_work", json!({"action":"start","context":["config.json"]}), None, Turn::Handoff, None, false),
-        ] {
-            let (url, requests) = capturing_server(if let Some(next) = next { vec![call(tool,args),Some(next)] } else { vec![call(tool,args)] }).await;
-            let mut s = test_session(url, dir.path().into());
-            s.bot_probe = Some(Turn::Ready);
-            s.tools = crate::bot_probe::definitions().map(|(name, description, parameters)| crate::lyra::tools::Tool {
-                name, description: description.into(), parameters,
-            }).collect();
-            let mut executed = Vec::new();
-            let outcome = run_turn(&mut s,Some(user_message("test one quick task",&[])),&mut |event|
-                if let TurnEvent::ToolStart{name,..}=event { executed.push(name); }).await;
-            assert_eq!(executed, vec![tool]);
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), if tool_receipt.is_some() { 2 } else { 1 });
-            if let Some(receipt) = tool_receipt { assert!(requests[1].contains(receipt)); }
-            assert!(!dir.path().join("should-not-exist").exists());
-            assert_eq!(outcome.error.is_some(), error);
-            assert_eq!(s.bot_probe, Some(phase));
-        }
+
+        // 1. Multi-round ordinary Lyra tools execute without one-shot bot_probe caps.
+        let (url, requests) = capturing_server(vec![
+            call("read", json!({"path":"one.txt"})),
+            call("read", json!({"path":"two.txt"})),
+            text_reply("read both files"),
+        ]).await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::lyra::tools::tool_set(false, false, false);
+        s.tools.push(crate::bot_probe::delegate_tool());
+        let mut executed = Vec::new();
+        let outcome = run_turn(&mut s, Some(user_message("read both", &[])), &mut |event| {
+            if let TurnEvent::ToolStart { name, .. } = event { executed.push(name); }
+        }).await;
+        assert!(outcome.error.is_none());
+        assert!(!s.bot_handoff);
+        assert_eq!(executed, vec!["read", "read"]);
+        assert_eq!(requests.lock().unwrap().len(), 3);
+
+        // 2. Valid delegate_work ends cleanly with bot_handoff = true.
+        let (url, _) = capturing_server(vec![
+            call("delegate_work", json!({"action":"start","context":["one.txt"]})),
+        ]).await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::lyra::tools::tool_set(false, false, false);
+        s.tools.push(crate::bot_probe::delegate_tool());
+        let outcome = run_turn(&mut s, Some(user_message("refactor repo", &[])), &mut |_| {}).await;
+        assert!(outcome.error.is_none());
+        assert!(s.bot_handoff);
+
+        // 3. Invalid delegate_work returns a normal tool error so the model recovers without failing the turn.
+        let (url, requests) = capturing_server(vec![
+            call("delegate_work", json!({"action":"invalid"})),
+            text_reply("recovered naturally"),
+        ]).await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::lyra::tools::tool_set(false, false, false);
+        s.tools.push(crate::bot_probe::delegate_tool());
+        let outcome = run_turn(&mut s, Some(user_message("try invalid", &[])), &mut |_| {}).await;
+        assert!(outcome.error.is_none());
+        assert!(!s.bot_handoff);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // 4. After promotion to background work (bot_brain_active == false), delegate_work does not hand off;
+        //    instead it instructs the model to finish directly in this session.
+        let (url, requests) = capturing_server(vec![
+            call("delegate_work", json!({"action":"start"})),
+            text_reply("finished directly in background"),
+        ]).await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(false)));
+        s.tools = crate::lyra::tools::tool_set(false, false, false);
+        s.tools.push(crate::bot_probe::delegate_tool());
+        let outcome = run_turn(&mut s, Some(user_message("long job", &[])), &mut |_| {}).await;
+        assert!(outcome.error.is_none());
+        assert!(!s.bot_handoff);
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].contains("已自动转为独立后台工作会话"));
     }
 
     #[tokio::test]

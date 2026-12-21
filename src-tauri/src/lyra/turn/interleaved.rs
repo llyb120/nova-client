@@ -13,7 +13,7 @@ type Tx = mpsc::UnboundedSender<TurnEvent>;
 
 pub(super) fn supported(s: &Session) -> bool {
     s.interleaved_tools_enabled
-        && s.bot_probe.is_none()
+        && s.bot_brain_active.is_none()
         && !s.bot_work
         && s.model.model.reasoning
         && s.model.model.api == "openai-completions"

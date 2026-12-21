@@ -286,3 +286,28 @@ test("ask action, polite action questions, short approvals, trailing prose, and 
   const streaming = "好的，我来安排一个工作会话。\n\n```nova-action\n{\"action\":\"start\",\"title\":\"未写完";
   assert.equal(stripLiveActionFence(streaming), "好的，我来安排一个工作会话。");
 });
+
+test("promoted background brain tasks preserve full Markdown reports and surface real errors", () => {
+  const b = newBot(settings);
+  const bg = {
+    ...task(),
+    id: "bg-1",
+    title: "Bot · 重新列出d盘目录",
+    adopted: true,
+    background: true,
+    phase: "running",
+  };
+  b.tasks.push(bg);
+  const md = "D 盘根目录如下：\n\n| 目录 | 说明 |\n|---|---|\n| `D:\\code` | 代码区 |\n| `D:\\tmp` | 临时文件 |";
+  applyReport(b, bg, { id: 5, reason: "end_turn", answer: md });
+  assert.equal(bg.phase, "done");
+  assert.match(b.lines.at(-1).text, /D:\\code/);
+  assert.match(b.lines.at(-1).text, /D:\\tmp/);
+  assert.doesNotMatch(b.lines.at(-1).text, /验证：未报告/);
+
+  const bgErr = { ...bg, id: "bg-2", after: 0, phase: "running" };
+  b.tasks.push(bgErr);
+  applyReport(b, bgErr, { id: 2, reason: "error", answer: "", error: "Lyra 请求失败：上游超时" });
+  assert.equal(bgErr.phase, "failed");
+  assert.match(b.lines.at(-1).text, /上游超时/);
+});

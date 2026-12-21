@@ -119,12 +119,31 @@ export function nativeFixture() {
           save();
           return;
         case "send_prompt": run(t, args.text); return;
+        case "bot_promote_brain_to_work": {
+          if (!t) throw Error("找不到指定 Bot 大脑会话");
+          t.botBrain = false;
+          t.personalWork = true;
+          t.owner = args.botId;
+          t.requests = [...(t.requests || []).filter(Boolean), args.requestId];
+          if (!t.title || t.title === "Bot 大脑" || t.title === "新会话") t.title = "Bot · " + String(args.title || "后台处理").slice(0, 48);
+          save();
+          return {
+            id: t.id, title: t.title, running: !!t.running,
+            target: { agentKind: t.agentKind || "lyra", model: t.model || "" },
+            reasoningEffort: t.reasoningEffort || null,
+            terminal: t.terminalConfig?.mode,
+            menuId: t.terminalConfig?.menuItemId,
+          };
+        }
         case "bot_work_status": {
           if (!t || t.owner !== args.botId || t.id === window.routeUnavailable) return null;
           const turn = t.items.find(i => i.type === "turn" && i.id > args.after);
+          const slice = turn ? t.items.filter(i => i.id > args.after && i.id < turn.id) : [];
+          const lastAsst = [...slice].reverse().find(i => i.type === "assistant" && i.text?.trim());
+          const lastErr = [...slice].reverse().find(i => i.type === "system" && i.level === "error" && i.text?.trim());
           return {
             confirmed: "test/resolved/variant/high", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
-            report: turn ? { id: turn.id, answer: t.items[turn.id - 2]?.text || "", reason: turn.stopReason } : null,
+            report: turn ? { id: turn.id, answer: lastAsst?.text || "", reason: turn.stopReason, ...(lastErr ? { error: lastErr.text } : {}) } : null,
           };
         }
         default: if (/^(list_|get_logs|get_relay_inbox|migrate_|get_prompt_history)/.test(cmd)) return [];

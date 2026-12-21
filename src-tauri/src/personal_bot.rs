@@ -11,7 +11,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
-use tauri::State;
+use tauri::{Emitter, State};
 
 fn resolve(state: &AppState, model: &str) -> Result<config::Resolved, String> {
     if !state.agent_enabled(&AgentKind::Lyra) || model.trim().is_empty() {
@@ -74,6 +74,108 @@ pub fn bot_mark_brain_thread(state: State<'_, AppState>, thread_id: String) -> R
     thread.bot_brain = true;
     store.save_thread(&thread_id);
     Ok(())
+}
+
+fn promote_brain_in_store(
+    store: &mut crate::ThreadStore,
+    bot_id: String,
+    thread_id: &str,
+    request_id: String,
+    title: &str,
+) -> Result<Value, String> {
+    for id in [&bot_id, &request_id] {
+        if uuid::Uuid::parse_str(id)
+            .map_err(|_| "工作 ID 无效")?
+            .to_string()
+            != *id
+        {
+            return Err("工作 ID 无效".into());
+        }
+    }
+    if store.threads.iter().any(|t| {
+        t.id != thread_id
+            && t.bot_work
+                .as_ref()
+                .is_some_and(|b| b.requests.contains(&request_id))
+    }) {
+        return Err("此请求已登记到另一工作会话，未重复转入后台".into());
+    }
+    let thread = store.get_mut(thread_id).ok_or("找不到指定 Bot 大脑会话")?;
+    let already_owned = thread
+        .bot_work
+        .as_ref()
+        .is_some_and(|b| b.owner == bot_id && b.requests.contains(&request_id));
+    if !thread.bot_brain && !already_owned {
+        return Err("该会话不是可转为后台工作的 Bot 大脑会话".into());
+    }
+    thread.bot_brain = false;
+    let clean_title: String = title
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(48)
+        .collect();
+    if !clean_title.is_empty() && matches!(thread.title.as_str(), "Bot 大脑" | "新会话" | "") {
+        thread.title = format!("Bot · {clean_title}");
+    }
+    let target = selection(thread);
+    reserve_with_adopt(thread, bot_id, request_id, target.clone(), true)?;
+    let info = json!({
+        "id": thread.id,
+        "title": thread.title,
+        "target": target,
+        "reasoningEffort": thread.reasoning_effort,
+        "terminal": thread.terminal_config.as_ref().map(|c| &c.mode),
+        "menuId": thread.terminal_config.as_ref().and_then(|c| c.menu_item_id.as_deref()),
+    });
+    store.save_thread(thread_id);
+    if let Some(mut snapshot) = store.take_persist_snapshot() {
+        if let Err(error) = crate::ThreadStore::write_persist_snapshot(&mut snapshot) {
+            store.retry_persist_snapshot(&snapshot);
+            return Err(format!("后台工作登记未能落盘：{error}"));
+        }
+    }
+    Ok(info)
+}
+
+/// Promote a long-running hidden Bot brain thread into an ordinary asynchronous
+/// Bot work session without interrupting its active turn.
+#[tauri::command]
+pub fn bot_promote_brain_to_work(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    bot_id: String,
+    thread_id: String,
+    request_id: String,
+    title: String,
+) -> Result<Value, String> {
+    let mut info = {
+        let mut store = state.store.lock().unwrap();
+        let mut info = promote_brain_in_store(&mut store, bot_id, &thread_id, request_id, &title)?;
+        let running = store
+            .get(&thread_id)
+            .is_some_and(|thread| crate::is_running(&state, thread));
+        info["running"] = json!(running);
+        info
+    };
+    if let Some(menu_id) = info["menuId"].as_str() {
+        let session_name = state
+            .settings
+            .lock()
+            .unwrap()
+            .terminal_menu_items
+            .iter()
+            .find(|m| m.id == menu_id)
+            .map(|m| m.name.clone());
+        if let Some(name) = session_name {
+            info["sessionName"] = json!(name);
+        }
+    }
+    state.lyra.promote_bot_brain(&thread_id);
+    let _ = app.emit(crate::acp::EV_THREADS, json!({}));
+    Ok(info)
 }
 
 #[tauri::command]
@@ -426,19 +528,30 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
     // A previous running turn can finish while this input is still queued.
     let mut matched = expected.is_none();
     let mut answer = "";
+    let mut error = "";
     for item in items.iter().filter(|i| i.id() > after) {
         match item {
             Item::User { text, .. } => {
                 matched = expected.is_none_or(|input| text.trim() == input.trim());
                 answer = "";
+                error = "";
             }
-            Item::Assistant { text, .. } => answer = text,
+            Item::Assistant { text, .. } if !text.trim().is_empty() => answer = text,
+            Item::System { text, level, .. } if level == "error" && !text.trim().is_empty() => {
+                error = text
+            }
             Item::Turn {
                 id, stop_reason, ..
             } if matched => {
-                return Some(json!({
-                    "id":id, "reason":stop_reason, "answer":answer.chars().take(2400).collect::<String>()
-                }))
+                let mut payload = json!({
+                    "id": id,
+                    "reason": stop_reason,
+                    "answer": answer.chars().take(4000).collect::<String>(),
+                });
+                if !error.is_empty() {
+                    payload["error"] = json!(error.chars().take(400).collect::<String>());
+                }
+                return Some(payload);
             }
             _ => {}
         }
@@ -722,6 +835,63 @@ mod tests {
         assert!(!thread.visible_in_history(false));
         assert!(!thread.visible_in_history(true));
         assert!(!ordinary_session(&thread));
+    }
+
+    #[test]
+    fn promote_brain_to_work_makes_thread_visible_idempotent_and_bot_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::ThreadStore::load(dir.path().into());
+        let bot_id = uuid::Uuid::new_v4().to_string();
+        let other_bot = uuid::Uuid::new_v4().to_string();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut thread = Thread::new(
+            ".".into(),
+            AgentKind::Lyra,
+            Some("local/brain".into()),
+            None,
+            None,
+            false,
+        );
+        thread.bot_brain = true;
+        thread.title = "Bot 大脑".into();
+        let thread_id = thread.id.clone();
+        store.threads.push(thread);
+
+        let info = promote_brain_in_store(
+            &mut store,
+            bot_id.clone(),
+            &thread_id,
+            request_id.clone(),
+            "统计 D 盘各目录占用空间",
+        )
+        .unwrap();
+        assert_eq!(info["id"], thread_id);
+        assert_eq!(info["title"], "Bot · 统计 D 盘各目录占用空间");
+        let promoted = store.get(&thread_id).unwrap();
+        assert!(!promoted.bot_brain);
+        assert!(promoted.visible_in_history(false));
+        assert!(promoted.bot_work.as_ref().unwrap().adopted);
+        assert_eq!(promoted.bot_work.as_ref().unwrap().owner, bot_id);
+
+        // Idempotent for the same bot + request.
+        assert!(promote_brain_in_store(
+            &mut store,
+            bot_id,
+            &thread_id,
+            request_id.clone(),
+            "统计 D 盘各目录占用空间",
+        )
+        .is_ok());
+
+        // Cross-bot promotion is rejected.
+        assert!(promote_brain_in_store(
+            &mut store,
+            other_bot,
+            &thread_id,
+            uuid::Uuid::new_v4().to_string(),
+            "劫持",
+        )
+        .is_err());
     }
 
     #[tokio::test]

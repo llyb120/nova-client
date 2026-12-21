@@ -1976,7 +1976,7 @@ async fn dispatch_invoke(
     if cmd == "vega_action" {
         return fail_text("Vega 交接仅允许在本机桌面操作".into());
     }
-    if matches!(cmd.as_str(), "bot_drive_listing" | "personal_bot_store" | "personal_bot_lightweight" | "claim_bot_input" | "bot_work_status" | "bot_inspect_session" | "bot_mark_brain_thread" | "personal_bot_summarize")
+    if matches!(cmd.as_str(), "bot_drive_listing" | "personal_bot_store" | "personal_bot_lightweight" | "claim_bot_input" | "bot_work_status" | "bot_inspect_session" | "bot_mark_brain_thread" | "bot_promote_brain_to_work" | "personal_bot_summarize")
         || !frame["payload"]["botLink"].is_null()
         || frame["payload"]["botBrain"].as_bool() == Some(true)
     {

@@ -116,6 +116,14 @@ impl LyraRuntime {
         self.running.lock().unwrap().contains(thread_id)
     }
 
+    pub fn promote_bot_brain(&self, thread_id: &str) {
+        if let Some(bridge) = self.running_children.lock().unwrap().get(thread_id) {
+            let _ = bridge
+                .control
+                .send(json!({ "action": "promote_bot_work" }).to_string());
+        }
+    }
+
     pub fn has_pending_permission(&self, request_key: &str) -> bool {
         self.pending_permissions
             .lock()

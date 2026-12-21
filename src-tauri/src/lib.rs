@@ -6147,6 +6147,7 @@ pub fn run() {
             personal_bot::bot_work_status,
             personal_bot::bot_inspect_session,
             personal_bot::bot_mark_brain_thread,
+            personal_bot::bot_promote_brain_to_work,
             personal_bot::personal_bot_summarize,
             create_terminal_thread,
             create_stage_thread,

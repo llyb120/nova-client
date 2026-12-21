@@ -96,7 +96,7 @@ export type Task = {
   id: string; title: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
   terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; attention?: string;
   request: string; after: number; started: number; linked: boolean; approval?: boolean;
-  adopted?: boolean; chain?: TaskChain; dispatchedText?: string;
+  adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   matter?: { id: string; title: string };
   lastReceipt?: WorkReceipt;
 };
@@ -114,8 +114,10 @@ export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
   selected?: string; pending?: string; context: Packet[];
   conciergeContextStart?: number;
-  /** Dedicated backing session ID when brain.mode === "cli". */
+  /** Dedicated backing session ID for the Bot's native Lyra or CLI brain. */
   brainThreadId?: string;
+  /** Schema version of the active brainThreadId; bumped when tool contracts change. */
+  brainVersion?: number;
   /** Archived previous brain sessions after switching model/CLI. */
   retiredBrainThreadIds?: string[];
   /** Condensed per-matter working notes updated across turns & receipts. */
@@ -126,7 +128,7 @@ export type Bot = BotSettings & MemoryBook & {
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
   terminal?: TerminalMenuMode; attention?: string; roaming?: boolean; worktree?: boolean;
-  report: { id: number; reason: string; answer: string } | null;
+  report: { id: number; reason: string; answer: string; error?: string } | null;
 };
 
 export function newBot(settings: BotSettings, id = uuid()): Bot {
@@ -501,6 +503,28 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     finish(bot, task, "cancelled", "已停止。验证未完成。");
   } else if (report.reason === "end_turn" && question) {
     finish(bot, task, "waiting", question[1].slice(0, 360));
+  } else if (task.background) {
+    const body = stripLiveActionFence(text).trim();
+    const failed = report.reason !== "end_turn" || !body;
+    const errText = report.error ? publicText(report.error).trim().slice(0, 300) : "";
+    const phase = failed ? "failed" : "done";
+    const summaryLine = failed
+      ? (errText || "后台处理未正常结束，请打开工作会话查看详情。")
+      : (body.split("\n").map(s => s.trim()).find(Boolean) ?? "已完成").slice(0, 320);
+    task.lastReceipt = {
+      taskId: task.id,
+      title: task.title,
+      phase,
+      result: summaryLine,
+      verification: failed ? "未完成" : "已完成",
+      at: Date.now(),
+    };
+    const matter = taskMatter(task);
+    bot.matterNotes = upsertMatterNote(bot.matterNotes, matter.id, matter.title, {
+      summary: `${phases[phase]}：${summaryLine}`,
+      nextStep: failed ? "打开工作会话排查失败原因或补充说明后重试" : undefined,
+    });
+    finish(bot, task, phase, failed ? summaryLine : body.slice(0, 3800));
   } else {
     const failure = text.match(/^失败[：:][ \t]*(.+)/m)?.[1];
     const failed = report.reason !== "end_turn" || !text || !!failure;
