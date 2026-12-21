@@ -3028,7 +3028,7 @@ fn sweep_derived_files(data_dir: &Path, sessions: &HashSet<String>, threads: &Ha
     // Legacy：回收已移除 Devin 后端遗留的连接启动目录；仍被占用时删除失败并跳过。
     sweep_expired_entries(&data_dir.join("runtime").join("devin-mcp"), now, WEEK);
     // 代码索引按工作目录建立，临时目录/worktree 会话删除后不再使用；常用仓库被回收只是下次重建。
-    sweep_expired_entries(&data_dir.join("codemap-v3-native"), now, 24 * 30);
+    sweep_expired_entries(&data_dir.join("codemap-v3-native"), now, WEEK);
 }
 
 /// 删除长期未修改的直接子项；目录要求自身及其直接子项都已过期。

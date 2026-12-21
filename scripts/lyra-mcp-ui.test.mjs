@@ -331,10 +331,14 @@ render(() => <div class="modal-backdrop"><div class="modal settings-modal">
   await addedCard.locator(".lyra-mcp-form").getByRole("button", { name: "添加", exact: true }).first().click();
   await addedCard.getByLabel("请求头 (headers)名称", { exact: true }).fill("X-Api-Key");
   await addedCard.getByLabel("请求头 (headers)值", { exact: true }).fill("{env:REMOTE_KEY}");
+  const useProxyCheckbox = addedCard.getByLabel("经过代理 (useProxy)", { exact: true });
+  assert.equal(await useProxyCheckbox.isChecked(), false, "useProxy defaults to false");
+  await useProxyCheckbox.check();
   await addedCard.getByRole("button", { name: "JSON 模式", exact: true }).click();
   const addedJson = JSON.parse(await addedCard.locator("textarea").inputValue());
   assert.equal(addedJson.url, "https://api.example.test/mcp");
   assert.deepEqual(addedJson.headers, { "X-Api-Key": "{env:REMOTE_KEY}" });
+  assert.equal(addedJson.useProxy, true);
   assert.equal(Object.hasOwn(addedJson, "command"), false, "switching to HTTP strips stdio fields");
   assert.equal(Object.hasOwn(addedJson, "args"), false);
 
@@ -371,6 +375,7 @@ render(() => <div class="modal-backdrop"><div class="modal settings-modal">
   assert.equal(savedConfig.mcpServers.off.enabled, true);
   assert.equal(savedConfig.mcpServers.off.disabled, false);
   assert.equal(savedConfig.mcpServers["local-mcp"].url, "https://api.example.test/mcp");
+  assert.equal(savedConfig.mcpServers["local-mcp"].useProxy, true);
   assert.equal(savedConfig.mcpServers.github.command, "npx");
   assert.equal(savedConfig.mcpServers["filesystem-2"].command, "node");
 

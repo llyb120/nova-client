@@ -99,12 +99,31 @@ function currentScene() {
     t => t.agentKind === "lyra" && t.model?.trim())?.model || "待配置";
 }
 
+function shortModelName(raw: string) {
+  const s = raw.trim();
+  if (!s) return "";
+  const noVariant = s.replace(/\/variant\/([^/]+)$/i, (_, v) => ` · ${v}`);
+  const slash = noVariant.lastIndexOf("/");
+  return slash >= 0 ? noVariant.slice(slash + 1) : noVariant;
+}
+
 function brainSummary(bot?: View) {
   const b = bot?.brain;
   if (b?.mode === "lyra" && b.profile?.model?.trim()) {
     return b.profile.reasoningEffort ? `${b.profile.model} · ${b.profile.reasoningEffort}` : b.profile.model;
   }
   return `轻量化 · ${currentScene()}`;
+}
+
+function brainBadgeLabel(bot?: View) {
+  const b = bot?.brain;
+  if (b?.mode === "lyra" && b.profile?.model?.trim()) {
+    const name = shortModelName(b.profile.model);
+    return b.profile.reasoningEffort && !b.profile.model.includes("/variant/")
+      ? `${name} · ${b.profile.reasoningEffort}`
+      : name;
+  }
+  return shortModelName(currentScene()) || "轻量化";
 }
 
 function lyraModelOptions() {
@@ -225,6 +244,7 @@ function MemoryPanel(props: { bot: View; close: () => void }) {
   const [kind, setKind] = createSignal<Kind>("fact");
   const [until, setUntil] = createSignal("");
   const [editing, setEditing] = createSignal<Memory>();
+  const [composerOpen, setComposerOpen] = createSignal(false);
   const [filter, setFilter] = createSignal("");
   const [limit, setLimit] = createSignal(20);
   const [now, setNow] = createSignal(Date.now());
@@ -245,11 +265,12 @@ function MemoryPanel(props: { bot: View; close: () => void }) {
   });
   const matches = () => localBots()
     ? matching(bots().find(b => b.id === owner)!, filter(), now()) : page()?.items ?? [];
-  const reset = () => { setKey(""); setValue(""); setKind("fact"); setScope(""); setUntil(""); setEditing(undefined); };
+  const reset = () => { setKey(""); setValue(""); setKind("fact"); setScope(""); setUntil(""); setEditing(undefined); setComposerOpen(false); };
   const localTime = (time: number) => new Date(time - new Date(time).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   const load = (m: Memory) => {
     setKey(m.key); setValue(m.value); setKind(m.kind); setScope(m.scope); setEditing(m);
     setUntil(m.expiresAt ? localTime(m.expiresAt) : "");
+    setComposerOpen(true);
   };
   const save = () => {
     const k = key(), v = value();
@@ -260,21 +281,36 @@ function MemoryPanel(props: { bot: View; close: () => void }) {
     void change(owner, {kind: "remember", key: k, value: v, options}).then(reset).catch(notifyError);
   };
   return <div class="bot-form bot-memory-view">
-    <div class="bot-row bot-form-head"><h3>私人记忆</h3><button type="button" onClick={props.close}>返回聊天</button></div>
-    <p>仅供此 Bot 按需回忆，不会授权执行。可直接说「记住 时区：上海」或「忘记 时区」。更正和删除不改写已发送的聊天。</p>
-    <div class="bot-card-group">
-      <div class="bot-row">
-        <select aria-label="记忆类型" value={kind()} onChange={e => setKind(e.currentTarget.value as Kind)}>
-          <For each={Object.keys(memoryKinds) as Kind[]}>{k => <option selected={kind() === k} value={k}>{memoryKinds[k]}</option>}</For>
-        </select>
-        <input aria-label="记忆范围" placeholder="范围（可选）" disabled={!!editing()} value={scope()} maxlength={32} onInput={e => setScope(e.currentTarget.value)} />
+    <div class="bot-row bot-form-head">
+      <div class="bot-row bot-matters-head-title">
+        <h3>私人记忆</h3>
+        <Show when={matches().length > 0}><span class="bot-tasks-count"><span>{matches().length}</span></span></Show>
       </div>
-      <input placeholder="记忆主题" aria-label="记忆主题" disabled={!!editing()} value={key()} maxlength={32} onInput={e => setKey(e.currentTarget.value)} />
-      <textarea aria-label="记忆内容" placeholder="内容" value={value()} maxlength={360} onInput={e => setValue(e.currentTarget.value)} />
-      <label>到期时间（留空长期保留）<input aria-label="记忆到期时间" type="datetime-local" value={until()} onInput={e => setUntil(e.currentTarget.value)} /></label>
-      <div class="bot-row"><button class="bot-primary" disabled={!key() || !value()} onClick={save}>保存记忆</button>
-        <button onClick={reset}>{editing() ? "取消编辑" : "清空"}</button></div>
+      <div class="bot-row">
+        <button type="button" class="bot-primary" onClick={() => { if (composerOpen() && !editing()) setComposerOpen(false); else { setEditing(undefined); setComposerOpen(true); } }}>
+          {composerOpen() && !editing() ? "收起" : "+ 添加记忆"}
+        </button>
+        <button type="button" onClick={props.close}>返回聊天</button>
+      </div>
     </div>
+    <p>对话中会自动沉淀你的习惯与长期背景，也可直接说「记住 时区：上海」或「忘记 时区」。</p>
+    <Show when={composerOpen() || !!editing()}>
+      <div class="bot-card-group">
+        <div class="bot-row">
+          <select aria-label="记忆类型" value={kind()} onChange={e => setKind(e.currentTarget.value as Kind)}>
+            <For each={Object.keys(memoryKinds) as Kind[]}>{k => <option selected={kind() === k} value={k}>{memoryKinds[k]}</option>}</For>
+          </select>
+          <input aria-label="记忆范围" placeholder="范围（留空为通用）" disabled={!!editing()} value={scope()} maxlength={32} onInput={e => setScope(e.currentTarget.value)} />
+        </div>
+        <input placeholder="记忆主题（如：常用工具、回复风格）" aria-label="记忆主题" disabled={!!editing()} value={key()} maxlength={32} onInput={e => setKey(e.currentTarget.value)} />
+        <textarea aria-label="记忆内容" placeholder="记忆内容" value={value()} maxlength={360} onInput={e => setValue(e.currentTarget.value)} />
+        <label>到期时间（留空长期保留）<input aria-label="记忆到期时间" type="datetime-local" value={until()} onInput={e => setUntil(e.currentTarget.value)} /></label>
+        <div class="bot-row">
+          <button class="bot-primary" disabled={!key() || !value()} onClick={save}>{editing() ? "更新记忆" : "保存记忆"}</button>
+          <button type="button" onClick={reset}>取消</button>
+        </div>
+      </div>
+    </Show>
     <input class="bot-memory-search" aria-label="查找记忆" placeholder="搜索主题、内容、范围或类型" value={filter()} onInput={e => { setFilter(e.currentTarget.value); setLimit(20); setOffset(0); }} />
     <div class="bot-memory-list">
       <For each={matches().slice(0, limit())} fallback={<p class="bot-empty-filter">没有匹配的记忆</p>}>{m =>
@@ -463,6 +499,19 @@ const ReplyIcon = () => (
   <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M9 17 4 12l5-5" />
     <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+  </svg>
+);
+
+const CopyIcon = () => (
+  <svg width={12.5} height={12.5} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  </svg>
+);
+
+const CheckIcon = () => (
+  <svg width={12.5} height={12.5} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M20 6 9 17l-5-5" />
   </svg>
 );
 
@@ -674,8 +723,28 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
   const [submitting, setSubmitting] = createSignal(false);
   const [stopping, setStopping] = createSignal(false);
   const [sendError, setSendError] = createSignal("");
+  const [copiedId, setCopiedId] = createSignal("");
+  let copyTimer: number | undefined;
+  onCleanup(() => window.clearTimeout(copyTimer));
+  const copyMessage = (lineId: string, text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedId(lineId);
+      window.clearTimeout(copyTimer);
+      copyTimer = window.setTimeout(() => {
+        if (copiedId() === lineId) setCopiedId("");
+      }, 1600);
+    }).catch(() => {});
+  };
   const live = () => getBotLive(id);
+  const [scrolledUp, setScrolledUp] = createSignal(false);
   let composerInput: HTMLTextAreaElement | undefined;
+  const resizeComposer = () => {
+    const el = composerInput;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(160, Math.max(36, el.scrollHeight)) + "px";
+  };
+  createEffect(draft, () => { queueMicrotask(resizeComposer); });
   const update = (v: string) => {
     if (draft() !== v) requestId = uuid();
     setDraft(v);
@@ -819,6 +888,10 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
     if (!force && !stick) return;
     history.scrollTop = history.scrollHeight;
     lastScrollTop = history.scrollTop;
+    if (force) {
+      stick = true;
+      setScrolledUp(false);
+    }
   };
   onSettled(() => {
     const saved = scrollPositions.get(id);
@@ -898,8 +971,12 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
       const gap = history.scrollHeight - top - history.clientHeight;
       if (gap < 48) {
         stick = true;
+        setScrolledUp(false);
       } else if (top < lastScrollTop - 2) {
         stick = false;
+        setScrolledUp(true);
+      } else if (gap >= 120) {
+        setScrolledUp(true);
       }
       lastScrollTop = top;
       if (!stick && !fromId() && rows().length) setFromId(rows()[0].id);
@@ -919,85 +996,116 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
           </div>
         </Show>
         <Show when={moreLines()}><button class="bot-load-more" onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
-      <For each={rows()}>{l =>
-        <article tabindex={0} data-line-id={l.id}
-          onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") {e.preventDefault(); setReplyMenu(l.id);} if (e.key === "Escape") setReplyMenu(""); }} class={["bot-" + l.role, {"bot-show-actions": replyMenu() === l.id, "bot-work-update": !!l.workUpdate}]}
-          onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
-          onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }} title={l.chatModel ? "该轮轻量化模型 · " + l.chatModel : undefined}>
-          <Show when={l.replyTo}>{ref =>
-            <div class="bot-quote-ref">
-              {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
-                ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
+      <For each={rows()}>{(l, idx) =>
+        <div
+          class={["bot-msg-row", "bot-msg-row-" + l.role, { "bot-show-actions": replyMenu() === l.id, "is-latest-assistant": l.role === "assistant" && idx() === rows().length - 1 }]}
+          data-line-id={l.id}
+        >
+          <Show when={l.role === "user"}>
+            <div class="bot-user-actions">
+              <button
+                type="button"
+                class="bot-msg-action bot-reply-btn"
+                aria-label="回复"
+                title="引用回复此消息"
+                onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
+              ><ReplyIcon /></button>
             </div>
-          }</Show>
-          <div class="bot-msg-body">
-            <Show when={l.role !== "user"} fallback={l.text}>
-              <Markdown text={l.text} />
-            </Show>
-          </div>
-          <Show when={!!l.retryRequest && props.bot.lines.find(item => item.id === l.retryRequest && item.role === "user")}>{original =>
-            <div class="bot-msg-footer">
-              <button class="bot-link" disabled={!!draft() || !!replyTo() || submitting()}
-                onClick={() => {
-                  update(original().text);
-                  setReplyTo(original().replyTo);
-                  composerInput?.focus();
-                }}>重新填入原消息</button>
+          </Show>
+          <article tabindex={0}
+            onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") {e.preventDefault(); setReplyMenu(l.id);} if (e.key === "Escape") setReplyMenu(""); }} class={["bot-" + l.role, {"bot-show-actions": replyMenu() === l.id, "bot-work-update": !!l.workUpdate}]}
+            onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
+            onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }}>
+            <Show when={l.replyTo}>{ref =>
+              <div class="bot-quote-ref">
+                {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
+                  ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
+              </div>
+            }</Show>
+            <div class="bot-msg-body">
+              <Show when={l.role !== "user"} fallback={l.text}>
+                <Markdown text={l.text} />
+              </Show>
             </div>
-          }</Show>
-          <Show when={l.routeChoices}>{choice => {
-            const state = () => routeChoiceResolution(l.id);
-            const busyNow = () => submitting() || (!desktop && !readyToWrite(id));
-            return (
-              <div class="bot-route-options" aria-label="选择要追加的工作">
-                <For each={choice().candidates}>{target =>
+            <Show when={!!l.retryRequest && props.bot.lines.find(item => item.id === l.retryRequest && item.role === "user")}>{original =>
+              <div class="bot-msg-footer">
+                <button class="bot-link" disabled={!!draft() || !!replyTo() || submitting()}
+                  onClick={() => {
+                    update(original().text);
+                    setReplyTo(original().replyTo);
+                    composerInput?.focus();
+                  }}>重新填入原消息</button>
+              </div>
+            }</Show>
+            <Show when={l.routeChoices}>{choice => {
+              const state = () => routeChoiceResolution(l.id);
+              const busyNow = () => submitting() || (!desktop && !readyToWrite(id));
+              return (
+                <div class="bot-route-options" aria-label="选择要追加的工作">
+                  <For each={choice().candidates}>{target =>
+                    <button
+                      type="button"
+                      class={{ "is-chosen": state().chosenId === target.id }}
+                      disabled={state().answered || busyNow()}
+                      onClick={() => void chooseRouteOption(choice(), target)}
+                    >{target.title}</button>
+                  }</For>
+                </div>
+              );
+            }}</Show>
+            <For each={l.historyMatches}>{match =>
+              <button type="button" class="bot-history-hit" onClick={() => void activateTab(match.id, { exactThread: true }).catch(notifyError)}>
+                <strong>{match.title} ↗</strong>
+                <Show when={match.snippet}><small>{match.snippet}</small></Show>
+              </button>
+            }</For>
+            <Show when={l.askForm}>{form =>
+              <AskFormCard
+                form={form()}
+                disabled={submitting()}
+                alreadySubmitted={!!props.bot.tasks.find(t => t.id === l.task)?.answeredBy ||
+                  props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id) ||
+                  props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
+                onSubmit={async text => {
+                  if (!await send(id, text, undefined, uuid(), [], {
+                    kind: "message",
+                    id: l.id,
+                    role: l.role,
+                    snippet: l.text.slice(0, 100),
+                    task: l.task ?? l.topicTask,
+                  }, () => {})) throw Error("本次回答未发送，请重试。");
+                }}
+              />
+            }</Show>
+            <Show when={l.role === "assistant"}>
+              <div class="bot-msg-toolbar">
+                <Show when={props.bot.tasks.find(t => t.id === l.task && t.linked)}>{task =>
+                  <button type="button" class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
+                }</Show>
+                <div class="bot-msg-actions">
                   <button
                     type="button"
-                    class={{ "is-chosen": state().chosenId === target.id }}
-                    disabled={state().answered || busyNow()}
-                    onClick={() => void chooseRouteOption(choice(), target)}
-                  >{target.title}</button>
-                }</For>
+                    class="bot-msg-action bot-reply-btn"
+                    aria-label="回复"
+                    title="引用回复此消息"
+                    onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
+                  ><ReplyIcon /><span>回复</span></button>
+                  <button
+                    type="button"
+                    class={["bot-msg-action", { "is-copied": copiedId() === l.id }]}
+                    aria-label="复制"
+                    title="复制消息内容"
+                    onClick={() => copyMessage(l.id, l.text)}
+                  >
+                    <Show when={copiedId() === l.id} fallback={<><CopyIcon /><span>复制</span></>}>
+                      <CheckIcon /><span>已复制</span>
+                    </Show>
+                  </button>
+                </div>
               </div>
-            );
-          }}</Show>
-          <For each={l.historyMatches}>{match =>
-            <button type="button" class="bot-history-hit" onClick={() => void activateTab(match.id, { exactThread: true }).catch(notifyError)}>
-              <strong>{match.title} ↗</strong>
-              <Show when={match.snippet}><small>{match.snippet}</small></Show>
-            </button>
-          }</For>
-          <Show when={l.askForm}>{form =>
-            <AskFormCard
-              form={form()}
-              disabled={submitting()}
-              alreadySubmitted={!!props.bot.tasks.find(t => t.id === l.task)?.answeredBy ||
-                props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id) ||
-                props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
-              onSubmit={async text => {
-                if (!await send(id, text, undefined, uuid(), [], {
-                  kind: "message",
-                  id: l.id,
-                  role: l.role,
-                  snippet: l.text.slice(0, 100),
-                  task: l.task ?? l.topicTask,
-                }, () => {})) throw Error("本次回答未发送，请重试。");
-              }}
-            />
-          }</Show>
-          <Show when={props.bot.tasks.find(t => t.id === l.task && t.linked)}>{task =>
-            <div class="bot-msg-footer">
-              <button class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
-            </div>
-          }</Show>
-          <button
-            type="button"
-            class="bot-reply-btn"
-            aria-label="回复"
-            title="回复此消息"
-            onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
-          ><ReplyIcon /></button>
-        </article>
+            </Show>
+          </article>
+        </div>
       }</For>
       <For each={props.bot.inbox ?? []}>{item =>
         <article class="bot-user bot-enqueued" data-line-id={item.id}>
@@ -1054,20 +1162,29 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
       </div>
     </Show>
     <div class="bot-composer-wrap">
+      <Show when={scrolledUp()}>
+        <button type="button" class="bot-scroll-bottom" onClick={() => scrollToBottom(true)} aria-label="回到底部">↓ 回到最新</button>
+      </Show>
       <div class="bot-composer">
         <Show when={sendError()}><small class="bot-model bot-send-error" role="alert">{sendError()}</small></Show>
         <Show when={replyTo()}>{target =>
           <div class="bot-reply-banner">
+            <ReplyIcon />
             <span>{replyLabel(target(), props.bot.name)}</span>
-            <button aria-label="取消回复引用" onClick={() => setReplyTo(undefined)}><IconX size={12} /></button>
+            <button type="button" aria-label="取消回复引用" title="取消引用 (Esc)" onClick={() => setReplyTo(undefined)}><IconX size={12} /></button>
           </div>
         }</Show>
         <ImageAttachmentStrip images={attachments()} onRemove={attach.remove} />
         <div class="bot-row bot-composer-bar">
           <button type="button" class="bot-icon-btn" aria-label="添加附件" title="添加图片或文件" onClick={() => void attach.pickFiles().catch(notifyError)}><IconPlus size={21} /></button>
-        <textarea ref={composerInput} aria-label="Bot 消息" value={draft()} rows={1} maxlength={12000} placeholder="发送消息"
+          <textarea ref={composerInput} aria-label="Bot 消息" value={draft()} rows={1} maxlength={12000} placeholder={`给 ${props.bot.name} 发消息…`}
           onPaste={attach.onPaste} onInput={e => update(e.currentTarget.value)}
           onKeyDown={e => {
+            if (e.key === "Escape" && replyTo()) {
+              e.preventDefault();
+              setReplyTo(undefined);
+              return;
+            }
             if (e.key === "Enter" && !e.isComposing && !e.shiftKey) {
               e.preventDefault(); e.stopPropagation();
               if (!e.repeat) void submit();
@@ -1130,6 +1247,13 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     const b = bot();
     return b ? workMatters(b.tasks).length + pendingMessages(b).length + openQuestions(b).filter(q => !q.topicTask).length : 0;
   });
+  const memoryCount = createMemo(() => {
+    // Paired viewers receive memory only on demand while that page is open.
+    const b = localBots() && bots().find(row => row.id === props.id);
+    if (!b) return 0;
+    const now = Date.now();
+    return b.memory.filter(m => !m.expiresAt || m.expiresAt > now).length;
+  });
   const hasWaitingMatter = createMemo(() => {
     const b = bot();
     if (!b) return false;
@@ -1178,6 +1302,9 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
       </button>
       <button type="button" aria-pressed={view() === "memory" ? "true" : "false"} class={{ active: view() === "memory" }} onClick={() => setView("memory")}>
         <span class="bot-nav-label">记忆</span>
+        <Show when={memoryCount() > 0}>
+          <span class="bot-nav-badge" aria-hidden="true"><span>{memoryCount()}</span></span>
+        </Show>
       </button>
       <button type="button" aria-pressed={view() === "settings" ? "true" : "false"} class={{ active: view() === "settings" }} onClick={() => setView("settings")}>
         <span class="bot-nav-label">管理</span>
@@ -1198,7 +1325,12 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
           <span class="bot-avatar" aria-hidden="true">{Array.from(displayName())[0] || "B"}</span>
           <strong class="bot-header-name" title={displayName()}>{displayName()}</strong>
           <Show when={bot()}>
-            <span class="bot-brain-badge" title={"当前对话大脑 · " + brainSummary(bot())}>{brainSummary(bot())}</span>
+            <button
+              type="button"
+              class="bot-brain-badge"
+              title={"当前对话大脑 · " + brainSummary(bot()) + "（点击切换）"}
+              onClick={() => setView(v => v === "settings" ? "chat" : "settings")}
+            >{brainBadgeLabel(bot())}</button>
           </Show>
         </div>
         <div class="bot-mobile-switcher">

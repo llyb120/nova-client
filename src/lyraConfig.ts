@@ -253,14 +253,14 @@ export function parseMcpServers(text: string): Record<string, any> {
   const encoder = new TextEncoder();
   const validText = (value: unknown, max: number): value is string =>
     typeof value === "string" && encoder.encode(value).length <= max && !value.includes("\0");
-  const keys = ["enabled", "disabled", "command", "args", "env", "cwd", "url", "headers", "startup_timeout_ms", "request_timeout_ms", "readOnlyTools"];
+  const keys = ["enabled", "disabled", "command", "args", "env", "cwd", "url", "headers", "useProxy", "startup_timeout_ms", "request_timeout_ms", "readOnlyTools"];
   for (const [name, server] of Object.entries(servers)) {
     const fail = (message: string): never => { throw new Error(`MCP「${name}」：${message}`); };
     if (!name.trim()) fail("服务器名称不能为空。");
     if (!validText(name, 128) || /[\x00-\x1f\x7f-\x9f]/.test(name)) fail("服务器名称不能超过 128 字节或包含控制字符。");
     if (!isObject(server)) fail("服务器配置必须是对象。");
     if (keys.some((key) => server[key] === null)) fail("已支持的字段值不能为 null；不需要的字段请删除。");
-    for (const key of ["enabled", "disabled"]) {
+    for (const key of ["enabled", "disabled", "useProxy"]) {
       if (server[key] !== undefined && typeof server[key] !== "boolean") fail(`${key} 必须是 true 或 false。`);
     }
     if (server.readOnlyTools !== undefined && (!Array.isArray(server.readOnlyTools) || server.readOnlyTools.some((tool: unknown) => !validText(tool, 128) || !tool.trim() || /[\x00-\x1f\x7f-\x9f]/.test(tool)) || new Set(server.readOnlyTools).size > 64)) {
@@ -285,7 +285,7 @@ export function parseMcpServers(text: string): Record<string, any> {
         }
       }
     }
-    for (const key of command ? ["headers"] : ["args", "env", "cwd"]) {
+    for (const key of command ? ["headers", "useProxy"] : ["args", "env", "cwd"]) {
       if (Object.hasOwn(server, key)) fail(`${endpoint} 配置不能包含 ${key}，请勿混合 stdio 和 HTTP 字段。`);
     }
     if (command && !validText(server.command, 4096)) fail("command 最多 4096 字节，不能含 NUL。");
@@ -334,6 +334,7 @@ export type McpServerFormState = {
   env: KvRow[];
   url: string;
   headers: KvRow[];
+  useProxy: boolean;
   startupTimeoutMs: string;
   requestTimeoutMs: string;
   readOnlyTools: string[];
@@ -349,6 +350,7 @@ const MCP_KNOWN_KEYS = new Set([
   "cwd",
   "url",
   "headers",
+  "useProxy",
   "startup_timeout_ms",
   "request_timeout_ms",
   "readOnlyTools",
@@ -443,6 +445,7 @@ export function mcpFormFromDraft(draft: McpServerDraft): McpServerFormState | nu
     env: toKv(server.env),
     url: typeof server.url === "string" ? server.url : "",
     headers: toKv(server.headers),
+    useProxy: server.useProxy === true,
     startupTimeoutMs: server.startup_timeout_ms !== undefined && server.startup_timeout_ms !== null ? String(server.startup_timeout_ms) : "",
     requestTimeoutMs: server.request_timeout_ms !== undefined && server.request_timeout_ms !== null ? String(server.request_timeout_ms) : "",
     readOnlyTools: Array.isArray(server.readOnlyTools)
@@ -483,6 +486,7 @@ export function mcpDraftFromForm(form: McpServerFormState): McpServerDraft {
     out.url = form.url.trim();
     const headers = stringMapFromKv(form.headers);
     if (Object.keys(headers).length > 0) out.headers = headers;
+    if (form.useProxy) out.useProxy = true;
   }
   out.enabled = form.enabled;
   const startupTimeout = parseTimeoutInput(form.startupTimeoutMs);
