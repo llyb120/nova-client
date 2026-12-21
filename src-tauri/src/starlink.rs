@@ -1973,6 +1973,9 @@ async fn dispatch_invoke(
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
     }
+    if cmd == "vega_action" {
+        return fail_text("Vega 交接仅允许在本机桌面操作".into());
+    }
     if matches!(cmd.as_str(), "bot_drive_listing" | "personal_bot_store" | "personal_bot_lightweight" | "claim_bot_input" | "bot_work_status" | "bot_inspect_session" | "bot_mark_brain_thread" | "personal_bot_summarize")
         || !frame["payload"]["botLink"].is_null()
         || frame["payload"]["botBrain"].as_bool() == Some(true)

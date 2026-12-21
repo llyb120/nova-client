@@ -15,6 +15,8 @@ mod tool_experience;
 mod clipboard;
 mod context_service;
 mod gitwt;
+mod vega_git;
+mod vega;
 mod http_stream;
 pub mod image_generation;
 mod browser;
@@ -4572,6 +4574,7 @@ fn dispatch_scene_prompt(
         let store = state.store.lock().unwrap();
         let source_id = store
             .get(&thread_id)
+            .filter(|thread| !thread.vega_verification)
             .and_then(|thread| thread.stage_source_thread_id.clone());
         if let Some(source_id) = source_id {
             let source = store.get(&source_id).ok_or("Stage 引用的源会话不存在")?;
@@ -4596,6 +4599,8 @@ fn dispatch_scene_prompt(
     {
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(&thread_id) {
+            let stage_context = [stage_context, vega::context(thread)]
+                .into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"));
             thread.pending_stage_context = stage_context;
         }
     }
@@ -6145,6 +6150,7 @@ pub fn run() {
             personal_bot::personal_bot_summarize,
             create_terminal_thread,
             create_stage_thread,
+            vega::vega_action,
             delete_thread,
             delete_threads,
             delete_project_threads,

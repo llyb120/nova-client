@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           unset NOVA_AUTOMATION_MCP_URL NOVA_AUTOMATION_MCP_TOKEN
-          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: automation_mcp tool_experience session_diagnostics visual_guard history_native::tests threads::tests; do
+          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: automation_mcp tool_experience session_diagnostics visual_guard history_native::tests threads::tests vega::; do
             cargo test --manifest-path src-tauri/Cargo.toml --lib "$filter"
           done
 

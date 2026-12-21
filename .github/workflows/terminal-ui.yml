@@ -13,6 +13,11 @@ on:
       - 'scripts/starlink-*.mjs'
       - 'scripts/responsive-mobile.test.mjs'
       - 'scripts/session-switch.test.mjs'
+      - 'scripts/vega-handoff-ui.test.mjs'
+      - 'src/vegaAvailability.ts'
+      - 'src/components/VegaHandoff*'
+      - 'src/components/ChatView.tsx'
+      - 'src/components/HomeView.tsx'
       - 'scripts/thread-history-*.mjs'
       - 'scripts/fixtures/nova-history-ipc/**'
       - 'crates/nova-history-store/**'
@@ -64,6 +69,7 @@ jobs:
       - run: npm run check
       - run: node --test scripts/session-switch.test.mjs
       - run: node scripts/terminal-home-theme.test.mjs
+      - run: node scripts/vega-handoff-ui.test.mjs
       - run: npm run test:terminal
       - run: npm run build
       - run: npm run test:starlink-web

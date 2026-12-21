@@ -718,6 +718,9 @@ pub struct Thread {
     /// Stage 会话引用的源会话。每次发送前都会从源会话最新时间线重建上下文。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_source_thread_id: Option<String>,
+    /// Vega 验收 Stage 只保留父子关系，不自动读入源会话历史。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vega_verification: bool,
     /// 自动模式会话的场景 key；None = 普通会话，场景切换与失效切换不生效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_scene: Option<String>,
@@ -886,6 +889,7 @@ impl Thread {
             title_locked: false,
             parent_thread_id: None,
             stage_source_thread_id: None,
+            vega_verification: false,
             auto_scene: None,
             bot_work: None,
             bot_brain: false,
@@ -1832,12 +1836,12 @@ struct DirtyThreads {
 enum HistoryWindow { Before(Option<Cursor>), After(Cursor), Around(u64) }
 
 struct HistoryRuntime {
-    _profile_lock: fs::File,
     root: PathBuf,
     cold: HashMap<String,Cold>,
     committed_ids: Arc<Mutex<HashSet<String>>>,
     inventory: Option<Inventory>,
     live_paging: Mutex<HashMap<String,String>>,
+    _profile_lock: Arc<history_native::ProfileLock>,
 }
 
 struct SqlitePersist {
@@ -1845,6 +1849,8 @@ struct SqlitePersist {
     committed_ids:Arc<Mutex<HashSet<String>>>,
     visible_ids:HashSet<String>,
     starts:HashMap<String,usize>,
+    // A captured snapshot may write on a blocking worker after the store goes away.
+    _profile_lock: Arc<history_native::ProfileLock>,
 }
 
 pub struct ThreadPersistSnapshot {
@@ -2241,6 +2247,7 @@ impl ThreadStore {
         };
         let mut sqlite=self.history.as_ref().map(|h|SqlitePersist{
             root:h.root.clone(),committed_ids:h.committed_ids.clone(),starts:HashMap::new(),
+            _profile_lock:h._profile_lock.clone(),
             visible_ids:self.threads.iter().filter(|t|full||requested_ids.contains(&t.id)).map(|t|t.id.clone()).collect()
         });
         let mut threads=Vec::new();
@@ -2338,6 +2345,23 @@ impl ThreadStore {
             }
         }
         *committed = snapshot.revision;
+        Ok(())
+    }
+
+    /// Caller has the store lock. A synchronous incremental snapshot can overtake an
+    /// older disjoint snapshot already captured by the background writer. Its global
+    /// monotonic revision would then discard those older changes (including deletes).
+    /// Only in that case capture the entire authoritative live set and outstanding deletions.
+    pub(crate) fn flush_pending_now(&mut self) -> Result<(), String> {
+        let captured = self.revision.load(std::sync::atomic::Ordering::Relaxed);
+        let committed = *self.writer.lock().map_err(|e| e.to_string())?;
+        if captured != committed { self.save(); }
+        if let Some(mut snapshot) = self.take_persist_snapshot() {
+            if let Err(error) = Self::write_persist_snapshot(&mut snapshot) {
+                self.retry_persist_snapshot(&snapshot);
+                return Err(error);
+            }
+        }
         Ok(())
     }
 

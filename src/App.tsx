@@ -1,3 +1,4 @@
+import { trackVegaAvailability } from "./vegaAvailability";
 import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { listen } from "@tauri-apps/api/event";
@@ -359,6 +360,7 @@ export default function App() {
     state.view === "home" && Boolean(state.currentId),
   );
 
+  trackVegaAvailability();
   onSettled(() => {
     setShortcutRecordingActive(false);
     void initStore();

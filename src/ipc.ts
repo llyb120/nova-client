@@ -88,6 +88,7 @@ export function fileUriPath(uri: string) {
 }
 
 export const api = {
+  vega: <T>(op: string, input: Record<string, unknown> = {}) => invoke<T>("vega_action", { op, input }),
   workspaceGitStatus: (threadId: string) =>
     invoke<{ repo: string; files: { path: string; oldPath: string | null; index: string; worktree: string }[] }>("workspace_git_status", { threadId }),
   workspaceGitDiff: (threadId: string, path: string, staged: boolean, fullContext = false) =>

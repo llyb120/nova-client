@@ -1,3 +1,4 @@
+import { VegaHandoff } from "./VegaHandoff";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { Shinjuku, FateHeader } from "./ThemeScenes";
 import { message, save } from "@tauri-apps/plugin-dialog";
@@ -842,17 +843,20 @@ export function ChatView(props: ChatViewProps = {}) {
                 </div>
               </Show>
               <Show when={view.canLoadNewerHistory() && !previewItems()} fallback={
-                <Composer
-                  threadId={threadId() || undefined}
-                  focused={isFocused()}
-                  sessionUsage={{
-                    tokens: () => usageRoll()?.tokens ?? totalTokens(),
-                    rawTokens: totalTokens,
-                    costText: shownSessionCost,
-                    title: () => sessionCost() == null ? totalTokensTitle() : `${totalTokensTitle()}\n模型估价 ${sessionCost()}`,
-                    badgeRef: (el) => { usageBadge = el; },
-                  }}
-                />
+                <>
+                  <Show when={!isSubagent() && threadId() && !roamingRole()}><VegaHandoff source={threadId()!} /></Show>
+                  <Composer
+                    threadId={threadId() || undefined}
+                    focused={isFocused()}
+                    sessionUsage={{
+                      tokens: () => usageRoll()?.tokens ?? totalTokens(),
+                      rawTokens: totalTokens,
+                      costText: shownSessionCost,
+                      title: () => sessionCost() == null ? totalTokensTitle() : `${totalTokensTitle()}\n模型估价 ${sessionCost()}`,
+                      badgeRef: (el) => { usageBadge = el; },
+                    }}
+                  />
+                </>
               }>
                 <div class="chat-foot-meta-row" aria-label="历史记录导航">
                   <button type="button" class="btn secondary small" disabled={pager().busy} onClick={() => loadPage("after")}>
