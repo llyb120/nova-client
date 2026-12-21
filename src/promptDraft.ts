@@ -8,23 +8,58 @@ export type PromptDraft = {
 };
 
 type SessionDraft = PromptDraft & { autoSend?: boolean };
+type DraftChangeListener = () => void;
 let lastPromptDraft: PromptDraft | null = null;
 const sessionDrafts = new Map<string | null, SessionDraft>();
+const draftChangeListeners = new Set<DraftChangeListener>();
+
+function notifyDraftChange() {
+  for (const listener of draftChangeListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
 
 export const terminalDraftKey = (threadId: string) => `term:${threadId}`;
 export const hasTerminalDraft = (threadId: string) => sessionDrafts.has(terminalDraftKey(threadId));
+export const peekSessionDraft = (threadId: string | null): SessionDraft | null =>
+  sessionDrafts.get(threadId) ?? null;
+export const hasAutoSendTerminalDraft = (threadId: string): boolean =>
+  Boolean(sessionDrafts.get(terminalDraftKey(threadId))?.autoSend);
+
+export function listAutoSendTerminalDraftThreadIds(): string[] {
+  const out: string[] = [];
+  for (const [key, draft] of sessionDrafts) {
+    if (typeof key === "string" && key.startsWith("term:") && draft.autoSend) {
+      const tid = key.slice(5);
+      if (tid) out.push(tid);
+    }
+  }
+  return out;
+}
+
+export function onSessionDraftChange(listener: DraftChangeListener): () => void {
+  draftChangeListeners.add(listener);
+  return () => {
+    draftChangeListeners.delete(listener);
+  };
+}
 
 export function saveSessionDraft(threadId: string | null, text: string, images: PromptImage[], autoSend = false) {
   if (!text && images.length === 0) {
-    sessionDrafts.delete(threadId);
+    if (sessionDrafts.delete(threadId)) notifyDraftChange();
     return;
   }
   sessionDrafts.set(threadId, { text, images: images.map((image) => ({ ...image })), ...(autoSend ? { autoSend } : {}) });
+  notifyDraftChange();
 }
 
 export function takeSessionDraft(threadId: string | null): SessionDraft | null {
   const draft = sessionDrafts.get(threadId) ?? null;
-  sessionDrafts.delete(threadId);
+  if (sessionDrafts.delete(threadId)) notifyDraftChange();
   return draft;
 }
 

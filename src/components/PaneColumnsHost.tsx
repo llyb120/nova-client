@@ -1,4 +1,4 @@
-import { createMemo, createSignal, Errored, For, lazy, Loading, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, Errored, For, lazy, Loading, onSettled, Show, untrack } from "solid-js";
 import {
   canAddNewColumn,
   columnById,
@@ -17,7 +17,7 @@ import {
   setDraggedTabState,
   setPaneHostWidth,
 } from "../paneLayoutStore";
-import { isPendingThreadId, state } from "../store";
+import { isPendingThreadId, prestartTerminalThread, state } from "../store";
 import { ChatView } from "./ChatView";
 import { HomeView } from "./HomeView";
 import { SessionTabs } from "./SessionTabs";
@@ -72,6 +72,15 @@ function PaneColumnItem(props: {
     return state.threads.find((t) => t.id === id);
   });
   const isTerminal = () => !!activeThreadMeta()?.terminalThread;
+
+  // 终端/CLI 标签一进入任意分屏即刻预启动 PTY，不等 TerminalSessionView 懒加载或 DOM 挂载完成，
+  // 防止未初始化时立即切到别的标签导致终端永远不初始化。
+  createEffect(
+    () => activeThreadMeta(),
+    (meta) => {
+      if (meta?.terminalThread) untrack(() => prestartTerminalThread(meta));
+    },
+  );
 
   const handleActivateFocus = (e?: Event) => {
     if (e instanceof PointerEvent && e.button === 1) return;

@@ -134,9 +134,16 @@ export const terminalApi = {
 const defaultTerminalWrite = terminalApi.write;
 const defaultTerminalWritePrompt = terminalApi.writePrompt;
 function terminalGroup() {
-  const [tabs, setTabs] = createSignal<TerminalTab[]>([]);
+  let latestTabs: TerminalTab[] = [];
+  const [tabs, setRawTabs] = createSignal<TerminalTab[]>([]);
   const [activeId, setActiveId] = createSignal("");
-  return { tabs, setTabs, activeId, setActiveId };
+  const setTabs = (next: TerminalTab[] | ((prev: TerminalTab[]) => TerminalTab[])) => {
+    latestTabs = typeof next === "function" ? next(latestTabs) : next;
+    setRawTabs(latestTabs);
+  };
+  /** 同步读取当前最新标签列表，避免 Solid 2 信号合批尚未 flush 时同帧重复创建终端。 */
+  const peekTabs = () => latestTabs;
+  return { tabs, setTabs, peekTabs, activeId, setActiveId };
 }
 export type TerminalGroup = ReturnType<typeof terminalGroup>;
 const groups = new Map<string, TerminalGroup>();
@@ -581,7 +588,7 @@ function applyTerminalTheme(terminal: Terminal, mode: TerminalThemeMode): void {
 function syncAllTerminalThemes(): void {
   const mode = currentTerminalThemeMode();
   for (const group of groups.values()) {
-    for (const tab of untrack(() => group.tabs())) {
+    for (const tab of group.peekTabs()) {
       if (!tab.disposed) applyTerminalTheme(tab.terminal, mode);
     }
   }
@@ -983,6 +990,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         ptySize = { cols: created.cols ?? cols, rows: created.rows ?? rows };
         tab.lastActiveAt = Date.now();
         setStatus("running");
+        if (threadId && tab.cliKind) syncInitialCliReady(threadId, tab);
         // 未挂载（headless）时不要拿 80×24 去改目标机尺寸；同尺寸时 nudge 一次重绘。
         tab.requestReuseRedraw();
         scheduleTerminalReclaim(5_000);
@@ -1002,6 +1010,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       tab.needsReattachOnVisible = false;
       tab.lastActiveAt = Date.now();
       setStatus("running");
+      if (threadId && tab.cliKind) syncInitialCliReady(threadId, tab);
       // Don't gate input on resize: ConPTY can wait for a cursor reply.
       void syncPtySize();
       tab.scheduleInitCommand(600);
@@ -1212,10 +1221,10 @@ export function createTerminalTab(
   cwd: string,
   options?: CreateTerminalTabOptions,
 ): TerminalTab {
-  if ([...groups.values()].reduce((n, value) => n + value.tabs().length, 0) >= 32) {
+  if ([...groups.values()].reduce((n, value) => n + value.peekTabs().length, 0) >= 32) {
     // 撞到硬上限前，先释放后台已退出/报错的无效标签，避免僵尸标签占满配额。
     for (const g of groups.values()) {
-      for (const item of [...untrack(() => g.tabs())]) {
+      for (const item of [...g.peekTabs()]) {
         const st = untrack(item.status);
         if (!item.disposed && !item.attached && (st === "exited" || st === "error")) {
           void closeTerminalTab(g, item).catch(() => {});
@@ -1223,9 +1232,9 @@ export function createTerminalTab(
       }
     }
   }
-  if ([...groups.values()].reduce((n, value) => n + value.tabs().length, 0) >= 32)
+  if ([...groups.values()].reduce((n, value) => n + value.peekTabs().length, 0) >= 32)
     throw new Error("最多保留 32 个终端标签，请先关闭不用的标签。");
-  const names = new Set(group.tabs().map(tab => tab.title()));
+  const names = new Set(group.peekTabs().map(tab => tab.title()));
   let index = 1; while (names.has(`终端 ${index}`)) index++;
   const tab = makeTab(threadId, cwd, `终端 ${index}`, options);
   if (threadId) resetBriefSentRevision(threadId);
@@ -1271,7 +1280,7 @@ function fitTerminal(tab: TerminalTab): void {
 
 export function setTerminalGroupFontSize(group: TerminalGroup, fontSize: number): void {
   const next = clampFontSize(fontSize);
-  for (const tab of untrack(() => group.tabs())) {
+  for (const tab of group.peekTabs()) {
     if (tab.disposed || tab.terminal.options.fontSize === next) continue;
     tab.terminal.options.fontSize = next;
     fitTerminal(tab);
@@ -1360,6 +1369,9 @@ export function attachTerminal(
   }
   let frame = requestAnimationFrame(() => {
     fit();
+    if (freezeFit && tab.opened && !tab.disposed && tab.terminal.rows > 0) {
+      tab.terminal.refresh(0, tab.terminal.rows - 1);
+    }
     // headless 期间复用的 PTY 已写好回放，但空闲 TUI 不会自己重画。
     tab.consumePendingRedraw();
     if (autoFocus && !freezeFit && !document.hidden && !tab.disposed) tab.terminal.focus();
@@ -1439,7 +1451,7 @@ export async function closeTerminalTab(
     clearTimeout(tab.initTimer);
     tab.initTimer = undefined;
   }
-  const tabs = group.tabs(), index = tabs.indexOf(tab);
+  const tabs = typeof group.peekTabs === "function" ? group.peekTabs() : group.tabs(), index = tabs.indexOf(tab);
   const remaining = tabs.filter(item => !item.disposed);
   group.setTabs(remaining);
   if (!remaining.some(item => item.id === group.activeId())) group.setActiveId(remaining[Math.min(index, remaining.length - 1)]?.id ?? "");
@@ -1459,7 +1471,7 @@ export async function closeTerminalGroup(key: string): Promise<void> {
   const group = groups.get(key);
   if (!group) return;
   groups.delete(key);
-  await Promise.all([...group.tabs()].map(tab => closeTerminalTab(group, tab)));
+  await Promise.all([...group.peekTabs()].map(tab => closeTerminalTab(group, tab)));
 }
 
 function encodeBracketedPasteChunks(text: string, maxCharsPerChunk = 1024): Uint8Array[] {
@@ -1673,14 +1685,24 @@ export async function waitForTerminalIdleSettle(
   const minDelayMs = options?.minDelayMs ?? 320;
   const quietMs = options?.quietMs ?? 180;
   const maxWaitMs = options?.maxWaitMs ?? 1200;
-  const isStopped = () =>
-    !!options?.isCancelled?.() || tab.disposed || tab.status() !== "running" || !!tab.terminal.options.disableStdin;
-  if (isStopped()) return false;
+  const isClosedOrCancelled = () => {
+    const status = tab.status();
+    return (
+      !!options?.isCancelled?.() ||
+      tab.disposed ||
+      status === "exited" ||
+      status === "error" ||
+      !!tab.terminal.options.disableStdin
+    );
+  };
+  if (isClosedOrCancelled()) return false;
   try {
     await tab.ready;
   } catch {
     return false;
   }
+  const isStopped = () => isClosedOrCancelled() || tab.status() !== "running";
+  if (isStopped()) return false;
   const start = Date.now();
   while (!isStopped()) {
     const now = Date.now();
@@ -1695,9 +1717,7 @@ export async function waitForTerminalIdleSettle(
 }
 function activeThreadTerminalTab(threadId: string): TerminalTab | undefined {
   const group = getTerminalGroup(`thread:${threadId}`);
-  return untrack(() =>
-    group.tabs().find((tab) => !tab.disposed && tab.status() !== "exited" && tab.status() !== "error"),
-  );
+  return group.peekTabs().find((tab) => !tab.disposed && untrack(tab.status) !== "exited" && untrack(tab.status) !== "error");
 }
 
 /** Rebind the viewer only. No init command is eligible on this path. */
@@ -1713,6 +1733,28 @@ export function retryMirroredTerminal(tab: TerminalTab) {
   tab.terminal.options.disableStdin = false;
   void ensureTerminalTabStarted(tab, { resetOnFirstChunk: true }).catch(() => {});
   tab.setMirrorState(null);
+}
+
+/** 确保指定终端会话已创建标签并启动底层 PTY（未挂载 DOM 时以 104×30 headless 启动；已启动则复用）。 */
+export function ensureThreadTerminalStarted(
+  threadId: string,
+  cwd: string,
+  options?: CreateTerminalTabOptions,
+): TerminalTab | null {
+  if (!threadId) return null;
+  const group = getTerminalGroup(`thread:${threadId}`);
+  let tab = group.peekTabs().find((item) => !item.disposed);
+  if (!tab) {
+    try {
+      tab = createTerminalTab(group, threadId, cwd, { allowResume: true, ...options });
+    } catch {
+      return null;
+    }
+  }
+  if (!tab.disposed && !tab.ready) {
+    void ensureTerminalTabStarted(tab).catch(() => {});
+  }
+  return tab;
 }
 
 /** 启动终端 tab 背后的 PTY（若尚未启动）；允许在未挂载 DOM 时提前 headless 启动。 */
@@ -1822,9 +1864,9 @@ export async function dispatchRemoteTerminalSend(
   if (!tab) {
     // 若先前远程中止蜂群或进程异常退出留下了 exited/error 旧标签，先清理它，
     // 避免 WorkspaceTerminal（默认挂载 group.tabs()[0]）一直停留在旧的已退出标签上。
-    const staleTabs = untrack(() =>
-      group.tabs().filter((item) => !item.disposed && (item.status() === "exited" || item.status() === "error")),
-    );
+    const staleTabs = group
+      .peekTabs()
+      .filter((item) => !item.disposed && (untrack(item.status) === "exited" || untrack(item.status) === "error"));
     for (const stale of staleTabs) {
       await closeTerminalTab(group, stale).catch(() => {});
     }
@@ -2141,7 +2183,7 @@ export async function reclaimIdleTerminals(policy?: TerminalReclaimPolicy): Prom
     const entries: Array<{ group: TerminalGroup; tab: TerminalTab; status: "starting" | "running" | "exited" | "error" }> = [];
     let detachedRunningCount = 0;
     for (const group of groups.values()) {
-      for (const tab of [...untrack(() => group.tabs())]) {
+      for (const tab of [...group.peekTabs()]) {
         if (tab.disposed) continue;
         const status = untrack(tab.status);
         entries.push({ group, tab, status });
@@ -2221,7 +2263,7 @@ export async function reclaimIdleTerminals(policy?: TerminalReclaimPolicy): Prom
 
 function findTerminalTabById(sessionId: string): TerminalTab | undefined {
   for (const group of groups.values()) {
-    for (const tab of untrack(() => group.tabs())) {
+    for (const tab of group.peekTabs()) {
       if (tab.id === sessionId) return tab;
     }
   }
@@ -2231,7 +2273,7 @@ function findTerminalTabById(sessionId: string): TerminalTab | undefined {
 /** Starlink 断线重连后把运行中的标签重新挂回目标机 PTY，并回放历史输出。 */
 function reattachRunningTerminals(): void {
   for (const group of groups.values()) {
-    for (const tab of untrack(() => group.tabs())) {
+    for (const tab of group.peekTabs()) {
       if (tab.disposed || !tab.ready) continue;
       if (tab.mirror) {
         if (!untrack(tab.mirrorState) || tab.attached || isThreadGuardedFromReclaim(tab.threadId)) {
@@ -2281,8 +2323,46 @@ function isTerminalGoneError(error: unknown): boolean {
   return /终端已关闭|终端已退出/.test(text);
 }
 
+const settlingCliReadyIds = new Set<string>();
+
+function markTabCliReadyAfterIdleSettle(tab: TerminalTab): void {
+  if (tab.disposed || untrack(tab.cliReady) || settlingCliReadyIds.has(tab.id)) return;
+  const sessionId = tab.id;
+  settlingCliReadyIds.add(sessionId);
+  void waitForTerminalIdleSettle(tab, {
+    minDelayMs: 320,
+    quietMs: 180,
+    maxWaitMs: 1200,
+  })
+    .then((settled) => {
+      if (settled && !tab.disposed && untrack(tab.status) === "running") {
+        tab.setCliReady(true);
+      }
+    })
+    .finally(() => {
+      settlingCliReadyIds.delete(sessionId);
+    });
+}
+
+function syncInitialCliReady(threadId: string, tab: TerminalTab): void {
+  if (!tab.cliKind || tab.disposed || untrack(tab.cliReady) || typeof api.getTerminalCliState !== "function") {
+    return;
+  }
+  const gen = tab.attachGen;
+  void api.getTerminalCliState(threadId, tab.id)
+    .then((live) => {
+      if (!live || tab.disposed || gen !== tab.attachGen || untrack(tab.cliReady)) return;
+      const phase = live.phase;
+      if (phase === "working" || phase === "tool_use" || phase === "reviewing") {
+        tab.setCliReady(true);
+      } else if (phase === "idle") {
+        markTabCliReadyAfterIdleSettle(tab);
+      }
+    })
+    .catch(() => {});
+}
+
 if (typeof window !== "undefined") {
-  const settlingCliReadyIds = new Set<string>();
   try {
     // A slow desktop launch can finish after the bounded snapshot probes.
     // Treat this event only as a hint. Re-read the current Host and attach
@@ -2308,21 +2388,8 @@ if (typeof window !== "undefined") {
         tab.setCliReady(true);
         return;
       }
-      if (phase === "idle" && !settlingCliReadyIds.has(tab.id)) {
-        settlingCliReadyIds.add(tab.id);
-        void waitForTerminalIdleSettle(tab, {
-          minDelayMs: 320,
-          quietMs: 180,
-          maxWaitMs: 1200,
-        })
-          .then((settled) => {
-            if (settled && !tab.disposed && untrack(tab.status) === "running") {
-              tab.setCliReady(true);
-            }
-          })
-          .finally(() => {
-            settlingCliReadyIds.delete(tab.id);
-          });
+      if (phase === "idle") {
+        markTabCliReadyAfterIdleSettle(tab);
       }
     }).catch(() => {});
   } catch {
@@ -2342,7 +2409,7 @@ if (typeof window !== "undefined") {
     terminalPageHidden = false;
     if (!isStarlinkActive()) return;
     for (const group of groups.values()) {
-      for (const tab of untrack(() => group.tabs())) {
+      for (const tab of group.peekTabs()) {
         if (tab.disposed || !tab.mirror || !tab.ready) continue;
         if (!tab.attached && !isThreadGuardedFromReclaim(tab.threadId)) continue;
         if (tab.needsReattachOnVisible || untrack(tab.mirrorState) === "offline") {
@@ -2382,7 +2449,7 @@ if (typeof window !== "undefined") {
     // 此时再发 close/detach 会打到错误的一端。
     if (isStarlinkReloading()) return;
     for (const group of groups.values())
-      for (const tab of group.tabs())
+      for (const tab of [...group.peekTabs()])
         void closeTerminalTab(group, tab, {
           // 关窗/重载/断开 Starlink 都不得杀掉目标机正在展示的 CLI。
           detachOnly: isStarlinkActive() || tab.attachedExisting,

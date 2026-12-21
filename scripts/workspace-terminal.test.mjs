@@ -543,6 +543,51 @@ async function assertAgyWorldlineLayout() {
   });
   await page.waitForFunction((n) => window.termTest.created.length === n + 1, createdBeforeRecreate);
   await page.waitForFunction(() => window.termTest.status() === 'running');
+
+  // Switch away to another tab BEFORE a newly opened CLI finishes initializing (even while terminal_create
+  // is still pending and idle arrives early): PTY must still finish startup, answer ConPTY DSR while detached,
+  // mark cliReady, and auto-send the initial forwarded draft in the background without ever switching back.
+  const createdBeforeBgInit = await page.evaluate(() => window.termTest.created.length);
+  const writesBeforeBgInit = await page.evaluate(() => window.termTest.writes.length);
+  await page.evaluate(() => {
+    window.termTest.defer();
+    window.termTest.setNextCreateInfo({ cliKind: 'antigravity', altScreen: true });
+    window.termTest.seedNewCliDraft('agy-bg-init', '切走标签后后台初始化自动发送');
+    window.termTest.prestartCli('agy-bg-init');
+    // Immediately switch to another tab while terminal_create is still unresolved and view never mounted.
+    window.termTest.switch('a');
+  });
+  await page.waitForFunction((n) => window.termTest.created.length === n + 1, createdBeforeBgInit);
+  const bgCreated = await page.evaluate(() => window.termTest.created.at(-1));
+  assert.equal(bgCreated.threadId, 'agy-bg-init');
+  assert.equal(bgCreated.cols, 104);
+  assert.equal(bgCreated.rows, 30);
+
+  // Emit early idle while PTY is still "starting", then resolve terminal_create and send ConPTY DSR + banner while detached.
+  await page.evaluate((id) => {
+    window.termTest.emitTauri('terminal:agy-state', { threadId: 'agy-bg-init', sessionId: id, state: 'idle' });
+    window.termTest.resolve(id);
+    window.termTest.send(id, { type: 'data', data: [27, 91, 54, 110] });
+    window.termTest.send(id, { type: 'data', data: Array.from(new TextEncoder().encode('BG AGY READY\r\n')) });
+  }, bgCreated.id);
+
+  // While staying on tab 'a', DSR reply + forwarded prompt must both be delivered to the background CLI PTY.
+  await page.waitForFunction(({ since, id }) => {
+    const text = new TextDecoder().decode(Uint8Array.from(
+      window.termTest.writes.slice(since).filter((w) => w.id === id).flatMap((w) => w.data),
+    ));
+    return /\x1b\[\d+;\d+R/.test(text) && text.includes('切走标签后后台初始化自动发送') && text.endsWith('\r');
+  }, { since: writesBeforeBgInit, id: bgCreated.id });
+
+  // Switching back to agy-bg-init later must reuse the exact same PTY with cleared composer and buffered output intact.
+  await page.evaluate(() => window.termTest.switch('agy-bg-init'));
+  await pill.waitFor();
+  assert.equal(await page.evaluate(() => window.termTest.created.length), createdBeforeBgInit + 1);
+  assert.equal(await page.evaluate(() => window.termTest.id()), bgCreated.id);
+  assert.equal(await page.locator('.terminal-composer-input').inputValue(), '');
+  await pill.locator('.terminal-pip-pill-main').click();
+  await pipCard.waitFor();
+  await page.waitForFunction(() => window.termTest.buffer().includes('BG AGY READY'));
 }
 try {
   await writeFile(`${name}.html`,`<div id="root"></div><script type="module" src="/${name}.tsx"></script>`);
@@ -553,7 +598,7 @@ import { createSignal, Show } from 'solid-js';
 import WorkspaceTerminal from './src/components/WorkspaceTerminal';
 import { initResponsiveLayout } from './src/responsive';
 import TerminalSessionView from './src/components/TerminalSessionView';
-import { createTerminalTab, getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput, sendTerminalKeySteps } from './src/terminalSessions';
+import { createTerminalTab, ensureThreadTerminalStarted, getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput, sendTerminalKeySteps } from './src/terminalSessions';
 import { saveSessionDraft, terminalDraftKey } from './src/promptDraft';
 import { api } from './src/ipc';
 import { setSearchReveal, setState } from './src/store';
@@ -561,14 +606,16 @@ import './src/app.css';
 initResponsiveLayout();
 const created=[],closed=[],writes=[],resized=[],acknowledged=[];
 const channels=new Map(),pending=new Map();
-let deferred=false,fail=false,gatedResize=false,rewrittenInit=null;
+let deferred=false,fail=false,gatedResize=false,rewrittenInit=null,nextCreateInfo=null;
 const resizeGates=new Map();
 terminalApi.create=async (id,threadId,cwd,cols,rows,channel,initCommand,allowResume)=>{
   created.push({id,threadId,cwd,cols,rows,initCommand:initCommand??null,allowResume:!!allowResume});channels.set(id,channel);
   if(created.length===1)channel.onmessage({type:'windowsPty',build:19045});
   if(fail){fail=false;throw Error('test: shell not found');}
+  const extra=nextCreateInfo;nextCreateInfo=null;
   if(deferred){deferred=false;await new Promise(resolve=>pending.set(id,resolve));}
-  if(rewrittenInit!==null){const next=rewrittenInit;rewrittenInit=null;return {initCommand:next};}
+  if(rewrittenInit!==null){const next=rewrittenInit;rewrittenInit=null;return {...(extra||{}),initCommand:next};}
+  if(extra)return extra;
 };
 terminalApi.write=async(id,data)=>{writes.push({id,data,at:performance.now()});};
 terminalApi.resize=async(id,cols,rows)=>{
@@ -596,6 +643,9 @@ flush(() => setState(s => {
     terminalConfig:{mode:'antigravity',agyAccountId:'fixture-account',initCommand:'',shell:'',args:[]}});
   s.threads.push({id:'agy-minimized-new',title:'Antigravity New',cwd:'/project/agy-minimized-new',agentKind:'lyra',
     createdAt:2,updatedAt:2,running:false,starred:false,unreadTurns:0,terminalThread:true,
+    terminalConfig:{mode:'antigravity',agyAccountId:'fixture-account',initCommand:'',shell:'',args:[]}});
+  s.threads.push({id:'agy-bg-init',title:'Antigravity BG Init',cwd:'/project/agy-bg-init',agentKind:'lyra',
+    createdAt:3,updatedAt:3,running:false,starred:false,unreadTurns:0,terminalThread:true,
     terminalConfig:{mode:'antigravity',agyAccountId:'fixture-account',initCommand:'',shell:'',args:[]}});
 }));
 const [thread,setThread]=createSignal('a');
@@ -625,6 +675,8 @@ window.termTest={created,closed,writes,resized,acknowledged,
  gateResize:()=>{gatedResize=true;},hasResizeGate:id=>resizeGates.has(id),
  releaseResize:id=>{resizeGates.get(id)?.();resizeGates.delete(id);},
  seedNewCliDraft:(tid,text)=>{saveSessionDraft(terminalDraftKey(tid),text,[],true);},
+ setNextCreateInfo:(info)=>{nextCreateInfo=info;},
+ prestartCli:(tid)=>{ensureThreadTerminalStarted(tid,'/project/'+tid,{expectedCli:'antigravity',altScreen:true,allowResume:true});},
  emitTauri:(event,payload)=>{window.__emitTauriEvent?.(event,payload);},
  recreateCurrentTab:async()=>{
   const tid=thread();
@@ -633,10 +685,10 @@ window.termTest={created,closed,writes,resized,acknowledged,
   if(cur)await closeTerminalTab(g,cur);
   createTerminalTab(g,tid,'/project/'+tid,{allowResume:true,altScreen:true});
  },
- closeAll:async()=>{for(const id of ['a','b','err','gated','init','agy','agy-layout','agy-minimized-new']){const g=getTerminalGroup('thread:'+id);for(const tab of g.tabs())await closeTerminalTab(g,tab);}},
+ closeAll:async()=>{for(const id of ['a','b','err','gated','init','agy','agy-layout','agy-minimized-new','agy-bg-init']){const g=getTerminalGroup('thread:'+id);for(const tab of g.tabs())await closeTerminalTab(g,tab);}},
 };
 function Fixture(){
- return <div style="display:flex;height:100vh;width:100vw"><div style="flex:1;min-width:0;display:flex"><Show when={open()}><Show when={thread()} keyed>{id=>id==='agy-layout'||id==='agy-minimized-new'
+ return <div style="display:flex;height:100vh;width:100vw"><div style="flex:1;min-width:0;display:flex"><Show when={open()}><Show when={thread()} keyed>{id=>id==='agy-layout'||id==='agy-minimized-new'||id==='agy-bg-init'
    ? <TerminalSessionView threadId={id}/>
    : <WorkspaceTerminal threadId={id} cwd={'/project/'+id} initCommand={initCommand()} fontSize={fontSize()}/>}</Show></Show></div></div>;
 }

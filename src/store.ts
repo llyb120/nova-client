@@ -7,10 +7,12 @@ import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "
 import { LruMap } from "./lruMap";
 import { displayHistory, mergeHistoryPage, mergeHistoryTail, type DisplayHistory } from "./threadHistoryPaging";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
-import { hostWindowTabs } from "./starlink/windowTabs";
+import { hostWindowTabs, hostWindowTarget } from "./starlink/windowTabs";
 import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
+import { isWebStarlinkMode } from "./starlink/env";
 import {
   closeTerminalGroup,
+  ensureThreadTerminalStarted,
   noteNewRemoteTerminal,
   dispatchRemoteTerminalAsk,
   dispatchRemoteTerminalCancel,
@@ -67,7 +69,7 @@ import type {
 } from "./types";
 import { ALL_AGENT_KINDS, isSupportedAgentKind, SCENES, type ModelTarget, type SceneKey, type SceneModels } from "./types";
 export { ALL_AGENT_KINDS } from "./types";
-import { isScratch, resolveTerminalMenuId, scratchParent } from "./utils";
+import { isScratch, resolveTerminalMenuId, scratchParent, threadCliKind } from "./utils";
 import { taskChains } from "./taskChains";
 import { latestFireStage } from "./threadDisplay";
 import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetupImagePrompt, buildGenerateImagePrompt } from "./builtinPrompts";
@@ -2000,6 +2002,10 @@ export async function ensureHistoryItems(ids?: number[], targetThreadId?: string
 export async function openThread(id: string, options?: { viewOnly?: boolean; refreshVisible?: boolean; resetHistory?: boolean }) {
   // Passive restores and transport updates must never reopen a closed tab.
   if (!options?.viewOnly && state.currentId !== id && hostWindowTabs()) createdThreadPaneBridge?.openOnHost(id);
+  if (!options?.viewOnly && typeof prestartTerminalThread === "function") {
+    const openingMeta = state.threads.find((thread) => thread.id === id);
+    if (openingMeta?.terminalThread) prestartTerminalThread(openingMeta);
+  }
   if (state.unreadTurns[id]) setUnreadTurns(id, 0);
   const switching = state.currentId !== id;
   // A same-target reconnect refreshes the view already on screen. Never repaint its older
@@ -2413,6 +2419,7 @@ export async function createTerminalThread(
 ): Promise<string> {
   const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
   const initialCurrentId = state.currentId;
+  const initialTarget = typeof hostWindowTarget === "function" ? hostWindowTarget() : "";
   const isAgy = preset?.mode === "antigravity";
   const isDevin = preset?.mode === "devin";
   const isCodex = preset?.mode === "codex";
@@ -2475,9 +2482,13 @@ export async function createTerminalThread(
     ...threadMetaFromThread(t, false),
     terminalThread: true,
   };
+  const sameTarget = (typeof hostWindowTarget === "function" ? hostWindowTarget() : "") === initialTarget;
+  if (sameTarget) {
+    if (typeof noteNewRemoteTerminal === "function") noteNewRemoteTerminal(t.id);
+    if (typeof prestartTerminalThread === "function") prestartTerminalThread(meta, { allowRemote: true });
+  }
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
-    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {
@@ -2537,6 +2548,32 @@ export function isPendingThreadId(id: string | null | undefined): boolean {
   return !!id && id.startsWith(PENDING_THREAD_PREFIX);
 }
 
+/** 立即为终端/CLI 会话建表并拉起底层 PTY，避免在视图懒加载或 CLI 初始化完成前切换标签导致永久不初始化。 */
+export function prestartTerminalThread(
+  meta: ThreadMeta | null | undefined,
+  options?: { allowRemote?: boolean },
+): void {
+  if (!meta?.terminalThread) return;
+  const isRemote = isStarlinkActive() || isWebStarlinkMode() || Boolean(hostWindowTarget());
+  if (isRemote && !options?.allowRemote) return;
+  const cli = threadCliKind(meta);
+  const mode = meta.terminalConfig?.mode;
+  const isManagedCli = mode === "antigravity" || mode === "devin" || mode === "codex";
+  const initCommand = isManagedCli
+    ? ""
+    : meta.terminalConfig != null
+      ? (meta.terminalConfig.initCommand ?? "")
+      : (state.settings?.terminalInitCommand ?? "");
+  const cwd = meta.worktree?.path || meta.cwd || "";
+  ensureThreadTerminalStarted(meta.id, cwd, {
+    expectedCli: cli,
+    initCommand,
+    fontSize: state.settings?.terminalFontSize ?? 13,
+    altScreen: cli === "antigravity" || cli === "codex",
+    allowResume: true,
+  });
+}
+
 export async function handoffAgyTerminalThread(
   sourceThreadId: string,
   targetAccountId: string,
@@ -2544,6 +2581,7 @@ export async function handoffAgyTerminalThread(
 ): Promise<string> {
   const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(null, sourceThreadId) ?? null;
   const initialCurrentId = state.currentId;
+  const initialTarget = hostWindowTarget();
   const result = await api.handoffAgyTerminalThread(
     sourceThreadId,
     targetAccountId,
@@ -2559,9 +2597,12 @@ export async function handoffAgyTerminalThread(
     ...threadMetaFromThread(t, false),
     terminalThread: true,
   };
+  if (hostWindowTarget() === initialTarget) {
+    noteNewRemoteTerminal(t.id);
+    prestartTerminalThread(meta, { allowRemote: true });
+  }
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
-    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {
@@ -2625,6 +2666,7 @@ export async function handoffCodexTerminalThread(
 ): Promise<string> {
   const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(null, sourceThreadId) ?? null;
   const initialCurrentId = state.currentId;
+  const initialTarget = hostWindowTarget();
   const result = await api.handoffCodexTerminalThread(
     sourceThreadId,
     targetAccountId,
@@ -2640,9 +2682,12 @@ export async function handoffCodexTerminalThread(
     ...threadMetaFromThread(t, false),
     terminalThread: true,
   };
+  if (hostWindowTarget() === initialTarget) {
+    noteNewRemoteTerminal(t.id);
+    prestartTerminalThread(meta, { allowRemote: true });
+  }
   const stayFocused = state.currentId === initialCurrentId;
   if (stayFocused) {
-    noteNewRemoteTerminal(t.id);
     ++openThreadRequest;
     flush(() => {
       setState(s => {

@@ -12,6 +12,7 @@ import {
   lastUsed,
   openNewSession,
   openThread,
+  prestartTerminalThread,
   refreshThreads,
   registerCreatedThreadPaneBridge,
   restoreSettled,
@@ -1212,6 +1213,9 @@ export async function activateTab(
   setView("home");
   reportThreadError(root.id, null);
   reportThreadError(threadId, null);
+  if (!options?.viewOnly && resolved.terminalThread) {
+    prestartTerminalThread(resolved);
+  }
   const resume = options?.userSelection && !options.viewOnly ? selectedCliResume(root.id, resolved, turn) : undefined;
   await openThread(resolved.id, { viewOnly: options?.viewOnly });
   if (resume) void resume();

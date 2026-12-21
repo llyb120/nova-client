@@ -95,7 +95,24 @@ try {
     ];
     const threadsById = Object.fromEntries(threads.map((t) => [t.id, { ...t, items: [] }]));
     const listeners = new Map();
+    const eventListeners = new Map();
     let cbSeq = 1;
+    window.__terminalCreates = [];
+    window.__terminalPromptWrites = [];
+    window.__addExistingThread = (meta) => {
+      threads.push({ ...meta });
+      threadsById[meta.id] = { ...meta, items: [] };
+    };
+    window.__emitTauri = (event, payload) => {
+      for (const handlerId of eventListeners.get(event) ?? []) {
+        listeners.get(handlerId)?.({ event, payload });
+      }
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener(event, id) {
+        eventListeners.get(event)?.delete(id);
+      },
+    };
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
       transformCallback: (fn) => { const id = cbSeq++; listeners.set(id, fn); return id; },
@@ -139,8 +156,30 @@ try {
         if (cmd === 'get_agy_terminal_turns' || cmd === 'list_agy_terminal_turns') return [];
         if (cmd === 'get_agy_swarm_state') return null;
         if (cmd === 'list_antigravity_accounts') return { accounts: [] };
+        if (cmd === 'personal_bot_store') return args?.op?.kind === 'index' || args?.op?.kind === 'page' ? [] : null;
         if (cmd === 'start_workspace_terminal') return { sessionId: 'pty-1', shell: 'pwsh', replay: '', phase: 'idle', exitCode: null };
         if (cmd === 'resize_workspace_terminal' || cmd === 'write_workspace_terminal') return null;
+        if (cmd === 'terminal_create') {
+          const meta = threadsById[args.threadId];
+          const mode = meta?.terminalConfig?.mode;
+          const cliKind = mode === 'antigravity' || mode === 'devin' || mode === 'codex' ? mode : undefined;
+          window.__terminalCreates.push({ id: args.id, threadId: args.threadId, cols: args.cols, rows: args.rows, cliKind });
+          return {
+            sessionId: args.id,
+            viewerId: 1,
+            primary: true,
+            reused: false,
+            altScreen: cliKind === 'antigravity' || cliKind === 'codex',
+            cliKind,
+            cols: args.cols,
+            rows: args.rows,
+          };
+        }
+        if (cmd === 'terminal_write_prompt') {
+          window.__terminalPromptWrites.push({ id: args.id, text: args.text, submit: args.submit });
+          return null;
+        }
+        if (cmd === 'terminal_write' || cmd === 'terminal_resize' || cmd === 'terminal_ack' || cmd === 'terminal_close') return null;
         if (cmd === 'directory_exists') return true;
         if (cmd === 'is_git_repo') return false;
         if (cmd === 'scratch_dir') return 'D:/proj/__scratch__/s1';
@@ -200,7 +239,12 @@ try {
         }
         if (cmd === 'set_thread_mode') return null;
         if (cmd === 'report_activity') return null;
-        if (cmd === 'plugin:event|listen') return 1;
+        if (cmd === 'plugin:event|listen') {
+          let set = eventListeners.get(args.event);
+          if (!set) { set = new Set(); eventListeners.set(args.event, set); }
+          set.add(args.handler);
+          return args.handler;
+        }
         if (cmd === 'plugin:window|is_maximized') return false;
         return null;
       },
@@ -330,6 +374,96 @@ try {
   assert.equal(after5.currentId, 't1');
   assert.equal(after5.col2.activeThreadId?.startsWith('__pending__'), false, 'failed pending id must be rolled back');
   assert.ok(after5.col2.activeTabId, 'col-2 must restore a valid fallback tab');
+
+  // 6. Creating a new CLI session with a prompt and switching to another tab BEFORE create_terminal_thread
+  //    resolves must still start its PTY and auto-send its initial prompt once idle arrives in the background.
+  const createsBefore6 = await page.evaluate(() => window.__terminalCreates.length);
+  const promptWritesBefore6 = await page.evaluate(() => window.__terminalPromptWrites.length);
+  await page.evaluate(() => {
+    const preset = {
+      id: 'agy-1',
+      name: 'Antigravity',
+      mode: 'antigravity',
+      model: 'gemini',
+      command: '',
+      shell: '',
+      args: [],
+    };
+    window.__bgCliPromise = window.__createTerminalThread(
+      'D:/proj/beta',
+      preset,
+      { text: '后台新建并立刻切走标签后自动发送', images: [] },
+      null,
+      'col-2',
+    );
+  });
+  // Immediately switch focus away to col-1 while create_terminal_thread (100ms delay) is still in flight.
+  await page.waitForTimeout(20);
+  await page.evaluate(async () => { await window.__activateTab('t1'); });
+  const bgCliId = await page.evaluate(() => window.__bgCliPromise);
+  await page.waitForFunction((n) => window.__terminalCreates.length > n, createsBefore6);
+  const bgCreate = await page.evaluate(
+    (tid) => window.__terminalCreates.find((c) => c.threadId === tid),
+    bgCliId,
+  );
+  assert.ok(bgCreate, 'background-created CLI tab must invoke terminal_create even when switched away before creation completes');
+  assert.equal(bgCreate.cliKind, 'antigravity');
+
+  // Keep col-1 focused while the background CLI finishes initializing -> idle signal must trigger background auto-send.
+  await page.evaluate(({ tid, sid }) => {
+    window.__emitTauri('terminal:agy-state', { threadId: tid, sessionId: sid, state: 'idle' });
+  }, { tid: bgCliId, sid: bgCreate.id });
+  await page.waitForFunction(
+    ({ since, sid }) => window.__terminalPromptWrites.slice(since).some((w) => w.id === sid),
+    { since: promptWritesBefore6, sid: bgCreate.id },
+  );
+  const bgWrite = await page.evaluate(
+    ({ since, sid }) => window.__terminalPromptWrites.slice(since).find((w) => w.id === sid),
+    { since: promptWritesBefore6, sid: bgCreate.id },
+  );
+  assert.equal(bgWrite.text, '后台新建并立刻切走标签后自动发送');
+  assert.equal(bgWrite.submit, 'enter');
+
+  // 7. Clicking an existing uninitialized CLI tab and immediately switching away before
+  //    openThread / TerminalSessionView mounts must still prestart its PTY once and keep it alive.
+  const createsBefore7 = await page.evaluate(() => window.__terminalCreates.length);
+  await page.evaluate(() => {
+    const existingCli = {
+      id: 't-existing-uninit-cli',
+      title: 'Uninitialized Existing CLI',
+      cwd: 'D:/proj/beta',
+      agentKind: 'lyra',
+      model: null,
+      createdAt: 1200,
+      updatedAt: 2200,
+      running: false,
+      starred: false,
+      unreadTurns: 0,
+      terminalThread: true,
+      terminalConfig: { mode: 'antigravity', model: 'gemini', initCommand: '', shell: '', args: [] },
+    };
+    window.__addExistingThread(existingCli);
+    window.__setState((s) => { s.threads.push(existingCli); });
+  });
+  // Wait for Solid 2 store flush so the existing CLI thread is present before user clicks it.
+  await page.waitForFunction(() => window.__state.threads.some((t) => t.id === 't-existing-uninit-cli'));
+  await page.evaluate(() => {
+    // Fire activateTab for the uninitialized CLI and immediately switch away to t2 without waiting.
+    void window.__activateTab('t-existing-uninit-cli');
+    void window.__activateTab('t2');
+  });
+  await page.waitForFunction(
+    (n) => window.__terminalCreates.slice(n).some((c) => c.threadId === 't-existing-uninit-cli'),
+    createsBefore7,
+  );
+  // Switch back to the CLI tab later and ensure it reuses the already-started PTY (no duplicate terminal_create).
+  await page.evaluate(async () => { await window.__activateTab('t-existing-uninit-cli'); });
+  await page.waitForTimeout(200);
+  const existingCliCreates = await page.evaluate(
+    () => window.__terminalCreates.filter((c) => c.threadId === 't-existing-uninit-cli'),
+  );
+  assert.equal(existingCliCreates.length, 1, 'prestarted existing CLI tab must start once and be reused when switched back');
+  assert.equal(existingCliCreates[0].cliKind, 'antigravity');
 
   console.log('split-new-session verification passed.');
 } finally {

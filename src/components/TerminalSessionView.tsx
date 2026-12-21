@@ -63,6 +63,7 @@ import {
 import {
   closeTerminalTab,
   createTerminalTab,
+  ensureTerminalTabStarted,
   getTerminalGroup,
   registerTerminalReclaimGuard,
   retryMirroredTerminal,
@@ -1082,7 +1083,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       if (tab.status() === "error" || tab.status() === "exited" || (tab.status() !== "running" && tab.error())) return false;
       const phase = phaseSessionId() === tab.id ? agyPhase() : null;
       if (phase === "error" && settledIdleSessionId() !== tab.id) return false;
-      if (tab.status() === "running" && (settledIdleSessionId() === tab.id || isRunningAgyPhase(phase))) return true;
+      if (tab.status() === "running" && (settledIdleSessionId() === tab.id || isRunningAgyPhase(phase) || (tab.cliReady?.() && phase !== "error"))) return true;
       // Devin 优先等待 ACP 初始化就绪；兼容无 wire 日志的旧版在超时后退回 PTY 存活判定。
       if (Date.now() >= deadline) return !strictReady && tab.status() === "running";
       await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
@@ -1405,8 +1406,9 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         allowResume: true,
       };
       await closeTerminalTab(group, tab);
-      if (!disposedView && untrack(() => props.threadId) === tid && group.tabs().length === 0) {
-        createTerminalTab(group, tid, targetCwd, opts);
+      if (untrack(() => state.threads.some((item) => item.id === tid)) && !group.peekTabs().some((item) => !item.disposed)) {
+        const nextTab = createTerminalTab(group, tid, targetCwd, opts);
+        void ensureTerminalTabStarted(nextTab).catch(() => {});
       }
     } catch (error) {
       if (!disposedView) showToast(`停止蜂群失败：${error}`);
@@ -1521,10 +1523,11 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         await closeTerminalTab(group, tab);
       }
       if (tab?.mirror && tab.target !== hostWindowTarget()) return;
-      if (!disposedView && untrack(() => props.threadId) === tid && group.tabs().length === 0) {
-        createTerminalTab(group, tid, targetCwd, opts);
+      if (untrack(() => state.threads.some((item) => item.id === tid)) && !group.peekTabs().some((item) => !item.disposed)) {
+        const nextTab = createTerminalTab(group, tid, targetCwd, opts);
+        void ensureTerminalTabStarted(nextTab).catch(() => {});
       }
-      showToast(`正在恢复 ${cliDisplayName()} 会话…`);
+      if (!disposedView) showToast(`正在恢复 ${cliDisplayName()} 会话…`);
     } catch (error) {
       if (!disposedView) showToast(`恢复 CLI 会话失败：${String(error)}`);
     } finally {

@@ -76,6 +76,7 @@ export function TerminalComposer(props: {
 }) {
   let draftThreadId = untrack(() => props.threadId);
   let autoSendDraft = takeSessionDraft(terminalDraftKey(draftThreadId));
+  let autoArmed = false;
   let autoSendTimer: number | undefined;
   const [text, setText] = createSignal(autoSendDraft?.text ?? "");
   const [sending, setSending] = createSignal(false);
@@ -155,6 +156,7 @@ export function TerminalComposer(props: {
   onSettled(() => {
     attach.set(autoSendDraft?.images ?? []);
     if (untrack(() => props.autoFocus)) textareaRef?.focus({ preventScroll: true });
+    autoArmed = true;
     armAutoSend(autoSendDraft);
     return () => {
       if (autoSendTimer !== undefined) {
@@ -209,14 +211,21 @@ export function TerminalComposer(props: {
     () => props.threadId,
     (nextId, prevId) => {
       if (!nextId || prevId === undefined || nextId === prevId) return;
+      const departingText = untrack(text);
+      const departingImages = autoArmed ? untrack(attach.images) : (autoSendDraft?.images ?? []);
+      const pendingBeforeSettle =
+        !autoArmed && Boolean(autoSendDraft?.autoSend) && departingText === (autoSendDraft?.text ?? "");
+      const keepAutoSend =
+        (pendingBeforeSettle || untrack(autoPending)) && untrack(() => props.autoSendState !== "cancelled");
       cancelAutoPending();
       setShowFinishedTasks(false);
       setSwarmExpandedOverride(null);
-      saveSessionDraft(terminalDraftKey(draftThreadId), text(), attach.images());
+      saveSessionDraft(terminalDraftKey(draftThreadId), departingText, departingImages, keepAutoSend);
       draftThreadId = nextId;
       const draft = takeSessionDraft(terminalDraftKey(nextId));
       setText(draft?.text ?? "");
       attach.set(draft?.images ?? []);
+      autoArmed = true;
       armAutoSend(draft);
       resizeInput(true);
     },
@@ -229,8 +238,13 @@ export function TerminalComposer(props: {
       autoSendTimer = undefined;
     }
     if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
-    const keepAutoSend = untrack(autoPending) && untrack(() => props.autoSendState === "waiting");
-    saveSessionDraft(terminalDraftKey(draftThreadId), text(), attach.images(), keepAutoSend);
+    const departingText = untrack(text);
+    const departingImages = autoArmed ? untrack(attach.images) : (autoSendDraft?.images ?? []);
+    const pendingBeforeSettle =
+      !autoArmed && Boolean(autoSendDraft?.autoSend) && departingText === (autoSendDraft?.text ?? "");
+    const keepAutoSend =
+      (pendingBeforeSettle || untrack(autoPending)) && untrack(() => props.autoSendState !== "cancelled");
+    saveSessionDraft(terminalDraftKey(draftThreadId), departingText, departingImages, keepAutoSend);
   });
 
   const empty = () => !text().trim() && attach.images().length === 0;

@@ -7,8 +7,17 @@ import {
 } from "./agyTerminalPrompt";
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
+import {
+  hasAutoSendTerminalDraft,
+  listAutoSendTerminalDraftThreadIds,
+  onSessionDraftChange,
+  peekSessionDraft,
+  saveSessionDraft,
+  takeSessionDraft,
+  terminalDraftKey,
+} from "./promptDraft";
 import { state } from "./store";
-import { getTerminalGroup, registerTerminalReclaimGuard, sendTerminalInput } from "./terminalSessions";
+import { getTerminalGroup, registerTerminalReclaimGuard, sendTerminalInput, type TerminalTab } from "./terminalSessions";
 import type { PromptImage } from "./types";
 
 export type TerminalQueuedPrompt = {
@@ -33,6 +42,12 @@ const [terminalQueueHeldThreadIds, setTerminalQueueHeldThreadIds] = createSignal
 const [terminalQueueBusyThreads, setTerminalQueueBusyThreads] = createSignal<Set<string>>(new Set());
 /** 刚向终端提交了一条提示词、正在等待后端 running 置位的线程集合（跨视图切换保留，并带超时自愈）。 */
 const [terminalQueuePendingStartThreads, setTerminalQueuePendingStartThreads] = createSignal<Set<string>>(new Set());
+/** 前台已挂载 TerminalSessionView 的线程集合（用于区分前台接管与后台首条草稿自动发送）。 */
+const [mountedTerminalViewThreads, setMountedTerminalViewThreads] = createSignal<Set<string>>(new Set());
+/** 正在后台自动投递首条初始草稿的线程集合（防止重复投递与提前回收）。 */
+const [terminalAutoSendingThreads, setTerminalAutoSendingThreads] = createSignal<Set<string>>(new Set());
+/** 监听 sessionDrafts 变化，驱动未挂载 CLI 会话就绪后的首条草稿后台自动发送。 */
+const [terminalAutoDraftVersion, setTerminalAutoDraftVersion] = createSignal(0);
 
 export {
   terminalQueuedPrompts,
@@ -44,12 +59,17 @@ export {
 
 const viewDispatchers = new Map<string, TerminalQueueDispatcher>();
 const inFlight = new Set<string>();
+const autoSendInFlight = new Set<string>();
 const pendingStartTimers = new Map<string, ReturnType<typeof setTimeout>>();
 export const TERMINAL_QUEUE_PENDING_START_MS = 4000;
 
+onSessionDraftChange(() => {
+  setTerminalAutoDraftVersion((v) => v + 1);
+});
+
 export function isTerminalPromptPendingStart(threadId: string | null | undefined): boolean {
   if (!threadId) return false;
-  return terminalQueuePendingStartThreads().has(threadId);
+  return terminalQueuePendingStartThreads().has(threadId) || terminalAutoSendingThreads().has(threadId);
 }
 
 export function clearTerminalPromptDispatched(threadId: string | null | undefined): void {
@@ -97,9 +117,21 @@ export function registerTerminalQueueDispatcher(
   dispatcher: TerminalQueueDispatcher,
 ): () => void {
   viewDispatchers.set(threadId, dispatcher);
+  setMountedTerminalViewThreads((ids) => {
+    if (ids.has(threadId)) return ids;
+    const next = new Set(ids);
+    next.add(threadId);
+    return next;
+  });
   return () => {
     if (viewDispatchers.get(threadId) === dispatcher) {
       viewDispatchers.delete(threadId);
+      setMountedTerminalViewThreads((ids) => {
+        if (!ids.has(threadId)) return ids;
+        const next = new Set(ids);
+        next.delete(threadId);
+        return next;
+      });
     }
   };
 }
@@ -248,22 +280,21 @@ export function dropTerminalQueuedPromptsMatching(
   }
 }
 
-async function fallbackDispatchTerminalItem(
-  item: TerminalQueuedPrompt,
+async function sendTerminalPayload(
+  threadId: string,
+  tab: TerminalTab,
+  text: string,
+  images: PromptImage[],
   steerNow: boolean,
-): Promise<boolean> {
-  const tab = untrack(() => getTerminalGroup(`thread:${item.threadId}`).tabs()[0]);
-  if (!tab || tab.disposed || tab.status() !== "running") return false;
-  if (tab.cliKind && tab.cliReady && !untrack(tab.cliReady)) {
-    return false;
-  }
-  const paths = item.images.length > 0
-    ? await api.saveTerminalAttachments(item.images.map((img) => ({ ...img })))
+  options?: { fromHomeAutoSend?: boolean },
+): Promise<"sent" | "failed" | "rejected"> {
+  const paths = images.length > 0
+    ? await api.saveTerminalAttachments(images.map((img) => ({ ...img })))
     : [];
-  if (paths.length !== item.images.length) {
+  if (paths.length !== images.length) {
     throw new Error("部分附件未能写入终端草稿");
   }
-  const threadMeta = untrack(() => state.threads?.find((t) => t.id === item.threadId));
+  const threadMeta = untrack(() => state.threads?.find((t) => t.id === threadId));
   const isDevin = tab.cliKind === "devin" || threadMeta?.terminalConfig?.mode === "devin";
   const isAgy =
     tab.cliKind === "antigravity" ||
@@ -277,12 +308,24 @@ async function fallbackDispatchTerminalItem(
     !!threadMeta?.codexSessionId;
   const supportsRichCli = (isAgy || isCodex) && !isDevin;
   const submitMode: boolean | "steer" =
-    steerNow && untrack(() => !!state.running[item.threadId]) ? "steer" : true;
+    steerNow && untrack(() => !!state.running[threadId]) ? "steer" : true;
   const partitioned = supportsRichCli && paths.length > 0
     ? partitionAgyAttachmentPaths(paths)
     : null;
-  if (partitioned && partitioned.nativeImagePaths.length > 0) {
-    const cleanText = item.text.replace(/\r\n/g, "\n").trim();
+  const hasNativeImages = (partitioned?.nativeImagePaths.length ?? 0) > 0;
+  if (options?.fromHomeAutoSend) {
+    const candidate = hasNativeImages
+      ? text.replace(/\r\n/g, "\n").trim()
+      : formatTerminalPromptWithPaths(text, paths);
+    if (
+      (!candidate && !hasNativeImages) ||
+      (candidate && (candidate.trimStart().startsWith("/") || /[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]/.test(candidate)))
+    ) {
+      return "rejected";
+    }
+  }
+  if (partitioned && hasNativeImages) {
+    const cleanText = text.replace(/\r\n/g, "\n").trim();
     const briefRef: { current: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null } = {
       current: null,
     };
@@ -317,7 +360,7 @@ async function fallbackDispatchTerminalItem(
             true,
           );
           if (resolvedText) {
-            briefRef.current = await prepareTerminalPromptWithDelegateBrief(item.threadId, resolvedText);
+            briefRef.current = await prepareTerminalPromptWithDelegateBrief(threadId, resolvedText);
             return briefRef.current.payload;
           }
           return resolvedText;
@@ -329,18 +372,18 @@ async function fallbackDispatchTerminalItem(
     }
     if (!ok) {
       briefRef.current?.rollback();
-    } else {
-      briefRef.current?.commit();
+      return "failed";
     }
-    return ok;
+    briefRef.current?.commit();
+    return "sent";
   }
-  const payload = formatTerminalPromptWithPaths(item.text, paths);
-  if (!payload) return false;
+  const payload = formatTerminalPromptWithPaths(text, paths);
+  if (!payload) return "failed";
   const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
   let outboundPayload = payload;
   let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
   if (supportsRichCli && !isAgySlashUiCommand(payload)) {
-    preparedBrief = await prepareTerminalPromptWithDelegateBrief(item.threadId, payload);
+    preparedBrief = await prepareTerminalPromptWithDelegateBrief(threadId, payload);
     outboundPayload = preparedBrief.payload;
   }
   let ok = false;
@@ -352,13 +395,84 @@ async function fallbackDispatchTerminalItem(
   }
   if (!ok) {
     preparedBrief?.rollback();
-  } else {
-    preparedBrief?.commit();
-    if (supportsRichCli && isClearCmd) {
-      resetBriefSentRevision(item.threadId);
-    }
+    return "failed";
   }
-  return ok;
+  preparedBrief?.commit();
+  if (supportsRichCli && isClearCmd) {
+    resetBriefSentRevision(threadId);
+  }
+  return "sent";
+}
+
+async function fallbackDispatchTerminalItem(
+  item: TerminalQueuedPrompt,
+  steerNow: boolean,
+): Promise<boolean> {
+  const tab = untrack(() => getTerminalGroup(`thread:${item.threadId}`).tabs()[0]);
+  if (!tab || tab.disposed || tab.status() !== "running") return false;
+  if (tab.cliKind && tab.cliReady && !untrack(tab.cliReady)) {
+    return false;
+  }
+  const outcome = await sendTerminalPayload(item.threadId, tab, item.text, item.images, steerNow);
+  return outcome === "sent";
+}
+
+async function dispatchBackgroundAutoSendDraft(threadId: string): Promise<boolean> {
+  if (autoSendInFlight.has(threadId) || viewDispatchers.has(threadId)) return false;
+  const tab = untrack(() => getTerminalGroup(`thread:${threadId}`).tabs()[0]);
+  if (
+    !tab ||
+    tab.disposed ||
+    tab.status() !== "running" ||
+    tab.error?.() ||
+    tab.terminal?.options?.disableStdin ||
+    (tab.mirror && !tab.allowInitialAutoSend) ||
+    !tab.cliReady ||
+    !untrack(tab.cliReady)
+  ) {
+    return false;
+  }
+  const draft = takeSessionDraft(terminalDraftKey(threadId));
+  if (!draft?.autoSend) {
+    if (draft) saveSessionDraft(terminalDraftKey(threadId), draft.text, draft.images, false);
+    return false;
+  }
+  autoSendInFlight.add(threadId);
+  setTerminalAutoSendingThreads((ids) => {
+    if (ids.has(threadId)) return ids;
+    const next = new Set(ids);
+    next.add(threadId);
+    return next;
+  });
+  tab.allowInitialAutoSend = false;
+  let sent = false;
+  try {
+    const outcome = await sendTerminalPayload(threadId, tab, draft.text, draft.images, false, {
+      fromHomeAutoSend: true,
+    });
+    sent = outcome === "sent";
+    if (sent) {
+      markTerminalPromptDispatched(threadId);
+    } else if (!peekSessionDraft(terminalDraftKey(threadId))) {
+      // 未确认发送或命中安全拦截时保留原始草稿文本/附件，但关闭自动重发以避免重复提交。
+      saveSessionDraft(terminalDraftKey(threadId), draft.text, draft.images, false);
+    }
+    return sent;
+  } catch (error) {
+    console.error("后台自动发送 CLI 首条草稿失败", error);
+    if (!peekSessionDraft(terminalDraftKey(threadId))) {
+      saveSessionDraft(terminalDraftKey(threadId), draft.text, draft.images, false);
+    }
+    return false;
+  } finally {
+    autoSendInFlight.delete(threadId);
+    setTerminalAutoSendingThreads((ids) => {
+      if (!ids.has(threadId)) return ids;
+      const next = new Set(ids);
+      next.delete(threadId);
+      return next;
+    });
+  }
 }
 
 export async function dispatchTerminalQueuedPrompt(
@@ -474,6 +588,59 @@ function startTerminalPromptQueueDispatcher() {
         for (const item of ready) void dispatchTerminalQueuedPrompt(item, false);
       });
     });
+
+    // 未挂载 TerminalSessionView（如初始化完成前已切到别的标签页）的受管 CLI，
+    // 在后台就绪（cliReady=true）后自动投递来自首页或换号接力的首条待发草稿。
+    createEffect(() => {
+      void terminalAutoDraftVersion();
+      const mounted = mountedTerminalViewThreads();
+      const held = terminalQueueHeldThreadIds();
+      const busyThreads = terminalQueueBusyThreads();
+      const pendingStart = terminalQueuePendingStartThreads();
+      const sending = terminalAutoSendingThreads();
+      const readyThreadIds: string[] = [];
+
+      for (const tid of listAutoSendTerminalDraftThreadIds()) {
+        if (
+          mounted.has(tid) ||
+          held.has(tid) ||
+          state.running[tid] ||
+          busyThreads.has(tid) ||
+          pendingStart.has(tid) ||
+          sending.has(tid)
+        ) {
+          continue;
+        }
+        const tab = getTerminalGroup(`thread:${tid}`).tabs()[0];
+        if (
+          !tab ||
+          tab.disposed ||
+          tab.status() !== "running" ||
+          tab.error?.() ||
+          tab.terminal?.options?.disableStdin ||
+          (tab.mirror && !tab.allowInitialAutoSend)
+        ) {
+          continue;
+        }
+        const threadMeta = state.threads?.find((t) => t.id === tid);
+        const mode = threadMeta?.terminalConfig?.mode;
+        const isManagedCli =
+          mode === "antigravity" ||
+          mode === "devin" ||
+          mode === "codex" ||
+          tab.cliKind === "antigravity" ||
+          tab.cliKind === "devin" ||
+          tab.cliKind === "codex";
+        if (!isManagedCli || !tab.cliReady || !tab.cliReady()) continue;
+        readyThreadIds.push(tid);
+      }
+      return readyThreadIds;
+    }, (readyThreadIds) => {
+      if (readyThreadIds.length === 0) return;
+      untrack(() => {
+        for (const tid of readyThreadIds) void dispatchBackgroundAutoSendDraft(tid);
+      });
+    });
   });
 }
 
@@ -483,6 +650,8 @@ registerTerminalReclaimGuard((threadId) => {
   if (state.running[threadId]) return true;
   if (untrack(terminalQueueBusyThreads).has(threadId)) return true;
   if (untrack(terminalQueuePendingStartThreads).has(threadId)) return true;
+  if (untrack(terminalAutoSendingThreads).has(threadId)) return true;
+  if (hasAutoSendTerminalDraft(threadId)) return true;
   if (untrack(terminalQueuedPrompts).some((item) => item.threadId === threadId)) return true;
   return false;
 });

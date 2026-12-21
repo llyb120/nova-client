@@ -8,9 +8,10 @@ const bundled = await build({
     loader: "ts",
     contents: `
       export * from './src/terminalPromptQueue';
+      export * from './src/promptDraft';
       export { state, setState } from './src/store';
       export { pasteCalls, setNextPasteResult } from './src/ipc';
-      export { getTerminalGroup, sentInputs, setFakeTabCli, setSendInputResult } from './src/terminalSessions';
+      export { getTerminalGroup, sentInputs, setFakeTabCli, setFakeTabMirror, setSendInputResult, reclaimGuards } from './src/terminalSessions';
       export { briefState, setNextBrief } from './src/orchestrator';
       export { flush } from 'solid-js';
     `,
@@ -76,8 +77,20 @@ const bundled = await build({
               import { createSignal } from 'solid-js';
               const tabStatus = createSignal('running');
               const [cliReady, setCliReady] = createSignal(true);
-              const fakeTab = { id: 'tab-1', disposed: false, status: tabStatus[0], cliKind: null, cliReady, setCliReady };
+              const fakeTab = {
+                id: 'tab-1',
+                disposed: false,
+                mirror: false,
+                allowInitialAutoSend: false,
+                status: tabStatus[0],
+                error: () => '',
+                terminal: { options: { disableStdin: false } },
+                cliKind: null,
+                cliReady,
+                setCliReady,
+              };
               export const sentInputs = [];
+              export const reclaimGuards = [];
               let nextSendResult = true;
               export function setSendInputResult(ok) {
                 nextSendResult = ok;
@@ -85,6 +98,10 @@ const bundled = await build({
               export function setFakeTabCli(kind, ready) {
                 fakeTab.cliKind = kind;
                 setCliReady(ready);
+              }
+              export function setFakeTabMirror(mirror, allowInitialAutoSend = false) {
+                fakeTab.mirror = mirror;
+                fakeTab.allowInitialAutoSend = allowInitialAutoSend;
               }
               export function getTerminalGroup() {
                 return { tabs: () => [fakeTab] };
@@ -99,8 +116,12 @@ const bundled = await build({
                 sentInputs.push({ payload: finalPayload, options });
                 return nextSendResult;
               }
-              export function registerTerminalReclaimGuard() {
-                return () => {};
+              export function registerTerminalReclaimGuard(guard) {
+                reclaimGuards.push(guard);
+                return () => {
+                  const idx = reclaimGuards.indexOf(guard);
+                  if (idx >= 0) reclaimGuards.splice(idx, 1);
+                };
               }
             `,
             "./agyTerminalPrompt": `
@@ -628,6 +649,87 @@ test("Codex CLI waits for startup readiness, supports native image paste, delega
   } finally {
     mod.setNextBrief(null);
     mod.setFakeTabCli(null, true);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
+  }
+});
+
+test("background auto-send dispatches initial CLI draft after switching away before initialization finishes", async () => {
+  const tid = "term-bg-autosend-cli";
+  mod.sentInputs.length = 0;
+  mod.pasteCalls.length = 0;
+  mod.briefState.prepared.length = 0;
+  mod.briefState.committed = 0;
+
+  try {
+    mod.setNextBrief("[会话内指挥协作者] target=codex");
+    mod.setFakeTabCli("antigravity", false);
+    mod.setFakeTabMirror(false, false);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+
+    // User switched away before CLI finished initializing: autoSend draft is stored in sessionDrafts.
+    mod.saveSessionDraft(
+      mod.terminalDraftKey(tid),
+      "后台初始化完成后自动发送首条提示词",
+      [{ name: "shot.png", mimeType: "image/png", data: "AA==" }],
+      true,
+    );
+    mod.flush();
+    await new Promise(setImmediate);
+
+    assert.equal(mod.sentInputs.length, 0, "must wait until CLI finishes initializing");
+    assert.equal(
+      mod.reclaimGuards.some((guard) => guard(tid)),
+      true,
+      "pending autoSend draft must protect initializing CLI from idle reclamation",
+    );
+
+    // CLI finishes initializing while user is still on another tab -> background auto-send fires once.
+    mod.setFakeTabCli("antigravity", true);
+    mod.flush();
+    await new Promise((r) => setTimeout(r, 180));
+
+    assert.deepEqual(mod.pasteCalls.at(-1), { id: "tab-1", paths: ["/tmp/0-shot.png"] });
+    assert.equal(
+      mod.sentInputs.at(-1)?.payload,
+      "[会话内指挥协作者] target=codex\n\n后台初始化完成后自动发送首条提示词",
+    );
+    assert.equal(mod.briefState.committed, 1);
+    assert.equal(mod.peekSessionDraft(mod.terminalDraftKey(tid)), null, "auto-sent draft must be cleared");
+    assert.equal(mod.isTerminalPromptPendingStart(tid), true);
+
+    // Mirror tabs without allowInitialAutoSend must never auto-send in background.
+    const mirrorTid = "term-bg-autosend-mirror";
+    mod.sentInputs.length = 0;
+    mod.setFakeTabMirror(true, false);
+    mod.saveSessionDraft(mod.terminalDraftKey(mirrorTid), "远端镜像禁止自动发送", [], true);
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.equal(mod.sentInputs.length, 0);
+    assert.equal(mod.hasAutoSendTerminalDraft(mirrorTid), true);
+    mod.takeSessionDraft(mod.terminalDraftKey(mirrorTid));
+
+    // Slash commands from Home draft are safely rejected (kept as plain draft, autoSend disabled).
+    const slashTid = "term-bg-autosend-slash";
+    mod.setFakeTabMirror(false, false);
+    mod.saveSessionDraft(mod.terminalDraftKey(slashTid), "/clear", [], true);
+    mod.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(mod.sentInputs.length, 0);
+    assert.deepEqual(mod.peekSessionDraft(mod.terminalDraftKey(slashTid)), { text: "/clear", images: [] });
+    mod.takeSessionDraft(mod.terminalDraftKey(slashTid));
+  } finally {
+    mod.setNextBrief(null);
+    mod.setFakeTabMirror(false, false);
+    mod.setFakeTabCli(null, true);
+    mod.clearTerminalPromptDispatched(tid);
+    mod.takeSessionDraft(mod.terminalDraftKey(tid));
     mod.setState((s) => {
       s.running[tid] = false;
     });

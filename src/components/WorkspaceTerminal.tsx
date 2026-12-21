@@ -2,9 +2,10 @@ import { createEffect, createSignal, onCleanup, onSettled, Show, untrack } from 
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { state } from "../store";
 import { holdTerminalPromptQueue } from "../terminalPromptQueue";
+import { isStarlinkActive } from "../starlink/bridge";
 import { canStartHistoryTerminal, savedCli, editHostTab, hostTabSession, hostWindowTabs, hostWindowTarget } from "../starlink/windowTabs";
 import { isMobileViewport, isTouchDevice } from "../responsive";
-import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalKeySteps, setTerminalGroupFontSize, retryMirroredTerminal, type TerminalCliKind, type TerminalTab } from "../terminalSessions";
+import { attachTerminal, closeTerminalTab, createTerminalTab, ensureTerminalTabStarted, getTerminalGroup, sendTerminalKeySteps, setTerminalGroupFontSize, retryMirroredTerminal, type TerminalCliKind, type TerminalTab } from "../terminalSessions";
 import "@xterm/xterm/css/xterm.css";
 import "./WorkspaceTerminal.css";
 
@@ -179,12 +180,21 @@ export default function WorkspaceTerminal(props: {
     altScreen: props.altScreen,
   });
   const add = (allowResume = false, attachOnly = false, confirmedStart = false) => {
-    if (group.tabs().length > 0) return;
+    if (group.peekTabs().some(tab => !tab.disposed)) return;
     try { setError(""); createTerminalTab(group, props.threadId ?? null, props.cwd, { ...tabOptions(), allowResume, attachOnly, confirmedStart }); }
     catch (error) { setError(String(error)); }
   };
   let disposed = false;
-  onCleanup(() => { disposed = true; });
+  onCleanup(() => {
+    disposed = true;
+    // 若视图在 createTerminalTab 之后、TerminalSurface 挂载之前就被切走，兜底 headless 启动 PTY。
+    if (props.threadId && !isStarlinkActive() && !hostWindowTarget()) {
+      const tab = group.peekTabs().find(item => !item.disposed);
+      if (tab && !tab.disposed && !tab.ready) {
+        void ensureTerminalTabStarted(tab).catch(() => {});
+      }
+    }
+  });
   const startRemote = async () => {
     const tab = active();
     if (!tab || !await confirmRemoteStart(tab, false) || disposed || tab !== active() || tab.threadId !== props.threadId) return;
@@ -196,7 +206,7 @@ export default function WorkspaceTerminal(props: {
     if (current) {
       void closeTerminalTab(group, current)
         .then(() => {
-          if (!group.tabs().length) add(true, current.mirror);
+          if (!group.peekTabs().some(item => !item.disposed)) add(true, current.mirror);
         })
         .catch(error => setError(String(error)));
     } else {
@@ -227,7 +237,7 @@ export default function WorkspaceTerminal(props: {
     void sendTerminalKeySteps(tab, [{ kind: "bytes", bytes: new TextEncoder().encode(seq) }]);
     tab.terminal.focus();
   };
-  onSettled(() => { if (!group.tabs().length) add(true); });
+  onSettled(() => { if (!group.peekTabs().some(item => !item.disposed)) add(true); });
   return <section class="workspace-terminal" aria-label="交互式终端">
     <Show when={error() || active()?.error()}><p class="workspace-error" role="alert">{error() || active()?.error()}</p></Show>
     <Show when={!props.hideStatus && active()?.mirrorState() && active()} keyed>
