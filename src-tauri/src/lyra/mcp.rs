@@ -703,7 +703,6 @@ struct Connection {
     locations: BTreeMap<String, Option<String>>,
     page: Option<Page>,
     secrets: Vec<String>,
-    experimental: Option<Value>,
 }
 
 impl Drop for StdioConnection {
@@ -744,7 +743,6 @@ impl Connection {
                 locations: BTreeMap::new(),
                 page: None,
                 secrets: secrets.to_vec(),
-                experimental: None,
             });
         };
         // Windows: resolve bare names like npx -> npx.cmd (std only searches PATH for .exe).
@@ -819,7 +817,6 @@ impl Connection {
             locations: BTreeMap::new(),
             page: None,
             secrets: secrets.to_vec(),
-            experimental: None,
         })
     }
 
@@ -962,7 +959,6 @@ impl Connection {
         if !result["capabilities"]["tools"].is_object() {
             return Err(error("no_tools", "MCP service does not support tools"));
         }
-        self.experimental = result["capabilities"].get("experimental").cloned();
         if let Wire::Http(http) = &mut self.wire {
             if protocol_version == "2024-11-05" {
                 return Err(error(
@@ -2099,7 +2095,7 @@ pub async fn probe_servers(raw_servers: &Value, root: &Path) -> Vec<McpServerPro
 
 #[cfg(test)]
 #[path = "mcp/http_tests.rs"]
-mod http_tests;
+pub(crate) mod http_tests;
 #[cfg(test)]
 #[path = "mcp/tests.rs"]
 mod tests;
@@ -2132,10 +2128,6 @@ impl McpSession {
             }
         }
         Err("MCP tools/list 分页超过上限".into())
-    }
-
-    pub(crate) fn desktop_experimental(&self, server: &str) -> Option<Value> {
-        self.servers.get(server)?.connection.as_ref()?.experimental.clone()
     }
 
     pub(crate) async fn desktop_call(&mut self, server: &str, tool: &str, arguments: Value) -> std::result::Result<Value, String> {

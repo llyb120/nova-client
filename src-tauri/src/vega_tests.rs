@@ -70,12 +70,11 @@ async fn vega_real_mcp_and_git() {
     let f: Value = serde_json::from_str(&line).unwrap();
     let cwd = field(&f, "source").unwrap();
     let target = field(&f, "target").unwrap();
-    let config=mcp::config_from_root(&json!({"mcpServers":{"vega":{"url":f["url"],"headers":{"Authorization":format!("Bearer {}",field(&f,"token").unwrap()),"X-Nova-Desktop":"1"}}}})).unwrap();
+    let raw = json!({"mcpServers":{"vega":{"url":f["url"],"headers":{"Authorization":format!("Bearer {}",field(&f,"token").unwrap())}}}});
+    let config = mcp::config_from_root(&raw).unwrap();
+    assert_eq!(verified_from(&config).await, ["vega"]);
+    let (config, _) = configured_http(&config, "vega").unwrap();
     let client = || McpSession::new(config.clone(), cwd.into(), false).unwrap();
-    let plain_config=mcp::config_from_root(&json!({"mcpServers":{"vega":{"url":f["url"],"headers":{"Authorization":format!("Bearer {}",field(&f,"token").unwrap())}}}})).unwrap();
-    assert!(probe_vega(config.clone(), "vega").await);
-    assert!(!probe_vega(plain_config, "vega").await, "普通 MCP 模式只返回通用三工具");
-    assert!(!probe_vega(config.clone(), "missing").await);
     let call = |tool: &'static str, mut args: Value| {
         let mut session = client();
         args["target"] = json!(target);
@@ -229,18 +228,35 @@ fn vega_detection_does_not_depend_on_service_name_or_url_path() {
     assert_eq!(keys, ["other-path", "renamed"]);
 }
 
-#[test]
-fn vega_initialize_declaration_is_versioned_and_fails_closed() {
-    let marker = |value: Value| Some(json!({"vega.novaDesktop": value}));
-    assert_eq!(super::declared_vega(marker(json!({"version":1,"enabled":true})).as_ref()), Some(true));
-    assert_eq!(super::declared_vega(marker(json!({"version":1,"enabled":false})).as_ref()), Some(false));
-    assert_eq!(super::declared_vega(marker(json!({"version":1})).as_ref()), Some(false));
-    assert_eq!(super::declared_vega(marker(json!({"version":2,"enabled":true})).as_ref()), Some(false));
-    assert_eq!(super::declared_vega(marker(json!({"version":"1","enabled":true})).as_ref()), Some(false));
-    assert_eq!(super::declared_vega(marker(json!(null)).as_ref()), Some(false));
-    assert_eq!(super::declared_vega(Some(&json!({"other":{}}))), None);
-    assert_eq!(super::declared_vega(Some(&json!([]))), None);
-    assert_eq!(super::declared_vega(None), None);
+#[tokio::test]
+async fn vega_standard_mcp_uses_configured_headers_and_authorized_tool_names() {
+    use crate::lyra::mcp::http_tests::HttpFixture;
+    for (mode, available) in [
+        ("handoff", true),
+        ("handoff_stale_marker", true),
+        ("handoff_partial", false),
+        ("handoff_lookalike", false),
+        ("handoff_unrelated", false),
+        ("unauthorized", false),
+    ] {
+        let mock = HttpFixture::new(mode).await;
+        let mut cfg = mock.config(2000);
+        let Transport::StreamableHttp { headers, .. } = &mut cfg.servers.get_mut("test").unwrap().transport else { unreachable!() };
+        headers.insert("X-Workspace".into(), "workspace-42".into());
+        assert_eq!(!verified_from(&cfg).await.is_empty(), available, "{mode}");
+        assert_eq!(mock.count("initialize"), 1, "{mode}");
+        assert_eq!(mock.count("tools/call"), 0, "a probe must never call a tool");
+        if mode == "handoff" {
+            assert_eq!(mock.count("tools/list"), 2);
+            let (one, _) = configured_http(&cfg, "test").unwrap();
+            let mut client = McpSession::new(one, PathBuf::new(), false).unwrap();
+            assert_eq!(client.desktop_call("test", "nova_tasks", json!({})).await.unwrap(), json!({"tasks":[]}));
+            assert_eq!(mock.count("tools/call"), 1);
+        }
+        assert!(mock.records.lock().unwrap().iter().all(|r|
+            r["authorized"] == true && r["workspace"] == "workspace-42" && r["desktopHeader"].is_null()
+        ), "all requests must carry only configured auth and application headers");
+    }
 }
 
 #[test]

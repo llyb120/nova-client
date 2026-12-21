@@ -4,9 +4,9 @@ use std::sync::Mutex;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
-struct HttpFixture {
+pub(crate) struct HttpFixture {
     url: String,
-    records: Arc<Mutex<Vec<Value>>>,
+    pub(crate) records: Arc<Mutex<Vec<Value>>>,
     task: JoinHandle<()>,
     env_key: String,
 }
@@ -17,7 +17,7 @@ impl Drop for HttpFixture {
     }
 }
 impl HttpFixture {
-    async fn new(mode: &'static str) -> Self {
+    pub(crate) async fn new(mode: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let records = Arc::new(Mutex::new(Vec::new()));
@@ -44,7 +44,7 @@ impl HttpFixture {
             env_key,
         }
     }
-    fn config(&self, timeout: u64) -> McpConfig {
+    pub(crate) fn config(&self, timeout: u64) -> McpConfig {
         config_from_root(&json!({"mcpServers":{"test":{"enabled":true,"url":self.url,
             "headers":{"Authorization":format!("Bearer {{env:{}}}", self.env_key)},
             "request_timeout_ms":timeout,"startup_timeout_ms":1500,"readOnlyTools":["lookup"]}}}))
@@ -53,7 +53,7 @@ impl HttpFixture {
     fn session(&self, timeout: u64) -> McpSession {
         McpSession::new(self.config(timeout), PathBuf::from("."), false).unwrap()
     }
-    fn count(&self, method: &str) -> usize {
+    pub(crate) fn count(&self, method: &str) -> usize {
         self.records
             .lock()
             .unwrap()
@@ -102,6 +102,7 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
         let mut log = records.lock().unwrap();
         log.push(json!({"method":m["method"],"id":m["id"],"session":headers.get("mcp-session-id"),
             "version":headers.get("mcp-protocol-version"),"authorized":headers.get("authorization").is_some_and(|v| v == "Bearer private-http-token"),
+            "workspace":headers.get("x-workspace"),"desktopHeader":headers.get("x-nova-desktop"),
             "validReply":m["id"] == "from-server" && m["error"]["code"] == -32601 && m.get("result").is_none()}));
         log.iter().filter(|v| v["method"] == m["method"]).count()
     };
@@ -132,8 +133,8 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
             .await;
             return;
         }
-        let capabilities = if mode == "nova_experimental" {
-            json!({"tools":{},"experimental":{"vega.novaDesktop":{"version":1,"enabled":true}}})
+        let capabilities = if matches!(mode, "handoff_stale_marker" | "handoff_partial") {
+            json!({"tools":{},"experimental":{"vega.novaDesktop":{"version":1,"enabled":mode == "handoff_partial"}}})
         } else {
             json!({"tools":{}})
         };
@@ -166,11 +167,25 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
         }
     }
     let result = if m["method"] == "tools/list" {
-        if m["params"]["cursor"] == "second" {
+        if mode.starts_with("handoff") {
+            let second = m["params"]["cursor"] == "second";
+            let names: &[&str] = match (mode, second) {
+                ("handoff_unrelated", _) => &["list_targets", "send_message", "read_reply"],
+                (_, false) => &["list_targets", "nova_verify", "nova_preview"],
+                ("handoff_partial", true) => &["nova_tasks", "nova_take"],
+                ("handoff_lookalike", true) => &["nova_tasks", "nova_take", "other_nova_result"],
+                (_, true) => &["nova_result", "nova_tasks", "nova_take"],
+            };
+            let mut page = json!({"tools":names.iter().map(|name| json!({"name":name,"inputSchema":{"type":"object"}})).collect::<Vec<_>>()});
+            if !second && mode != "handoff_unrelated" { page["nextCursor"] = json!("second"); }
+            page
+        } else if m["params"]["cursor"] == "second" {
             json!({"tools":[{"name":"next","inputSchema":{"type":"object"}}]})
         } else {
             json!({"tools":[{"name":"lookup","description":"HTTP lookup","inputSchema":{"type":"object","description":"HTTP_SCHEMA_ONLY"}}],"nextCursor":"second"})
         }
+    } else if mode == "handoff" && m["params"]["name"] == "nova_tasks" {
+        json!({"content":[{"type":"text","text":json!({"tasks":[]}).to_string()}]})
     } else {
         json!({"content":[{"type":"text","text":"private-http-token hello 中文"}],"isError":mode == "tool_error"})
     };
@@ -205,19 +220,6 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
     } else {
         response(stream, "200 OK", "", "application/json", &reply.to_string()).await;
     }
-}
-
-#[tokio::test]
-async fn desktop_discovery_preserves_initialize_experimental_capabilities() {
-    let mock = HttpFixture::new("nova_experimental").await;
-    let mut session = mock.session(1000);
-    assert_eq!(session.desktop_tool_names("test").await.unwrap(), ["lookup", "next"]);
-    assert_eq!(
-        session.desktop_experimental("test"),
-        Some(json!({"vega.novaDesktop":{"version":1,"enabled":true}}))
-    );
-    assert_eq!(mock.count("initialize"), 1);
-    assert_eq!(mock.count("tools/call"), 0);
 }
 
 #[tokio::test]
