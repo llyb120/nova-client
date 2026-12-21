@@ -96,9 +96,9 @@ export type WorkReceipt = {
   at: number;
 };
 export type Task = {
-  id: string; title: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
+  id: string; title: string; stepTitle?: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
   terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; attention?: string;
-  request: string; after: number; started: number; linked: boolean; approval?: boolean;
+  request: string; after: number; started: number; completedAt?: number; linked: boolean; approval?: boolean;
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   matter?: { id: string; title: string };
   // Only the host needs the previously grounded file names and constraints.
@@ -114,6 +114,8 @@ export type BotSettings = {
   /** A historical CLI profile may only supply a worker preference. */
   brain?: BotBrainConfig;
   name: string; remember: boolean;
+  /** Opt-in: allow Bot-dispatched work sessions to spawn parallel subagents (default false). */
+  allowSubagents?: boolean;
   /** Historical chat selection only. Never send it to the provider. */
   model?: string;
   /** Read legacy Bot settings on upgrade. New profiles use the Home composer. */
@@ -207,7 +209,51 @@ export function workMatters(tasks: Task[]) {
     if (group) group.tasks.push(task);
     else groups.set(matter.id, { ...matter, tasks: [task] });
   }
-  return [...groups.values()].reverse().sort((a, b) => b.tasks.at(-1)!.started - a.tasks.at(-1)!.started);
+  const latestActivity = (list: Task[]) => {
+    const last = list.at(-1)!;
+    return Math.max(last.completedAt ?? 0, last.started);
+  };
+  return [...groups.values()].reverse().sort((a, b) => latestActivity(b.tasks) - latestActivity(a.tasks));
+}
+
+export type MatterDigestItem = {
+  matterId: string;
+  title: string;
+  status: string;
+  steps: number;
+  latestStep: string;
+  latestSummary?: string;
+  latestSessionId?: string;
+  pendingQuestion?: string;
+  cwd?: string;
+};
+
+/** Compact, secret-free summary of active & recent matters for the Bot brain so it can
+ *  answer progress questions accurately and group related follow-ups into one task chain. */
+export function buildMattersDigest(bot: Pick<Bot, "tasks">, max = 12): MatterDigestItem[] {
+  return workMatters(bot.tasks).slice(0, max).map(matter => {
+    const latest = matter.tasks.at(-1)!;
+    const isRunning = matter.tasks.some(active);
+    const waitingTask = [...matter.tasks].reverse().find(t => t.phase === "waiting" && !t.answeredBy);
+    const status = waitingTask
+      ? "需要关注"
+      : isRunning
+        ? "进行中"
+        : phases[latest.phase];
+    const latestStep = publicText(latest.stepTitle || latest.title).trim().slice(0, 60);
+    return {
+      matterId: matter.id,
+      title: publicText(matter.title).trim().slice(0, 60),
+      status,
+      steps: matter.tasks.length,
+      latestStep,
+      ...(latest.linked ? { latestSessionId: latest.id } : {}),
+      ...(waitingTask?.question && !sensitive(waitingTask.question)
+        ? { pendingQuestion: publicText(waitingTask.question).trim().slice(0, 180) }
+        : {}),
+      ...(latest.project ? { cwd: latest.project } : {}),
+    };
+  });
 }
 
 // Persist the exact user packet before the HTTP call. A correction is a new
@@ -291,9 +337,9 @@ export function appendInput(
 }
 
 export type Decision =
-  | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[] }
-  | { action: "continue"; title: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; resolved?: RouteChoice }
-  | { action: "start"; title: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string };
+  | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string }
+  | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice }
+  | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
   if (typeof v !== "string") return undefined;
@@ -553,6 +599,7 @@ export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string
 export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string) {
   delete task.attention;
   task.phase = phase;
+  if (["done", "failed", "cancelled", "interrupted"].includes(phase)) task.completedAt = Date.now();
   if (phase === "waiting") task.question = publicText(text).slice(0, 360);
   else delete task.question;
   workUpdate(bot, task, phase, task.title + " · " + phases[phase] + "\n" + text);
@@ -608,6 +655,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     });
     delete task.attention;
     task.phase = phase;
+    task.completedAt = Date.now();
     // When another turn has intervened, anchor the late answer to its
     // original question so it cannot be mistaken for a reply to the new one.
     const delayed = bot.lines.findLast(l => l.role === "user")?.id !== task.request;

@@ -12,6 +12,8 @@ export type SessionProfile = PendingNewSessionSeed & StartOptions & {
   delegate?: SessionDelegateDraft | null;
   menuRevision?: string;
   simple?: boolean;
+  /** Optional habit/user-selected Antigravity account override when the preset leaves account blank. */
+  agyAccountId?: string;
 };
 export type SessionInput = {
   text: string;
@@ -67,7 +69,14 @@ export async function startNewSession(
       throw Error("终端预设已变化，请重新确认账号、模型和权限");
     }
     assertActive?.(); // Checking a terminal preset can be asynchronous.
-    const preset = terminalMenu(terminalMenuId)!;
+    const basePreset = terminalMenu(terminalMenuId)!;
+    const preset = basePreset.mode === "antigravity"
+      ? {
+          ...basePreset,
+          ...(!basePreset.agyAccountId && seed.agyAccountId?.trim() ? { agyAccountId: seed.agyAccountId.trim() } : {}),
+          ...(!basePreset.model?.trim() && seed.model?.trim() ? { model: seed.model.trim() } : {}),
+        }
+      : basePreset;
     return createTerminalThread(cwd, preset, { text: quote ? prompt : input.text, images }, delegate, null, link, !!options?.background && preset.mode !== "command");
   }
   if (!isSupportedAgentKind(agentKind)) throw Error("此后端已移除，请先选择其他后端后再发送");

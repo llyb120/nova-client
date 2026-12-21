@@ -1,9 +1,16 @@
 import type { Bot, Decision, ReplyTarget } from "./conversation.ts";
-import { resolveBotDecision, publicText, sensitive, standalone, workWords } from "./conversation.ts";
+import { resolveBotDecision, publicText, sensitive, standalone, workMatters, workWords } from "./conversation.ts";
 import { referencedId, type RoutingContext } from "./routing.ts";
 
 export type NativeHandoff = { handoff: true; packet: Record<string, unknown> };
 type Source = { text: string; role: "user" | "assistant" };
+
+const cleanField = (v: unknown, max: number): string | undefined => {
+  if (typeof v !== "string") return undefined;
+  const cleaned = publicText(v).trim();
+  if (!cleaned || sensitive(cleaned)) return undefined;
+  return cleaned.slice(0, max);
+};
 
 // A compact, local source window. Never fetch work transcripts, memory, tool
 // output or older history to populate the worker's prompt. A different human
@@ -30,73 +37,166 @@ function sources(bot: Bot, current: string, task?: string): Source[] {
   return result;
 }
 
-export function resolveHandoff(raw: NativeHandoff, bot: Bot, request: string, input: string, ref: ReplyTarget | undefined, route: RoutingContext, hasAttachments = false): Decision {
+export type HandoffTurnContext = {
+  knownCwds?: readonly string[];
+  historyTexts?: readonly string[];
+};
+
+const normPath = (raw: string) => {
+  const s = raw.trim().replace(/[\\/]+$/, "").replace(/\\/g, "/");
+  return /^[a-z]:/i.test(s) ? s.toLowerCase() : s;
+};
+
+export function resolveHandoff(
+  raw: NativeHandoff,
+  bot: Bot,
+  request: string,
+  input: string,
+  ref: ReplyTarget | undefined,
+  route: RoutingContext,
+  hasAttachments = false,
+  turnCtx?: HandoffTurnContext,
+): Decision {
   const p = raw.packet;
   if (p?.action !== "start" && p?.action !== "continue") {
     return { action:"chat", title:"", reply:"没有收到完整的工作请求，未执行。" };
   }
-  const action = p.action;
-  const result = resolveBotDecision({ action, title: input.slice(0,56) }, "", input, undefined, ref, route, !!p.action);
+  const hasDotFields = typeof p.matter_id === "string"
+    || typeof p.step_title === "string"
+    || typeof p.prompt === "string"
+    || typeof p.reply === "string"
+    || typeof p.executor_hint === "string";
+
+  // Check if the model explicitly linked this dispatch to an existing matter in this Bot.
+  const rawMatterId = typeof p.matter_id === "string" ? p.matter_id.trim() : "";
+  const matchedMatter = rawMatterId && !standalone.test(input)
+    ? workMatters(bot.tasks).find(m => m.id === rawMatterId || m.tasks.some(t => t.id === rawMatterId))
+    : undefined;
+
+  // If the user didn't explicitly pick a different reference and the model named a valid matter,
+  // route cleanly into that matter's latest task (a brand-new session will still be spawned!).
+  const effectiveRoute: RoutingContext = matchedMatter && !referencedId(ref)
+    ? {
+        ...route,
+        target: {
+          kind: "task",
+          id: matchedMatter.tasks.at(-1)!.id,
+          title: matchedMatter.title,
+          phase: matchedMatter.tasks.at(-1)!.phase,
+        },
+      }
+    : route;
+  const action = matchedMatter && !standalone.test(input) && !referencedId(ref) ? "continue" : p.action;
+
+  const result = resolveBotDecision({ action, title: input.slice(0, 56) }, "", input, undefined, ref, effectiveRoute, !!p.action);
   if (result.action === "chat") return result;
+
+  if (result.action === "continue" && matchedMatter && !referencedId(ref)) {
+    result.matterId = matchedMatter.id;
+  }
+
   const scope = sources(bot, request, result.action === "continue" ? result.threadId : undefined);
   // Selected user quotes from older pages were already canonicalized on the host.
   if (ref?.kind === "message" && ref.role === "user" && !sensitive(ref.snippet) &&
       (!ref.task || (result.action === "continue" && ref.task === result.threadId))) scope.push({text:ref.snippet, role:"user"});
-  const texts = [input, ...scope.map(source => source.text)];
+  const historyTexts = (turnCtx?.historyTexts ?? []).filter(t => t && !sensitive(t));
+  const knownCwds = (turnCtx?.knownCwds ?? []).filter(t => t && !sensitive(t));
+  const texts = [input, ...scope.map(source => source.text), ...historyTexts, ...knownCwds];
+  const textsLower = texts.map(s => s.toLowerCase());
   const ask = (): Decision => ({action:"chat",title:"",reply:"我没能确定你指的是哪一项。能给我一个关键词吗？"});
-  const quotes = (v: unknown, n: number, lenientExplicitContinue = false): string[] | undefined => {
+  const forbidden = bot.lines
+    .filter(l => l.preference || l.privateContext || l.workUpdate || (l.task && l.task !== (result.action === "continue" ? result.threadId : undefined)) || (l.topicTask && l.topicTask !== (result.action === "continue" ? result.threadId : undefined)))
+    .map(l => l.text);
+
+  const quotes = (v: unknown, n: number, lenient = false): string[] | undefined => {
     if (v === undefined) return [];
     if (!Array.isArray(v) || v.length > n) return;
     const list: string[] = [];
-    const forbidden = bot.lines
-      .filter(l => l.preference || l.privateContext || l.workUpdate || (l.task && l.task !== (result.action === "continue" ? result.threadId : undefined)) || (l.topicTask && l.topicTask !== (result.action === "continue" ? result.threadId : undefined)))
-      .map(l => l.text);
     for (const q of v) {
       if (typeof q !== "string" || !q.trim() || [...q].length > 240 || sensitive(q) ||
           publicText(q) !== q.trim()) return;
       const quote = q.trim();
-      if (input.includes(quote)) continue;
-      if (ref && ref.kind !== "message" && ref.title.includes(quote)) continue;
-      if (!texts.some(s => s.includes(quote))) {
-        // On an explicit user-confirmed continuation (e.g. clicking a task choice or quote-replying a task),
-        // the host supplies the original goal; drop benign model paraphrases unless they touch
-        // private/other-task data, instead of refusing the user's explicit continuation.
-        if (lenientExplicitContinue && !forbidden.some(f => f.includes(quote))) continue;
+      const quoteLower = quote.toLowerCase();
+      if (input.toLowerCase().includes(quoteLower)) continue;
+      if (ref && ref.kind !== "message" && ref.title.toLowerCase().includes(quoteLower)) continue;
+      if (forbidden.some(f => f.includes(quote))) return;
+      if (!textsLower.some(s => s.includes(quoteLower))) {
+        if (lenient) {
+          if (!list.includes(quote)) list.push(quote);
+          continue;
+        }
         return;
       }
-      // Forward the containing clause, not a model-selected substring that
-      // could turn “do not publish” into “publish”. Reject oversized context
-      // rather than truncating a condition or serializing a conversation.
-      const clause = scope.flatMap(s => s.text.split(/[。！？；;\n]+/))
-        .find(part => part.includes(quote))?.trim();
+      const clause = [...scope.map(s => s.text), ...historyTexts, ...knownCwds]
+        .flatMap(s => s.split(/[。！？；;\n]+/))
+        .find(part => part.toLowerCase().includes(quoteLower))?.trim();
       if (!clause || clause.length > 360) {
-        if (lenientExplicitContinue) continue;
+        if (lenient) {
+          if (!list.includes(quote)) list.push(quote);
+          continue;
+        }
         return;
       }
       if (!list.includes(clause)) list.push(clause);
     }
     return list;
   };
-  const allowLenientContinue = result.action === "continue" && p.action === "continue";
-  const context = quotes(p.context, 6, allowLenientContinue), acceptance = quotes(p.acceptance, 3, allowLenientContinue);
+
+  // Modern Dot tool calls (with prompt/title/step_title/reply/matter_id) and explicit
+  // continuations allow paraphrased context & history-grounded notes, while still strictly
+  // blocking secrets and forbidden private/other-task data.
+  const allowLenient = hasDotFields || (result.action === "continue" && (p.action === "continue" || !!matchedMatter));
+  const context = quotes(p.context, 6, allowLenient), acceptance = quotes(p.acceptance, 3, allowLenient);
   if (!context || !acceptance || context.join("\n").length > 1200 || acceptance.join("\n").length > 400) return ask();
-  if (result.action === "start" && typeof p.title === "string" && p.title.trim() && p.title.length <= 56 &&
-      texts.some(s => s.includes(p.title as string))) result.title = p.title.trim();
-  if (result.action === "start" && !context.length && !acceptance.length && !hasAttachments &&
+
+  const cleanTitle = cleanField(p.title, 56);
+  const cleanStepTitle = cleanField(p.step_title, 56);
+  const cleanPrompt = cleanField(p.prompt, 2400);
+  const cleanReply = cleanField(p.reply, 500);
+  const cleanExecutorHint = cleanField(p.executor_hint, 80);
+
+  if (result.action === "start" && cleanTitle) {
+    if (hasDotFields || textsLower.some(s => s.includes(cleanTitle.toLowerCase()))) {
+      result.title = cleanTitle;
+    }
+  }
+  if (cleanStepTitle) result.stepTitle = cleanStepTitle;
+  else if (result.action === "continue" && cleanTitle && cleanTitle !== result.title) result.stepTitle = cleanTitle;
+  if (cleanReply) result.reply = cleanReply;
+  if (cleanExecutorHint) result.executorHint = cleanExecutorHint;
+
+  if (result.action === "start" && !context.length && !acceptance.length && !cleanPrompt && !hasAttachments &&
       (/^(?:做|就这么做|按方案来|行|好的?|可以|确认|do (?:it|that)|go ahead|ok(?:ay)?)[。！!. ]*$/i.test(input) ||
        /(?:[这那](?:两|几|个|些|份|组)(?:个|份)?(?:配置)?(?:文件|设置|需求|改动)|\b(?:those|these) (?:two |three )?(?:files|configs|changes)\b)/i.test(input)) &&
       !/[\w-]+\.[a-z][\w-]*/i.test(input)) return ask();
+
   if (p.delivery === "answer") result.background = true;
-  if (context.length) result.brief = context.join("\n");
+  const briefParts = [
+    ...(cleanPrompt && cleanPrompt !== input.trim() ? [cleanPrompt] : []),
+    ...context.filter(c => !cleanPrompt || !cleanPrompt.includes(c)),
+  ];
+  if (briefParts.length) result.brief = briefParts.join("\n").slice(0, 1200);
   if (acceptance.length) result.acceptance = acceptance.join("\n");
-  if (result.action === "start" && typeof p.cwd === "string" && p.cwd) {
-    // A model-selected working directory isn't authority. Require a whole
-    // path literally named by the user and let Nova's ordinary checks apply.
+
+  if (typeof p.cwd === "string" && p.cwd.trim()) {
     const cwd = p.cwd.trim();
+    const normCwd = normPath(cwd);
+    const knownSet = new Set([
+      ...(turnCtx?.knownCwds ?? []),
+      ...bot.tasks.map(t => t.project).filter((x): x is string => !!x),
+    ].map(normPath));
     const userSources = [input, ...scope.filter(l => l.role === "user").map(l => l.text)];
-    if (!/^(?:[a-z]:[\\/]|\/)/i.test(cwd) || !userSources.some(s =>
-        (s.split(/[\s`"'“”‘’「」，,。；;：]+/).includes(cwd) || [`"${cwd}"`,`「${cwd}」`,`“${cwd}”`,`'${cwd}'`].some(q => s.includes(q))))) return ask();
-    result.cwd = cwd;
+    const literalMatch = /^(?:[a-z]:[\\/]|\/)/i.test(cwd) && userSources.some(s =>
+      s.split(/[\s`"'“”‘’「」，,。；;：]+/).includes(cwd) || [`"${cwd}"`, `「${cwd}」`, `“${cwd}”`, `'${cwd}'`].some(q => s.includes(q)));
+    const historyPathMatch = /^(?:[a-z]:[\\/]|\/)/i.test(cwd) && historyTexts.some(t =>
+      t.replace(/\\\\/g, "/").replace(/\\/g, "/").toLowerCase().includes(normCwd));
+    if (literalMatch || knownSet.has(normCwd) || historyPathMatch) {
+      result.cwd = cwd;
+    } else if (!hasDotFields && result.action === "start") {
+      // Preserve strict fail-closed check for legacy packets with ungrounded unknown cwd.
+      return ask();
+    }
+    // For modern Dot packets, an unrecognized cwd simply falls back to inferWorkCwd instead of rejecting the task.
   }
   return result;
 }

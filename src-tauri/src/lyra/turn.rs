@@ -122,7 +122,9 @@ pub struct Session {
     pub bot_work: bool,
     /// Active while running as a hidden Bot brain; flipped to `false` if promoted to background work.
     pub bot_brain_active: Option<Arc<AtomicBool>>,
-    /// Set when `delegate_work` triggers a clean handoff to an independent Nova work session.
+    /// Host AppHandle for read-only Bot queries (`query_history` / `read_session`).
+    pub bot_app: Option<tauri::AppHandle>,
+    /// Set when `delegate_work` or `ask_user` triggers a clean handoff.
     pub bot_handoff: bool,
     /// 循环内推理预算（高级开关，默认关）；None = 关闭，始终使用用户选的档位。
     pub governor: Option<EffortGovernor>,
@@ -2221,37 +2223,55 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 return TurnOutcome::default();
             }
             if brain {
-                // The model may emit a tool that was not advertised. Authorize
-                // at execution too, before the ordinary tool runner or retries.
+                // Bot brain ONLY allows read-only history/session queries and
+                // terminal handoff actions (`delegate_work` / `ask_user`).
+                // Never fall through to filesystem, shell, MCP, or edit tools.
                 speculative.abort_all();
-                brain_calls += 1;
-                let delegate = calls.len() == 1 && crate::bot_probe::conversational_action(&calls[0].1);
-                if brain_calls > 3 || (brain_calls == 3 && !delegate) {
-                    s.history.close_pending_calls("已超出聊天快查范围，未执行");
-                    return TurnOutcome { error: Some("快查未能得出结果，也没有收到有效委托".into()), ..Default::default() };
-                }
-                if !delegate {
-                    use crate::bot_probe::{operation, execute as probe, Probe};
+                let is_handoff = calls.len() == 1 && crate::bot_probe::is_handoff_action(&calls[0].1);
+                if !is_handoff {
+                    let all_queries = !calls.is_empty()
+                        && calls.iter().all(|(_, name, _)| crate::bot_probe::is_read_query(name));
+                    brain_calls += 1;
+                    if !all_queries {
+                        s.history.close_pending_calls(
+                            "Bot 仅支持查询历史会话（query_history / read_session）、提问（ask_user）和派单（delegate_work），不能直接读写文件或执行命令；实际工作请单独调用 delegate_work 交给独立工作会话处理。",
+                        );
+                        continue;
+                    }
+                    if brain_calls > 4 {
+                        s.history.close_pending_calls(
+                            "本轮历史查询次数已达上限，请直接回答用户或单独调用 delegate_work 派发独立工作会话。",
+                        );
+                        continue;
+                    }
                     for (id, name, args) in &calls {
-                        if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
-                        let operation = operation(name, args);
-                        if calls.len() != 1 || brain_calls != 1 || operation.is_err() {
-                            s.history.close_pending_calls("超出单次查询范围，未执行。实际工作请单独调用 delegate_work，否则直接回答。");
-                            break;
+                        if s.cancelled.load(Ordering::SeqCst) {
+                            return s.cancel();
                         }
-                        on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
-                        let result = probe(s.cwd.clone(), operation.unwrap()).await;
-                        let outcome = match result {
-                            Probe::Answer(value) => text_outcome(value, false),
-                            Probe::Blocked(reason) => text_outcome(reason, true),
-                            Probe::Delegate => text_outcome("超出单次快查范围。需要实际调查或执行时单独调用 delegate_work，否则直接答复。", true),
+                        on_event(TurnEvent::ToolStart {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args: args.clone(),
+                        });
+                        let outcome = match crate::bot_probe::validate_query(name, args) {
+                            Err(reason) => text_outcome(reason, true),
+                            Ok(()) => {
+                                if let Some(app) = s.bot_app.as_ref() {
+                                    match crate::personal_bot::execute_bot_query(app, name, args).await {
+                                        Ok(payload) => text_outcome(payload, false),
+                                        Err(err) => text_outcome(err, true),
+                                    }
+                                } else {
+                                    text_outcome(json!({ "matches": [], "note": "当前测试环境无历史会话库" }).to_string(), false)
+                                }
+                            }
                         };
                         s.history.record(finish(id, name, outcome, on_event));
                     }
                     continue;
                 }
             }
-            if calls.iter().any(|(_, name, _)| name == "delegate_work" || (brain && crate::bot_probe::conversational_action(name))) {
+            if calls.iter().any(|(_, name, _)| name == "delegate_work" || (brain && crate::bot_probe::is_handoff_action(name))) {
                 speculative.abort_all();
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
                 let active_brain = s.bot_brain_active.as_ref().is_some_and(|f| f.load(Ordering::Acquire));
@@ -3868,6 +3888,7 @@ pub(crate) mod tests {
             scenes: None,
             bot_work: false,
             bot_brain_active: None,
+            bot_app: None,
             bot_handoff: false,
             governor: None,
             max_tool_rounds: None,
@@ -5120,33 +5141,31 @@ pub(crate) mod tests {
     async fn bot_brain_limits_probes_and_handles_delegate_work_and_promotion() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("one.txt"), "first line\nsecond line").unwrap();
-        std::fs::write(dir.path().join("two.txt"), "third line").unwrap();
         let call = |name: &str, args: Value| Some(vec![json!({"choices":[{"delta":{"tool_calls":[
             {"index":0,"id":name,"function":{"name":name,"arguments":args.to_string()}}
         ]},"finish_reason":"tool_calls"}]})]);
 
-        // An investigation cannot turn into a private loop in the Bot.
+        // 1. Bot brain blocks direct file/write/shell tools without side effects and allows query_history -> delegate_work.
         let (url, requests) = capturing_server(vec![
             call("read", json!({"path":"one.txt"})),
-            call("read", json!({"path":"two.txt"})),
-            call("delegate_work", json!({"action":"start","delivery":"answer"})),
+            call("query_history", json!({"query":"config"})),
+            call("delegate_work", json!({"action":"start","title":"整理配置","step_title":"检查 one.txt","delivery":"answer"})),
         ]).await;
         let mut s = test_session(url, dir.path().into());
         s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
-        s.tools = crate::lyra::tools::tool_set(false, false, false);
-        s.tools.push(crate::bot_probe::delegate_tool());
+        s.tools = crate::bot_probe::brain_tools();
+        assert!(!s.tools.iter().any(|tool| matches!(tool.name, "read" | "mcp" | "write" | "bash" | "list_directory")));
         let mut executed = Vec::new();
-        let outcome = run_turn(&mut s, Some(user_message("read both", &[])), &mut |event| {
+        let outcome = run_turn(&mut s, Some(user_message("read file", &[])), &mut |event| {
             if let TurnEvent::ToolStart { name, .. } = event { executed.push(name); }
         }).await;
         assert!(outcome.error.is_none());
         assert!(s.bot_handoff);
-        assert_eq!(executed, vec!["read", "delegate_work"]);
+        assert_eq!(executed, vec!["query_history", "delegate_work"]);
         {
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 3);
-            assert!(requests[1].contains("first line"));
-            assert!(!requests[2].contains("third line"));
+            assert!(!requests[1].contains("first line"), "read tool must never execute in Bot brain");
         }
 
         let (url, _) = capturing_server(vec![
@@ -5156,20 +5175,18 @@ pub(crate) mod tests {
         let mut s = test_session(url, dir.path().into());
         s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
         s.tools = crate::bot_probe::brain_tools();
-        assert!(!s.tools.iter().any(|tool| matches!(tool.name, "mcp" | "write" | "bash")));
         let result = run_turn(&mut s, Some(user_message("讨论一下", &[])), &mut |_| {}).await;
         assert!(result.error.is_none());
         assert!(!s.bot_handoff);
         assert!(!dir.path().join("surprise.txt").exists());
 
-        // 2. Valid delegate_work ends cleanly with bot_handoff = true.
+        // 2. Valid delegate_work with matter_id/title/reply ends cleanly with bot_handoff = true.
         let (url, _) = capturing_server(vec![
-            call("delegate_work", json!({"action":"start","context":["one.txt"]})),
+            call("delegate_work", json!({"action":"continue","matter_id":"m-1","step_title":"修复复核","reply":"好的，我来排查。"})),
         ]).await;
         let mut s = test_session(url, dir.path().into());
         s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
-        s.tools = crate::lyra::tools::tool_set(false, false, false);
-        s.tools.push(crate::bot_probe::delegate_tool());
+        s.tools = crate::bot_probe::brain_tools();
         let outcome = run_turn(&mut s, Some(user_message("refactor repo", &[])), &mut |_| {}).await;
         assert!(outcome.error.is_none());
         assert!(s.bot_handoff);
@@ -5181,8 +5198,7 @@ pub(crate) mod tests {
         ]).await;
         let mut s = test_session(url, dir.path().into());
         s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
-        s.tools = crate::lyra::tools::tool_set(false, false, false);
-        s.tools.push(crate::bot_probe::delegate_tool());
+        s.tools = crate::bot_probe::brain_tools();
         let outcome = run_turn(&mut s, Some(user_message("try invalid", &[])), &mut |_| {}).await;
         assert!(outcome.error.is_none());
         assert!(!s.bot_handoff);

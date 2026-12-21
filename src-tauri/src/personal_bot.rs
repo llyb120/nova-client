@@ -90,10 +90,16 @@ fn brain_turn(items: &[Item], after: u64, expected: &str, running: bool) -> Valu
                 break;
             }
             Item::Assistant { .. } | Item::System { .. } => rows.push(json!(item)),
-            Item::Tool { id, call, .. } => rows.push(json!({
-                "type": "tool", "id": id, "kind": call.kind, "title": call.title,
-                "status": call.status, "rawInput": call.raw_input,
-            })),
+            Item::Tool { id, call, .. } => {
+                let mut row = json!({
+                    "type": "tool", "id": id, "kind": call.kind, "title": call.title,
+                    "status": call.status, "rawInput": call.raw_input,
+                });
+                if call.kind == "bot_history" || call.kind == "bot_read_session" {
+                    row["rawOutput"] = call.raw_output.clone().unwrap_or(Value::Null);
+                }
+                rows.push(row);
+            }
             Item::Thought { .. } => {}
         }
     }
@@ -289,6 +295,294 @@ fn ordinary_session(thread: &Thread) -> bool {
     !thread.subagent && !thread.experience_thread && !thread.employee_thread && !thread.bot_brain
 }
 
+fn sanitize_public_excerpt(text: &str, max_chars: usize) -> String {
+    // Strip private <think>...</think> blocks if present in historical text.
+    let mut cleaned = String::with_capacity(text.len().min(max_chars * 4));
+    let mut rest = text;
+    while let Some(start) = rest.find("<think>") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + 7..];
+        if let Some(end) = after.find("</think>") {
+            rest = &after[end + 8..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Read-only Bot brain queries (`query_history` / `read_session`).
+/// Strictly excludes `bot_brain`, subagents, experience/employee threads, and private thoughts.
+pub async fn execute_bot_query(
+    app: &tauri::AppHandle,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
+    let show_mcp = state.settings.lock().unwrap().show_automation_mcp_sessions;
+    let config_dir = state.config_dir.clone();
+
+    match name {
+        "query_history" => {
+            let query = args["query"].as_str().unwrap_or("").trim().to_string();
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 12))
+                .unwrap_or(6);
+
+            enum Candidate {
+                Direct {
+                    id: String,
+                    title: String,
+                    cwd: String,
+                    updated_at: i64,
+                    running: bool,
+                    snippet: String,
+                },
+                Cli {
+                    thread: Thread,
+                    running: bool,
+                },
+            }
+
+            let candidates: Vec<Candidate> = {
+                let store = state.store.lock().unwrap();
+                let indexed = if query.is_empty() {
+                    None
+                } else {
+                    store.indexed_candidates(&query)
+                };
+                let query_lower = query.to_lowercase();
+                let mut threads_sorted: Vec<&Thread> = store
+                    .threads
+                    .iter()
+                    .filter(|t| ordinary_session(t) && t.visible_in_history(show_mcp))
+                    .collect();
+                threads_sorted.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+                let mut out = Vec::new();
+                for t in threads_sorted {
+                    if out.len() >= limit * 4 {
+                        break;
+                    }
+                    let running = crate::is_running(&state, t);
+                    if query.is_empty() {
+                        let snippet = t
+                            .items
+                            .iter()
+                            .rev()
+                            .find_map(|item| match item {
+                                Item::Assistant { text, .. } | Item::User { text, .. }
+                                    if !text.trim().is_empty() =>
+                                {
+                                    Some(sanitize_public_excerpt(text, 160))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        out.push(Candidate::Direct {
+                            id: t.id.clone(),
+                            title: sanitize_public_excerpt(&t.title, 100),
+                            cwd: t.cwd.clone(),
+                            updated_at: t.updated_at,
+                            running,
+                            snippet,
+                        });
+                        if out.len() >= limit {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let title_hit = t.title.to_lowercase().contains(&query_lower);
+                    if crate::workspace_terminal::is_cli_terminal_thread(t) {
+                        out.push(Candidate::Cli {
+                            thread: t.clone(),
+                            running,
+                        });
+                    } else if title_hit || indexed.as_ref().is_none_or(|ids| ids.contains(&t.id)) {
+                        let hit_snippet = store
+                            .history_search(&t.id, &query, 2)
+                            .and_then(|h| h.hits.into_iter().next())
+                            .map(|h| sanitize_public_excerpt(&h.snippet, 180));
+                        if title_hit || hit_snippet.is_some() {
+                            out.push(Candidate::Direct {
+                                id: t.id.clone(),
+                                title: sanitize_public_excerpt(&t.title, 100),
+                                cwd: t.cwd.clone(),
+                                updated_at: t.updated_at,
+                                running,
+                                snippet: hit_snippet.unwrap_or_default(),
+                            });
+                        }
+                    }
+                }
+                out
+            };
+
+            let q_clone = query.clone();
+            let matches = tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::task::spawn_blocking(move || {
+                    let mut cache = crate::workspace_terminal::CliTurnsSearchCache::default();
+                    let q_lower = q_clone.to_lowercase();
+                    let mut out = Vec::new();
+                    for cand in candidates {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        match cand {
+                            Candidate::Direct {
+                                id,
+                                title,
+                                cwd,
+                                updated_at,
+                                running,
+                                snippet,
+                            } => {
+                                out.push(json!({
+                                    "id": id,
+                                    "title": if title.is_empty() { "未命名会话".to_string() } else { title },
+                                    "cwd": cwd,
+                                    "updatedAt": updated_at,
+                                    "running": running,
+                                    "snippet": snippet,
+                                }));
+                            }
+                            Candidate::Cli { thread, running } => {
+                                let turns = cache.turns_for_thread(&config_dir, &thread);
+                                let title_hit = thread.title.to_lowercase().contains(&q_lower);
+                                let hit_snippet = crate::threads::search_cli_thread(&thread, &turns, &q_clone, 2)
+                                    .and_then(|h| h.hits.into_iter().next())
+                                    .map(|h| sanitize_public_excerpt(&h.snippet, 180));
+                                if title_hit || hit_snippet.is_some() {
+                                    let title = sanitize_public_excerpt(&thread.title, 100);
+                                    out.push(json!({
+                                        "id": thread.id,
+                                        "title": if title.is_empty() { "未命名会话".to_string() } else { title },
+                                        "cwd": thread.cwd,
+                                        "updatedAt": thread.updated_at,
+                                        "running": running,
+                                        "snippet": hit_snippet.unwrap_or_default(),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    out
+                }),
+            )
+            .await
+            .map_err(|_| "查询历史会话超时，请缩小关键词范围。".to_string())?
+            .map_err(|e| format!("查询历史会话失败：{e}"))?;
+
+            Ok(json!({ "query": query, "matches": matches }).to_string())
+        }
+        "read_session" => {
+            let session_id = args["session_id"].as_str().unwrap_or("").trim().to_string();
+            let (meta_json, cli_thread, native_items) = {
+                let store = state.store.lock().unwrap();
+                let meta = store
+                    .get_metadata(&session_id)
+                    .filter(|t| ordinary_session(t))
+                    .ok_or_else(|| "找不到该普通会话，或无权限读取。".to_string())?;
+                let running = crate::is_running(&state, meta);
+                let info = json!({
+                    "id": meta.id,
+                    "title": sanitize_public_excerpt(&meta.title, 100),
+                    "cwd": meta.cwd,
+                    "running": running,
+                    "updatedAt": meta.updated_at,
+                });
+                if crate::workspace_terminal::is_cli_terminal_thread(meta) {
+                    (info, Some(meta.clone()), Vec::new())
+                } else {
+                    let mut msgs: Vec<(String, String)> = Vec::new();
+                    if let Some(full) = store.get(&session_id) {
+                        for item in &full.items {
+                            match item {
+                                Item::User { text, .. } if !text.trim().is_empty() => {
+                                    msgs.push(("user".into(), sanitize_public_excerpt(text, 500)));
+                                }
+                                Item::Assistant { text, .. } if !text.trim().is_empty() => {
+                                    msgs.push(("assistant".into(), sanitize_public_excerpt(text, 600)));
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if let Ok(Some(page)) = store.history_page(&session_id, None) {
+                        for val in page.items {
+                            let kind = val["type"].as_str().unwrap_or("");
+                            let text = val["text"].as_str().unwrap_or("");
+                            if matches!(kind, "user" | "assistant") && !text.trim().is_empty() {
+                                msgs.push((kind.into(), sanitize_public_excerpt(text, 550)));
+                            }
+                        }
+                    }
+                    (info, None, msgs)
+                }
+            };
+
+            let messages = if let Some(thread) = cli_thread {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::task::spawn_blocking(move || {
+                        let mut cache = crate::workspace_terminal::CliTurnsSearchCache::default();
+                        let turns = cache.turns_for_thread(&config_dir, &thread);
+                        let mut msgs: Vec<(String, String)> = Vec::new();
+                        for turn in turns.iter().rev().take(6).rev() {
+                            if !turn.prompt.trim().is_empty() {
+                                msgs.push(("user".into(), sanitize_public_excerpt(&turn.prompt, 500)));
+                            }
+                            let resp = turn
+                                .responses
+                                .last()
+                                .map(|r| r.text.as_str())
+                                .or(turn.response.as_deref())
+                                .unwrap_or("");
+                            if !resp.trim().is_empty() {
+                                msgs.push(("assistant".into(), sanitize_public_excerpt(resp, 600)));
+                            }
+                        }
+                        msgs
+                    }),
+                )
+                .await
+                .map_err(|_| "读取终端会话记录超时。".to_string())?
+                .map_err(|e| format!("读取终端会话记录失败：{e}"))?
+            } else {
+                native_items
+            };
+
+            // Keep the last 12 messages and cap total output around 5000 chars.
+            let mut selected = Vec::new();
+            let mut budget = 4800usize;
+            for (role, text) in messages.into_iter().rev().take(12) {
+                let len = text.chars().count();
+                if len + 20 > budget && !selected.is_empty() {
+                    break;
+                }
+                budget = budget.saturating_sub(len + 20);
+                selected.push(json!({ "role": role, "text": text }));
+            }
+            selected.reverse();
+
+            Ok(json!({ "session": meta_json, "messages": selected }).to_string())
+        }
+        _ => Err("不支持的查询工具。".into()),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
@@ -299,6 +593,8 @@ pub struct Binding {
     confirmed: Option<String>,
     #[serde(default)]
     adopted: bool,
+    #[serde(default)]
+    pub allow_subagents: bool,
 }
 
 fn reserve(
@@ -345,6 +641,7 @@ fn reserve_with_adopt(
             requested_effort: thread.reasoning_effort.clone(),
             confirmed: None,
             adopted: adopt,
+            allow_subagents: false,
         });
     }
     Ok(true)
@@ -375,6 +672,8 @@ pub(crate) fn confirm(state: &AppState, id: &str, model: &str) -> Option<Item> {
 pub struct SessionLink {
     bot_id: String,
     request_id: String,
+    #[serde(default)]
+    allow_subagents: bool,
 }
 
 impl SessionLink {
@@ -403,8 +702,19 @@ pub fn validate_chat(state: &AppState, thread: &Thread) -> Result<(), String> {
     Ok(())
 }
 
+fn safe_cli_model_override(model: &str) -> bool {
+    let trimmed = model.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 120
+        && trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | ' ' | '(' | ')')
+        })
+}
+
 // The home composer constructs the ordinary preset. Reject stale client state,
 // including an account, command or permission change, before starting a PTY.
+// For flexible Antigravity presets whose account or model is left blank ("当前账号"/"默认模型"),
+// allow Bot habit/user-selected account & model overrides (account existence is verified by caller).
 pub fn validate_preset(
     settings: &crate::settings::Settings,
     cfg: Option<&crate::threads::TerminalSessionConfig>,
@@ -415,6 +725,19 @@ pub fn validate_preset(
         .iter()
         .find(|m| Some(m.id.as_str()) == cfg.menu_item_id.as_deref() && !m.name.trim().is_empty())
         .ok_or("所选终端菜单已移除")?;
+    let is_agy = cfg.mode == crate::settings::TerminalMenuMode::Antigravity;
+    let model_ok = if is_agy && preset.model.trim().is_empty() {
+        cfg.model.trim().is_empty() || safe_cli_model_override(&cfg.model)
+    } else {
+        cfg.model.trim() == preset.model.trim()
+    };
+    let agy_account_ok = !is_agy
+        || preset.agy_account_id == cfg.agy_account_id
+        || (preset.agy_account_id.is_none()
+            && cfg
+                .agy_account_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty() && id.len() <= 128));
     if settings.simple_mode
         || cfg.mode != preset.mode
         || if cfg.mode.is_command() {
@@ -424,10 +747,8 @@ pub fn validate_preset(
                 || cfg.unlock_region != preset.unlock_region
         } else {
             cfg.bypass_permissions != preset.bypass_permissions
-                || cfg.model != preset.model.trim()
-                || (cfg.mode == crate::settings::TerminalMenuMode::Antigravity
-                    && (cfg.agy_account_id != preset.agy_account_id
-                        || cfg.unlock_region != preset.unlock_region))
+                || !model_ok
+                || (is_agy && (!agy_account_ok || cfg.unlock_region != preset.unlock_region))
                 || (cfg.mode == crate::settings::TerminalMenuMode::Codex
                     && cfg.codex_account_id != preset.codex_account_id)
         }
@@ -471,6 +792,14 @@ pub fn insert_session(
         thread.reasoning_effort.as_deref(),
         || thread.clone(),
     )?;
+    if link.allow_subagents {
+        if let Some(saved) = store.get_mut(&thread.id) {
+            if let Some(binding) = saved.bot_work.as_mut() {
+                binding.allow_subagents = true;
+            }
+        }
+        store.save_thread(&thread.id);
+    }
     thread.bot_work = store.get(&thread.id).and_then(|t| t.bot_work.clone());
     Ok(())
 }
@@ -698,6 +1027,7 @@ mod tests {
         let link = SessionLink {
             bot_id: uuid::Uuid::new_v4().to_string(),
             request_id: uuid::Uuid::new_v4().to_string(),
+            allow_subagents: false,
         };
         let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
         thread.terminal_config = Some(cfg);
@@ -1005,5 +1335,108 @@ mod tests {
         assert_eq!(work["model"], "worker");
         assert_eq!(work["reasoning_effort"], "high");
         assert!(requests[0].contains("export task"));
+    }
+
+    #[test]
+    fn flexible_antigravity_preset_allows_safe_account_and_model_but_pins_explicit_fields() {
+        use crate::{
+            settings::{Settings, TerminalMenuItem, TerminalMenuMode},
+            threads::TerminalSessionConfig,
+        };
+        let mut settings = Settings::default();
+        settings.simple_mode = false;
+        settings.terminal_menu_items = vec![
+            TerminalMenuItem {
+                id: "agy-flex".into(),
+                name: "反重力 CLI".into(),
+                mode: TerminalMenuMode::Antigravity,
+                bypass_permissions: true,
+                model: "".into(),
+                agy_account_id: None,
+                ..Default::default()
+            },
+            TerminalMenuItem {
+                id: "agy-pinned".into(),
+                name: "反重力 固定".into(),
+                mode: TerminalMenuMode::Antigravity,
+                bypass_permissions: true,
+                model: "gemini-3-pro".into(),
+                agy_account_id: Some("acc-1".into()),
+                ..Default::default()
+            },
+        ];
+        // Flexible preset accepts habitual account & safe model override
+        let flex_ok = TerminalSessionConfig {
+            menu_item_id: Some("agy-flex".into()),
+            mode: TerminalMenuMode::Antigravity,
+            bypass_permissions: true,
+            model: "gemini-3-pro".into(),
+            agy_account_id: Some("acc-work".into()),
+            ..Default::default()
+        };
+        validate_preset(&settings, Some(&flex_ok)).unwrap();
+
+        // Flexible preset rejects unsafe model override
+        let flex_bad_model = TerminalSessionConfig {
+            model: "gemini;rm -rf".into(),
+            ..flex_ok.clone()
+        };
+        assert!(validate_preset(&settings, Some(&flex_bad_model)).is_err());
+
+        // Pinned preset strictly rejects account or model drift
+        let pinned_bad_acc = TerminalSessionConfig {
+            menu_item_id: Some("agy-pinned".into()),
+            mode: TerminalMenuMode::Antigravity,
+            bypass_permissions: true,
+            model: "gemini-3-pro".into(),
+            agy_account_id: Some("acc-2".into()),
+            ..Default::default()
+        };
+        assert!(validate_preset(&settings, Some(&pinned_bad_acc)).is_err());
+        let pinned_bad_model = TerminalSessionConfig {
+            agy_account_id: Some("acc-1".into()),
+            model: "claude-opus-4-6".into(),
+            ..pinned_bad_acc
+        };
+        assert!(validate_preset(&settings, Some(&pinned_bad_model)).is_err());
+    }
+
+    #[tokio::test]
+    async fn bot_work_disables_subagents_by_default_even_on_legend_variant() {
+        use crate::lyra::turn::tests::{capturing_server, text_reply};
+        let (url, bodies) = capturing_server(vec![text_reply("done without subagents")]).await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = json!({
+            "model":"local/deepseek-v4.1-flash",
+            "provider":{"local":{"name":"Local","api":"openai-completions",
+                "options":{"baseURL":url,"apiKey":"synthetic"},
+                "models":{"deepseek-v4.1-flash":{"name":"Flash","reasoning":true,"variants":{"max":{"reasoningEffort":"max"}}}}}}
+        });
+        std::fs::create_dir(root.path().join("alkaid")).unwrap();
+        std::fs::write(root.path().join("alkaid/config.jsonc"), cfg.to_string()).unwrap();
+
+        let request = json!({
+            "action":"prompt",
+            "botWork":true,
+            "cwd":root.path(),
+            "mode":"build",
+            "model":"local/deepseek-v4.1-flash/variant/legend",
+            "parts":[{"type":"text","text":"check mcp tools"}]
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut work = crate::lyra::bridge::spawn_prompt(
+            Some(http),
+            request,
+            false,
+            Some(root.path().to_owned()),
+            None,
+        );
+        while work.events.recv().await.is_some() {}
+        let requests = bodies.lock().unwrap();
+        assert!(
+            requests[0].contains("本会话未开放分身"),
+            "botWork without botAllowSubagents must keep subagents disabled: {}",
+            &requests[0][..requests[0].len().min(600)]
+        );
     }
 }

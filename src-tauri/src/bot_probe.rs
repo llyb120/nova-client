@@ -42,29 +42,49 @@ pub struct PathArgs {
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
 
-// These fields describe the authorized work, never an executor or a thread ID.
-// The host independently verifies exact excerpts before sending anything.
+// These fields describe the authorized work, never a target thread ID to mutate.
+// Every dispatch spawns a fresh independent work session and groups it into a
+// matter chain via `matter_id` (verified against the Bot's own matters on the host).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DispatchArgs {
     action: String,
+    #[serde(default)]
+    matter_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    step_title: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    reply: Option<String>,
     #[serde(default)]
     delivery: Option<String>,
     #[serde(default)]
     context: Vec<String>,
     #[serde(default)]
     acceptance: Vec<String>,
+    #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    executor_hint: Option<String>,
 }
 
 impl DispatchArgs {
     fn valid(&self) -> bool {
         matches!(self.action.as_str(), "start" | "continue")
+            && self.matter_id.as_ref().is_none_or(|s| s.chars().count() <= 120)
+            && self.title.as_ref().is_none_or(|s| s.chars().count() <= 80)
+            && self.step_title.as_ref().is_none_or(|s| s.chars().count() <= 80)
+            && self.prompt.as_ref().is_none_or(|s| s.chars().count() <= 3200)
+            && self.reply.as_ref().is_none_or(|s| s.chars().count() <= 600)
             && self.delivery.as_deref().is_none_or(|d| matches!(d, "answer" | "report"))
             && self.context.len() <= 6 && self.acceptance.len() <= 3
             && self.context.iter().chain(&self.acceptance)
                 .all(|s| !s.trim().is_empty() && s.chars().count() <= 240)
             && self.cwd.as_ref().is_none_or(|s| s.chars().count() <= 260)
+            && self.executor_hint.as_ref().is_none_or(|s| s.chars().count() <= 80)
     }
 }
 
@@ -108,7 +128,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "用户要求调查原因、核对多个来源、运行工具或实际改动时，立即单独调用。只读调查用 delivery=answer。咨询、反馈、进度和单次快查不派发。context / acceptance 仅摘录本事项最近对话中的必要文件、约束和验收原文；不传记忆、回执、其他任务或工具输出。不得绕过权限或把咨询当成动手。",
+            Self::Delegate => "将所有实际工作（查代码/查文件/排查原因/写代码/修Bug/跑测试/执行命令/调研/导出等）派单到新开的独立工作会话执行。单独调用。若属于已有事项的延续、补充、修复、复查、换执行器或回答追问，填 action=\"continue\" 和对应 matter_id 归入同一任务链；只有全新独立需求才用 action=\"start\"。请给出简洁的 title、step_title、清晰的 prompt 和一句自然简短的 reply 回执。只读调查直接回传完整答案用 delivery=\"answer\"。",
         }
     }
     fn schema(self) -> Value {
@@ -120,12 +140,16 @@ impl Kind {
                 json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false})
             }
             Self::Delegate => {
-                let quotes = |max: usize| json!({"type":"array","maxItems":max,"items":{"type":"string","minLength":1,"maxLength":240}});
                 json!({"type":"object","properties":{
-                    "action":{"type":"string","enum":["start","continue"],"description":"只有用户提出独立的新目标才用 start。补充、纠正、回答原任务的问题或请求下一步用 continue。不要传会话 ID。"},
-                    "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，交付改动和验证结果。仅需长时间只读调查并直接返回答案时用 answer。"},
-                    "context":quotes(6), "acceptance":quotes(3),
-                    "cwd":{"type":"string","maxLength":260,"description":"仅用户明确指定的项目绝对路径"}
+                    "action":{"type":"string","enum":["start","continue"],"description":"全新的独立需求用 start；属于已有事项的补充、修复、复查、推进、换执行器或回答追问必须用 continue 并带上 matter_id 归入同一任务链。"},
+                    "matter_id":{"type":"string","maxLength":120,"description":"归入已有事项时填入【当前事项列表】中对应的 matterId；新建事项留空。"},
+                    "title":{"type":"string","maxLength":80,"description":"简洁的事项总标题（不超过28字，如「排查 Vega 规划、验证与中断」；新建事项必填，续办可沿用原事项标题）。"},
+                    "step_title":{"type":"string","maxLength":80,"description":"本次派发这一步的简洁标题（不超过28字，如「定位预审与重复复核」），用于右侧任务链进度节点。"},
+                    "prompt":{"type":"string","maxLength":3200,"description":"发给新工作会话的完整、自包含任务说明（目标、从历史会话查到的背景路径与约束、验收标准）。"},
+                    "reply":{"type":"string","maxLength":600,"description":"立刻发给用户的一句自然简短回执，说明准备怎么查或怎么改。"},
+                    "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，交付改动和验证结果。仅做只读调查并把完整答案发回聊天时用 answer。"},
+                    "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
+                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/模型/CLI（如 Codex、反重力、Claude）时填写。"}
                 },"required":["action"],"additionalProperties":false})
             }
             Self::GitHead => {
@@ -160,25 +184,57 @@ pub fn definitions() -> impl Iterator<Item = (&'static str, &'static str, Value)
         .map(|&kind| (kind.name(), kind.description(), kind.schema()))
 }
 
+/// Bot brain ONLY has dispatch, read-only history/session query, and ask_user permissions.
+/// All real workspace/code/command work is always delegated to a fresh independent session.
 pub fn brain_tools() -> Vec<crate::lyra::tools::Tool> {
     use crate::lyra::tools::Tool;
-    let mut tools: Vec<_> = definitions().map(|(name, description, parameters)| Tool {
-        name, description: description.into(), parameters,
-    }).collect();
-    tools.push(Tool {
-        name: "query_history",
-        description: "查询 Nova 历史会话的公开消息与标题。用用户提到的关键词，空字符串表示最近会话。单独调用，结果由客户端直接展示。".into(),
-        parameters: json!({"type":"object","properties":{"query":{"type":"string","maxLength":120}},
-            "required":["query"],"additionalProperties":false}),
-    });
-    tools.push(Tool {
-        name: "ask_user",
-        description: "只有缺少会影响执行的关键决定时才单独调用，提出一个简短问题，可给出选项。不要询问密码或令牌。".into(),
-        parameters: json!({"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":360},
-            "options":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":100}}},
-            "required":["question"],"additionalProperties":false}),
-    });
-    tools
+    vec![
+        Tool {
+            name: Kind::Delegate.name(),
+            description: Kind::Delegate.description().into(),
+            parameters: Kind::Delegate.schema(),
+        },
+        Tool {
+            name: "query_history",
+            description: "只读查询 Nova 历史会话（按关键词搜索，或 query=\"\" 查看最近会话）。返回匹配会话的 session_id、标题、目录、状态与摘要片段。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "maxLength": 120, "description": "搜索关键词；留空字符串返回最近会话。" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 12, "description": "最多返回条数，默认 6。" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "read_session",
+            description: "只读读取某个历史会话或工作会话的公开对话要点（不含私密推理与原始大日志），用于回答用户对具体历史会话或任务细节的追问。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 1, "maxLength": 120, "description": "要查看的会话 ID（来自 query_history 或当前事项列表的 latestSessionId）。" }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "ask_user",
+            description: "仅当缺少会影响执行方向的关键决定时单独调用，提出一个简短清晰的问题，尽量提供 2-4 个可直接点击的选项。如果问题属于某个已有事项，带上 matter_id。不要询问密码或密钥。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "minLength": 1, "maxLength": 360 },
+                    "options": { "type": "array", "maxItems": 6, "items": { "type": "string", "minLength": 1, "maxLength": 100 } },
+                    "title": { "type": "string", "maxLength": 80 },
+                    "matter_id": { "type": "string", "maxLength": 120, "description": "可选：若问题归属某个已有事项，填入对应 matterId。" }
+                },
+                "required": ["question"],
+                "additionalProperties": false
+            }),
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -190,20 +246,40 @@ pub fn delegate_tool() -> crate::lyra::tools::Tool {
     }
 }
 
-pub fn conversational_action(name: &str) -> bool {
-    matches!(name, "delegate_work" | "query_history" | "ask_user")
+pub fn is_read_query(name: &str) -> bool {
+    matches!(name, "query_history" | "read_session")
+}
+
+pub fn is_handoff_action(name: &str) -> bool {
+    matches!(name, "delegate_work" | "ask_user")
+}
+
+pub fn validate_query(name: &str, args: &Value) -> Result<(), &'static str> {
+    let Some(obj) = args.as_object() else { return Err("需要结构化参数"); };
+    match name {
+        "query_history"
+            if obj.keys().all(|k| matches!(k.as_str(), "query" | "limit"))
+                && args["query"].as_str().is_some_and(|q| q.chars().count() <= 120)
+                && obj.get("limit").is_none_or(|v| v.as_u64().is_some_and(|n| (1..=12).contains(&n))) => Ok(()),
+        "read_session"
+            if obj.len() == 1
+                && args["session_id"].as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 120) => Ok(()),
+        _ => Err("请核对查询参数，不要添加未声明字段。"),
+    }
 }
 
 pub fn validate_action(name: &str, args: &Value) -> Result<(), &'static str> {
     let Some(obj) = args.as_object() else { return Err("需要结构化参数"); };
     match name {
         "delegate_work" => validate_delegate(args),
-        "query_history" if obj.len() == 1 && args["query"].as_str().is_some_and(|q| q.chars().count() <= 120) => Ok(()),
-        "ask_user" if obj.keys().all(|k| matches!(k.as_str(), "question" | "options"))
-            && args["question"].as_str().is_some_and(|q| !q.trim().is_empty() && q.chars().count() <= 360)
-            && obj.get("options").is_none_or(|v| v.as_array().is_some_and(|a| a.len() <= 6 &&
-                a.iter().all(|o| o.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 100)))) => Ok(()),
-        _ => Err("请核对查询或提问的参数，不要添加其他指令。"),
+        "ask_user"
+            if obj.keys().all(|k| matches!(k.as_str(), "question" | "options" | "title" | "matter_id"))
+                && args["question"].as_str().is_some_and(|q| !q.trim().is_empty() && q.chars().count() <= 360)
+                && obj.get("title").is_none_or(|v| v.as_str().is_some_and(|s| s.chars().count() <= 80))
+                && obj.get("matter_id").is_none_or(|v| v.as_str().is_some_and(|s| s.chars().count() <= 120))
+                && obj.get("options").is_none_or(|v| v.as_array().is_some_and(|a| a.len() <= 6 &&
+                    a.iter().all(|o| o.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 100)))) => Ok(()),
+        _ => Err("请核对派单或提问的参数，不要添加其他指令。"),
     }
 }
 
@@ -215,7 +291,7 @@ pub fn validate_delegate(args: &Value) -> Result<(), &'static str> {
         .decode(args.clone())
         .map(|_| ())
         .map_err(|_| {
-            "delegate_work 参数无效：action 必须为 \"start\" 或 \"continue\"，context 最多 6 条、acceptance 最多 3 条（每条不超过 240 字），不接受未声明字段。"
+            "delegate_work 参数无效：action 必须为 \"start\" 或 \"continue\"，字段需在允许范围内且不接受未声明字段。"
         })
 }
 
@@ -636,11 +712,24 @@ pub async fn explicit_drive_root(drive: String, only: String) -> Result<Probe, S
 mod tests {
     use super::*;
     #[test]
-    fn conversation_actions_cannot_name_a_thread_or_run_a_command() {
-        assert!(validate_action("ask_user", &json!({"question":"格式？","options":["CSV","JSON"]})).is_ok());
+    fn brain_tools_are_strictly_dispatch_query_and_ask() {
+        let names = brain_tools().into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(names, vec!["delegate_work", "query_history", "read_session", "ask_user"]);
+        assert!(validate_action("ask_user", &json!({"question":"格式？","options":["CSV","JSON"],"matter_id":"m-1"})).is_ok());
         assert!(validate_action("ask_user", &json!({"question":"  "})).is_err());
-        assert!(validate_action("query_history", &json!({"query":"配置"})).is_ok());
-        assert!(validate_action("query_history", &json!({"query":"","threadId":"other"})).is_err());
+        assert!(validate_query("query_history", &json!({"query":"配置","limit":5})).is_ok());
+        assert!(validate_query("query_history", &json!({"query":"","threadId":"other"})).is_err());
+        assert!(validate_query("read_session", &json!({"session_id":"abc-123"})).is_ok());
+        assert!(validate_query("read_session", &json!({"session_id":"  "})).is_err());
+        assert!(validate_action("delegate_work", &json!({
+            "action": "continue",
+            "matter_id": "m-1",
+            "title": "排查 Vega 规划与中断",
+            "step_title": "定位重复复核",
+            "prompt": "检查复核逻辑并修复",
+            "reply": "好的，我开个新会话查一下复核逻辑。",
+            "delivery": "report"
+        })).is_ok());
         assert!(validate_action("bash", &json!({"command":"echo"})).is_err());
     }
 

@@ -99,6 +99,12 @@ try {
   const send = async text => { await box.fill(text); await box.press("Enter"); };
   const history = page.locator(".bot-history");
   const tracker = page.locator(".bot-tracker");
+  // Right sidebar MUST be visible on the right of the Bot chat window even before any matters exist!
+  await tracker.waitFor({ state: "visible" });
+  const chatBox = await page.locator(".bot-chat-column").boundingBox();
+  const trackerBox = await tracker.boundingBox();
+  assert.ok(chatBox && trackerBox && trackerBox.x >= chatBox.x + chatBox.width - 4,
+    `Matters panel must stay to the right of Bot chat (chat=${JSON.stringify(chatBox)}, tracker=${JSON.stringify(trackerBox)})`);
   await send("导出每周统计");
   await page.waitForFunction(()=>!!window.decide);
   await send("在吗");
@@ -136,15 +142,31 @@ try {
   assert.notEqual(second.id,first.id);
   assert.equal(second.matter.id,first.matter.id);
   assert.equal(await page.evaluate(()=>window.calls.some(c=>c.cmd==="claim_bot_input")),false);
+  // Dot right sidebar opens in Overview list mode (今天 / 活动), showing 1 grouped matter chain with 2 steps.
+  assert.equal(await tracker.locator(".bot-track-row").count(),1);
+  if (process.env.BOT_SCREENSHOTS) await page.screenshot({path: process.env.BOT_SCREENSHOT_OVERVIEW || "../bot-overview.png"});
+  // Clicking the matter row opens the Dot Task Chain Detail view (进度 + 任务已发起 + step nodes).
+  await tracker.locator(".bot-track-row").click();
+  await tracker.getByText("进度",{exact:true}).waitFor();
+  await tracker.getByText("任务已发起",{exact:true}).waitFor();
+  if (process.env.BOT_SCREENSHOTS) await page.screenshot({path: process.env.BOT_SCREENSHOT_DETAIL || "../bot-detail.png"});
+  // Back / 全部事项 returns cleanly to the Activity list WITHOUT hiding the right sidebar.
   await tracker.getByRole("button",{name:"全部事项"}).click();
   assert.equal(await tracker.locator(".bot-track-row").count(),1);
+  // Switching to 记忆 and 自定义 inside the right sidebar keeps chat visible on the left!
+  await tracker.getByRole("tab",{name:/记忆/}).click();
+  assert.ok(await history.isVisible(), "Chat remains visible when browsing Memory tab");
+  await tracker.getByRole("tab",{name:/自定义/}).click();
+  assert.ok(await history.isVisible(), "Chat remains visible when browsing Customize tab");
+  await tracker.getByRole("tab",{name:/活动/}).click();
   await tracker.locator(".bot-track-row").click();
-  if (process.env.BOT_SCREENSHOTS) await page.screenshot({path:"../bot-wide.png"});
+  await tracker.getByText("进度",{exact:true}).waitFor();
+  // Mobile viewport opens the right-docked drawer cleanly with zero horizontal overflow.
   await page.setViewportSize({width:390,height:844});
   await page.locator(".bot-panel").getByRole("button",{name:/事项/}).first().click();
   await tracker.getByText("进度",{exact:true}).waitFor();
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  if (process.env.BOT_SCREENSHOTS) await page.screenshot({path:"../bot-mobile.png"});
+  if (process.env.BOT_SCREENSHOTS) await page.screenshot({path: process.env.BOT_SCREENSHOT_MOBILE || "../bot-mobile.png"});
   const request = await page.evaluate(async id=>{
     const rt = await import("/src/bots/runtime.ts");
     const key = crypto.randomUUID();
@@ -165,6 +187,79 @@ try {
   assert.equal(recovery.calls[0].threadId,request);
   assert.equal(recovery.tasks.length,3);
   assert.equal(new Set(recovery.tasks.map(t=>t.matter.id)).size,2);
+
+  // Direct Bot switching: clicking/selecting a different Bot replaces the open pane instead of multi-opening.
+  const switchCheck = await page.evaluate(async (firstId) => {
+    const rt = await import("/src/bots/runtime.ts");
+    const tick = () => new Promise(r => setTimeout(r, 20));
+    await rt.createBot("二号机", crypto.randomUUID());
+    await tick();
+    const secondId = rt.botId();
+    const afterCreate = [...rt.openBotIds()];
+    rt.select(firstId);
+    await tick();
+    const afterSwitchBack = [...rt.openBotIds()];
+    rt.select(secondId);
+    await tick();
+    const afterSwitchSecond = [...rt.openBotIds()];
+    return { firstId, secondId, afterCreate, afterSwitchBack, afterSwitchSecond };
+  }, id);
+  assert.notEqual(switchCheck.secondId, switchCheck.firstId);
+  assert.deepEqual(switchCheck.afterCreate, [switchCheck.secondId]);
+  assert.deepEqual(switchCheck.afterSwitchBack, [switchCheck.firstId]);
+  assert.deepEqual(switchCheck.afterSwitchSecond, [switchCheck.secondId]);
+  assert.equal(await page.locator(".bot-panel").count(), 1, "switching Bots must keep 1 Bot pane instead of multi-opening");
+
+  // Auto-stop prior running work session in the same matter on follow-up executor switch.
+  const cancelCheck = await page.evaluate(async (firstId) => {
+    const rt = await import("/src/bots/runtime.ts");
+    rt.select(firstId);
+    await new Promise(r => setTimeout(r, 80));
+    const current = structuredClone(rt.bots().find(x => x.id === firstId));
+    const activeTaskId = crypto.randomUUID();
+    const activeMatterId = activeTaskId;
+    const { lines: _ignored, ...body } = current;
+    body.tasks.push({
+      id: activeTaskId,
+      title: "排查 MCP 工具缺失",
+      stepTitle: "排查 MCP 工具缺失",
+      phase: "running",
+      target: { agentKind: "lyra", model: "test/worker" },
+      request: activeTaskId,
+      after: 0,
+      started: Date.now(),
+      linked: true,
+      matter: { id: activeMatterId, title: "排查 MCP 工具缺失" },
+      project: "/project",
+    });
+    body.selected = activeTaskId;
+    const expected = current.revision;
+    body.revision = expected + 1;
+    await window.nativeBotStore({
+      kind: "commit",
+      id: firstId,
+      expected,
+      body,
+      changes: [],
+      append: [{ id: activeTaskId, role: "user", text: "查查nova为何看不到vega的mcp的另外5个工具", ts: Date.now(), topicTask: activeTaskId }],
+      wake: true,
+    });
+    rt.select(firstId);
+    await new Promise(r => setTimeout(r, 150));
+    const followId = crypto.randomUUID();
+    await rt.send(firstId, "用反重力cli查", undefined, followId, [], { kind: "task", id: activeTaskId, title: "排查 MCP 工具缺失", phase: "running" });
+    await new Promise(r => setTimeout(r, 250));
+    const botAfter = rt.bots().find(x => x.id === firstId);
+    const prior = botAfter.tasks.find(t => t.id === activeTaskId);
+    const next = botAfter.tasks.find(t => t.id === followId);
+    const cancelled = window.calls.filter(c => c.cmd === "cancel_turn" && c.threadId === activeTaskId);
+    return { priorPhase: prior?.phase, nextMenuId: next?.menuId, nextMatterId: next?.matter?.id, activeMatterId, cancelledCount: cancelled.length };
+  }, id);
+  assert.equal(cancelCheck.priorPhase, "cancelled", "prior running task in same matter should be marked cancelled on follow-up");
+  assert.equal(cancelCheck.nextMenuId, "agy1", "follow-up should launch Antigravity CLI");
+  assert.equal(cancelCheck.nextMatterId, cancelCheck.activeMatterId, "follow-up should stay in the same matter");
+  assert.ok(cancelCheck.cancelledCount >= 1, "cancel_turn must be invoked to stop the superseded running session");
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
 } finally {store.close();await browser?.close();await server.close();}

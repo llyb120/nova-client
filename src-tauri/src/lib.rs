@@ -2244,7 +2244,20 @@ async fn create_terminal_thread(
         .as_ref()
         .is_some_and(|cfg| cfg.mode == settings::TerminalMenuMode::Codex);
     if let Some(config) = thread.terminal_config.as_mut().filter(|cfg| cfg.mode == settings::TerminalMenuMode::Antigravity) {
-        if config.agy_account_id.is_none() {
+        if let Some(chosen_id) = config.agy_account_id.clone() {
+            if bot_link.is_some() {
+                let antigravity = state.antigravity.clone();
+                let verified = tauri::async_runtime::spawn_blocking(move || {
+                    antigravity.list_accounts().map(|snap| {
+                        snap.accounts.iter().any(|acc| acc.id == chosen_id)
+                            || snap.active_account_id.as_deref() == Some(chosen_id.as_str())
+                    })
+                }).await.map_err(|e| e.to_string())??;
+                if !verified {
+                    return Err("所选 Antigravity 账号不可用，请重新确认账号后再试".into());
+                }
+            }
+        } else {
             let antigravity = state.antigravity.clone();
             config.agy_account_id = Some(tauri::async_runtime::spawn_blocking(move || {
                 antigravity.current_terminal_account_id()

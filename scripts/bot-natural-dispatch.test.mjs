@@ -169,3 +169,119 @@ test("an offered choice expires on a new human turn and cannot be used for a dif
   lines.splice(2,0,line("user","Never mind"));
   assert.equal(pendingRouteChoice({lines},answer.id,target),undefined);
 });
+
+test("Dot-style delegate_work groups same-requirement follow-ups by matter_id and preserves clean titles & replies", async () => {
+  const { buildMattersDigest } = await import("../src/bots/conversation.ts");
+  const m1a = {
+    ...own("step-1", "排查 Vega 规划、验证与中断"),
+    stepTitle: "定位 Vega 预审与重复复核",
+    matter: { id: "matter-vega", title: "排查 Vega 规划、验证与中断" },
+    started: 1000,
+    completedAt: 1200,
+    lastReceipt: { taskId: "step-1", title: "定位 Vega 预审与重复复核", phase: "done", result: "15 次预审未留回执", verification: "已查日志", at: 1200 },
+  };
+  const m2 = {
+    ...own("step-acp", "细化 Nova ACP 的不压缩规则"),
+    matter: { id: "matter-acp", title: "细化 Nova ACP 的不压缩规则" },
+    started: 2000,
+    phase: "running",
+  };
+  const tasks = [m1a, m2];
+  const digest = buildMattersDigest({ tasks });
+  assert.equal(digest.length, 2);
+  assert.equal(digest[0].matterId, "matter-acp");
+  assert.equal(digest[0].status, "进行中");
+  assert.equal(digest[1].matterId, "matter-vega");
+  assert.equal(digest[1].latestStep, "定位 Vega 预审与重复复核");
+
+  // Even when the user recently discussed matter-acp, an explicit matter_id from the model
+  // cleanly collects a Vega follow-up into matter-vega without creating duplicate matters!
+  const grouped = run(
+    "现在卡死在这里了，看下复核为什么没显示原稿",
+    [line("user", "细化 Nova ACP 的不压缩规则", { topicTask: "step-acp" })],
+    {
+      action: "continue",
+      matter_id: "matter-vega",
+      step_title: "排查复核失败不显示原稿",
+      prompt: "查明复核失败时为何正文隐藏，并区分已核实成果与未验收草稿",
+      reply: "可以，我来查为什么原稿没显示，并把已核实成果和草稿分开保留。",
+      executor_hint: "Codex",
+    },
+    tasks,
+  );
+  assert.equal(grouped.action, "continue");
+  assert.equal(grouped.matterId, "matter-vega");
+  assert.equal(grouped.threadId, "step-1");
+  assert.equal(grouped.stepTitle, "排查复核失败不显示原稿");
+  assert.equal(grouped.reply, "可以，我来查为什么原稿没显示，并把已核实成果和草稿分开保留。");
+  assert.equal(grouped.executorHint, "Codex");
+
+  // Explicit "另开新任务" overrides matter_id and starts a brand-new matter with clean synthesized title.
+  const fresh = run(
+    "另开一个新任务，把长输出动画追赶优化一下",
+    [],
+    {
+      action: "continue",
+      matter_id: "matter-vega",
+      title: "优化 Nova 长输出动画追赶",
+      step_title: "排查滚动掉帧与追赶策略",
+      reply: "好，我另开一个新事项专门优化长输出动画追赶。",
+    },
+    tasks,
+  );
+  assert.equal(fresh.action, "start");
+  assert.equal(fresh.title, "优化 Nova 长输出动画追赶");
+  assert.equal(fresh.stepTitle, "排查滚动掉帧与追赶策略");
+
+  // Regression: concrete request referencing projects known from history/workspace (e.g. nova + vega MCP)
+  // must NEVER be rejected with "我没能确定你指的是哪一项" when the model includes history-grounded cwd or context!
+  const mcpCheck = resolveHandoff(
+    {
+      handoff: true,
+      packet: {
+        action: "start",
+        title: "排查 Nova 看不到 Vega MCP 工具",
+        step_title: "检查 Vega MCP 工具暴露与 Nova 发现逻辑",
+        prompt: "对比 D:\\code\\vega 暴露的 MCP 工具与 D:\\code\\nova-client-master 发现到的工具列表，找出另外 5 个工具看不到的原因",
+        reply: "好，我新开会话查一下 Nova 为什么看不到 Vega MCP 的另外 5 个工具。",
+        context: ["D:\\code\\nova-client-master", "Vega MCP 工具暴露"],
+        cwd: "D:\\code\\nova-client-master",
+        delivery: "answer",
+      },
+    },
+    { tasks, lines: [line("user", "查查nova为何看不到vega的mcp的另外5个工具", { id: request })] },
+    request,
+    "查查nova为何看不到vega的mcp的另外5个工具",
+    undefined,
+    buildRouting({ tasks, lines: [] }, "查查nova为何看不到vega的mcp的另外5个工具"),
+    false,
+    { knownCwds: ["D:\\code\\nova-client-master", "D:\\code\\vega"] },
+  );
+  assert.equal(mcpCheck.action, "start");
+  assert.equal(mcpCheck.cwd, "D:\\code\\nova-client-master");
+  assert.equal(mcpCheck.title, "排查 Nova 看不到 Vega MCP 工具");
+  assert.equal(mcpCheck.background, true);
+
+  // Also allow cwd grounded via JSON-escaped query_history / read_session output even if not in knownCwds.
+  const historyCwdCheck = resolveHandoff(
+    {
+      handoff: true,
+      packet: {
+        action: "start",
+        title: "排查 Vega MCP 工具暴露",
+        prompt: "检查 D:\\code\\vega 的 MCP 工具注册清单",
+        cwd: "D:\\code\\vega",
+        delivery: "answer",
+      },
+    },
+    { tasks, lines: [line("user", "查查nova为何看不到vega的mcp的另外5个工具", { id: request })] },
+    request,
+    "查查nova为何看不到vega的mcp的另外5个工具",
+    undefined,
+    buildRouting({ tasks, lines: [] }, "查查nova为何看不到vega的mcp的另外5个工具"),
+    false,
+    { historyTexts: [JSON.stringify({ matches: [{ id: "h1", title: "Vega MCP 调试", cwd: "D:\\code\\vega" }] })] },
+  );
+  assert.equal(historyCwdCheck.action, "start");
+  assert.equal(historyCwdCheck.cwd, "D:\\code\\vega");
+});

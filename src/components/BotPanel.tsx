@@ -13,13 +13,25 @@ import {
   setCreatingPane, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
 import { PermissionCard } from "./PermissionCard";
-import { ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost, pairedBotTarget, readyToWrite, refreshDirectory, retainedTarget, retainTarget, suspendViewer, remoteIndexSession, remoteSession, unreadLines, waiting } from "../bots/viewer";
+import {
+  ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost,
+  pairedBotTarget, readyToWrite, refreshDirectory, retainedTarget, retainTarget, suspendViewer,
+  remoteIndexSession, remoteSession, unreadLines, waiting,
+} from "../bots/viewer";
 import { mobileNavOpen } from "../responsive";
 import { matching, type memoryPage, type View } from "../bots/exchange";
-import { active, phases, sensitive, workMatters, type AskForm, type BotBrainConfig, type BrainMode, type ReplyTarget, type Task } from "../bots/conversation";
+import {
+  active, phases, sensitive, taskMatter, workMatters,
+  type AskForm, type BotBrainConfig, type BrainMode, type ReplyTarget, type Task,
+} from "../bots/conversation";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
-import { IconChat, IconCheck, IconChevronLeft, IconPlus, IconSend, IconStop, IconX } from "./icons";
+import {
+  IconChat, IconCheck, IconChevronLeft, IconClock, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
+} from "./icons";
 import "./BotPanel.css";
+
+// Ephemeral in-memory image preview cache (never persisted to SQLite).
+const sentImagePreviews = new Map<string, string[]>();
 
 function botNeedsAttention(id: string) {
   const b = getBotView(id);
@@ -27,8 +39,9 @@ function botNeedsAttention(id: string) {
   if (b.brainThreadId && (waiting().includes(b.brainThreadId) || state.permissions.some(p => p.threadId === b.brainThreadId))) {
     return true;
   }
+  if (openQuestions(b).length > 0) return true;
   return b.tasks.some(t =>
-    t.phase === "waiting"
+    (t.phase === "waiting" && !t.answeredBy)
     || (t.attention && t.attention !== "已排队")
     || waiting().includes(t.id)
     || state.permissions.some(p => p.threadId === t.id));
@@ -43,8 +56,6 @@ export function BotRail() {
   const attention = () => localBots()
     ? bots().some(b => botNeedsAttention(b.id))
     : (waiting().length > 0 || (!!detail() && botNeedsAttention(detail()!.id)));
-  // The desktop rail is always on screen; on a phone refresh when its
-  // hamburger drawer opens rather than waiting for the background interval.
   createEffect(mobileNavOpen, open => { if (open) void refreshDirectory(); });
   return <Show when={available()} fallback={
     <Show when={outdatedHost()}>
@@ -55,14 +66,14 @@ export function BotRail() {
     <div class="sidebar-rail-divider bot-rail-divider" aria-hidden="true" />
     <div class="sidebar-rail-group bot-rail" role="group" aria-label="Bot 快捷入口">
       <Show when={!directory().length && (localBots() ? localDirectoryReady() : loaded() || !remoteIndexSession())}>
-      <button class={["rail-btn", { active: panel() && !collapsed() }]} aria-label="个人 Bot" title="个人 Bot"
-        onClick={() => {
-          if (collapsed()) { setCollapsed(false); return; }
-          select(botId() || directory()[0]?.id || "");
-        }}>
-        <IconChat size={18} />
-        <Show when={attention()}><span class="sidebar-rail-dot" /></Show>
-      </button>
+        <button class={["rail-btn", { active: panel() && !collapsed() }]} aria-label="个人 Bot" title="个人 Bot"
+          onClick={() => {
+            if (collapsed()) { setCollapsed(false); return; }
+            select(botId() || directory()[0]?.id || "");
+          }}>
+          <IconChat size={18} />
+          <Show when={attention()}><span class="sidebar-rail-dot" /></Show>
+        </button>
       </Show>
       <For each={directory()}>{bot =>
         <button
@@ -91,8 +102,6 @@ export function BotRail() {
   </Show>;
 }
 
-// This label follows live Settings. The native Host resolves and checks
-// the actual selection independently before each request.
 function currentScene() {
   if (state.settings?.simpleMode) return state.modelOptions.lyra?.serverSceneModels?.lightweight || "由中转站管理";
   return state.settings?.lyraEnabled && state.settings.sceneModels?.lightweight?.find(
@@ -130,22 +139,82 @@ function lyraModelOptions() {
   return modelChoices("lyra", state.modelOptions.lyra).map(m => ({ value: m.value, label: m.name || m.value }));
 }
 
-function Settings(props: { bot?: View; close: () => void }) {
+/* ==========================================================================
+   Inline Icons (Dot-inspired crisp minimal iconography)
+   ========================================================================== */
+const DotMascot = (props: { name: string }) => (
+  <div class="bot-mascot" aria-hidden="true">
+    <svg width="44" height="44" viewBox="0 0 48 48" fill="none">
+      <rect x="8" y="13" width="32" height="25" rx="10" fill="currentColor" fill-opacity="0.12" stroke="currentColor" stroke-width="2.2" />
+      <path d="M24 6v7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+      <circle cx="24" cy="5.5" r="2.6" fill="var(--accent)" />
+      <circle cx="18.5" cy="24.5" r="2.5" fill="currentColor" />
+      <circle cx="29.5" cy="24.5" r="2.5" fill="currentColor" />
+      <path d="M19.5 31c1.3 1.4 3 2 4.5 2s3.2-.6 4.5-2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+    </svg>
+    <span class="bot-mascot-letter">{Array.from(props.name)[0] || "B"}</span>
+  </div>
+);
+
+const FilterLinesIcon = () => (
+  <svg width={17} height={17} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+    <path d="M4 6h16M7 12h10M10 18h4" />
+  </svg>
+);
+
+const MattersListIcon = () => (
+  <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+    <circle cx="5.5" cy="7" r="2.2" />
+    <circle cx="5.5" cy="17" r="2.2" />
+    <path d="M11.5 7h8.5M11.5 17h8.5" />
+  </svg>
+);
+
+const ReplyIcon = () => (
+  <svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M9 17 4 12l5-5" />
+    <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+  </svg>
+);
+
+const CopyIcon = () => (
+  <svg width={12.5} height={12.5} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  </svg>
+);
+
+const CheckIcon = () => (
+  <svg width={12.5} height={12.5} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M20 6 9 17l-5-5" />
+  </svg>
+);
+
+const ExternalArrowIcon = () => (
+  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M7 17 17 7M9 7h8v8" />
+  </svg>
+);
+
+/* ==========================================================================
+   Settings Panel (fits cleanly inside Dot right sidebar OR create-Bot pane)
+   ========================================================================== */
+function Settings(props: { bot?: View; close: () => void; embedded?: boolean }) {
   const id = props.bot?.id, revision = props.bot?.revision;
   const [name, setName] = createSignal(props.bot?.name ?? "");
-  // An empty desktop may receive its first Bot from a paired phone.
-  // Show it immediately unless this window is filling in a different name.
   createEffect(() => !id && !botId() && !name().trim() && directory()[0]?.id,
     first => { if (first) select(first); });
   const request = uuid();
   const targetScope = pairedBotTarget();
   const [auto, setAuto] = createSignal(props.bot?.remember ?? true);
+  const [allowSubagents, setAllowSubagents] = createSignal(props.bot?.allowSubagents === true);
   const initialBrain = props.bot?.brain;
   const [brainMode, setBrainMode] = createSignal<BrainMode>(initialBrain?.mode === "lyra" ? "lyra" : "lightweight");
   const [brainModel, setBrainModel] = createSignal(initialBrain?.profile?.model ?? "");
   const [brainEffort, setBrainEffort] = createSignal(initialBrain?.profile?.reasoningEffort ?? "");
   const [confirm, setConfirm] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
+  const [savedTip, setSavedTip] = createSignal(false);
   const buildBrain = (): BotBrainConfig => {
     const mode = brainMode();
     if (mode === "lyra") {
@@ -173,28 +242,37 @@ function Settings(props: { bot?: View; close: () => void }) {
     if (saving() || !ready() || targetScope !== pairedBotTarget()) return;
     setSaving(true);
     try {
-      if (id) await saveBot({ name: name().trim(), remember: auto(), brain: buildBrain() }, id, revision!);
-      else await createBot(name().trim(), request);
-      props.close();
+      if (id) {
+        await saveBot({ name: name().trim(), remember: auto(), allowSubagents: allowSubagents(), brain: buildBrain() }, id, revision!);
+        setSavedTip(true);
+        window.setTimeout(() => setSavedTip(false), 1800);
+        if (!props.embedded) props.close();
+      } else {
+        await createBot(name().trim(), request);
+        props.close();
+      }
     } catch (e) { notifyError(e); } finally { setSaving(false); }
   };
-  return <div class="bot-form">
-    <h3>{id ? "管理 Bot" : "创建个人 Bot"}</h3>
+  return <div class={["bot-form", { "is-embedded": props.embedded }]}>
+    <Show when={!props.embedded}>
+      <h3>{id ? "管理 Bot" : "创建个人 Bot"}</h3>
+    </Show>
     <div class="bot-card-group">
       <label>名称<input aria-label="Bot 名称" maxlength={30} value={name()} onInput={e => setName(e.currentTarget.value)} /></label>
-      <Show when={props.bot}>{bot => <>
-        <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我明确给出的称呼、语言和偏好（并自动沉淀长期背景）</label>
-      </>}</Show>
+      <Show when={props.bot}>
+        <label class="bot-check"><input type="checkbox" checked={auto()} onChange={e => setAuto(e.currentTarget.checked)} />记住我的称呼、偏好与长期背景</label>
+        <label class="bot-check"><input type="checkbox" checked={allowSubagents()} onChange={e => setAllowSubagents(e.currentTarget.checked)} />允许派发的工作会话开启分身（默认关闭）</label>
+      </Show>
     </div>
-    <Show when={props.bot}>{bot => <>
+    <Show when={props.bot}>
       <div class="bot-card-group">
-        <div class="bot-section-title">对话模型</div>
-        <div class="bot-segmented" role="radiogroup" aria-label="Bot 对话大脑模式">
+        <div class="bot-section-title">对话大脑</div>
+        <div class="bot-segmented bot-segmented-2" role="radiogroup" aria-label="Bot 对话大脑模式">
           <button type="button" class={{ active: brainMode() === "lightweight" }} onClick={() => setBrainMode("lightweight")}>默认轻量化</button>
           <button type="button" class={{ active: brainMode() === "lyra" }} onClick={() => setBrainMode("lyra")}>指定模型</button>
         </div>
         <Show when={brainMode() === "lightweight"}>
-          <p>使用{localBots() ? "本机" : "目标机"}轻量化场景模型（当前：{currentScene()}），只查询、提问和派单。模型和 CLI 在独立会话中执行工作。</p>
+          <p class="bot-hint">使用{localBots() ? "本机" : "目标机"}轻量化场景模型（{currentScene()}）。Bot 仅负责沟通、查历史、提问与派单，所有工作均在新开会话执行。</p>
         </Show>
         <Show when={brainMode() === "lyra"}>
           <label>选择模型
@@ -217,16 +295,16 @@ function Settings(props: { bot?: View; close: () => void }) {
           </label>
         </Show>
       </div>
-    </>}</Show>
-    <Show when={!id}><p>创建后可随时在「管理」中为该 Bot 切换强模型或绑定 AI CLI 会话作为大脑。</p></Show>
-    <div class="bot-row">
-      <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{id ? "保存" : "创建"}</button>
-      <Show when={directory().length}><button onClick={close}>返回</button></Show>
-      <Show when={id}><button class="bot-danger-btn" onClick={() => setConfirm(true)}>删除 Bot</button></Show>
+    </Show>
+    <Show when={!id}><p class="bot-hint">创建后可随时在右侧「自定义」中切换对话模型；实际任务均会自动派发到新开的独立工作会话。</p></Show>
+    <div class="bot-row bot-form-actions">
+      <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{savedTip() ? "已保存 ✓" : (id ? "保存" : "创建")}</button>
+      <Show when={!props.embedded && directory().length}><button onClick={close}>返回</button></Show>
+      <Show when={id}><button class="bot-danger-btn" onClick={() => setConfirm(true)}>删除</button></Show>
     </div>
     <Show when={confirm()}>
       <div class="bot-confirm-box">
-        <p>永久删除此 Bot 的聊天、记忆和工作列表，保留 Nova 工作会话。</p>
+        <p>永久删除此 Bot 的聊天、记忆和事项列表，保留已创建的 Nova 工作会话。</p>
         <div class="bot-row">
           <button class="bot-danger-btn" onClick={() => void removeBot(id!, revision!).then(props.close).catch(notifyError)}>确认删除</button>
           <button onClick={() => setConfirm(false)}>取消</button>
@@ -236,7 +314,10 @@ function Settings(props: { bot?: View; close: () => void }) {
   </div>;
 }
 
-function MemoryPanel(props: { bot: View; close: () => void }) {
+/* ==========================================================================
+   Memory Panel (compact & live inside Dot right sidebar)
+   ========================================================================== */
+function MemoryPanel(props: { bot: View }) {
   const owner = props.bot.id;
   const [key, setKey] = createSignal("");
   const [value, setValue] = createSignal("");
@@ -255,13 +336,13 @@ function MemoryPanel(props: { bot: View; close: () => void }) {
   createEffect(() => localBots() ? null : [props.bot.revision, filter(), offset(), now()] as const, query => {
     if (!query) return;
     const [revision, search, from] = query;
-    let active = true;
+    let activeReq = true;
     const delay = window.setTimeout(() => {
-      void ask<ReturnType<typeof memoryPage>>({kind: "memory", id: owner, revision, search, offset: from})
-        .then(result => { if (active) setPage(result); })
-        .catch(e => { if (active) notifyError(e); });
+      void ask<ReturnType<typeof memoryPage>>({ kind: "memory", id: owner, revision, search, offset: from })
+        .then(result => { if (activeReq) setPage(result); })
+        .catch(e => { if (activeReq) notifyError(e); });
     }, search ? 180 : 0);
-    return () => { active = false; clearTimeout(delay); setPage(undefined); };
+    return () => { activeReq = false; clearTimeout(delay); setPage(undefined); };
   });
   const matches = () => localBots()
     ? matching(bots().find(b => b.id === owner)!, filter(), now()) : page()?.items ?? [];
@@ -278,54 +359,51 @@ function MemoryPanel(props: { bot: View; close: () => void }) {
       kind: kind(), scope: scope(), expiresAt: until() ? new Date(until()).getTime() : undefined,
       expectedVersion: editing()?.version,
     };
-    void change(owner, {kind: "remember", key: k, value: v, options}).then(reset).catch(notifyError);
+    void change(owner, { kind: "remember", key: k, value: v, options }).then(reset).catch(notifyError);
   };
-  return <div class="bot-form bot-memory-view">
-    <div class="bot-row bot-form-head">
-      <div class="bot-row bot-matters-head-title">
-        <h3>私人记忆</h3>
-        <Show when={matches().length > 0}><span class="bot-tasks-count"><span>{matches().length}</span></span></Show>
-      </div>
-      <div class="bot-row">
-        <button type="button" class="bot-primary" onClick={() => { if (composerOpen() && !editing()) setComposerOpen(false); else { setEditing(undefined); setComposerOpen(true); } }}>
-          {composerOpen() && !editing() ? "收起" : "+ 添加记忆"}
-        </button>
-        <button type="button" onClick={props.close}>返回聊天</button>
-      </div>
+  return <div class="bot-form bot-memory-view is-embedded">
+    <div class="bot-row bot-memory-bar">
+      <input class="bot-memory-search" aria-label="查找记忆" placeholder="搜索记忆…" value={filter()} onInput={e => { setFilter(e.currentTarget.value); setLimit(20); setOffset(0); }} />
+      <button type="button" class="bot-primary bot-compact-btn" onClick={() => { if (composerOpen() && !editing()) setComposerOpen(false); else { setEditing(undefined); setComposerOpen(true); } }}>
+        {composerOpen() && !editing() ? "收起" : "+ 添加"}
+      </button>
     </div>
-    <p>对话中会自动沉淀你的习惯与长期背景，也可直接说「记住 时区：上海」或「忘记 时区」。</p>
     <Show when={composerOpen() || !!editing()}>
       <div class="bot-card-group">
         <div class="bot-row">
           <select aria-label="记忆类型" value={kind()} onChange={e => setKind(e.currentTarget.value as Kind)}>
             <For each={Object.keys(memoryKinds) as Kind[]}>{k => <option selected={kind() === k} value={k}>{memoryKinds[k]}</option>}</For>
           </select>
-          <input aria-label="记忆范围" placeholder="范围（留空为通用）" disabled={!!editing()} value={scope()} maxlength={32} onInput={e => setScope(e.currentTarget.value)} />
+          <input aria-label="记忆范围" placeholder="范围（留空通用）" disabled={!!editing()} value={scope()} maxlength={32} onInput={e => setScope(e.currentTarget.value)} />
         </div>
         <input placeholder="记忆主题（如：常用工具、回复风格）" aria-label="记忆主题" disabled={!!editing()} value={key()} maxlength={32} onInput={e => setKey(e.currentTarget.value)} />
         <textarea aria-label="记忆内容" placeholder="记忆内容" value={value()} maxlength={360} onInput={e => setValue(e.currentTarget.value)} />
         <label>到期时间（留空长期保留）<input aria-label="记忆到期时间" type="datetime-local" value={until()} onInput={e => setUntil(e.currentTarget.value)} /></label>
         <div class="bot-row">
-          <button class="bot-primary" disabled={!key() || !value()} onClick={save}>{editing() ? "更新记忆" : "保存记忆"}</button>
+          <button class="bot-primary" disabled={!key() || !value()} onClick={save}>{editing() ? "更新" : "保存"}</button>
           <button type="button" onClick={reset}>取消</button>
         </div>
       </div>
     </Show>
-    <input class="bot-memory-search" aria-label="查找记忆" placeholder="搜索主题、内容、范围或类型" value={filter()} onInput={e => { setFilter(e.currentTarget.value); setLimit(20); setOffset(0); }} />
     <div class="bot-memory-list">
-      <For each={matches().slice(0, limit())} fallback={<p class="bot-empty-filter">没有匹配的记忆</p>}>{m =>
+      <For each={matches().slice(0, limit())} fallback={
+        <div class="bot-sidebar-empty">
+          <strong>暂无相关记忆</strong>
+          <p>聊天中会自动沉淀你的习惯，也可说「记住 时区：上海」。</p>
+        </div>
+      }>{m =>
         <section class="bot-memory-card">
           <div class="bot-row bot-memory-meta">
             <span class="bot-phase-pill">{memoryKinds[m.kind]}</span>
             <span class="bot-memory-scope">{m.scope || "通用"}</span>
-            <Show when={m.expiresAt}><small>到期 {new Date(m.expiresAt!).toLocaleString()}</small></Show>
+            <Show when={m.expiresAt}><small>到期 {new Date(m.expiresAt!).toLocaleDateString()}</small></Show>
           </div>
           <div class="bot-memory-key"><strong>{m.key}</strong></div>
           <p>{m.value}</p>
           <div class="bot-row bot-memory-foot">
-            <small title={props.bot.lines.find(l => l.id === m.source)?.text}>{m.source === "manual" ? "手动维护" : "来自你的消息"} · {m.updatedAt ? new Date(m.updatedAt).toLocaleString() : "旧版记录"}</small>
+            <small title={props.bot.lines.find(l => l.id === m.source)?.text}>{m.source === "manual" ? "手动" : "对话学习"}</small>
             <button onClick={() => load(m)}>编辑</button>
-            <button onClick={() => { void change(owner, {kind: "forget", key: m.key, scope: m.scope, version: m.version}).then(reset).catch(notifyError); }}>删除</button>
+            <button onClick={() => { void change(owner, { kind: "forget", key: m.key, scope: m.scope, version: m.version }).then(reset).catch(notifyError); }}>删除</button>
           </div>
         </section>
       }</For>
@@ -338,6 +416,9 @@ function MemoryPanel(props: { bot: View; close: () => void }) {
   </div>;
 }
 
+/* ==========================================================================
+   Structured Ask User Card
+   ========================================================================== */
 function AskFormCard(props: {
   form: AskForm;
   disabled?: boolean;
@@ -417,10 +498,12 @@ function AskFormCard(props: {
       <Show when={props.form.title}><div class="bot-ask-form-title">{props.form.title}</div></Show>
       <For each={props.form.fields}>{field =>
         <div class="bot-ask-field">
-          <label class="bot-ask-label">
-            {field.label}
-            <Show when={field.required}><span class="bot-ask-req">*</span></Show>
-          </label>
+          <Show when={props.form.fields.length > 1 || field.id !== "answer"}>
+            <label class="bot-ask-label">
+              {field.label}
+              <Show when={field.required}><span class="bot-ask-req">*</span></Show>
+            </label>
+          </Show>
           <Show when={field.kind === "text"}>
             <input
               type="text"
@@ -485,9 +568,9 @@ function AskFormCard(props: {
         </div>
       }</For>
       <div class="bot-row bot-ask-actions">
-        <Show when={!isSubmitted()} fallback={<small>已提交回复</small>}>
+        <Show when={!isSubmitted()} fallback={<small class="bot-ask-done">✓ 已回复</small>}>
           <button type="submit" class="bot-primary" disabled={!canSubmit()}>
-            {submitting() ? "提交中…" : (props.form.submitLabel || "确认并发送")}
+            {submitting() ? "发送中…" : (props.form.submitLabel || "发送回答")}
           </button>
         </Show>
       </div>
@@ -495,26 +578,9 @@ function AskFormCard(props: {
   );
 }
 
-const ReplyIcon = () => (
-  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M9 17 4 12l5-5" />
-    <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
-  </svg>
-);
-
-const CopyIcon = () => (
-  <svg width={12.5} height={12.5} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-  </svg>
-);
-
-const CheckIcon = () => (
-  <svg width={12.5} height={12.5} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M20 6 9 17l-5-5" />
-  </svg>
-);
-
+/* ==========================================================================
+   Shared Formatting & Helpers
+   ========================================================================== */
 const plainSnippet = (text: string) => text
   .replace(/```[\s\S]*?```/g, " ")
   .replace(/`([^`]+)`/g, "$1")
@@ -524,11 +590,12 @@ const plainSnippet = (text: string) => text
   .replace(/\s+/g, " ")
   .trim();
 
-const requestedModel = (t: Task) => [t.sessionName, t.target.model || (t.terminal ? "终端默认" : ""), t.target.reasoningEffort].filter(Boolean).join(" · ");
+const requestedModel = (t: Task) => [t.sessionName, shortModelName(t.target.model || (t.terminal ? "终端默认" : "")), t.target.reasoningEffort].filter(Boolean).join(" · ");
 const scrollPositions = new Map<string, number>();
+
 const replyLabel = (target: ReplyTarget, botName: string) => target.kind === "message"
   ? `回复${target.role === "user" ? "我" : botName} · ${target.snippet}`
-  : target.kind === "session" ? `参考会话 · ${target.title}` : `回复任务 · ${target.title}`;
+  : target.kind === "session" ? `参考会话 · ${target.title}` : `回复事项 · ${target.title}`;
 
 async function openBotTask(bot: View, task: Task, targetScope: string | undefined, desktop: boolean, open = true) {
   const session = remoteSession();
@@ -543,9 +610,32 @@ async function openBotTask(bot: View, task: Task, targetScope: string | undefine
   if (matchMedia("(max-width: 720px)").matches) setCollapsed(true);
 }
 
-const activityTime = (at: number) => new Date(at).toLocaleString("zh-CN", {
-  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
-});
+function isSameCalendarDay(a: Date, b: Date) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+function dateBucketLabel(at: number): "今天" | "昨天" | "更早" {
+  const target = new Date(at);
+  const now = new Date();
+  if (isSameCalendarDay(target, now)) return "今天";
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (isSameCalendarDay(target, yesterday)) return "昨天";
+  return "更早";
+}
+
+function formatTimelineTime(at: number): string {
+  const d = new Date(at);
+  const now = new Date();
+  const hhmm = d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (isSameCalendarDay(d, now)) return hhmm;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
+
+function formatClockOnly(at: number): string {
+  return new Date(at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
 function pendingMessages(bot: View) {
   const current = bot.pending && bot.lines.find(l => l.id === bot.pending && l.role === "user");
   return [...(current ? [current] : []), ...(bot.inbox ?? [])];
@@ -556,156 +646,538 @@ function openQuestions(bot: View) {
   return bot.lines.filter(l => l.askForm && !replied.has(l.id) && !l.task);
 }
 
-function MattersPanel(props: {
-  bot: View; expanded: boolean; close: () => void; onReply: (target: ReplyTarget) => void;
+function taskSummaryText(task: Task): string {
+  if (task.question) return plainSnippet(task.question);
+  if (task.lastReceipt?.result) return plainSnippet(task.lastReceipt.result);
+  if (task.attention) return plainSnippet(task.attention);
+  const latestUpdate = task.updates?.findLast(u => u.stage !== "dispatch" && u.text?.trim());
+  if (latestUpdate) {
+    const cleaned = plainSnippet(latestUpdate.text.replace(/^[^\n]+ · [^\n]+\n/, ""));
+    if (cleaned && cleaned !== task.title && cleaned !== task.stepTitle) return cleaned;
+  }
+  if (active(task)) {
+    const exec = requestedModel(task);
+    return exec ? `正在由 ${exec} 处理…` : "正在独立工作会话中处理…";
+  }
+  return phases[task.phase];
+}
+
+type MatterStatusKind = "running" | "attention" | "done" | "error";
+
+function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: MatterStatusKind } {
+  const hasOpenAsk = openQuestions(bot).some(q => tasks.some(t => t.id === q.topicTask));
+  const hasPermission = tasks.some(t => t.approval || waiting().includes(t.id) || state.permissions.some(p => p.threadId === t.id));
+  const hasUnansweredWaiting = tasks.some(t => t.phase === "waiting" && !t.answeredBy);
+  if (hasOpenAsk || hasPermission || hasUnansweredWaiting) {
+    return { label: "需要关注", kind: "attention" };
+  }
+  if (tasks.some(active)) {
+    return { label: "进行中", kind: "running" };
+  }
+  const latest = tasks.at(-1)!;
+  if (latest.phase === "failed" || latest.phase === "interrupted") {
+    return { label: phases[latest.phase], kind: "error" };
+  }
+  if (latest.phase === "cancelled") {
+    return { label: "已取消", kind: "done" };
+  }
+  return { label: "已完成", kind: "done" };
+}
+
+/* ==========================================================================
+   Dot-style Right Sidebar (ALWAYS on the right of the Bot chat window)
+   - Overview mode: Bot Avatar + Name + 活动/记忆/自定义 + Date-grouped matters
+   - Detail mode: Task Chain Timeline matching Dot's progress view
+   ========================================================================== */
+function DotRightSidebar(props: {
+  bot: View;
+  open: boolean;
+  narrow: boolean;
+  tab: "activity" | "memory" | "settings";
+  onTabChange: (t: "activity" | "memory" | "settings") => void;
+  selectedMatterId: string;
+  onSelectMatter: (id: string) => void;
+  onToggleOpen: () => void;
+  onReply: (target: ReplyTarget) => void;
+  memoryCount: number;
+  width?: number;
 }) {
   const desktop = localBots();
   const targetScope = pairedBotTarget();
-  const [picked, pick] = createSignal("");
-  const [list, showList] = createSignal(false);
-  const [earlier, showEarlier] = createSignal(false);
+  const [filterOpen, setFilterOpen] = createSignal(false);
   const [filter, setFilter] = createSignal<"all" | "active" | "waiting" | "done">("all");
+  const [search, setSearch] = createSignal("");
+  const [showEarlier, setShowEarlier] = createSignal(false);
+
   const matters = createMemo(() => workMatters(props.bot.tasks));
   const incoming = createMemo(() => pendingMessages(props.bot));
-  const awaiting = (t: Task) => t.phase === "waiting" || waiting().includes(t.id) || state.permissions.some(p => p.threadId === t.id);
-  const phase = (t: Task) => t.answeredBy ? "已补充" : awaiting(t) ? "待你确认" : t.attention || (active(t) && t.phase !== "starting" ? "进行中" : phases[t.phase]);
-  const groupPhase = (tasks: Task[]) => {
-    if (openQuestions(props.bot).some(q => tasks.some(t => t.id === q.topicTask))) return "待你确认";
-    if (tasks.some(t => t.approval || waiting().includes(t.id) || state.permissions.some(p => p.threadId === t.id))) return "待你确认";
-    const latest = tasks.at(-1)!;
-    if (tasks.some(active) && !active(latest) && !awaiting(latest)) return "进行中";
-    return phase(latest);
-  };
-  const filtered = createMemo(() => matters().filter(m => {
-    const status = groupPhase(m.tasks) === "待你确认" ? "waiting" : m.tasks.some(active) ? "active" : "done";
-    return filter() === "all" || filter() === status;
-  }));
-  const focus = createMemo(() => {
-    const all = matters();
-    const target = picked() || props.bot.selected;
-    return all.find(m => m.id === target || m.tasks.some(t => t.id === target)) ?? all[0];
+  const standaloneQuestions = createMemo(() =>
+    openQuestions(props.bot).filter(q => !q.topicTask || !props.bot.tasks.some(t => t.id === q.topicTask)),
+  );
+  const hasAttention = createMemo(() =>
+    openQuestions(props.bot).length > 0
+    || matters().some(m => resolveMatterStatus(props.bot, m.tasks).kind === "attention"),
+  );
+
+  // Reset timeline collapse when switching matters.
+  createEffect(() => props.selectedMatterId, () => { setShowEarlier(false); });
+
+  const focusMatter = createMemo(() => {
+    const id = props.selectedMatterId;
+    if (!id) return undefined;
+    return matters().find(m => m.id === id || m.tasks.some(t => t.id === id));
   });
-  const current = () => focus()?.tasks.toSorted((a,b) => b.started - a.started)[0];
-  const rows = createMemo(() => (focus()?.tasks ?? []).flatMap(task => {
-    const start = { at: task.started, stage: "starting" as const, text: task.title };
-    const events = (task.updates?.length ? task.updates : [start]).filter(e => e.stage !== "dispatch");
-    if (events.at(-1)?.stage !== task.phase) events.push({
-      at: task.lastReceipt?.at ?? task.started, stage: task.phase,
-      text: task.question || task.lastReceipt?.result || task.attention || "",
+
+  const filteredMatters = createMemo(() => {
+    const q = search().trim().toLowerCase();
+    return matters().filter(m => {
+      const st = resolveMatterStatus(props.bot, m.tasks);
+      if (filter() === "active" && st.kind !== "running") return false;
+      if (filter() === "waiting" && st.kind !== "attention") return false;
+      if (filter() === "done" && st.kind !== "done" && st.kind !== "error") return false;
+      if (q) {
+        const hay = [m.title, ...m.tasks.map(t => `${t.stepTitle || ""} ${t.title} ${t.lastReceipt?.result || ""}`)].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
     });
-    return events.map((e, i) => ({
-      ...e, task, latest: i === events.length - 1,
-      label: e.stage === "starting" ? (i || task.id !== focus()?.id ? "补充要求" : "任务已发起")
-        : e.stage === "running" ? "正在执行" : e.stage === "dispatch" ? "已派发" : phases[e.stage],
-      detail: plainSnippet(e.text.replace(/^[^\n]+ · [^\n]+\n/, "")).slice(0, 320),
-    }));
-  }).sort((a,b) => a.at - b.at));
-  const visible = () => earlier() || rows().length <= 6 ? rows() : [rows()[0], ...rows().slice(-4)];
-  const open = (task: Task) => void openBotTask(props.bot, task, targetScope, desktop).catch(notifyError);
-  const choose = (id: string) => { pick(id); showEarlier(false); showList(false); };
-  const summary = () => {
-    const task = current();
-    if (!task) return "";
-    const latest = task.updates?.findLast(e => e.stage === "starting")?.text;
-    if (active(task)) return latest && latest !== focus()?.title ? latest : "";
-    return task.question || task.lastReceipt?.result || task.attention || "";
-  };
-  return (
-    <aside class={["bot-tracker", { "is-open": props.expanded }]} aria-label="工作事项">
-      <div class="bot-tracker-tools">
-        <button type="button" aria-label="返回聊天" title="返回聊天" onClick={props.close}><IconChevronLeft /></button>
-        <Show when={current()}>{t =>
-          <button type="button" aria-label="回复任务" title="向此事项补充" onClick={() => props.onReply({
-            kind:"task", id:t().id, title:t().title, phase:t().phase,
-          })}><ReplyIcon /></button>
-        }</Show>
-        <button type="button" aria-label="全部事项" title="全部事项" aria-pressed={list() ? "true" : "false"} onClick={() => showList(!list())}>
-          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
-            <circle cx="5" cy="6" r="2.5"/><circle cx="5" cy="17" r="2.5"/><path d="M12 6h9M12 17h9"/>
-          </svg>
-        </button>
-      </div>
-      <div class="bot-tracker-scroll">
-        <For each={openQuestions(props.bot)}>{q =>
-          <button type="button" class="bot-track-row" onClick={() => props.onReply({
-            kind: "message", id: q.id, role: q.role, snippet: q.text.slice(0, 100), task: q.topicTask,
-          })}>
-            <strong>{q.text}</strong><small>待你确认 · 回复</small>
-          </button>
-        }</For>
-        <Show when={incoming().length}>
-          <section class="bot-incoming" aria-label="已收到的消息">
-            <For each={incoming()}>{item =>
-              <div>
-                <strong>{item.text}</strong>
-                <small>{item.id === props.bot.pending ? getBotLive(props.bot.id)?.phase || "已收到，正在处理" : "已收到，等待处理"}</small>
-                <Show when={item.id === props.bot.pending}>
-                  <button type="button" aria-label="停止处理当前消息" onClick={() => void stopBotTurn(props.bot.id).catch(notifyError)}>停止</button>
-                </Show>
-              </div>
-            }</For>
-          </section>
-        </Show>
-        <Show when={list() || !focus()} fallback={
-          <Show when={current()}>{t =>
-            <>
-              <header class="bot-tracker-goal">
-                <h3>{focus()?.title}</h3>
-                <small>{groupPhase(focus()!.tasks)}</small>
-                <Show when={summary()}><p>{plainSnippet(summary()).slice(0, 220)}</p></Show>
-              </header>
-              <div class="bot-track-caption">进度</div>
-              <ol class="bot-track-events">
-                <For each={visible()}>{(event, i) =>
-                  <li class={{ "is-current": event.latest && active(event.task), "is-error": ["failed","interrupted"].includes(event.stage) }}>
-                    <span class="bot-track-marker"><IconCheck size={10}/></span>
-                    <strong>{event.latest ? phase(event.task) : event.label}</strong>
-                    <Show when={event.detail && (i() || event.detail !== focus()?.title)}><p>{event.detail}</p></Show>
-                    <Show when={event.latest}>
-                      <small class="bot-track-model">{requestedModel(event.task)}</small>
-                    </Show>
-                    <time datetime={new Date(event.at).toISOString()}>{activityTime(event.at)}</time>
-                    <Show when={event.latest && event.task.linked}>
-                      <button type="button" class="bot-open-work" onClick={() => open(event.task)}>打开工作会话 ↗</button>
-                    </Show>
-                    <Show when={i() === 0 && visible().length < rows().length}>
-                      <button class="bot-reveal-events" type="button" onClick={() => showEarlier(true)}>显示更早的更新</button>
-                    </Show>
-                  </li>
-                }</For>
-              </ol>
-            </>
-          }</Show>
-        }>
-          <div class="bot-track-caption">全部事项</div>
-          <div class="bot-segmented bot-matters-filters" role="group" aria-label="筛选事项">
-            <For each={["all","active","waiting","done"] as const}>{f =>
-              <button type="button" class={{ active: filter() === f }} onClick={() => setFilter(f)}>{{all:"全部",active:"进行中",waiting:"待你确认",done:"已结束"}[f]}</button>
-            }</For>
+  });
+
+  const groupedMatters = createMemo(() => {
+    const buckets: { label: "今天" | "昨天" | "更早"; items: ReturnType<typeof matters> }[] = [
+      { label: "今天", items: [] },
+      { label: "昨天", items: [] },
+      { label: "更早", items: [] },
+    ];
+    for (const m of filteredMatters()) {
+      const latest = m.tasks.at(-1)!;
+      const ts = Math.max(latest.completedAt ?? 0, latest.started);
+      const label = dateBucketLabel(ts);
+      buckets.find(b => b.label === label)!.items.push(m);
+    }
+    return buckets.filter(b => b.items.length > 0);
+  });
+
+  const openTask = (task: Task) => void openBotTask(props.bot, task, targetScope, desktop).catch(notifyError);
+
+  const renderMatterDetail = (matter: { id: string; title: string; tasks: Task[] }) => {
+    const status = createMemo(() => resolveMatterStatus(props.bot, matter.tasks));
+    const orderedSteps = createMemo(() => matter.tasks.slice().sort((a, b) => a.started - b.started));
+    const firstStep = () => orderedSteps()[0];
+    const latestStep = () => orderedSteps().at(-1)!;
+    const latestTs = () => Math.max(latestStep().completedAt ?? 0, latestStep().started);
+    const latestSummary = () => taskSummaryText(latestStep());
+    const matterPermissions = createMemo(() =>
+      state.permissions.filter(p => matter.tasks.some(t => t.id === p.threadId)),
+    );
+    const matterQuestions = createMemo(() =>
+      openQuestions(props.bot).filter(q => matter.tasks.some(t => t.id === q.topicTask)),
+    );
+    const visibleSteps = createMemo(() => {
+      const steps = orderedSteps();
+      if (showEarlier() || steps.length <= 5) return steps;
+      return steps.slice(-4);
+    });
+    const hiddenCount = () => orderedSteps().length - visibleSteps().length;
+
+    return (
+      <>
+        <div class="bot-tracker-tools is-detail">
+          <button
+            type="button"
+            class="bot-circle-tool-btn"
+            aria-label="返回活动列表"
+            title="返回活动列表"
+            onClick={() => props.onSelectMatter("")}
+          ><IconChevronLeft size={16} /></button>
+          <div class="bot-tracker-tools-right">
+            <button
+              type="button"
+              class="bot-tool-btn"
+              aria-label="回复任务"
+              title="向此事项补充要求"
+              onClick={() => props.onReply({
+                kind: "task",
+                id: latestStep().id,
+                title: matter.title,
+                phase: latestStep().phase,
+              })}
+            ><ReplyIcon /></button>
+            <Show when={latestStep().linked}>
+              <button
+                type="button"
+                class="bot-tool-btn"
+                aria-label="打开最新工作会话"
+                title="打开最新工作会话"
+                onClick={() => openTask(latestStep())}
+              ><ExternalArrowIcon /></button>
+            </Show>
+            <button
+              type="button"
+              class="bot-tool-btn is-pill-accent"
+              aria-label="全部事项"
+              title="全部事项"
+              onClick={() => props.onSelectMatter("")}
+            ><MattersListIcon /></button>
           </div>
-          <For each={filtered()} fallback={<p class="bot-empty-filter">暂无符合条件的事项</p>}>{matter =>
-            <button type="button" class="bot-track-row" onClick={() => choose(matter.id)}>
-              <strong>{matter.title}</strong>
-              <small>{groupPhase(matter.tasks)} · {activityTime(matter.tasks.at(-1)!.started)}</small>
-            </button>
-          }</For>
-          <Show when={olderTasks()}>
-            <button type="button" class="bot-load-more" onClick={() => void loadOlder("tasks").catch(notifyError)}>更早的工作</button>
+        </div>
+
+        <div class="bot-tracker-scroll">
+          <header class="bot-tracker-goal">
+            <h3>{matter.title}</h3>
+            <span class={["bot-goal-status", "is-" + status().kind]}>{status().label}</span>
+            <Show when={latestSummary()}>
+              <p class="bot-goal-summary">
+                <span class="bot-goal-time">{formatClockOnly(latestTs())}</span>
+                {" "}
+                {latestSummary().slice(0, 260)}
+              </p>
+            </Show>
+          </header>
+
+          <Show when={matterPermissions().length > 0}>
+            <div class="bot-matter-attention-box">
+              <For each={matterPermissions()}>{p =>
+                <div class="bot-matter-perm-item">
+                  <strong>需要审批 · {p.toolCall?.title || "执行操作"}</strong>
+                  <div class="bot-row bot-approval-actions">
+                    <For each={p.options}>{opt =>
+                      <button
+                        type="button"
+                        class={["bot-approval-btn", opt.kind.startsWith("allow") ? "allow" : opt.kind.startsWith("reject") ? "reject" : ""]}
+                        onClick={() => void respondBotApproval(props.bot.id, p.requestKey, opt.optionId).catch(notifyError)}
+                      >{opt.name}</button>
+                    }</For>
+                  </div>
+                </div>
+              }</For>
+            </div>
           </Show>
-        </Show>
-      </div>
+
+          <Show when={matterQuestions().length > 0}>
+            <div class="bot-matter-attention-box">
+              <For each={matterQuestions()}>{q =>
+                <button
+                  type="button"
+                  class="bot-matter-ask-cta"
+                  onClick={() => props.onReply({
+                    kind: "message", id: q.id, role: q.role, snippet: q.text.slice(0, 100), task: q.topicTask,
+                  })}
+                >
+                  <span class="bot-attention-tag">需要关注</span>
+                  <strong>{q.text}</strong>
+                  <small>点击在左侧回复 →</small>
+                </button>
+              }</For>
+            </div>
+          </Show>
+
+          <div class="bot-track-caption">进度</div>
+          <ol class="bot-track-events">
+            {/* Origin milestone matching Dot's solid-black checkmark node */}
+            <li class="is-origin">
+              <span class="bot-track-marker"><IconCheck size={10} /></span>
+              <div class="bot-track-node-head">
+                <strong>任务已发起</strong>
+              </div>
+              <time datetime={new Date(firstStep().started).toISOString()}>
+                {formatTimelineTime(firstStep().started)}
+              </time>
+              <Show when={hiddenCount() > 0}>
+                <button
+                  type="button"
+                  class="bot-reveal-events"
+                  onClick={() => setShowEarlier(true)}
+                >显示更早的更新（{hiddenCount()}）</button>
+              </Show>
+            </li>
+
+            {/* One crisp milestone per dispatched work session in the task chain */}
+            <For each={visibleSteps()}>{step => {
+              const isRunning = () => active(step);
+              const isAttention = () =>
+                (step.phase === "waiting" && !step.answeredBy)
+                || !!step.approval
+                || waiting().includes(step.id)
+                || state.permissions.some(p => p.threadId === step.id);
+              const isError = () => step.phase === "failed" || step.phase === "interrupted";
+              const stepHeading = () => {
+                const raw = (step.stepTitle || step.title || "").trim();
+                if (raw && raw !== matter.title) return raw;
+                if (orderedSteps().length === 1) return isRunning() ? "正在独立会话中执行" : phases[step.phase];
+                return raw || phases[step.phase];
+              };
+              const detailText = () => {
+                const text = taskSummaryText(step);
+                return text && text !== stepHeading() ? text.slice(0, 260) : "";
+              };
+              const stepTime = () => Math.max(step.completedAt ?? 0, step.started);
+              return (
+                <li
+                  class={{
+                    "is-current": isRunning(),
+                    "is-attention": !isRunning() && isAttention(),
+                    "is-error": !isRunning() && isError(),
+                  }}
+                >
+                  <span class="bot-track-marker">
+                    <Show when={!isRunning() && !isError() && !isAttention()}>
+                      <IconCheck size={10} />
+                    </Show>
+                  </span>
+                  <div class="bot-track-node-head">
+                    <strong>{stepHeading()}</strong>
+                  </div>
+                  <Show when={detailText()}>
+                    <p>{detailText()}</p>
+                  </Show>
+                  <div class="bot-track-node-foot">
+                    <time datetime={new Date(stepTime()).toISOString()}>
+                      {formatTimelineTime(stepTime())}
+                    </time>
+                    <Show when={requestedModel(step)}>
+                      <span class="bot-track-model-tag">{requestedModel(step)}</span>
+                    </Show>
+                    <Show when={step.linked}>
+                      <button
+                        type="button"
+                        class="bot-open-work"
+                        onClick={() => openTask(step)}
+                      >打开工作会话 ↗</button>
+                    </Show>
+                  </div>
+                </li>
+              );
+            }}</For>
+          </ol>
+        </div>
+      </>
+    );
+  };
+
+  return (
+    <aside
+      class={["bot-tracker", { "is-open": props.open, "is-collapsed": !props.open }]}
+      style={props.width ? { "--bot-sidebar-width": `${props.width}px` } : undefined}
+      aria-label="工作事项"
+    >
+      <Show
+        when={props.tab === "activity" && focusMatter()}
+        fallback={
+          <>
+            {/* Dot Screenshot 1 top utility row */}
+            <div class="bot-tracker-tools">
+              <Show when={props.tab === "activity"} fallback={<span />}>
+                <button
+                  type="button"
+                  class={["bot-tool-btn", { active: filterOpen() || filter() !== "all" || !!search().trim() }]}
+                  aria-label="筛选事项"
+                  title="筛选事项"
+                  aria-pressed={filterOpen() ? "true" : "false"}
+                  onClick={() => setFilterOpen(v => !v)}
+                ><FilterLinesIcon /></button>
+              </Show>
+              <button
+                type="button"
+                class="bot-tool-btn is-pill-accent"
+                aria-label={props.narrow ? "返回聊天" : "收起事项栏"}
+                title={props.narrow ? "返回聊天" : "收起右侧栏"}
+                onClick={props.onToggleOpen}
+              ><MattersListIcon /></button>
+            </div>
+
+            <div class="bot-tracker-scroll">
+              {/* Centered Dot Bot Profile Header */}
+              <div class="bot-profile-head">
+                <DotMascot name={props.bot.name} />
+                <h2 class="bot-profile-name">{props.bot.name}</h2>
+                <div class="bot-profile-tabs" role="tablist" aria-label="右侧视图">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={props.tab === "activity" ? "true" : "false"}
+                    class={{ active: props.tab === "activity" }}
+                    onClick={() => props.onTabChange("activity")}
+                  >
+                    <span>活动</span>
+                    <Show when={hasAttention()}><span class="bot-tab-dot is-attention" aria-hidden="true" /></Show>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={props.tab === "memory" ? "true" : "false"}
+                    class={{ active: props.tab === "memory" }}
+                    onClick={() => props.onTabChange("memory")}
+                  >
+                    <span>记忆</span>
+                    <Show when={props.memoryCount > 0}><span class="bot-tab-count">{props.memoryCount}</span></Show>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={props.tab === "settings" ? "true" : "false"}
+                    class={{ active: props.tab === "settings" }}
+                    onClick={() => props.onTabChange("settings")}
+                  >
+                    <span>自定义</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Tab 1: 活动 (Matters List grouped by date, matching Dot Screenshot 1) */}
+              <Show when={props.tab === "activity"}>
+                <Show when={filterOpen()}>
+                  <div class="bot-filter-drawer">
+                    <div class="bot-segmented bot-matters-filters" role="group" aria-label="筛选事项">
+                      <For each={["all", "active", "waiting", "done"] as const}>{f =>
+                        <button
+                          type="button"
+                          class={{ active: filter() === f }}
+                          onClick={() => setFilter(f)}
+                        >{{ all: "全部", active: "进行中", waiting: "需要关注", done: "已完成" }[f]}</button>
+                      }</For>
+                    </div>
+                    <input
+                      class="bot-matter-search"
+                      aria-label="搜索事项"
+                      placeholder="搜索事项标题或进展…"
+                      value={search()}
+                      onInput={e => setSearch(e.currentTarget.value)}
+                    />
+                  </div>
+                </Show>
+
+                {/* Active incoming / queued Bot turns */}
+                <Show when={incoming().length > 0}>
+                  <section class="bot-incoming" aria-label="已收到的消息">
+                    <For each={incoming()}>{item =>
+                      <div class="bot-incoming-card">
+                        <div class="bot-incoming-body">
+                          <strong>{item.text}</strong>
+                          <small>{item.id === props.bot.pending ? getBotLive(props.bot.id)?.phase || "已收到，正在处理" : "已收到，等待处理"}</small>
+                        </div>
+                        <Show when={item.id === props.bot.pending}>
+                          <button type="button" aria-label="停止处理当前消息" onClick={() => void stopBotTurn(props.bot.id).catch(notifyError)}>停止</button>
+                        </Show>
+                      </div>
+                    }</For>
+                  </section>
+                </Show>
+
+                {/* Standalone unanswered ask_user questions */}
+                <Show when={standaloneQuestions().length > 0}>
+                  <div class="bot-date-group">
+                    <div class="bot-date-heading">待你确认</div>
+                    <For each={standaloneQuestions()}>{q =>
+                      <button
+                        type="button"
+                        class="bot-matter-row bot-track-row is-standalone-ask"
+                        onClick={() => props.onReply({
+                          kind: "message", id: q.id, role: q.role, snippet: q.text.slice(0, 100), task: q.topicTask,
+                        })}
+                      >
+                        <span class="bot-matter-thumb is-attention" aria-hidden="true">!</span>
+                        <div class="bot-matter-info">
+                          <div class="bot-matter-top">
+                            <strong class="bot-matter-title">{q.text}</strong>
+                          </div>
+                          <div class="bot-matter-sub">
+                            <span class="bot-matter-status is-attention">需要关注</span>
+                            {" · "}点击在聊天中回复
+                          </div>
+                        </div>
+                      </button>
+                    }</For>
+                  </div>
+                </Show>
+
+                {/* Date-grouped Matters List (今天 / 昨天 / 更早) */}
+                <For each={groupedMatters()} fallback={
+                  <Show when={incoming().length === 0 && standaloneQuestions().length === 0}>
+                    <div class="bot-sidebar-empty">
+                      <strong>{matters().length > 0 ? "没有匹配的事项" : "暂无事项"}</strong>
+                      <p>{matters().length > 0 ? "试试切换筛选条件或清空搜索词。" : `在左侧和 ${props.bot.name} 沟通，所有需要执行的工作都会自动派单并按需求归类到这里。`}</p>
+                    </div>
+                  </Show>
+                }>{group =>
+                  <section class="bot-date-group">
+                    <div class="bot-date-heading">{group.label}</div>
+                    <For each={group.items}>{matter => {
+                      const st = () => resolveMatterStatus(props.bot, matter.tasks);
+                      const latest = () => matter.tasks.at(-1)!;
+                      const summary = () => taskSummaryText(latest());
+                      return (
+                        <button
+                          type="button"
+                          class="bot-matter-row bot-track-row"
+                          onClick={() => props.onSelectMatter(matter.id)}
+                        >
+                          <span class={["bot-matter-thumb", "is-" + st().kind]} aria-hidden="true">
+                            <Show when={st().kind === "running"}><span class="bot-thumb-spinner" /></Show>
+                            <Show when={st().kind === "attention"}><span class="bot-thumb-alert">!</span></Show>
+                            <Show when={st().kind === "done"}><IconCheck size={14} /></Show>
+                            <Show when={st().kind === "error"}><span class="bot-thumb-alert">!</span></Show>
+                            <Show when={matter.tasks.length > 1}>
+                              <span class="bot-thumb-count">{matter.tasks.length}</span>
+                            </Show>
+                          </span>
+                          <div class="bot-matter-info">
+                            <div class="bot-matter-top">
+                              <strong class="bot-matter-title">{matter.title}</strong>
+                              <span class="bot-matter-clock" aria-hidden="true"><IconClock size={12} /></span>
+                            </div>
+                            <div class="bot-matter-sub">
+                              <span class={["bot-matter-status", "is-" + st().kind]}>{st().label}</span>
+                              <Show when={summary()}>
+                                {" · "}{summary().slice(0, 120)}
+                              </Show>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    }}</For>
+                  </section>
+                }</For>
+
+                <Show when={olderTasks() > 0}>
+                  <button type="button" class="bot-load-more" onClick={() => void loadOlder("tasks").catch(notifyError)}>更早的工作</button>
+                </Show>
+              </Show>
+
+              {/* Tab 2: 记忆 */}
+              <Show when={props.tab === "memory"}>
+                <MemoryPanel bot={props.bot} />
+              </Show>
+
+              {/* Tab 3: 自定义 */}
+              <Show when={props.tab === "settings"}>
+                <Settings bot={props.bot} close={() => props.onTabChange("activity")} embedded />
+              </Show>
+            </div>
+          </>
+        }
+      >
+        {matter => renderMatterDetail(matter())}
+      </Show>
     </aside>
   );
 }
 
-function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyConsumed?: () => void }) {
+/* ==========================================================================
+   Bot Conversation Pane (Left Column — Dot-inspired Clean Chat)
+   ========================================================================== */
+function Conversation(props: {
+  bot: View;
+  pendingReply?: ReplyTarget;
+  onReplyConsumed?: () => void;
+  onFocusMatter: (matterId: string) => void;
+}) {
   const id = props.bot.id;
   const draftKey = "nova.bot.draft." + id;
   const requestKey = "nova.bot.request." + id;
   const desktop = localBots();
   const targetScope = pairedBotTarget();
   let requestId = (desktop ? localStorage.getItem(requestKey) : drafts.get(id)?.request) ?? uuid();
-  // A reload can race the response after the request was already committed.
   if (props.bot.lines.some(l => l.id === requestId) || props.bot.inbox?.some(q => q.id === requestId)) {
     if (desktop) {
       localStorage.removeItem(draftKey);
@@ -718,7 +1190,7 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
   const attach = createImageAttachments();
   const attachments = attach.images, setAttachments = attach.set;
   const [replyMenu, setReplyMenu] = createSignal("");
-  const [sent, setSent] = createSignal<{key: string; text: string; files: SessionInput["images"]; model?: SessionProfile; target?: ReplyTarget}[]>([]);
+  const [sent, setSent] = createSignal<{ key: string; text: string; files: SessionInput["images"]; model?: SessionProfile; target?: ReplyTarget }[]>([]);
   const [replyTo, setReplyTo] = createSignal<ReplyTarget | undefined>(undefined);
   const [submitting, setSubmitting] = createSignal(false);
   const [stopping, setStopping] = createSignal(false);
@@ -742,7 +1214,7 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
     const el = composerInput;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = Math.min(160, Math.max(36, el.scrollHeight)) + "px";
+    el.style.height = Math.min(160, Math.max(34, el.scrollHeight)) + "px";
   };
   createEffect(draft, () => { queueMicrotask(resizeComposer); });
   const update = (v: string) => {
@@ -759,12 +1231,10 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
     if (v && !sensitive(v)) localStorage.setItem(draftKey, v);
     else localStorage.removeItem(draftKey);
   };
-  // An ACK-lost draft can predate the 32 loaded lines. Never resend it or
-  // clear a draft the user has since edited while this host lookup is pending.
-  const restoredRequest=requestId, restoredText=draft();
-  if(desktop && restoredText) void storedUserLine(id,restoredRequest).then(committed=>{
-    if(committed && requestId===restoredRequest && draft()===restoredText) update("");
-  }).catch(()=>{/* a storage error must not erase the draft */});
+  const restoredRequest = requestId, restoredText = draft();
+  if (desktop && restoredText) void storedUserLine(id, restoredRequest).then(committed => {
+    if (committed && requestId === restoredRequest && draft() === restoredText) update("");
+  }).catch(() => {});
   const pickReply = (target: ReplyTarget) => {
     setReplyMenu("");
     setReplyTo(target);
@@ -787,7 +1257,13 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
       if (cleared) return;
       cleared = true;
       stick = true;
-      if (files.length) setSent(prev => [...prev, { key, text: input, model, files, target }]);
+      if (files.length) {
+        const imageUrls = files
+          .filter(f => f.mimeType?.startsWith("image/") && f.data)
+          .map(f => `data:${f.mimeType};base64,${f.data}`);
+        if (imageUrls.length) sentImagePreviews.set(key, imageUrls);
+        setSent(prev => [...prev, { key, text: input, model, files, target }]);
+      }
       if (requestId === key && draft() === input && session === remoteSession()) update("");
       if (attachments() === files) setAttachments([]);
       if (override() === model) setOverride(undefined);
@@ -854,23 +1330,20 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
       }
     } catch (e) {
       if (session === remoteSession() && !cleared) setSendError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSubmitting(false);
-    }
+    } finally { setSubmitting(false); }
   };
-  // Retain unconfirmed uploads separately from the next editable draft.
   createEffect(() => {
     if (!desktop && (targetScope !== pairedBotTarget() || !readyToWrite(id))) return;
     return sent().flatMap(info => {
       const turn = props.bot.lines.find(l => l.id === info.key);
       if (!turn || props.bot.pending === info.key ||
-          (!turn.filesForwarded && props.bot.tasks.some(t => t.request === info.key && t.phase === "starting"))) return [];
-      return [{info, forwarded: !!turn.filesForwarded}];
+        (!turn.filesForwarded && props.bot.tasks.some(t => t.request === info.key && t.phase === "starting"))) return [];
+      return [{ info, forwarded: !!turn.filesForwarded }];
     });
   }, settled => {
     if (!settled?.length) return;
     setSent(prev => prev.filter(item => !settled.some(s => s.info.key === item.key)));
-    for (const {info, forwarded} of settled) {
+    for (const { info, forwarded } of settled) {
       if (forwarded) continue;
       if (!draft() && !attachments().length && !replyTo()) {
         update(info.text); setAttachments(info.files); setOverride(info.model); setReplyTo(info.target);
@@ -964,6 +1437,7 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
     update(text);
     composerInput?.focus();
   };
+
   return <>
     <div class="bot-history" role="log" ref={history} onScroll={() => {
       if (!history.clientHeight || pageBusy()) return;
@@ -985,146 +1459,201 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
       <div class="bot-history-inner" ref={historyInner}>
         <Show when={!props.bot.lines.length}>
           <div class="bot-empty">
-            <div class="bot-empty-avatar" aria-hidden="true">{Array.from(props.bot.name)[0] || "B"}</div>
+            <DotMascot name={props.bot.name} />
             <h3>和 {props.bot.name} 聊聊</h3>
-            <p>随时讨论想法、记录长期偏好，或直接把事情派发到独立工作会话执行。</p>
+            <p>随时沟通想法、查询历史会话，或把需要处理的工作直接交给我派单并跟踪任务链。</p>
             <div class="bot-empty-suggestions">
-              <button type="button" onClick={() => applySuggestion("帮我整理一下今天要做的事情")}>整理待办</button>
+              <button type="button" onClick={() => applySuggestion("帮我查一下最近的相关历史会话")}>查历史会话</button>
               <button type="button" onClick={() => applySuggestion("我们先随便聊聊一个新想法")}>聊聊想法</button>
-              <button type="button" onClick={() => applySuggestion("请开一个新的工作会话帮我处理：")}>派发任务</button>
+              <button type="button" onClick={() => applySuggestion("帮我排查并处理：")}>派发新事项</button>
             </div>
           </div>
         </Show>
         <Show when={moreLines()}><button class="bot-load-more" onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
-      <For each={rows()}>{(l, idx) =>
-        <div
-          class={["bot-msg-row", "bot-msg-row-" + l.role, { "bot-show-actions": replyMenu() === l.id, "is-latest-assistant": l.role === "assistant" && idx() === rows().length - 1 }]}
-          data-line-id={l.id}
-        >
-          <Show when={l.role === "user"}>
-            <div class="bot-user-actions">
-              <button
-                type="button"
-                class="bot-msg-action bot-reply-btn"
-                aria-label="回复"
-                title="引用回复此消息"
-                onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
-              ><ReplyIcon /></button>
-            </div>
-          </Show>
-          <article tabindex={0}
-            onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") {e.preventDefault(); setReplyMenu(l.id);} if (e.key === "Escape") setReplyMenu(""); }} class={["bot-" + l.role, {"bot-show-actions": replyMenu() === l.id, "bot-work-update": !!l.workUpdate}]}
-            onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
-            onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }}>
-            <Show when={l.replyTo}>{ref =>
-              <div class="bot-quote-ref">
-                {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
-                  ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
-              </div>
-            }</Show>
-            <div class="bot-msg-body">
-              <Show when={l.role !== "user"} fallback={l.text}>
-                <Markdown text={l.text} />
+        <For each={rows()}>{(l, idx) => {
+          const prevSameRole = () => idx() > 0 && rows()[idx() - 1]?.role === l.role;
+          const linkedTask = () => l.task ? props.bot.tasks.find(t => t.id === l.task) : undefined;
+          const previews = () => sentImagePreviews.get(l.id) ?? [];
+          return (
+            <div
+              class={[
+                "bot-msg-row",
+                "bot-msg-row-" + l.role,
+                {
+                  "is-grouped": prevSameRole(),
+                  "bot-show-actions": replyMenu() === l.id,
+                  "is-latest-assistant": l.role === "assistant" && idx() === rows().length - 1,
+                },
+              ]}
+              data-line-id={l.id}
+            >
+              <Show when={l.role === "user"}>
+                <div class="bot-user-stack">
+                  <Show when={previews().length > 0}>
+                    <div class="bot-user-images">
+                      <For each={previews()}>{src =>
+                        <img class="bot-user-image" src={src} alt="上传图片" />
+                      }</For>
+                    </div>
+                  </Show>
+                  <div class="bot-user-bubble-line">
+                    <div class="bot-user-actions">
+                      <button
+                        type="button"
+                        class="bot-msg-action bot-reply-btn"
+                        aria-label="回复"
+                        title="引用回复此消息"
+                        onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
+                      ><ReplyIcon /></button>
+                    </div>
+                    <article
+                      tabindex={0}
+                      onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l.id); } if (e.key === "Escape") setReplyMenu(""); }}
+                      class={["bot-user", { "bot-show-actions": replyMenu() === l.id }]}
+                      onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
+                      onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }}
+                    >
+                      <Show when={l.replyTo}>{ref =>
+                        <div class="bot-quote-ref">
+                          {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
+                            ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
+                        </div>
+                      }</Show>
+                      <div class="bot-msg-body">{l.text}</div>
+                      <Show when={!!l.attachmentCount && previews().length === 0}>
+                        <div class="bot-attach-pill">📎 {l.attachmentCount} 个附件</div>
+                      </Show>
+                    </article>
+                  </div>
+                </div>
               </Show>
-            </div>
-            <Show when={!!l.retryRequest && props.bot.lines.find(item => item.id === l.retryRequest && item.role === "user")}>{original =>
-              <div class="bot-msg-footer">
-                <button class="bot-link" disabled={!!draft() || !!replyTo() || submitting()}
-                  onClick={() => {
-                    update(original().text);
-                    setReplyTo(original().replyTo);
-                    composerInput?.focus();
-                  }}>重新填入原消息</button>
-              </div>
-            }</Show>
-            <Show when={l.routeChoices}>{choice => {
-              const state = () => routeChoiceResolution(l.id);
-              const busyNow = () => submitting() || (!desktop && !readyToWrite(id));
-              return (
-                <div class="bot-route-options" aria-label="选择要追加的工作">
-                  <For each={choice().candidates}>{target =>
+
+              <Show when={l.role === "assistant"}>
+                <div class="bot-assistant-bubble-line">
+                  <article
+                    tabindex={0}
+                    onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l.id); } if (e.key === "Escape") setReplyMenu(""); }}
+                    class={["bot-assistant", { "bot-show-actions": replyMenu() === l.id, "bot-work-update": !!l.workUpdate }]}
+                    onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
+                    onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }}
+                  >
+                    <Show when={l.replyTo}>{ref =>
+                      <div class="bot-quote-ref">
+                        {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
+                          ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
+                      </div>
+                    }</Show>
+                    <div class="bot-msg-body"><Markdown text={l.text} /></div>
+                    <Show when={!!l.retryRequest && props.bot.lines.find(item => item.id === l.retryRequest && item.role === "user")}>{original =>
+                      <div class="bot-msg-footer">
+                        <button class="bot-link" disabled={!!draft() || !!replyTo() || submitting()}
+                          onClick={() => {
+                            update(original().text);
+                            setReplyTo(original().replyTo);
+                            composerInput?.focus();
+                          }}>重新填入原消息</button>
+                      </div>
+                    }</Show>
+                    <Show when={l.routeChoices}>{choice => {
+                      const st = () => routeChoiceResolution(l.id);
+                      const busyNow = () => submitting() || (!desktop && !readyToWrite(id));
+                      return (
+                        <div class="bot-route-options" aria-label="选择要追加的工作">
+                          <For each={choice().candidates}>{target =>
+                            <button
+                              type="button"
+                              class={{ "is-chosen": st().chosenId === target.id }}
+                              disabled={st().answered || busyNow()}
+                              onClick={() => void chooseRouteOption(choice(), target)}
+                            >{target.title}</button>
+                          }</For>
+                        </div>
+                      );
+                    }}</Show>
+                    <For each={l.historyMatches}>{match =>
+                      <button type="button" class="bot-history-hit" onClick={() => void activateTab(match.id, { exactThread: true }).catch(notifyError)}>
+                        <strong>{match.title} ↗</strong>
+                        <Show when={match.snippet}><small>{match.snippet}</small></Show>
+                      </button>
+                    }</For>
+                    <Show when={l.askForm}>{form =>
+                      <AskFormCard
+                        form={form()}
+                        disabled={submitting()}
+                        alreadySubmitted={!!props.bot.tasks.find(t => t.id === l.task)?.answeredBy ||
+                          props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id) ||
+                          props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
+                        onSubmit={async text => {
+                          if (!await send(id, text, undefined, uuid(), [], {
+                            kind: "message",
+                            id: l.id,
+                            role: l.role,
+                            snippet: l.text.slice(0, 100),
+                            task: l.task ?? l.topicTask,
+                          }, () => {})) throw Error("本次回答未发送，请重试。");
+                        }}
+                      />
+                    }</Show>
+                  </article>
+                  <div class="bot-msg-actions">
                     <button
                       type="button"
-                      class={{ "is-chosen": state().chosenId === target.id }}
-                      disabled={state().answered || busyNow()}
-                      onClick={() => void chooseRouteOption(choice(), target)}
-                    >{target.title}</button>
-                  }</For>
+                      class="bot-msg-action bot-reply-btn"
+                      aria-label="回复"
+                      title="引用回复此消息"
+                      onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
+                    ><ReplyIcon /></button>
+                    <button
+                      type="button"
+                      class={["bot-msg-action", { "is-copied": copiedId() === l.id }]}
+                      aria-label="复制"
+                      title={copiedId() === l.id ? "已复制" : "复制消息内容"}
+                      onClick={() => copyMessage(l.id, l.text)}
+                    >
+                      <Show when={copiedId() === l.id} fallback={<CopyIcon />}>
+                        <CheckIcon />
+                      </Show>
+                    </button>
+                  </div>
                 </div>
-              );
-            }}</Show>
-            <For each={l.historyMatches}>{match =>
-              <button type="button" class="bot-history-hit" onClick={() => void activateTab(match.id, { exactThread: true }).catch(notifyError)}>
-                <strong>{match.title} ↗</strong>
-                <Show when={match.snippet}><small>{match.snippet}</small></Show>
-              </button>
-            }</For>
-            <Show when={l.askForm}>{form =>
-              <AskFormCard
-                form={form()}
-                disabled={submitting()}
-                alreadySubmitted={!!props.bot.tasks.find(t => t.id === l.task)?.answeredBy ||
-                  props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id) ||
-                  props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
-                onSubmit={async text => {
-                  if (!await send(id, text, undefined, uuid(), [], {
-                    kind: "message",
-                    id: l.id,
-                    role: l.role,
-                    snippet: l.text.slice(0, 100),
-                    task: l.task ?? l.topicTask,
-                  }, () => {})) throw Error("本次回答未发送，请重试。");
-                }}
-              />
-            }</Show>
-            <Show when={l.role === "assistant"}>
-              <div class="bot-msg-toolbar">
-                <Show when={props.bot.tasks.find(t => t.id === l.task && t.linked)}>{task =>
-                  <button type="button" class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
-                }</Show>
-                <div class="bot-msg-actions">
-                  <button
-                    type="button"
-                    class="bot-msg-action bot-reply-btn"
-                    aria-label="回复"
-                    title="引用回复此消息"
-                    onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
-                  ><ReplyIcon /><span>回复</span></button>
-                  <button
-                    type="button"
-                    class={["bot-msg-action", { "is-copied": copiedId() === l.id }]}
-                    aria-label="复制"
-                    title="复制消息内容"
-                    onClick={() => copyMessage(l.id, l.text)}
-                  >
-                    <Show when={copiedId() === l.id} fallback={<><CopyIcon /><span>复制</span></>}>
-                      <CheckIcon /><span>已复制</span>
+                <Show when={linkedTask()}>{task =>
+                  <div class="bot-msg-links">
+                    <button
+                      type="button"
+                      class="bot-matter-chip"
+                      title="在右侧查看任务链进度"
+                      onClick={() => props.onFocusMatter(taskMatter(task()).id)}
+                    >
+                      <span>{taskMatter(task()).title}</span>
+                    </button>
+                    <Show when={task().linked}>
+                      <button type="button" class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
                     </Show>
-                  </button>
-                </div>
-              </div>
-            </Show>
+                  </div>
+                }</Show>
+              </Show>
+            </div>
+          );
+        }}</For>
+        <For each={props.bot.inbox ?? []}>{item =>
+          <article class="bot-user bot-enqueued" data-line-id={item.id}>
+            <div class="bot-msg-body">{item.text}</div><small>已收到</small>
           </article>
-        </div>
-      }</For>
-      <For each={props.bot.inbox ?? []}>{item =>
-        <article class="bot-user bot-enqueued" data-line-id={item.id}>
-          <div class="bot-msg-body">{item.text}</div><small>已收到</small>
-        </article>
-      }</For>
-      <Show when={props.bot.pending}>
-        <Show when={live()?.preview}>
-          <article class="bot-assistant bot-live-stream" aria-live="polite">
-            <div class="bot-msg-body"><Markdown text={live()!.preview!} /></div>
-          </article>
-        </Show>
-        <div class="bot-pending-pill" aria-live="polite">
-          <span class="bot-pulse-dot" />
-          <span>{live()?.phase || "已收到，正在处理…"}</span>
-        </div>
+        }</For>
+        <Show when={props.bot.pending}>
+          <Show when={live()?.preview}>
+            <article class="bot-assistant bot-live-stream" aria-live="polite">
+              <div class="bot-msg-body"><Markdown text={live()!.preview!} /></div>
+            </article>
+          </Show>
+          <div class="bot-pending-pill" aria-live="polite">
+            <span class="bot-pulse-dot" />
+            <span>{live()?.phase || "已收到，正在处理…"}</span>
+          </div>
         </Show>
       </div>
     </div>
+
     <Show when={requests().length > 0 || props.bot.tasks.some(t => t.linked && waiting().includes(t.id) && !requests().some(p => p.threadId === t.id))}>
       <div class="bot-requests-wrap">
         <div class="bot-requests">
@@ -1161,6 +1690,7 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
         </div>
       </div>
     </Show>
+
     <div class="bot-composer-wrap">
       <Show when={scrolledUp()}>
         <button type="button" class="bot-scroll-bottom" onClick={() => scrollToBottom(true)} aria-label="回到底部">↓ 回到最新</button>
@@ -1176,25 +1706,34 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
         }</Show>
         <ImageAttachmentStrip images={attachments()} onRemove={attach.remove} />
         <div class="bot-row bot-composer-bar">
-          <button type="button" class="bot-icon-btn" aria-label="添加附件" title="添加图片或文件" onClick={() => void attach.pickFiles().catch(notifyError)}><IconPlus size={21} /></button>
-          <textarea ref={composerInput} aria-label="Bot 消息" value={draft()} rows={1} maxlength={12000} placeholder={`给 ${props.bot.name} 发消息…`}
-          onPaste={attach.onPaste} onInput={e => update(e.currentTarget.value)}
-          onKeyDown={e => {
-            if (e.key === "Escape" && replyTo()) {
-              e.preventDefault();
-              setReplyTo(undefined);
-              return;
-            }
-            if (e.key === "Enter" && !e.isComposing && !e.shiftKey) {
-              e.preventDefault(); e.stopPropagation();
-              if (!e.repeat) void submit();
-            }
-          }} />
+          <button type="button" class="bot-icon-btn bot-attach-btn" aria-label="添加附件" title="添加图片或文件" onClick={() => void attach.pickFiles().catch(notifyError)}><IconPlus size={20} /></button>
+          <textarea
+            ref={composerInput}
+            aria-label="Bot 消息"
+            value={draft()}
+            rows={1}
+            maxlength={12000}
+            placeholder="发送消息"
+            onPaste={attach.onPaste}
+            onInput={e => update(e.currentTarget.value)}
+            onKeyDown={e => {
+              if (e.key === "Escape" && replyTo()) {
+                e.preventDefault();
+                setReplyTo(undefined);
+                return;
+              }
+              if (e.key === "Enter" && !e.isComposing && !e.shiftKey) {
+                e.preventDefault(); e.stopPropagation();
+                if (!e.repeat) void submit();
+              }
+            }}
+          />
           <Show when={props.bot.pending}>
             <button
               type="button"
               class="bot-stop-btn"
               aria-label="停止回复"
+              title="停止回复"
               disabled={(!desktop && !readyToWrite(id)) || stopping()}
               onClick={() => {
                 if (stopping()) return;
@@ -1203,24 +1742,30 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
               }}
             ><IconStop size={11} /></button>
           </Show>
-          <button class="bot-primary bot-send-btn" aria-label="发送给 Bot" title="发送"
+          <button
+            class="bot-primary bot-send-btn"
+            aria-label="发送给 Bot"
+            title="发送"
             disabled={(!desktop && !readyToWrite(id)) || (!draft().trim() && !attachments().length) || submitting()}
-            onClick={() => void submit()}><IconSend size={18} /></button>
+            onClick={() => void submit()}
+          ><IconSend size={16} /></button>
         </div>
       </div>
     </div>
   </>;
 }
 
-const DEFAULT_PANE_WIDTH = 368;
-const MIN_PANE_WIDTH = 280;
-const MAX_PANE_WIDTH = 640;
+const DEFAULT_SPLIT_WIDTH = 640;
+const MIN_SPLIT_WIDTH = 440;
+const MAX_SPLIT_WIDTH = 1080;
+const MIN_SIDEBAR_WIDTH = 248;
+const MAX_SIDEBAR_WIDTH = 460;
 
-function readSavedWidth(key: string): number | null {
+function readSavedWidth(key: string, min: number, max: number): number | null {
   try {
     const raw = localStorage.getItem(key);
     const n = raw ? Number(raw) : NaN;
-    return Number.isFinite(n) && n >= MIN_PANE_WIDTH && n <= MAX_PANE_WIDTH ? n : null;
+    return Number.isFinite(n) && n >= min && n <= max ? n : null;
   } catch {
     return null;
   }
@@ -1235,12 +1780,20 @@ function RemoteReadError() {
   </Show>;
 }
 
+/* ==========================================================================
+   Individual Bot Pane: Left = Chat Window, Right = Always-on Dot Matters Sidebar
+   ========================================================================== */
 function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
-  const [view, setView] = createSignal<"chat" | "matters" | "settings" | "memory">("chat");
-  const [dismissed, setDismissed] = createSignal(false);
+  const [rightTab, setRightTab] = createSignal<"activity" | "memory" | "settings">("activity");
+  const [selectedMatterId, setSelectedMatterId] = createSignal("");
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = createSignal(true);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = createSignal(false);
   const [pendingReply, setPendingReply] = createSignal<ReplyTarget | undefined>(undefined);
   const widthKey = () => "nova.bot.paneWidth." + props.id;
-  const [paneWidth, setPaneWidth] = createSignal<number | null>(readSavedWidth(widthKey()));
+  const sidebarKey = () => "nova.bot.sidebarWidth." + props.id;
+  const [paneWidth, setPaneWidth] = createSignal<number | null>(readSavedWidth(widthKey(), MIN_SPLIT_WIDTH, MAX_SPLIT_WIDTH));
+  const [sidebarWidth, setSidebarWidth] = createSignal<number | null>(readSavedWidth(sidebarKey(), MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+
   const bot = () => getBotView(props.id);
   const displayName = () => bot()?.name || directory().find(d => d.id === props.id)?.name || "Bot";
   const matterCount = createMemo(() => {
@@ -1248,7 +1801,6 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     return b ? workMatters(b.tasks).length + pendingMessages(b).length + openQuestions(b).filter(q => !q.topicTask).length : 0;
   });
   const memoryCount = createMemo(() => {
-    // Paired viewers receive memory only on demand while that page is open.
     const b = localBots() && bots().find(row => row.id === props.id);
     if (!b) return 0;
     const now = Date.now();
@@ -1257,26 +1809,48 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   const hasWaitingMatter = createMemo(() => {
     const b = bot();
     if (!b) return false;
-    return openQuestions(b).length > 0 || workMatters(b.tasks).some(m => m.tasks.at(-1)?.phase === "waiting") || b.tasks.some(t =>
-      t.approval
-      || waiting().includes(t.id)
-      || state.permissions.some(p => p.threadId === t.id));
+    return openQuestions(b).length > 0 || workMatters(b.tasks).some(m => resolveMatterStatus(b, m.tasks).kind === "attention");
   });
 
   createEffect(() => props.id, () => {
-    setView("chat");
+    setRightTab("activity");
+    setSelectedMatterId("");
+    setMobileDrawerOpen(false);
     setPendingReply(undefined);
-    setPaneWidth(readSavedWidth(widthKey()));
+    setPaneWidth(readSavedWidth(widthKey(), MIN_SPLIT_WIDTH, MAX_SPLIT_WIDTH));
+    setSidebarWidth(readSavedWidth(sidebarKey(), MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
   });
+
+  const mql = matchMedia("(max-width: 720px)");
+  const checkNarrow = () => setNarrow(mql.matches || window.innerWidth <= 720 || document.documentElement.hasAttribute("data-mobile"));
+  const [narrow, setNarrow] = createSignal(mql.matches || window.innerWidth <= 720 || document.documentElement.hasAttribute("data-mobile"));
+  mql.addEventListener("change", checkNarrow);
+  window.addEventListener("resize", checkNarrow);
+  onCleanup(() => {
+    mql.removeEventListener("change", checkNarrow);
+    window.removeEventListener("resize", checkNarrow);
+  });
+
+  const sidebarOpen = () => narrow() ? mobileDrawerOpen() : desktopSidebarOpen();
+  const toggleSidebar = () => {
+    if (narrow()) setMobileDrawerOpen(v => !v);
+    else setDesktopSidebarOpen(v => !v);
+  };
+  const openRightTab = (tab: "activity" | "memory" | "settings", matterId?: string) => {
+    setRightTab(tab);
+    if (matterId !== undefined) setSelectedMatterId(matterId);
+    if (narrow()) setMobileDrawerOpen(true);
+    else setDesktopSidebarOpen(true);
+  };
 
   const startResize = (e: PointerEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();
     const startX = e.clientX;
     const target = (e.currentTarget as HTMLElement).parentElement;
-    const startW = target ? target.getBoundingClientRect().width : (paneWidth() ?? DEFAULT_PANE_WIDTH);
+    const startW = target ? target.getBoundingClientRect().width : (paneWidth() ?? DEFAULT_SPLIT_WIDTH);
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(MIN_PANE_WIDTH, Math.min(MAX_PANE_WIDTH, Math.round(startW + ev.clientX - startX)));
+      const next = Math.max(MIN_SPLIT_WIDTH, Math.min(MAX_SPLIT_WIDTH, Math.round(startW + ev.clientX - startX)));
       setPaneWidth(next);
     };
     const onUp = () => {
@@ -1289,27 +1863,94 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     window.addEventListener("pointerup", onUp);
   };
 
-  const navTabs = () => (
-    <div class="bot-nav-tabs" role="group" aria-label="Bot 视图">
-      <button type="button" aria-pressed={view() === "chat" ? "true" : "false"} class={{ active: view() === "chat" }} onClick={() => setView("chat")}>
-        <span class="bot-nav-label">聊天</span>
-      </button>
-      <button type="button" aria-pressed={view() === "matters" ? "true" : "false"} class={{ active: view() === "matters" }} onClick={() => { setDismissed(false); setView("matters"); }}>
-        <span class="bot-nav-label">事项</span>
-        <Show when={matterCount() > 0}>
-          <span class={["bot-nav-badge", { "is-waiting": hasWaitingMatter() }]} aria-hidden="true"><span>{matterCount()}</span></span>
+  const startSidebarResize = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const aside = (e.currentTarget as HTMLElement).nextElementSibling as HTMLElement | null;
+    const startW = aside ? aside.getBoundingClientRect().width : (sidebarWidth() ?? 340);
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(startW - (ev.clientX - startX))));
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const w = sidebarWidth();
+      if (w) try { localStorage.setItem(sidebarKey(), String(w)); } catch {}
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const paneHeader = () => (
+    <header class="bot-row bot-header">
+      <div class="bot-header-identity">
+        <span class="bot-avatar" aria-hidden="true">{Array.from(displayName())[0] || "B"}</span>
+        <strong class="bot-header-name" title={displayName()}>{displayName()}</strong>
+        <Show when={bot()}>
+          <button
+            type="button"
+            class="bot-brain-badge"
+            title={"当前对话大脑 · " + brainSummary(bot()) + "（点击在右侧切换）"}
+            onClick={() => openRightTab("settings")}
+          >{brainBadgeLabel(bot())}</button>
         </Show>
-      </button>
-      <button type="button" aria-pressed={view() === "memory" ? "true" : "false"} class={{ active: view() === "memory" }} onClick={() => setView("memory")}>
-        <span class="bot-nav-label">记忆</span>
-        <Show when={memoryCount() > 0}>
-          <span class="bot-nav-badge" aria-hidden="true"><span>{memoryCount()}</span></span>
+      </div>
+      <div class="bot-mobile-switcher">
+        <select aria-label="选择 Bot" value={props.id} onChange={e => {
+          const nextId = e.currentTarget.value;
+          if (nextId && nextId !== props.id) {
+            if (localBots()) {
+              closeBotPane(props.id);
+              select(nextId);
+            } else {
+              select(nextId);
+            }
+          }
+        }}>
+          <For each={directory()}>{item => <option value={item.id} selected={item.id === props.id}>{item.name}</option>}</For>
+        </select>
+        <button type="button" class="bot-icon-btn" aria-label="创建 Bot" title="创建 Bot" onClick={() => openCreateBotPane()}><IconPlus size={15} /></button>
+      </div>
+      <div class="bot-header-actions">
+        <Show when={bot()}>
+          <button
+            type="button"
+            class={["bot-matters-trigger", { active: sidebarOpen(), "is-collapsed-desktop": !desktopSidebarOpen(), "is-open-desktop": !narrow() && desktopSidebarOpen() }]}
+            aria-label="事项"
+            title={sidebarOpen() ? "收起右侧事项栏" : "展开右侧事项栏"}
+            onClick={() => {
+              if (narrow()) {
+                setRightTab("activity");
+                setMobileDrawerOpen(v => !v);
+              } else {
+                setDesktopSidebarOpen(v => !v);
+              }
+            }}
+          >
+            <IconPanelRight size={15} />
+            <span class="bot-matters-trigger-label">事项</span>
+            <Show when={matterCount() > 0}>
+              <span class={["bot-nav-badge", { "is-waiting": hasWaitingMatter() }]}><span>{matterCount()}</span></span>
+            </Show>
+          </button>
+          <button
+            type="button"
+            class="bot-mobile-mem-btn"
+            onClick={() => openRightTab("memory", "")}
+          >记忆</button>
         </Show>
-      </button>
-      <button type="button" aria-pressed={view() === "settings" ? "true" : "false"} class={{ active: view() === "settings" }} onClick={() => setView("settings")}>
-        <span class="bot-nav-label">管理</span>
-      </button>
-    </div>
+        <button type="button" class="bot-back" onClick={() => setCollapsed(true)}>工作区</button>
+        <button
+          type="button"
+          class="bot-icon-btn"
+          title={props.single ? "退出 Bot 模式" : "关闭此 Bot 分屏"}
+          aria-label={props.single ? "退出 Bot 模式" : `关闭 ${bot()?.name || "Bot"} 分屏`}
+          onClick={() => closeBotPane(props.id)}
+        ><IconX size={15} /></button>
+      </div>
+    </header>
   );
 
   return (
@@ -1320,76 +1961,69 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
       data-bot-pane={props.id}
       onPointerDown={() => setBotId(props.id)}
     >
-      <header class="bot-row bot-header">
-        <div class="bot-header-identity">
-          <span class="bot-avatar" aria-hidden="true">{Array.from(displayName())[0] || "B"}</span>
-          <strong class="bot-header-name" title={displayName()}>{displayName()}</strong>
-          <Show when={bot()}>
-            <button
-              type="button"
-              class="bot-brain-badge"
-              title={"当前对话大脑 · " + brainSummary(bot()) + "（点击切换）"}
-              onClick={() => setView(v => v === "settings" ? "chat" : "settings")}
-            >{brainBadgeLabel(bot())}</button>
-          </Show>
-        </div>
-        <div class="bot-mobile-switcher">
-          <select aria-label="选择 Bot" value={props.id} onChange={e => {
-            const nextId = e.currentTarget.value;
-            if (nextId && nextId !== props.id) {
-              if (localBots()) {
-                closeBotPane(props.id);
-                select(nextId);
-              } else {
-                select(nextId);
-              }
-            }
-          }}>
-            <For each={directory()}>{item => <option value={item.id} selected={item.id === props.id}>{item.name}</option>}</For>
-          </select>
-          <button type="button" class="bot-icon-btn" aria-label="创建 Bot" title="创建 Bot" onClick={() => openCreateBotPane()}><IconPlus size={15} /></button>
-        </div>
-        <Show when={props.fullStage && bot()}>
-          <div class="bot-header-nav">{navTabs()}</div>
-        </Show>
-        <div class="bot-header-actions">
-          <button type="button" class="bot-back" onClick={() => setCollapsed(true)}>工作区</button>
-          <button
-            type="button"
-            class="bot-icon-btn"
-            title={props.single ? "退出 Bot 模式" : "关闭此 Bot 分屏"}
-            aria-label={props.single ? "退出 Bot 模式" : `关闭 ${bot()?.name || "Bot"} 分屏`}
-            onClick={() => closeBotPane(props.id)}
-          ><IconX size={15} /></button>
-        </div>
-      </header>
-      <RemoteReadError />
-      <Show when={bot() && !localBots() && !readyToWrite(props.id) && !notice()}>
-        <small class="bot-reconnect-hint" role="status">正在重新连接目标机，草稿已保留。</small>
-      </Show>
-      <Show when={bot()?.id} keyed fallback={<Show when={!notice()}><p class="bot-loading">正在读取目标机 Bot…</p></Show>}>
-        {id => <>
-          <div class={["bot-row", "bot-nav", { "bot-nav-mobile-only": props.fullStage }]}>
-            {navTabs()}
-          </div>
-          <Show when={view() === "settings"}><Settings bot={bot()} close={() => setView("chat")} /></Show>
-          <Show when={view() === "memory"}><MemoryPanel bot={bot()!} close={() => setView("chat")} /></Show>
-          <div class="bot-body" hidden={view() === "settings" || view() === "memory"}>
-          <div class="bot-conversation" data-bot={id}>
-            <Conversation
+      <Show when={bot()?.id} keyed fallback={
+        <>
+          {paneHeader()}
+          <RemoteReadError />
+          <Show when={!notice()}><p class="bot-loading">正在读取目标机 Bot…</p></Show>
+        </>
+      }>
+        {id => (
+          <div class="bot-body">
+            {/* LEFT COLUMN: Clean Dot-style Bot Chat Window */}
+            <div class="bot-chat-column">
+              {paneHeader()}
+              <RemoteReadError />
+              <Show when={bot() && !localBots() && !readyToWrite(props.id) && !notice()}>
+                <small class="bot-reconnect-hint" role="status">正在重新连接目标机，草稿已保留。</small>
+              </Show>
+              <div class="bot-conversation" data-bot={id}>
+                <Conversation
+                  bot={bot()!}
+                  pendingReply={pendingReply()}
+                  onReplyConsumed={() => setPendingReply(undefined)}
+                  onFocusMatter={matterId => openRightTab("activity", matterId)}
+                />
+              </div>
+            </div>
+
+            {/* Subtle resizable divider between Chat and Right Matters Sidebar */}
+            <Show when={desktopSidebarOpen()}>
+              <div
+                class="bot-sidebar-resizer"
+                title="拖动调整事项栏宽度（双击重置）"
+                onPointerDown={startSidebarResize}
+                onDblClick={() => {
+                  setSidebarWidth(null);
+                  try { localStorage.removeItem(sidebarKey()); } catch {}
+                }}
+              />
+            </Show>
+
+            {/* RIGHT COLUMN: Always-on Dot Matters & Task Chain Sidebar */}
+            <DotRightSidebar
               bot={bot()!}
-              pendingReply={pendingReply()}
-              onReplyConsumed={() => setPendingReply(undefined)}
+              open={sidebarOpen()}
+              narrow={narrow()}
+              tab={rightTab()}
+              onTabChange={t => {
+                setRightTab(t);
+                if (t !== "activity") setSelectedMatterId("");
+              }}
+              selectedMatterId={selectedMatterId()}
+              onSelectMatter={setSelectedMatterId}
+              onToggleOpen={toggleSidebar}
+              onReply={target => {
+                setPendingReply(target);
+                if (narrow()) setMobileDrawerOpen(false);
+              }}
+              memoryCount={memoryCount()}
+              width={sidebarWidth() ?? undefined}
             />
           </div>
-          <Show when={view() === "matters" || (!dismissed() && (matterCount() > 0))}>
-            <MattersPanel bot={bot()!} expanded={view() === "matters"}
-              close={() => { setDismissed(true); setView("chat"); }}
-              onReply={target => { setPendingReply(target); setView("chat"); }} />
-          </Show>
-          </div>
-        </>}
+        )}
       </Show>
+
       <Show when={!props.fullStage}>
         <div
           class="bot-split-resizer"
@@ -1418,7 +2052,6 @@ export function BotPanel(props: { fullStage?: boolean }) {
     if (old && (old !== target || outdated)) leaveTarget();
     if (session) retainTarget(target);
   });
-  // Token rotation revokes RPC authority even if the view stays mounted.
   createEffect(sessionId, session => session ? () => { suspendViewer(); clearRestoredApprovals(); } : undefined);
   let wake: number | undefined;
   const resume = () => {
@@ -1452,13 +2085,11 @@ export function BotPanel(props: { fullStage?: boolean }) {
   const readingSession = createMemo(() =>
     (remoteIndexSession() ? openBotIds().length > 0 : panel()) ? sessionId() : undefined);
   const loadingIndex = () => !!remoteIndexSession() && !loaded();
-  createEffect(readingSession, active => active ? watchRemote() : undefined);
+  createEffect(readingSession, activeSession => activeSession ? watchRemote() : undefined);
   createEffect(createMemo(remoteIndexSession), session => {
     if (!session) return;
     let stopped = false;
     let timer: number;
-    // Only names and IDs are read while no Bot is open. A content
-    // subscription is still limited to the selected pane above.
     const poll = async () => {
       await refreshDirectory();
       if (!stopped) timer = window.setTimeout(poll, document.hidden ? 15000 : 5000);

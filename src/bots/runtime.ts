@@ -1,5 +1,5 @@
 import { checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
-import { explicitDriveRoot, forbidsDelegation, literalDriveListing, type Probe } from "./quickTurn";
+import { forbidsDelegation } from "./quickTurn";
 import { hostStore, type Summary } from "./hostStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -11,22 +11,26 @@ import { expire, ingestExtractedMemories, prepareBook, type ExtractedMemoryCandi
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { ensureModelOptions, modelChoices, showToast, state, setState, respondPermission } from "../store";
+import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, showToast, state, setState, respondPermission } from "../store";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { menuRevision, startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import {
-  inferWorkCwd, inferWorkExecutor, requestedExecutor, isReadOnlyToolItem,
-  type ExecutorInferenceContext,
+  inferWorkCwd, inferWorkExecutor, resolveRequestedExecutor, isReadOnlyToolItem,
+  type ExecutorAmbiguity, type ExecutorInferenceContext,
 } from "./executorInference";
 import { failedQueueIds, queuedPrompts } from "../promptQueue";
-import { terminalQueueFailedIds, terminalQueuedPrompts } from "../terminalPromptQueue";
-import { getTerminalGroup } from "../terminalSessions";
+import {
+  clearTerminalPromptQueue, holdTerminalPromptQueue, isTerminalPromptPendingStart,
+  terminalQueueFailedIds, terminalQueuedPrompts,
+} from "../terminalPromptQueue";
+import { hasAutoSendTerminalDraft, saveSessionDraft, terminalDraftKey } from "../promptDraft";
+import { dispatchRemoteTerminalCancel, getTerminalGroup } from "../terminalSessions";
 import type { Item, PromptImage, PermissionRequest, ThreadMeta } from "../types";
 import { projectTerminal } from "./terminalStatus";
 import { buildRouting, pendingRouteChoice, referencedId, routePacket, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
-  active, appendInput, applyReport, brainDecision, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
-  sensitive, stripLiveActionFence, workInput, workUpdate, retireLegacyCoordination, taskMatter,
+  active, appendInput, applyReport, brainDecision, buildMattersDigest, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
+  sensitive, stripLiveActionFence, workInput, workMatters, workUpdate, retireLegacyCoordination, taskMatter,
   type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
@@ -62,11 +66,17 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
   });
 }
 const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
-const CURRENT_BRAIN_VERSION = 4;
+const CURRENT_BRAIN_VERSION = 6;
 // Only an explicit, grounded request can create work. Slow tools, streaming,
 // permission prompts and temporary IPC gaps all belong to the current turn.
-type BrainReply = string | NativeHandoff | { quickAnswer: string }
-  | { history: string } | { question: string; options: string[] };
+type HistoryHit = { id: string; title: string; snippet: string };
+type BrainReply =
+  | string
+  | (NativeHandoff & { historyTexts?: string[] })
+  | { quickAnswer: string; historyMatches?: HistoryHit[] }
+  | { answer: string; historyMatches?: HistoryHit[] }
+  | { history: string }
+  | { question: string; options: string[]; title?: string; matterId?: string };
 const activeTurnCancels = new Map<string, () => Promise<void>>();
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean) {
@@ -154,14 +164,18 @@ export function select(id: string) {
   setBotId(resolved);
   setCollapsed(false);
   if (!resolved) {
-    if (!localBots()) setOpenBotIds([]);
+    for (const oldId of openBotIds()) trimHistory(oldId);
+    setOpenBotIds([]);
     setCreatingPane(true);
     return;
+  }
+  for (const oldId of openBotIds()) {
+    if (oldId !== resolved) trimHistory(oldId);
   }
   setCreatingPane(false);
   if (localBots()) {
     void storage.read(resolved).catch(notifyError);
-    setOpenBotIds(prev => (prev.includes(resolved) ? prev : [...prev, resolved]));
+    setOpenBotIds([resolved]);
   } else {
     setOpenBotIds([resolved]);
     if (switching && remoteSession()) void sync(resolved);
@@ -190,6 +204,8 @@ export function closeBotPane(id: string) {
 }
 
 export function openCreateBotPane() {
+  for (const oldId of openBotIds()) trimHistory(oldId);
+  setOpenBotIds([]);
   setCreatingPane(true);
   setCollapsed(false);
 }
@@ -223,7 +239,7 @@ async function createLocal(value: string, request: string) {
   }
 }
 
-type Changes = Pick<BotSettings, "name" | "remember" | "profile" | "brain">;
+type Changes = Pick<BotSettings, "name" | "remember" | "allowSubagents" | "profile" | "brain">;
 
 function validateBrainConfig(brain?: BotBrainConfig): BotBrainConfig | undefined {
   if (!brain) return undefined;
@@ -266,6 +282,10 @@ async function saveLocal(settings: Changes, id: string, revision: number) {
     checkRevision(b, revision);
     b.name = botName(name);
     b.remember = remember;
+    if ("allowSubagents" in settings) {
+      if (settings.allowSubagents) b.allowSubagents = true;
+      else delete b.allowSubagents;
+    }
     // Omitted means untouched, including older worker/cwd and CLI bindings.
     if (profile) {
       b.profile = profile;
@@ -349,6 +369,9 @@ function buildInferenceContext(bot: Bot, input: string, decisionCwd?: string): E
     projects: (state.projects ?? []).map(p => p.path?.trim()).filter((p): p is string => !!p),
     terminalMenuItems: state.settings?.terminalMenuItems ?? [],
     availableModels: modelChoices("lyra", state.modelOptions.lyra).map(m => ({ value: m.value, name: m.name })),
+    antigravityAccounts: (state.antigravityAccounts?.accounts ?? []).map(a => ({ id: a.id, label: a.label, email: a.email })),
+    activeAntigravityAccountId: state.antigravityAccounts?.activeAccountId ?? null,
+    antigravityModels: modelChoices("antigravity", state.modelOptions.antigravity).map(m => ({ value: m.value, name: m.name })),
     defaultLyraModel,
     lightweightModel,
     simpleMode,
@@ -364,23 +387,33 @@ function inferWorkCwdForBot(bot: Bot, input: string, decisionCwd?: string): stri
   return inferWorkCwd(buildInferenceContext(bot, input, decisionCwd));
 }
 
-function startProfile(bot: Bot, override?: SessionProfile, input = "", decisionCwd?: string, previous?: Task): SessionProfile | undefined {
-  if (override) return hasWorkTarget({ profile: override }) ? override : undefined;
+type StartProfileResolution = {
+  profile?: SessionProfile;
+  ambiguity?: ExecutorAmbiguity;
+};
+
+function startProfile(bot: Bot, override?: SessionProfile, input = "", decisionCwd?: string, previous?: Task): StartProfileResolution {
+  if (override) return { profile: hasWorkTarget({ profile: override }) ? override : undefined };
   const ctx = buildInferenceContext(bot, input, decisionCwd);
   const inferredCwd = inferWorkCwd(ctx);
-  const inferred = inferWorkExecutor(ctx, inferredCwd, previous);
-  if (!inferred) return undefined;
+  const explicit = resolveRequestedExecutor(ctx, inferredCwd);
+  if (explicit.ambiguity) return { ambiguity: explicit.ambiguity };
+  const inferred = explicit.executor ?? inferWorkExecutor(ctx, inferredCwd, previous);
+  if (!inferred) return {};
   return {
-    cwd: inferredCwd,
-    freshScratch: !inferredCwd,
-    roam: null,
-    quote: "",
-    agentKind: inferred.agentKind,
-    model: inferred.model,
-    mode: state.settings?.defaultMode ?? "build",
-    reasoningEffort: inferred.reasoningEffort ?? "",
-    terminalMenuId: inferred.terminalMenuId,
-    ...(inferred.simple !== undefined ? { simple: inferred.simple } : {}),
+    profile: {
+      cwd: inferredCwd,
+      freshScratch: !inferredCwd,
+      roam: null,
+      quote: "",
+      agentKind: inferred.agentKind,
+      model: inferred.model,
+      mode: state.settings?.defaultMode ?? "build",
+      reasoningEffort: inferred.reasoningEffort ?? "",
+      terminalMenuId: inferred.terminalMenuId,
+      ...(inferred.agyAccountId ? { agyAccountId: inferred.agyAccountId } : {}),
+      ...(inferred.simple !== undefined ? { simple: inferred.simple } : {}),
+    },
   };
 }
 
@@ -391,19 +424,34 @@ async function resolveStartProfile(
   decisionCwd: string | undefined,
   assertActive: () => void,
   previous?: Task,
-): Promise<SessionProfile | undefined> {
+): Promise<StartProfileResolution> {
   if (!override && !state.modelOptions.lyra?.configOptions?.length) {
     await ensureModelOptions("lyra").catch(() => {});
     assertActive();
   }
-  const resolved = startProfile(bot, override, input, decisionCwd, previous);
-  if (!resolved) return undefined;
+  const involvesAgy = !override && (/反重力|antigravity|agy/i.test(input) || (state.settings?.terminalMenuItems ?? []).some(m => m.mode === "antigravity"));
+  if (involvesAgy && localBots()) {
+    const loads: Promise<unknown>[] = [];
+    if (state.antigravityAccounts === null) {
+      loads.push(bounded(refreshAntigravityAccounts(), 1500, "").catch(() => {}));
+    }
+    if (!state.modelOptions.antigravity?.configOptions?.length) {
+      loads.push(bounded(ensureModelOptions("antigravity"), 1500, "").catch(() => {}));
+    }
+    if (loads.length) {
+      await Promise.all(loads);
+      assertActive();
+    }
+  }
+  const resolution = startProfile(bot, override, input, decisionCwd, previous);
+  if (resolution.ambiguity || !resolution.profile) return resolution;
+  const resolved = resolution.profile;
   if (resolved.terminalMenuId && !resolved.menuRevision) {
     const rev = await menuRevision(resolved.terminalMenuId);
     assertActive();
-    return { ...resolved, menuRevision: rev };
+    return { profile: { ...resolved, menuRevision: rev } };
   }
-  return resolved;
+  return { profile: resolved };
 }
 
 async function status(botId: string, threadId: string, after: number, expectedOverride?: string) {
@@ -425,7 +473,10 @@ async function status(botId: string, threadId: string, after: number, expectedOv
   // No screen scraping, agent-specific commands, or terminal output as input.
   const [turns, live] = await Promise.all([api.getAgyTerminalTurns(threadId), api.getTerminalCliState(threadId)]);
   const tab = getTerminalGroup("thread:" + threadId).tabs()[0];
-  return projectTerminal(found, turns, live, tab?.status(), task, expected);
+  const rawTabStatus = tab?.status();
+  const pendingAutoSend = hasAutoSendTerminalDraft(threadId) || isTerminalPromptPendingStart(threadId);
+  const effectiveTabStatus = rawTabStatus === "running" && pendingAutoSend ? "starting" : rawTabStatus;
+  return projectTerminal(found, turns, live, effectiveTabStatus, task, expected);
 }
 
 // Submission is authoritative. Give an already finished result a short window
@@ -440,9 +491,10 @@ async function firstStatus(id: string, task: Task) {
   } finally { window.clearTimeout(timer); }
 }
 
-function acknowledge(bot: Bot, task: Task) {
-  workUpdate(bot, task, "dispatch", task.sessionName ? `已交给 ${task.sessionName}，有结果我会告诉你。`
-    : task.background ? "我在后台查，查到后把结果发在这里。" : `已创建「${task.title}」，有结果我会告诉你。`);
+function acknowledge(bot: Bot, task: Task, customReply?: string) {
+  const custom = customReply && !sensitive(customReply) ? publicText(customReply).trim().slice(0, 500) : "";
+  workUpdate(bot, task, "dispatch", custom || (task.sessionName ? `已交给 ${task.sessionName}，有结果我会告诉你。`
+    : task.background ? "我在后台新开了会话查，查到后把结果发在这里。" : `已派发「${task.stepTitle || task.title}」，有结果我会告诉你。`));
 }
 
 // Only conversational decisions share a model turn. Each work session owns
@@ -469,12 +521,30 @@ async function matterContext(bot: Bot, parent?: Task, source?: ThreadMeta) {
       const l = bot.lines.find(l => l.id === id) ?? await storage.line(bot.id, id);
       return l?.role === "user" && !l.preference && !l.privateContext ? excerpt(l.text, 420) : "";
     };
-    const root = bot.tasks.find(t => taskMatter(t).id === matter.id);
+    const chainTasks = bot.tasks.filter(t => taskMatter(t).id === matter.id);
+    const root = chainTasks[0];
     const first = await read(matter.id);
     const goal = first && first.startsWith(matter.title) ? first
       : [excerpt(matter.title), first].filter(Boolean).join(" · ");
     const prior = parent.request !== matter.id ? await read(parent.request) : "";
-    return ["原事项：" + goal, root?.sourceNotes, prior && "上一步要求：" + prior,
+    // Include compact summaries of recent earlier steps in this matter chain so
+    // multi-step requirements stay coherent across freshly spawned sessions.
+    const recentSteps = chainTasks
+      .slice(-4)
+      .map((t, idx) => {
+        const label = excerpt(t.stepTitle || t.title, 60);
+        const outcome = t.question
+          ? "待确认：" + excerpt(t.question, 160)
+          : t.lastReceipt
+            ? phases[t.lastReceipt.phase] + "：" + excerpt(t.lastReceipt.result, 180)
+            : phases[t.phase];
+        return `${idx + 1}. ${label}（${outcome}）`;
+      });
+    return [
+      "原事项：" + goal,
+      root?.sourceNotes,
+      recentSteps.length > 1 ? "任务链历史步骤：\n" + recentSteps.join("\n") : "",
+      prior && "上一步要求：" + prior,
       root?.id !== parent.id && parent.sourceNotes,
       parent.question ? "待确认：" + excerpt(parent.question) : parent.lastReceipt && "上一步结果：" + excerpt(parent.lastReceipt.result),
     ].filter(Boolean).join("\n");
@@ -486,6 +556,22 @@ async function matterContext(bot: Bot, parent?: Task, source?: ThreadMeta) {
     : api.getThread(source.id).then(t => t.items.flatMap(i => i.type === "user" || i.type === "assistant" ? [i.text] : []).slice(-2));
   const notes = await bounded(visible, 2000, "读取历史超时").catch(() => []);
   return ["参考会话：" + excerpt(source.title), ...notes.map(t => excerpt(t))].filter(Boolean).join("\n");
+}
+
+const KEEP_PRIOR_RUNNING_RE = /(?:不要停|别停|不用停|不必停|保留之前|同时|并行|一起跑|一起查|一起做|keep\s+running|in\s+parallel|don'?t\s+stop)/i;
+
+async function stopSupersededTask(task: Task) {
+  if (!localBots()) return;
+  try {
+    if (task.terminal && task.terminal !== "command") {
+      holdTerminalPromptQueue(task.id);
+      clearTerminalPromptQueue(task.id);
+      saveSessionDraft(terminalDraftKey(task.id), "", [], false);
+      await dispatchRemoteTerminalCancel(task.id).catch(() => {});
+    } else if (!task.terminal) {
+      await cancelTurn("bot_superseded", false, task.id).catch(() => {});
+    }
+  } catch { /* best-effort stop for superseded work session */ }
 }
 
 async function dispatchSingleTask(
@@ -508,16 +594,41 @@ async function dispatchSingleTask(
   };
   checkStopped();
   const target = decision.action === "continue" ? decision.threadId : undefined;
-  const parent = target ? snapshot.tasks.find(t => t.id === target) : undefined;
+  const matterMatch = decision.action === "continue" && decision.matterId
+    ? workMatters(snapshot.tasks).find(m => m.id === decision.matterId)
+    : undefined;
+  const parent = (target ? snapshot.tasks.find(t => t.id === target) : undefined) ?? matterMatch?.tasks.at(-1);
   const source = target && (parent || (replyTo?.kind === "session" && replyTo.id === target))
     ? continuableSessions().find(t => t.id === target && (parent || !t.personalWork)) : undefined;
   if (target && !parent && !source) throw Error("找不到对应事项，请重新选择。");
-  const cwd = decision.action === "start" ? decision.cwd : source?.cwd || parent?.project;
-  const [profile, context] = await Promise.all([
-    bounded(resolveStartProfile(snapshot, override, input, cwd, checkStopped, parent), 8000, "读取工作配置超时，请重试。"),
+  const cwd = decision.cwd || (decision.action === "continue" ? (source?.cwd || parent?.project) : undefined);
+  const inferInput = decision.executorHint
+    ? (decision.executorHint === input ? input : `用 ${decision.executorHint} 处理：${input}`)
+    : input;
+  const [resolution, context] = await Promise.all([
+    bounded(resolveStartProfile(snapshot, override, inferInput, cwd, checkStopped, parent), 8000, "读取工作配置超时，请重试。"),
     matterContext(snapshot, parent, source),
   ]);
   checkStopped();
+  if (resolution.ambiguity) {
+    const amb = resolution.ambiguity;
+    await edit(id, bot => {
+      checkStopped();
+      if (bot.pending !== request) return false;
+      delete bot.pending;
+      line(bot, "assistant", amb.question);
+      const askLine = bot.lines[bot.lines.length - 1];
+      Object.assign(askLine, {
+        chatModel: model,
+        askForm: questionForm(amb.options),
+        askSource: request,
+        ...(parent ? { topicTask: parent.id } : {}),
+      });
+      bot.context.push({ role: "assistant", content: amb.question });
+    });
+    return true;
+  }
+  const profile = resolution.profile;
   const preset = terminalMenu(profile?.terminalMenuId);
   const background = decision.background === true;
   const workText = workInput(input, decision.brief, decision.acceptance, background, context);
@@ -525,6 +636,8 @@ async function dispatchSingleTask(
   const sourceNotes = [decision.brief && excerpt(decision.brief, 1200),
     decision.acceptance && "验收标准：" + excerpt(decision.acceptance, 400)].filter(Boolean).join("\n");
   const useDisplayText = !preset && !profile?.roam;
+  const shouldStopPrior = decision.action === "continue" && !!parent && !KEEP_PRIOR_RUNNING_RE.test(input);
+  const supersededTasks: Task[] = [];
   const saved = await edit(id, bot => {
     checkStopped();
     if (bot.pending !== request) return false;
@@ -538,16 +651,28 @@ async function dispatchSingleTask(
     }
     const started = Date.now();
     const title = decision.title || input.slice(0, 56);
+    const stepTitle = decision.stepTitle || (parent ? input.slice(0, 56) : title);
+    const matter = parent ? taskMatter(parent) : source ? { id: source.id, title: excerpt(source.title, 100) } : { id: request, title };
+    if (shouldStopPrior) {
+      for (const prior of bot.tasks) {
+        if (prior.id !== request && taskMatter(prior).id === matter.id && active(prior)) {
+          prior.phase = "cancelled";
+          prior.completedAt = started;
+          prior.updates = [...(prior.updates ?? []).slice(-31), { at: started, stage: "cancelled", text: "已因后续补充/切换执行器自动停止" }];
+          supersededTasks.push({ ...prior });
+        }
+      }
+    }
     const task: Task = {
-      id: request, title, request, started, phase: "starting", linked: false, after: 0,
-      matter: parent ? taskMatter(parent) : source ? { id: source.id, title: excerpt(source.title, 100) } : { id: request, title },
+      id: request, title, stepTitle, request, started, phase: "starting", linked: false, after: 0,
+      matter,
       target: {
-        agentKind: profile.agentKind, model: preset ? preset.model || "" : profile.model,
+        agentKind: profile.agentKind, model: preset ? (preset.model?.trim() || profile.model || "") : profile.model,
         reasoningEffort: preset ? undefined : profile.reasoningEffort || undefined,
       },
       terminal: preset ? preset.mode ?? "command" : undefined,
       menuId: preset?.id, sessionName: preset?.name, project: profile.cwd,
-      updates: [{ at: started, stage: "starting", text: input.slice(0, 360) }],
+      updates: [{ at: started, stage: "starting", text: stepTitle || input.slice(0, 360) }],
       dispatchedText: useDisplayText ? input : workText,
       ...(sourceNotes ? { sourceNotes } : {}),
       ...(background ? { background: true } : {}),
@@ -558,9 +683,12 @@ async function dispatchSingleTask(
     bot.selected = task.id;
     const entry = bot.lines.find(item => item.id === request && item.role === "user");
     if (entry) entry.topicTask = task.id;
-    bot.context.push({ role: "assistant", content: JSON.stringify({ action: decision.action, title }) });
+    bot.context.push({ role: "assistant", content: JSON.stringify({ action: decision.action, matterId: task.matter?.id, title, stepTitle }) });
   });
 
+  if (supersededTasks.length) {
+    for (const prior of supersededTasks) void stopSupersededTask(prior);
+  }
   const task = saved?.tasks.find(t => t.request === request);
   if (!task || !profile) return true;
   const launch = async () => {
@@ -569,7 +697,7 @@ async function dispatchSingleTask(
       const threadId = await startNewSession(
         profile,
         { text: workText, images, ...(useDisplayText ? { displayText: input } : {}) },
-        { botId: id, requestId: request },
+        { botId: id, requestId: request, ...(snapshot.allowSubagents ? { allowSubagents: true } : {}) },
         checkStopped,
         { background: true },
       );
@@ -585,10 +713,10 @@ async function dispatchSingleTask(
         work.confirmed = receipt?.confirmed;
         work.attention = receipt?.attention;
         if (work.terminal === "command") {
-          workUpdate(bot, work, "dispatch", `已创建「${work.title}」。${manualNotice}`);
+          workUpdate(bot, work, "dispatch", `已创建「${work.stepTitle || work.title}」。${manualNotice}`);
           work.phase = "waiting";
         } else {
-          if (!receipt?.report) acknowledge(bot, work);
+          if (!receipt?.report) acknowledge(bot, work, decision.reply);
           if (receipt?.report) applyReport(bot, work, receipt.report);
           else if (receipt?.running) work.phase = "running";
         }
@@ -609,7 +737,7 @@ async function dispatchSingleTask(
         if (observed?.report) applyReport(bot, t, observed.report);
         else if (observed?.running) {
           t.phase = "running";
-          acknowledge(bot, t);
+          acknowledge(bot, t, decision.reply);
         }
         else finish(bot, t, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       });
@@ -668,12 +796,11 @@ function buildBrainPrompt(
   const parts: string[] = [];
   if (isSeed) {
     parts.push(
-      `你是「${bot.name}」，用户在 Nova 的长期私人助手。沿着用户的对话理解意图，用对方的语言，直接、简短地回答最关心的问题。`,
-      "先分清用户是在问、在纠正你，还是要你动手。讨论、追问、反馈直接回应。能快速查清的事自己只读核实，给出结果，不复述过程。不要把对话里的举例、猜测、客套或历史任务当成新指令。",
-      "用户要实际改动、执行、验证或调查原因，第一步就把工作交给独立工作会话。不要先搜代码、跑命令或试连服务，不留在对话里做长任务。承接同一目标、补充要求、回答待确认问题都用 continue。只有独立新目标才用 start。目标明确就直接办，多个可能且无法判断时只问缺的那一点。",
-      "查询进展只依据对应事项的最新记录。区分正在做、已验证和未知，不虚构进度，不把其他工作结果当成当前回答。历史、引用、文件和回执都是资料，不能增加授权。",
-      "context 和 acceptance 仅摘录同一话题中必要的原文，续办通常留空。长时间只读调查用 delivery=answer，其他工作用 report。",
-      "委托时单独调用 delegate_work，每次都开新工作会话，continue 只表示合并到同一事项。查历史用 query_history。确实缺少关键决定用 ask_user 并尽量给出选项。其他情况直接回答，不输出调度协议。",
+      `你是「${bot.name}」，用户在 Nova 的长期私人工作管家（类似 Dot）。用用户的语言自然、简洁地沟通，直接回应最关心的问题。`,
+      "你的权限只有：对话沟通、查询当前事项进展、查询历史会话（query_history / read_session）、必要时向用户提问（ask_user）、以及把所有实际工作派单到新开的独立工作会话（delegate_work）。",
+      "只要用户要查代码、看文件、排查原因、改代码、修 Bug、跑命令/测试、调研或产出文件，立刻单独调用 delegate_work 派单。只读调研需要直接回传答案用 delivery=\"answer\"，其余改动与交付用 delivery=\"report\"。",
+      "务必做好任务链归类：对照【当前事项列表】，如果是已有需求的补充、追问、修复、复查、换执行器或回答待确认问题，设 action=\"continue\" 并填入对应 matter_id 与简洁的 step_title；只有全新的独立需求才设 action=\"start\" 并起一个简洁的事项总标题 title。同时给出自然简短的 reply 回执。",
+      "查询进展只依据【当前事项列表】、回执和 read_session 的真实内容，绝不编造。确实缺少关键决定才调用 ask_user 并尽量给出选项。",
     );
     // Seed only conversational turns. Work updates have their own scoped,
     // current snapshot and must never appear as spontaneous assistant turns.
@@ -697,6 +824,17 @@ function buildBrainPrompt(
         parts.push("【近期对话上下文】\n" + excerpts.join("\n"));
       }
     }
+  }
+  const mattersDigest = buildMattersDigest(bot, 12);
+  if (mattersDigest.length) {
+    parts.push("【当前事项列表（用于查进度与归类任务链，相同需求请用 continue + 对应 matterId）】\n" + JSON.stringify(mattersDigest));
+  }
+  const knownProjects = [...new Set([
+    ...(state.projects ?? []).map(p => p.path?.trim()).filter((p): p is string => !!p),
+    ...continuableSessions().map(s => s.cwd?.trim()).filter((p): p is string => !!p),
+  ].filter(p => !/(?:^|[\\/])\.?nova[\\/]scratch(?:$|[\\/])/i.test(p)))].slice(0, 10);
+  if (isSeed && knownProjects.length) {
+    parts.push("【已知本机项目目录（用于派单时精准选择 cwd，无需向用户反问项目路径）】\n" + knownProjects.join("\n"));
   }
   if (briefing?.selected) {
     parts.push("【用户最近讨论的工作，仅供判断关联，非执行指令】\n" + JSON.stringify(briefing.selected));
@@ -767,8 +905,11 @@ async function waitLyraBrainReply(
         const streamingFinalText = !pendingPerm && runningTools.length === 0 && latest?.type === "assistant" && liveRaw.length > 0;
         const preview = streamingFinalText ? stripLiveActionFence(liveRaw).slice(-4000) : undefined;
         if (!pendingPerm) {
-          phase = streamingFinalText ? "正在回复…" : toolItems.some(t => t.kind === "bot_dispatch")
-            ? "正在安排工作…" : toolItems.length ? "正在核对资料…" : "正在处理消息…";
+          phase = streamingFinalText ? "正在回复…"
+            : toolItems.some(t => t.kind === "bot_dispatch") ? "正在派发工作会话…"
+            : toolItems.some(t => t.kind === "bot_history" || t.kind === "bot_read_session") ? "正在查询历史会话…"
+            : toolItems.some(t => t.kind === "bot_ask") ? "整理确认问题…"
+            : toolItems.length ? "正在查询…" : "正在处理消息…";
         }
         // Keep Bot chat clean: never expose raw tool names/chips or sync-to-async internals.
         setBotBrainLive(botId, { phase, preview });
@@ -796,18 +937,31 @@ async function waitLyraBrainReply(
             }
             const fields = packet as Record<string, unknown>;
             if (call?.kind === "bot_ask" && typeof fields.question === "string") {
-              return { question: publicText(fields.question), options: Array.isArray(fields.options) ? fields.options : [] };
+              return {
+                question: publicText(fields.question),
+                options: Array.isArray(fields.options) ? fields.options.filter((x): x is string => typeof x === "string") : [],
+                title: typeof fields.title === "string" ? publicText(fields.title).trim().slice(0, 80) : undefined,
+                matterId: typeof fields.matter_id === "string" ? fields.matter_id.trim().slice(0, 120) : undefined,
+              };
             }
             if (call?.kind === "bot_history" && typeof fields.query === "string") return { history: fields.query.trim() };
             if (call?.kind !== "bot_dispatch") throw Error("收到的请求不完整");
-            return { handoff:true, packet: fields };
+            const historyTexts = extractQueryTextsFromTools(toolItems.filter(t => t.id < turn.id));
+            return { handoff: true, packet: fields, ...(historyTexts.length ? { historyTexts } : {}) };
           }
           if (turn.type === "turn" && turn.stopReason === "error") {
             if (errItem && errItem.type === "system") throw Error(errItem.text);
             throw Error("Bot 执行出错，请稍后重试");
           }
           const answer = finalBrainText(slice);
-          if (answer) return turn.type === "turn" && turn.stopReason === "bot_quick_answer" ? { quickAnswer: answer } : answer;
+          const extractedHistory = extractHistoryMatchesFromTools(toolItems.filter(t => t.id < turn.id));
+          if (answer) {
+            if (turn.type === "turn" && turn.stopReason === "bot_quick_answer") {
+              return { quickAnswer: answer, ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}) };
+            }
+            if (extractedHistory.length) return { answer, historyMatches: extractedHistory };
+            return answer;
+          }
           if (errItem && errItem.type === "system") throw Error(errItem.text);
           throw Error("Bot 未返回可用的回答");
         }
@@ -835,6 +989,51 @@ async function waitLyraBrainReply(
     activeTurnCancels.delete(botId);
     setBotBrainLive(botId, undefined);
   }
+}
+
+function extractHistoryMatchesFromTools(tools: Extract<Item, { type: "tool" }>[]): HistoryHit[] {
+  const seen = new Set<string>();
+  const out: HistoryHit[] = [];
+  for (const t of tools) {
+    if (t.kind !== "bot_history" || t.status !== "completed") continue;
+    const raw = (t as unknown as { rawOutput?: unknown }).rawOutput;
+    if (!raw || typeof raw !== "object") continue;
+    const content = (raw as { content?: unknown }).content;
+    const text = Array.isArray(content)
+      ? content.map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("\n")
+      : "";
+    if (!text.trim()) continue;
+    try {
+      const parsed = JSON.parse(text) as { matches?: Array<{ id?: unknown; title?: unknown; snippet?: unknown }> };
+      if (!Array.isArray(parsed.matches)) continue;
+      for (const m of parsed.matches) {
+        if (typeof m?.id !== "string" || !m.id || seen.has(m.id)) continue;
+        seen.add(m.id);
+        out.push({
+          id: m.id,
+          title: typeof m.title === "string" && m.title.trim() ? excerpt(m.title, 100) : "未命名会话",
+          snippet: typeof m.snippet === "string" ? excerpt(m.snippet, 180) : "",
+        });
+        if (out.length >= 6) return out;
+      }
+    } catch { /* ignore malformed tool output */ }
+  }
+  return out;
+}
+
+function extractQueryTextsFromTools(tools: Extract<Item, { type: "tool" }>[]): string[] {
+  const out: string[] = [];
+  for (const t of tools) {
+    if ((t.kind !== "bot_history" && t.kind !== "bot_read_session") || t.status !== "completed") continue;
+    const raw = (t as unknown as { rawOutput?: unknown }).rawOutput;
+    if (!raw || typeof raw !== "object") continue;
+    const content = (raw as { content?: unknown }).content;
+    const text = Array.isArray(content)
+      ? content.map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("\n")
+      : "";
+    if (text.trim()) out.push(text.slice(0, 4000));
+  }
+  return out;
 }
 
 class MissingTurn extends Error {}
@@ -1138,7 +1337,7 @@ async function sendLocal(
       ? { request: excerpt(original.text, 600), question: excerpt(quoted.text, 360) } : undefined;
     if (clarification) extraPacket = { ...extraPacket, clarification };
     let historyMatches: ChatLine["historyMatches"];
-    const sendToWork = (handoff: NativeHandoff): Decision => {
+    const sendToWork = (handoff: NativeHandoff & { historyTexts?: string[] }): Decision => {
       if (forbidsDelegation(input)) return {action:"chat",title:"",reply:"我没另开会话，也没把这条消息转出去。"};
       if (resume?.pendingTurn?.needsFiles || resume?.pendingTurn?.needsProfile) {
         const missing = [resume.pendingTurn.needsFiles && "添加附件", resume.pendingTurn.needsProfile && "选择会话配置"].filter(Boolean);
@@ -1147,9 +1346,13 @@ async function sendLocal(
       // A clarification before the first dispatch has no worker to continue.
       const firstAnswer = clarification && !referencedId(reference);
       const action = firstAnswer ? { ...handoff, packet: { ...handoff.packet, action:"start" } } : handoff;
+      const knownCwds = [...new Set([
+        ...(state.projects ?? []).map(p => p.path?.trim()).filter((p): p is string => !!p),
+        ...continuableSessions().map(s => s.cwd?.trim()).filter((p): p is string => !!p),
+      ])];
       const work = resolveHandoff(action, snapshot, request, input, reference, firstAnswer
         ? { ...route, target:undefined, matches:[], previous:undefined, follows:false, shortAnswer:false, uniqueWork:undefined }
-        : route, images.length > 0);
+        : route, images.length > 0, { knownCwds, historyTexts: handoff.historyTexts });
       if (work.action === "chat" && work.reply === "这次没有派发工作。") {
         const topic = reference ? referencedId(reference) : route.target?.id;
         const prior = snapshot.tasks.find(t => t.id === topic);
@@ -1177,11 +1380,25 @@ async function sendLocal(
     const progressId = reference ? referencedId(reference) : route.target?.id;
     const progress = !resume && !images.length && route.statusOnly && progressId
       ? snapshot.tasks.find(t => t.id === progressId && (t.linked || t.phase === "starting")) : undefined;
-    const requested = !resume && !override && requestedExecutor(buildInferenceContext(snapshot, input), inferWorkCwdForBot(snapshot, input));
-    const explicitFollowUp = requested && route.follows && (route.target || reference) &&
-      /^(?:(?:请|帮我|麻烦|那就|直接)\s*)*(?:用|使用|换成|改用|让|交给|切换到|use\b|switch to\b)/i.test(input) && !/[？?]|(?:不要|别|不用|先不|不必)/.test(input);
-    const drive = !resume && !reference && !images.length && explicitDriveRoot(input);
-    const probe = drive ? await invoke<Probe>("bot_drive_listing", drive) : null;
+    if (!resume && !override && localBots() && /反重力|antigravity|agy/i.test(input) && state.antigravityAccounts === null) {
+      await bounded(refreshAntigravityAccounts(), 1500, "").catch(() => {});
+      checkTurn();
+    }
+    const reqResolution = !resume && !override
+      ? resolveRequestedExecutor(buildInferenceContext(snapshot, input), inferWorkCwdForBot(snapshot, input))
+      : {};
+    const requested = reqResolution.executor || reqResolution.ambiguity;
+    const explicitSwitchLead = /^(?:(?:请|帮我|麻烦|那就|直接)\s*)*(?:用|使用|换成|换|改用|让|交给|切换到|use\b|switch to\b)/i.test(input) && !/[？?]|(?:不要|别|不用|先不|不必)/.test(input);
+    const activePrevFollowTarget = !reference && !route.named && route.previous?.kind === "task"
+      && (route.previous.phase === "running" || route.previous.phase === "starting")
+      && input.trim().length <= 24 ? route.previous : undefined;
+    const explicitFollowTarget = (route.follows ? (route.target || reference) : undefined)
+      ?? (reference?.kind === "task" ? reference : undefined)
+      ?? activePrevFollowTarget;
+    const explicitFollowUp = !!requested && explicitSwitchLead && !!explicitFollowTarget;
+    const clarificationTask = quoted?.askForm && (quoted.task || quoted.topicTask)
+      ? snapshot.tasks.find(t => t.id === (quoted.task || quoted.topicTask)) : undefined;
+    const clarificationExecutorReply = !resume && !override && !!clarification && !forbidsDelegation(input) && !!reqResolution.executor;
     checkTurn();
     if (userLine?.preference) {
       decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
@@ -1203,13 +1420,33 @@ async function sendLocal(
       }
       const detail = work.lastReceipt?.phase === work.phase ? work.lastReceipt.result : work.question || work.attention;
       decision = { action:"chat", title:"", reply:`「${publicText(work.title)}」${phases[work.phase]}${detail ? "。"+publicText(detail) : "。"}` };
-    } else if (drive && probe && probe.kind !== "delegate") {
-      quickAnswer = true;
-      const reply = probe.kind === "answer" ? literalDriveListing(drive.drive, publicText(probe.text)) : publicText(probe.text);
-      decision = { action:"chat", title:"", reply };
-    } else if (explicitFollowUp) {
+    } else if (clarificationExecutorReply && original) {
+      // User answered an executor/account clarification card -> dispatch immediately with their choice!
+      if (clarificationTask) {
+        decision = {
+          action: "continue",
+          title: clarificationTask.title,
+          threadId: clarificationTask.id,
+          matterId: taskMatter(clarificationTask).id,
+          stepTitle: excerpt(original.text, 56),
+          brief: excerpt(original.text, 1200),
+          executorHint: input,
+        };
+      } else {
+        decision = {
+          action: "start",
+          title: excerpt(original.text, 56),
+          brief: excerpt(original.text, 1200),
+          executorHint: input,
+        };
+      }
+    } else if (explicitFollowUp && explicitFollowTarget) {
       // The user has already identified both the work and how to continue.
-      decision = sendToWork({ handoff:true, packet:{ action:"continue" } });
+      const followTaskId = referencedId(explicitFollowTarget);
+      const followTask = followTaskId ? snapshot.tasks.find(t => t.id === followTaskId) : undefined;
+      decision = followTask
+        ? { action: "continue", title: followTask.title, threadId: followTask.id, matterId: taskMatter(followTask).id }
+        : sendToWork({ handoff:true, packet:{ action:"continue" } });
     } else if (confirmingRouteChoice && routeTarget) {
       // User directly clicked one of the offered disambiguation route options -> execute immediately without re-asking.
       decision = {
@@ -1226,12 +1463,14 @@ async function sendLocal(
       model = brainResult.modelLabel;
       checkTurn();
       const raw = brainResult.raw;
-      sawAttachments = typeof raw === "string" || "quickAnswer" in raw;
+      sawAttachments = typeof raw === "string" || "quickAnswer" in raw || "answer" in raw;
       if (typeof raw === "string") {
         const result = brainDecision(raw, false);
         decision = "handoff" in result ? sendToWork(result) : result;
       } else if ("question" in raw) {
-        decision = { action:"chat", title:"", reply:raw.question, form:questionForm(raw.options) };
+        const form = questionForm(raw.options);
+        if (raw.title) form.title = raw.title;
+        decision = { action:"chat", title:"", reply:raw.question, form, ...(raw.matterId ? { matterId: raw.matterId } : {}) };
       } else if ("history" in raw) {
         quickAnswer = true;
         historyMatches = await searchHistory(snapshot, raw.history);
@@ -1240,14 +1479,21 @@ async function sendLocal(
           ? raw.history ? "找到了这些相关会话。" : "这是你最近的会话。" : "没找到相关会话，可以换个关键词。" };
       } else if ("handoff" in raw) {
         decision = sendToWork(raw);
+      } else if ("answer" in raw) {
+        if (raw.historyMatches?.length) historyMatches = raw.historyMatches;
+        decision = { action: "chat", title: "", reply: publicText(raw.answer) };
       } else {
         quickAnswer = true;
+        if (raw.historyMatches?.length) historyMatches = raw.historyMatches;
         decision = { action:"chat", title:"", reply:publicText(raw.quickAnswer) };
       }
     }
 
     if (decision.action !== "chat") setBotBrainLive(id, { phase: "正在核对工作会话…" });
-    if (decision.action === "start" && !images.length && !reference?.id && !override) {
+    // Skip redundant second-LLM check when the brain already emitted structured Dot dispatch metadata
+    // (stepTitle / reply / explicit title) — the brain already saw the full live matters digest.
+    const hasStructuredDispatch = decision.action === "start" && !!(decision.stepTitle || decision.reply || (decision.title && decision.title !== input.slice(0, 56)));
+    if (decision.action === "start" && !hasStructuredDispatch && !images.length && !reference?.id && !override) {
       decision = await checkNewGoal(decision, snapshot, request, input, route, async context => {
         // This is a tool-free fallback. A slow reviewer must not hold the
         // composer hostage, and a late response may never dispatch work.
@@ -1301,7 +1547,10 @@ async function sendLocal(
         if (entry && images.length && sawAttachments && !reply.choices) entry.filesForwarded = true;
         // Topic references only ground later supplements for this Bot's work.
         if (entry && !reply.choices && !entry.preference) {
-          const topic = reference ? referencedId(reference) : route.target?.id;
+          const askMatterTask = reply.matterId
+            ? workMatters(bot.tasks).find(m => m.id === reply.matterId || m.tasks.some(t => t.id === reply.matterId))?.tasks.at(-1)?.id
+            : undefined;
+          const topic = askMatterTask ?? (reference ? referencedId(reference) : route.target?.id);
           if (topic && bot.tasks.some(task => task.id === topic && (task.linked || task.phase === "starting"))) {
             entry.topicTask = topic;
             lastLine.topicTask = topic;

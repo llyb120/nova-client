@@ -182,7 +182,7 @@ impl LyraRuntime {
             return false;
         }
         let mut title_job: Option<(String, String)> = None;
-        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work, bot_brain) = {
+        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work, bot_allow_subagents, bot_brain) = {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
             let Some(thread) = store.get_mut(&thread_id) else {
@@ -234,6 +234,7 @@ impl LyraRuntime {
                 context,
                 session_id,
                 thread.bot_work.is_some(),
+                thread.bot_work.as_ref().is_some_and(|b| b.allow_subagents),
                 thread.bot_brain,
             );
             store.save_thread_from(&thread_id,first);
@@ -321,6 +322,7 @@ impl LyraRuntime {
         });
         if bot_brain { request["botBrain"] = json!(true); }
         if bot_work { request["botWork"] = json!(true); }
+        if bot_allow_subagents { request["botAllowSubagents"] = json!(true); }
         if let Some(profile) = options.tool_profile.filter(|s| !s.is_empty()) {
             request["toolProfile"] = json!(profile);
         }
@@ -1443,6 +1445,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
             "bash" | "shell" => "execute",
             "delegate_work" => "bot_dispatch",
             "query_history" => "bot_history",
+            "read_session" => "bot_read_session",
             "ask_user" => "bot_ask",
             "read" | "load_skill" | "file_info" | "list_directory" | "git_head" => "read",
             "edit" | "write" => "edit",

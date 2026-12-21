@@ -5,6 +5,7 @@ import {
   inferWorkCwd,
   inferWorkExecutor,
   isReadOnlyToolItem,
+  resolveRequestedExecutor,
 } from "../src/bots/executorInference.ts";
 
 const cliItems = [
@@ -179,4 +180,101 @@ test("a new step keeps a valid executor but an explicit change follows project p
   assert.equal(inferWorkExecutor(ctx, project, previous).terminalMenuId, "cli-codex");
   assert.equal(inferWorkExecutor({...ctx,input:"用反重力cli做，再查一下"}, project, previous).terminalMenuId, "agy-work");
   assert.equal(inferWorkExecutor(ctx, project, {...previous,menuId:"retired"}).terminalMenuId, "agy-work");
+});
+
+test("Antigravity CLI resolves account/model from recent habits and asks user when ambiguous", () => {
+  const accounts = [
+    { id: "acc-work", label: "工作号", email: "work@example.com" },
+    { id: "acc-personal", label: "个人号", email: "me@example.com" },
+  ];
+  const agyModels = [
+    { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+    { value: "claude-opus-4-6", name: "Claude Opus 4.6" },
+  ];
+  const project = "D:\\code\\nova-client-master";
+
+  // 1. Multiple Antigravity presets with no history -> must ask instead of blindly picking presets[0]
+  const multiPresets = [
+    { id: "agy-a", name: "反重力 Work", mode: "antigravity", agyAccountId: "acc-work", model: "gemini-3-pro", command: "", shell: "", args: [] },
+    { id: "agy-b", name: "反重力 Personal", mode: "antigravity", agyAccountId: "acc-personal", model: "claude-opus-4-6", command: "", shell: "", args: [] },
+  ];
+  const ambiguousPreset = resolveRequestedExecutor(baseCtx({
+    input: "用反重力cli查",
+    terminalMenuItems: [...cliItems.filter(c => c.mode !== "antigravity"), ...multiPresets],
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: [],
+  }), project);
+  assert.equal(ambiguousPreset.executor, undefined);
+  assert.equal(ambiguousPreset.ambiguity?.kind, "antigravity_preset");
+  assert.equal(ambiguousPreset.ambiguity?.options.length, 2);
+
+  // Clicking one of the generated options immediately resolves cleanly to that exact preset
+  const pickedOption = resolveRequestedExecutor(baseCtx({
+    input: ambiguousPreset.ambiguity.options[1],
+    terminalMenuItems: [...cliItems.filter(c => c.mode !== "antigravity"), ...multiPresets],
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: [],
+  }), project);
+  assert.equal(pickedOption.ambiguity, undefined);
+  assert.equal(pickedOption.executor?.terminalMenuId, "agy-b");
+
+  // 2. Recent project Antigravity habit matched by agyAccountId + model (even without menuItemId) resolves automatically
+  const byHabit = resolveRequestedExecutor(baseCtx({
+    input: "用反重力cli查",
+    terminalMenuItems: [...cliItems.filter(c => c.mode !== "antigravity"), ...multiPresets],
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: [
+      { id: "h1", cwd: project, updatedAt: 2000, terminalThread: true, terminalConfig: { mode: "antigravity", agyAccountId: "acc-personal", model: "claude-opus-4-6" } },
+    ],
+  }), project);
+  assert.equal(byHabit.ambiguity, undefined);
+  assert.equal(byHabit.executor?.terminalMenuId, "agy-b");
+
+  // 3. Single flexible Antigravity preset (blank account & model):
+  //    a) with recent sessions -> inherits habitual account & model
+  const flexHabit = resolveRequestedExecutor(baseCtx({
+    input: "用反重力cli查",
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: [
+      { id: "f1", cwd: project, updatedAt: 3000, terminalThread: true, terminalConfig: { mode: "antigravity", menuItemId: "cli-agy", agyAccountId: "acc-work", model: "gemini-3-pro" } },
+    ],
+  }), project);
+  assert.equal(flexHabit.ambiguity, undefined);
+  assert.equal(flexHabit.executor?.terminalMenuId, "cli-agy");
+  assert.equal(flexHabit.executor?.agyAccountId, "acc-work");
+  assert.equal(flexHabit.executor?.model, "gemini-3-pro");
+
+  //    b) with multiple accounts and NO history -> asks user which account to use
+  const flexAsk = resolveRequestedExecutor(baseCtx({
+    input: "用反重力cli查",
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: [],
+  }), project);
+  assert.equal(flexAsk.executor, undefined);
+  assert.equal(flexAsk.ambiguity?.kind, "antigravity_account");
+  assert.equal(flexAsk.ambiguity?.options.length, 2);
+
+  //    c) user clicks one of the account options -> selects that account cleanly
+  const flexChosen = resolveRequestedExecutor(baseCtx({
+    input: flexAsk.ambiguity.options[0],
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: [],
+  }), project);
+  assert.equal(flexChosen.ambiguity, undefined);
+  assert.equal(flexChosen.executor?.terminalMenuId, "cli-agy");
+  assert.equal(flexChosen.executor?.agyAccountId, "acc-work");
+
+  // 4. Zero Antigravity presets configured -> reports missing preset instead of silently running Lyra
+  const missingPreset = resolveRequestedExecutor(baseCtx({
+    input: "用反重力cli查",
+    terminalMenuItems: cliItems.filter(c => c.mode !== "antigravity"),
+  }), project);
+  assert.equal(missingPreset.executor, undefined);
+  assert.equal(missingPreset.ambiguity?.kind, "antigravity_missing");
 });
