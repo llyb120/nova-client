@@ -17,7 +17,13 @@ static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static POLLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DRAFTS: LazyLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> =
     LazyLock::new(Default::default);
-const VEGA_PROBE_ID: &str = "nova-desktop-identity-probe";
+const VEGA_HANDOFF_TOOLS: [&str; 5] = [
+    "nova_tasks",
+    "nova_verify",
+    "nova_result",
+    "nova_preview",
+    "nova_take",
+];
 const VEGA_PROBE_TIMEOUT_MS: u64 = 8_000;
 const VEGA_PROBE_BUDGET: Duration = Duration::from_secs(12);
 fn id() -> String {
@@ -109,12 +115,23 @@ fn endpoint(server: &str) -> R<(mcp::McpConfig, String)> {
     Ok((cfg, key))
 }
 
-// nova_result with an impossible request ID is a read-only Vega handshake. A non-Vega
-// server either lacks the tool or does not return Vega's exact missing verdict.
-fn probe_reply(r: &Value) -> bool {
-    r.as_object().is_some_and(|o| {
-        o.len() == 1 && o.get("verdict").and_then(Value::as_str) == Some("missing")
-    })
+// The connection is a handoff candidate only if Desktop-mode tools/list exposes Vega's
+// complete Nova toolset. Extra tools, order, employee data and grants are not probed here.
+fn has_vega_tools(names: &[String]) -> bool {
+    VEGA_HANDOFF_TOOLS
+        .iter()
+        .all(|required| names.iter().any(|name| name == *required))
+}
+
+// Versioned handshake marker emitted by Vega Desktop MCP. Absence keeps legacy
+// tools/list fallback; a malformed or unsupported declaration fails closed.
+fn declared_vega(experimental: Option<&Value>) -> Option<bool> {
+    let marker = experimental?.as_object()?.get("vega.novaDesktop")?;
+    let Some(obj) = marker.as_object() else { return Some(false) };
+    if obj.get("version").and_then(Value::as_u64) != Some(1) {
+        return Some(false);
+    }
+    Some(obj.get("enabled").and_then(Value::as_bool) == Some(true))
 }
 
 async fn probe_vega(mut cfg: mcp::McpConfig, server: &str) -> bool {
@@ -122,18 +139,12 @@ async fn probe_vega(mut cfg: mcp::McpConfig, server: &str) -> bool {
     selected.startup_timeout_ms = selected.startup_timeout_ms.min(VEGA_PROBE_TIMEOUT_MS);
     selected.request_timeout_ms = selected.request_timeout_ms.min(VEGA_PROBE_TIMEOUT_MS);
     let Ok(mut session) = McpSession::new(cfg, PathBuf::new(), false) else { return false };
-    let Ok(list) = session.desktop_call(server, "list_targets", json!({})).await else { return false };
-    let Some(targets) = list["targets"].as_array() else { return false };
-    for t in targets {
-        if t["type"] != "employee" { continue; }
-        let Some(target) = t["id"].as_str().filter(|id| !id.is_empty()) else { continue };
-        let Ok(reply) = session
-            .desktop_call(server, "nova_result", json!({"target":target,"requestId":VEGA_PROBE_ID}))
-            .await
-        else { continue };
-        if probe_reply(&reply) { return true; }
+    let Ok(names) = session.desktop_tool_names(server).await else { return false };
+    let experimental = session.desktop_experimental(server);
+    if declared_vega(experimental.as_ref()) == Some(false) {
+        return false;
     }
-    false
+    has_vega_tools(&names)
 }
 
 async fn verified_servers() -> Vec<String> {

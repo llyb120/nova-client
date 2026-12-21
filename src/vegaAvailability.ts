@@ -9,7 +9,7 @@ const [available, setAvailable] = createSignal(false);
 export const vegaAvailable = available;
 
 // Mounted once by the app, not by each session or split pane. The local backend
-// verifies enabled HTTP MCP connections with read-only tool calls before exposing Vega handoff.
+// checks whether enabled HTTP MCP connections expose Vega's Desktop handoff tools.
 export function trackVegaAvailability() {
   createEffect(localDesktop, (desktop) => {
     if (!desktop) return;

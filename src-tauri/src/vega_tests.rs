@@ -72,7 +72,9 @@ async fn vega_real_mcp_and_git() {
     let target = field(&f, "target").unwrap();
     let config=mcp::config_from_root(&json!({"mcpServers":{"vega":{"url":f["url"],"headers":{"Authorization":format!("Bearer {}",field(&f,"token").unwrap()),"X-Nova-Desktop":"1"}}}})).unwrap();
     let client = || McpSession::new(config.clone(), cwd.into(), false).unwrap();
+    let plain_config=mcp::config_from_root(&json!({"mcpServers":{"vega":{"url":f["url"],"headers":{"Authorization":format!("Bearer {}",field(&f,"token").unwrap())}}}})).unwrap();
     assert!(probe_vega(config.clone(), "vega").await);
+    assert!(!probe_vega(plain_config, "vega").await, "普通 MCP 模式只返回通用三工具");
     assert!(!probe_vega(config.clone(), "missing").await);
     let call = |tool: &'static str, mut args: Value| {
         let mut session = client();
@@ -228,18 +230,32 @@ fn vega_detection_does_not_depend_on_service_name_or_url_path() {
 }
 
 #[test]
-fn vega_probe_accepts_only_the_exact_missing_verdict() {
-    assert!(super::probe_reply(&json!({"verdict":"missing"})));
-    for wrong in [
-        json!({"verdict":"pending"}),
-        json!({"verdict":"missing","extra":true}),
-        json!({"verdict":"passed"}),
-        json!(["missing"]),
-        json!({}),
-        json!(null),
-    ] {
-        assert!(!super::probe_reply(&wrong), "{wrong}");
+fn vega_initialize_declaration_is_versioned_and_fails_closed() {
+    let marker = |value: Value| Some(json!({"vega.novaDesktop": value}));
+    assert_eq!(super::declared_vega(marker(json!({"version":1,"enabled":true})).as_ref()), Some(true));
+    assert_eq!(super::declared_vega(marker(json!({"version":1,"enabled":false})).as_ref()), Some(false));
+    assert_eq!(super::declared_vega(marker(json!({"version":1})).as_ref()), Some(false));
+    assert_eq!(super::declared_vega(marker(json!({"version":2,"enabled":true})).as_ref()), Some(false));
+    assert_eq!(super::declared_vega(marker(json!({"version":"1","enabled":true})).as_ref()), Some(false));
+    assert_eq!(super::declared_vega(marker(json!(null)).as_ref()), Some(false));
+    assert_eq!(super::declared_vega(Some(&json!({"other":{}}))), None);
+    assert_eq!(super::declared_vega(Some(&json!([]))), None);
+    assert_eq!(super::declared_vega(None), None);
+}
+
+#[test]
+fn vega_probe_requires_all_five_handoff_tools_in_any_order_or_with_extras() {
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let all = ["list_targets", "nova_take", "send_message", "nova_result", "nova_preview", "nova_verify", "nova_tasks", "read_reply"];
+    assert!(super::has_vega_tools(&names(&all)));
+    assert!(super::has_vega_tools(&names(&all[1..7])));
+    for missing in super::VEGA_HANDOFF_TOOLS {
+        let partial: Vec<_> = all.iter().copied().filter(|name| *name != missing).collect();
+        assert!(!super::has_vega_tools(&names(&partial)), "missing {missing}");
     }
+    assert!(!super::has_vega_tools(&names(&["list_targets", "send_message", "read_reply"])));
+    assert!(!super::has_vega_tools(&names(&["nova_tasks_extra", "nova_verify", "nova_result", "nova_preview", "nova_take"])));
+    assert!(!super::has_vega_tools(&[]));
 }
 
 #[test]

@@ -19,7 +19,11 @@ Vega 需要支持 nova_* 工具的版本。管理员事先为对外 MCP 连接�
 }
 ```
 
-只有通过只读工具验证的已启用 HTTP MCP 才会显示两个交接入口并轮询已有任务。连接可以改名、地址路径可以不同：Nova 启动、保存配置或窗口重新聚焦时，会带 `X-Nova-Desktop: 1` 调用 `list_targets`，再对绑定的员工调用 `nova_result`（固定探测请求号，只应返回 `{"verdict":"missing"}`）。只有返回精确的 Vega 回执才视为已验证；浏览器、Web、手机和 Starlink 远程会话不会发起探测。探测会短暂联系服务，离线、未授权或缺少 `nova_*` 工具时不显示入口，服务恢复后重新聚焦或保存配置即可重试。
+只有通过 Desktop 握手声明及工具清单验证的已启用 HTTP MCP 才会显示两个交接入口并轮询已有任务。连接可以改名、地址路径可以不同：Nova 启动、保存配置或窗口重新聚焦时，会带 `X-Nova-Desktop: 1` 完成 MCP 初始化并分页读取 `tools/list`，不调用任何业务工具；只有清单包含全部五个 `nova_tasks`、`nova_verify`、`nova_result`、`nova_preview`、`nova_take` 才视为已验证，顺序和额外工具不影响判断。浏览器、Web、手机和 Starlink 远程会话不会发起探测。探测会短暂联系服务；离线、未授权或缺少任一专用工具时不显示入口，服务恢复后重新聚焦或保存配置即可重试。
+
+Lyra 设置页的「可用工具」展示的是普通 MCP 会话提供给模型的工具，默认不会自动添加 `X-Nova-Desktop`（仅使用你显式配置的请求头）。Vega 对普通连接只返回 `list_targets`、`send_message`、`read_reply` 三个通用工具，也不声明 Nova 能力；五个 `nova_*` 是 Nova 桌面交接的专用工具，只有请求带 `X-Nova-Desktop: 1`，且 Vega 为这条连接、Bot 和仓库配置了匹配的 `VEGA_NOVA_GRANTS` 时才会提供。它们不用于普通聊天或只读白名单；若桌面探测仍找不到五个工具，请检查 Vega 版本、部署路径及授权记录。
+
+带 `X-Nova-Desktop: 1` 的 Vega 会在 MCP `initialize` 握手的 `capabilities.experimental["vega.novaDesktop"]` 中返回 `{"version":1,"enabled":true|false}`：`enabled` 表示当前连接是否已有匹配授权并暴露专用工具，不代替后续调用的 `read`、`verify`、`take` 权限检查。Nova 优先读取此声明；版本不受支持、格式错误或 `enabled:false` 时不启用入口，不会回退绕过。没有该声明的旧 Vega 才回退到分页 `tools/list` 检查五个工具。该声明是兼容能力标识，不是身份认证，权限仍以令牌和授权记录为准。
 
 送验需要在场景模型中指定轻量 Lyra 模型。操作时显示模型名，缺少配置时不会改用默认模型。使用有基础提交的 Git 仓库，origin 的单一拉取地址和推送地址必须一致，且与 Vega 授权地址完全相同。
 

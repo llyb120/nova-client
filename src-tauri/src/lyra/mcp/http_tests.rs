@@ -132,8 +132,13 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
             .await;
             return;
         }
+        let capabilities = if mode == "nova_experimental" {
+            json!({"tools":{},"experimental":{"vega.novaDesktop":{"version":1,"enabled":true}}})
+        } else {
+            json!({"tools":{}})
+        };
         response(stream, "200 OK", "Mcp-Session-Id: mock-session\r\n", "application/json", &json!({"jsonrpc":"2.0","id":m["id"],
-            "result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}).to_string()).await;
+            "result":{"protocolVersion":"2025-06-18","capabilities":capabilities,"serverInfo":{"name":"mock","version":"1"}}}).to_string()).await;
         return;
     }
     if m["method"] == "notifications/initialized" || m.get("method").is_none() {
@@ -200,6 +205,30 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
     } else {
         response(stream, "200 OK", "", "application/json", &reply.to_string()).await;
     }
+}
+
+#[tokio::test]
+async fn desktop_discovery_preserves_initialize_experimental_capabilities() {
+    let mock = HttpFixture::new("nova_experimental").await;
+    let mut session = mock.session(1000);
+    assert_eq!(session.desktop_tool_names("test").await.unwrap(), ["lookup", "next"]);
+    assert_eq!(
+        session.desktop_experimental("test"),
+        Some(json!({"vega.novaDesktop":{"version":1,"enabled":true}}))
+    );
+    assert_eq!(mock.count("initialize"), 1);
+    assert_eq!(mock.count("tools/call"), 0);
+}
+
+#[tokio::test]
+async fn desktop_tool_names_paginates_without_calling_tools() {
+    let mock = HttpFixture::new("json").await;
+    let mut session = mock.session(1000);
+    let names = session.desktop_tool_names("test").await.unwrap();
+    assert_eq!(names, ["lookup", "next"]);
+    assert_eq!(mock.count("initialize"), 1);
+    assert_eq!(mock.count("tools/list"), 2);
+    assert_eq!(mock.count("tools/call"), 0);
 }
 
 #[tokio::test]

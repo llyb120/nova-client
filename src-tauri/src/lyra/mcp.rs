@@ -57,6 +57,7 @@ const MAX_DISCLOSURE_BYTES: usize = 16 * 1024;
 const MAX_PAGE_TOOLS: usize = 256;
 const MAX_SCAN_PAGES: usize = 32;
 const MAX_DESCRIBED: usize = 64;
+const MAX_DESKTOP_TOOL_PAGES: usize = 64;
 const MAX_CURSOR_BYTES: usize = 2048;
 const MAX_NOTIFICATIONS: usize = 64;
 const MAX_LOG_NOTIFICATIONS: usize = 4096;
@@ -702,6 +703,7 @@ struct Connection {
     locations: BTreeMap<String, Option<String>>,
     page: Option<Page>,
     secrets: Vec<String>,
+    experimental: Option<Value>,
 }
 
 impl Drop for StdioConnection {
@@ -742,6 +744,7 @@ impl Connection {
                 locations: BTreeMap::new(),
                 page: None,
                 secrets: secrets.to_vec(),
+                experimental: None,
             });
         };
         // Windows: resolve bare names like npx -> npx.cmd (std only searches PATH for .exe).
@@ -816,6 +819,7 @@ impl Connection {
             locations: BTreeMap::new(),
             page: None,
             secrets: secrets.to_vec(),
+            experimental: None,
         })
     }
 
@@ -958,6 +962,7 @@ impl Connection {
         if !result["capabilities"]["tools"].is_object() {
             return Err(error("no_tools", "MCP service does not support tools"));
         }
+        self.experimental = result["capabilities"].get("experimental").cloned();
         if let Wire::Http(http) = &mut self.wire {
             if protocol_version == "2024-11-05" {
                 return Err(error(
@@ -2102,6 +2107,37 @@ mod tests;
 // Only the desktop controller consumes these structured results. Never publish the raw
 // envelope (which can include a patch) in model context, tool logs or archives.
 impl McpSession {
+    /// Desktop-only capability discovery: initialize and paginate `tools/list`, never `tools/call`.
+    pub(crate) async fn desktop_tool_names(&mut self, server: &str) -> std::result::Result<Vec<String>, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cursor: Option<String> = None;
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..MAX_DESKTOP_TOOL_PAGES {
+            let page = self.dispatch(Request::List {
+                server: Some(server.into()),
+                cursor: cursor.take(),
+                query: None,
+                limit: 50,
+            }, &cancel).await.map_err(|e| format!("MCP tools/list 未确认。{}", e.code))?;
+            let tools = page["tools"].as_array().ok_or("MCP tools/list 格式错误")?;
+            for tool in tools {
+                let name = tool["name"].as_str().ok_or("MCP tools/list 缺少工具名")?;
+                if !names.iter().any(|known| known == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            match page["nextCursor"].as_str().filter(|next| !next.is_empty()) {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => return Ok(names),
+            }
+        }
+        Err("MCP tools/list 分页超过上限".into())
+    }
+
+    pub(crate) fn desktop_experimental(&self, server: &str) -> Option<Value> {
+        self.servers.get(server)?.connection.as_ref()?.experimental.clone()
+    }
+
     pub(crate) async fn desktop_call(&mut self, server: &str, tool: &str, arguments: Value) -> std::result::Result<Value, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.dispatch(Request::Describe { server: server.into(), tool: tool.into() }, &cancel)
