@@ -13,7 +13,12 @@ export type SessionProfile = PendingNewSessionSeed & StartOptions & {
   menuRevision?: string;
   simple?: boolean;
 };
-export type SessionInput = { text: string; images: PromptImage[] };
+export type SessionInput = {
+  text: string;
+  images: PromptImage[];
+  displayText?: string;
+  hiddenContext?: string;
+};
 
 export function terminalMenu(id?: string) {
   if (!id || !id.trim()) return;
@@ -34,7 +39,13 @@ export async function menuRevision(id?: string) {
   return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
 }
 
-export async function startNewSession(seed: SessionProfile, input: SessionInput, link?: SessionLink, assertActive?: () => void) {
+export async function startNewSession(
+  seed: SessionProfile,
+  input: SessionInput,
+  link?: SessionLink,
+  assertActive?: () => void,
+  options?: { background?: boolean },
+) {
   const { agentKind, mode, reasoningEffort, terminalMenuId, delegate, roam } = seed;
   const simple = !!state.settings?.simpleMode;
   let model = seed.model;
@@ -79,8 +90,27 @@ export async function startNewSession(seed: SessionProfile, input: SessionInput,
   if (worktree || link) {
     assertBuiltinPrompt(input.text.trim(), images);
     // A task needs the durable thread ID, never the temporary optimistic pane.
-    return createThread(cwd, agentKind, model, mode, reasoningEffort, ephemeral, worktree,
-      branch, base, { text: prompt, images }, delegate, null, link);
+    return createThread(
+      cwd,
+      agentKind,
+      model,
+      mode,
+      reasoningEffort,
+      ephemeral,
+      worktree,
+      branch,
+      base,
+      {
+        text: prompt,
+        images,
+        displayText: input.displayText,
+        hiddenContext: input.hiddenContext,
+      },
+      delegate,
+      null,
+      link,
+      !!options?.background,
+    );
   }
   if (!simple && !ephemeral) lastUsed.setModel(agentKind, model);
   createThreadOptimistic(cwd, agentKind, model, mode, reasoningEffort, prompt, images, ephemeral, "", delegate);

@@ -4518,8 +4518,18 @@ fn send_prompt(
     thread_id: String,
     text: String,
     images: Option<Vec<PromptImage>>,
+    display_text: Option<String>,
+    hidden_context: Option<String>,
 ) -> Result<(), String> {
-    dispatch_prompt(&app, thread_id, text, images.unwrap_or_default())
+    lyra::session::resume_for_thread(&thread_id);
+    dispatch_scene_prompt(
+        &app,
+        thread_id,
+        text,
+        images.unwrap_or_default(),
+        display_text,
+        hidden_context,
+    )
 }
 
 pub(crate) fn dispatch_prompt(
@@ -4530,7 +4540,7 @@ pub(crate) fn dispatch_prompt(
 ) -> Result<(), String> {
     // 用户的新一轮输入才重新开放分身调度；场景转交/恢复不自作主张。
     lyra::session::resume_for_thread(&thread_id);
-    dispatch_scene_prompt(app, thread_id, text, images)
+    dispatch_scene_prompt(app, thread_id, text, images, None, None)
 }
 
 /// 调度中的场景任务不能像用户的新消息一样，重新开放已停止的调度器。
@@ -4539,6 +4549,8 @@ fn dispatch_scene_prompt(
     thread_id: String,
     text: String,
     images: Vec<PromptImage>,
+    display_text: Option<String>,
+    hidden_context: Option<String>,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let text = text.trim().to_string();
@@ -4596,10 +4608,16 @@ fn dispatch_scene_prompt(
             Some(threads::render_cli_stage_context(&turns))
         }
     };
+    let hidden_context = hidden_context
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let display_text = display_text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     {
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(&thread_id) {
-            let stage_context = [stage_context, vega::context(thread)]
+            let stage_context = [stage_context, vega::context(thread), hidden_context]
                 .into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"));
             thread.pending_stage_context = stage_context;
         }
@@ -4614,6 +4632,19 @@ fn dispatch_scene_prompt(
             if mgr.is_running(&thread_id) {
                 tauri::async_runtime::spawn(async move {
                     mgr.steer_prompt(thread_id, text, images).await;
+                });
+            } else if display_text.is_some() {
+                tauri::async_runtime::spawn(async move {
+                    mgr.run_prompt_with_options(
+                        thread_id,
+                        text,
+                        images,
+                        lyra::runtime::PromptRunOptions {
+                            display_text,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
                 });
             } else {
                 tauri::async_runtime::spawn(async move {
@@ -6147,7 +6178,7 @@ pub fn run() {
             personal_bot::bot_work_status,
             personal_bot::bot_inspect_session,
             personal_bot::bot_mark_brain_thread,
-            personal_bot::bot_promote_brain_to_work,
+            personal_bot::bot_rollback_brain_turn,
             personal_bot::personal_bot_summarize,
             create_terminal_thread,
             create_stage_thread,

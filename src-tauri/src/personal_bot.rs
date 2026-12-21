@@ -11,7 +11,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
-use tauri::{Emitter, State};
+use tauri::State;
 
 fn resolve(state: &AppState, model: &str) -> Result<config::Resolved, String> {
     if !state.agent_enabled(&AgentKind::Lyra) || model.trim().is_empty() {
@@ -76,106 +76,90 @@ pub fn bot_mark_brain_thread(state: State<'_, AppState>, thread_id: String) -> R
     Ok(())
 }
 
-fn promote_brain_in_store(
+fn rollback_brain_turn_in_store(
     store: &mut crate::ThreadStore,
-    bot_id: String,
     thread_id: &str,
-    request_id: String,
-    title: &str,
-) -> Result<Value, String> {
-    for id in [&bot_id, &request_id] {
-        if uuid::Uuid::parse_str(id)
-            .map_err(|_| "工作 ID 无效")?
-            .to_string()
-            != *id
-        {
-            return Err("工作 ID 无效".into());
-        }
-    }
-    if store.threads.iter().any(|t| {
-        t.id != thread_id
-            && t.bot_work
-                .as_ref()
-                .is_some_and(|b| b.requests.contains(&request_id))
-    }) {
-        return Err("此请求已登记到另一工作会话，未重复转入后台".into());
-    }
+    after_item_id: u64,
+    clear_session_id: bool,
+) -> Result<(), String> {
     let thread = store.get_mut(thread_id).ok_or("找不到指定 Bot 大脑会话")?;
-    let already_owned = thread
-        .bot_work
-        .as_ref()
-        .is_some_and(|b| b.owner == bot_id && b.requests.contains(&request_id));
-    if !thread.bot_brain && !already_owned {
-        return Err("该会话不是可转为后台工作的 Bot 大脑会话".into());
+    if !thread.bot_brain {
+        return Err("该会话不是 Bot 大脑会话，拒绝回滚".into());
     }
-    thread.bot_brain = false;
-    let clean_title: String = title
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(48)
-        .collect();
-    if !clean_title.is_empty() && matches!(thread.title.as_str(), "Bot 大脑" | "新会话" | "") {
-        thread.title = format!("Bot · {clean_title}");
+    thread.items.retain(|i| i.id() <= after_item_id);
+    thread.handoff_from = None;
+    thread.pending_stage_context = None;
+    if clear_session_id || thread.items.is_empty() {
+        thread.acp_session_id = None;
     }
-    let target = selection(thread);
-    reserve_with_adopt(thread, bot_id, request_id, target.clone(), true)?;
-    let info = json!({
-        "id": thread.id,
-        "title": thread.title,
-        "target": target,
-        "reasoningEffort": thread.reasoning_effort,
-        "terminal": thread.terminal_config.as_ref().map(|c| &c.mode),
-        "menuId": thread.terminal_config.as_ref().and_then(|c| c.menu_item_id.as_deref()),
-    });
     store.save_thread(thread_id);
     if let Some(mut snapshot) = store.take_persist_snapshot() {
         if let Err(error) = crate::ThreadStore::write_persist_snapshot(&mut snapshot) {
             store.retry_persist_snapshot(&snapshot);
-            return Err(format!("后台工作登记未能落盘：{error}"));
+            return Err(format!("Bot 大脑回滚未能落盘：{error}"));
         }
     }
-    Ok(info)
+    Ok(())
 }
 
-/// Promote a long-running hidden Bot brain thread into an ordinary asynchronous
-/// Bot work session without interrupting its active turn.
+/// Cleanly roll back a single aborted read-only turn on the Bot's persistent
+/// `bot_brain` thread after handing the work off to an independent inferred
+/// work executor (without forking the Bot's own brain model or thread).
 #[tauri::command]
-pub fn bot_promote_brain_to_work(
+pub fn bot_rollback_brain_turn(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    bot_id: String,
     thread_id: String,
-    request_id: String,
-    title: String,
-) -> Result<Value, String> {
-    let mut info = {
-        let mut store = state.store.lock().unwrap();
-        let mut info = promote_brain_in_store(&mut store, bot_id, &thread_id, request_id, &title)?;
-        let running = store
-            .get(&thread_id)
-            .is_some_and(|thread| crate::is_running(&state, thread));
-        info["running"] = json!(running);
-        info
-    };
-    if let Some(menu_id) = info["menuId"].as_str() {
-        let session_name = state
-            .settings
-            .lock()
-            .unwrap()
-            .terminal_menu_items
-            .iter()
-            .find(|m| m.id == menu_id)
-            .map(|m| m.name.clone());
-        if let Some(name) = session_name {
-            info["sessionName"] = json!(name);
+    after_item_id: Option<u64>,
+    user_input: Option<String>,
+    prompt_text: Option<String>,
+) -> Result<(), String> {
+    let after = after_item_id.unwrap_or(0);
+    let rollout_target = {
+        let store = state.store.lock().unwrap();
+        let thread = store.get(&thread_id).ok_or("找不到指定 Bot 大脑会话")?;
+        if !thread.bot_brain {
+            return Err("该会话不是 Bot 大脑会话，拒绝回滚".into());
         }
-    }
-    state.lyra.promote_bot_brain(&thread_id);
-    let _ = app.emit(crate::acp::EV_THREADS, json!({}));
-    Ok(info)
+        if thread.agent_kind == AgentKind::Lyra && thread.terminal_config.is_none() {
+            thread
+                .acp_session_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|sid| {
+                    let retained_turns = thread
+                        .items
+                        .iter()
+                        .filter(|i| i.id() <= after && matches!(i, Item::Turn { .. }))
+                        .count();
+                    (sid.to_string(), retained_turns)
+                })
+        } else {
+            None
+        }
+    };
+
+    let clear_session_id = if let Some((sid, retained_turns)) = rollout_target {
+        let sessions_root = crate::lyra::config::Roots::global().sessions();
+        match crate::lyra::rollout::truncate_before_turn(
+            &sessions_root,
+            &sid,
+            prompt_text.as_deref(),
+            user_input.as_deref(),
+            Some(retained_turns),
+        ) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => {
+                eprintln!("[personal_bot] truncate_before_turn 失败（{sid}）：{error}");
+                false
+            }
+        }
+    } else {
+        after == 0
+    };
+
+    let mut store = state.store.lock().unwrap();
+    rollback_brain_turn_in_store(&mut store, &thread_id, after, clear_session_id)
 }
 
 #[tauri::command]
@@ -183,20 +167,31 @@ pub async fn personal_bot_summarize(
     state: State<'_, AppState>,
     system_prompt: String,
     input: String,
+    model: Option<String>,
 ) -> Result<String, String> {
-    let (_, target) = lightweight(&state)?;
+    let target = match lightweight(&state) {
+        Ok((_, target)) => target,
+        Err(err) => {
+            if let Some(fallback) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                resolve(&state, fallback)?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     let msgs = vec![json!({
         "role": "user",
         "content": [{ "type": "text", "text": input.chars().take(8000).collect::<String>() }]
     })];
+    let http = crate::lyra::route::client(&target.model).unwrap_or_else(provider::http_client);
     let mut text = String::new();
     let result = tokio::time::timeout(
         Duration::from_secs(45),
         provider::stream_chat(
-            &provider::http_client(),
+            &http,
             &target.model,
             &target.api_key,
-            target.thinking_level.as_deref(),
+            Some("off"),
             &system_prompt,
             &msgs,
             &[],
@@ -212,8 +207,11 @@ pub async fn personal_bot_summarize(
     )
     .await
     .map_err(|_| "摘要请求超时")?
-    .map_err(|_| "摘要模型请求失败")?;
-    if result.error_message.is_some() || text.trim().is_empty() {
+    .map_err(|e| format!("摘要模型请求失败：{e}"))?;
+    if let Some(err) = result.error_message {
+        return Err(format!("摘要返回错误：{err}"));
+    }
+    if text.trim().is_empty() {
         return Err("未返回可用摘要".into());
     }
     Ok(text)
@@ -838,12 +836,9 @@ mod tests {
     }
 
     #[test]
-    fn promote_brain_to_work_makes_thread_visible_idempotent_and_bot_scoped() {
+    fn rollback_brain_turn_preserves_prior_turns_and_clears_aborted_state() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = crate::ThreadStore::load(dir.path().into());
-        let bot_id = uuid::Uuid::new_v4().to_string();
-        let other_bot = uuid::Uuid::new_v4().to_string();
-        let request_id = uuid::Uuid::new_v4().to_string();
         let mut thread = Thread::new(
             ".".into(),
             AgentKind::Lyra,
@@ -854,44 +849,47 @@ mod tests {
         );
         thread.bot_brain = true;
         thread.title = "Bot 大脑".into();
+        thread.acp_session_id = Some("lyra-brain-1".into());
+        // Prior completed turn (ids 1..=3)
+        thread.push_user("你是助手...\n【用户消息】\n第一轮问好".into(), vec![]);
+        thread.items.push(Item::Assistant {
+            id: thread.next_item_id(),
+            ts: 0,
+            text: "你好！".into(),
+        });
+        let after_item_id = thread.push_turn(10, None, "end_turn", false).id();
+        // Aborted over-budget read-only turn (ids 4..=6)
+        thread.push_user("【用户消息】\n统计 D 盘各目录占用空间".into(), vec![]);
+        thread.push_system("已停止当前任务。".into(), "warn");
+        thread.push_turn(50, None, "cancelled", false);
+        thread.handoff_from = Some(AgentKind::Lyra);
+        thread.pending_stage_context = Some("stale".into());
         let thread_id = thread.id.clone();
         store.threads.push(thread);
 
-        let info = promote_brain_in_store(
-            &mut store,
-            bot_id.clone(),
-            &thread_id,
-            request_id.clone(),
-            "统计 D 盘各目录占用空间",
-        )
-        .unwrap();
-        assert_eq!(info["id"], thread_id);
-        assert_eq!(info["title"], "Bot · 统计 D 盘各目录占用空间");
-        let promoted = store.get(&thread_id).unwrap();
-        assert!(!promoted.bot_brain);
-        assert!(promoted.visible_in_history(false));
-        assert!(promoted.bot_work.as_ref().unwrap().adopted);
-        assert_eq!(promoted.bot_work.as_ref().unwrap().owner, bot_id);
+        rollback_brain_turn_in_store(&mut store, &thread_id, after_item_id, false).unwrap();
 
-        // Idempotent for the same bot + request.
-        assert!(promote_brain_in_store(
-            &mut store,
-            bot_id,
-            &thread_id,
-            request_id.clone(),
-            "统计 D 盘各目录占用空间",
-        )
-        .is_ok());
+        let brain = store.get(&thread_id).unwrap();
+        assert!(brain.bot_brain);
+        assert!(!brain.visible_in_history(false));
+        assert_eq!(brain.acp_session_id.as_deref(), Some("lyra-brain-1"));
+        assert_eq!(brain.items.len(), 3);
+        assert_eq!(brain.items.last().unwrap().id(), after_item_id);
+        assert!(brain.handoff_from.is_none());
+        assert!(brain.pending_stage_context.is_none());
 
-        // Cross-bot promotion is rejected.
-        assert!(promote_brain_in_store(
-            &mut store,
-            other_bot,
-            &thread_id,
-            uuid::Uuid::new_v4().to_string(),
-            "劫持",
-        )
-        .is_err());
+        // Rolling back Turn 1 clears acp_session_id and leaves zero items.
+        rollback_brain_turn_in_store(&mut store, &thread_id, 0, true).unwrap();
+        let empty = store.get(&thread_id).unwrap();
+        assert!(empty.items.is_empty());
+        assert!(empty.acp_session_id.is_none());
+
+        // Non-brain threads cannot be rolled back by this command.
+        let mut ordinary = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        ordinary.push_user("hi".into(), vec![]);
+        let ordinary_id = ordinary.id.clone();
+        store.threads.push(ordinary);
+        assert!(rollback_brain_turn_in_store(&mut store, &ordinary_id, 0, true).is_err());
     }
 
     #[tokio::test]

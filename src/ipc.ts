@@ -430,8 +430,20 @@ export const api = {
     invoke<void>("notify_fire_done", { threadId, success }),
   setPromptQueuePending: (threadId: string, pending: boolean) =>
     invoke<void>("set_prompt_queue_pending", { threadId, pending }),
-  sendPrompt: (threadId: string, text: string, images: PromptImage[] = []) =>
-    invoke<void>("send_prompt", { threadId, text, images }),
+  sendPrompt: (
+    threadId: string,
+    text: string,
+    images: PromptImage[] = [],
+    displayText?: string,
+    hiddenContext?: string,
+  ) =>
+    invoke<void>("send_prompt", {
+      threadId,
+      text,
+      images,
+      ...(displayText ? { displayText } : {}),
+      ...(hiddenContext ? { hiddenContext } : {}),
+    }),
   truncateThread: (
     threadId: string,
     itemId: number,

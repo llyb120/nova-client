@@ -85,6 +85,8 @@ pub struct PromptRunOptions {
     pub tool_profile: Option<String>,
     pub tool_scope: Option<String>,
     pub max_tool_rounds: Option<usize>,
+    /// Optional sanitized user text to show in UI (`Item::User`) while sending full `text` to the model.
+    pub display_text: Option<String>,
 }
 
 impl LyraRuntime {
@@ -114,14 +116,6 @@ impl LyraRuntime {
 
     pub fn is_running(&self, thread_id: &str) -> bool {
         self.running.lock().unwrap().contains(thread_id)
-    }
-
-    pub fn promote_bot_brain(&self, thread_id: &str) {
-        if let Some(bridge) = self.running_children.lock().unwrap().get(thread_id) {
-            let _ = bridge
-                .control
-                .send(json!({ "action": "promote_bot_work" }).to_string());
-        }
     }
 
     pub fn has_pending_permission(&self, request_key: &str) -> bool {
@@ -203,19 +197,29 @@ impl LyraRuntime {
             let context = thread.take_prompt_context("Lyra");
             let session_id = thread.acp_session_id.clone();
             let first=thread.items.len();
-            let item = show_user.then(|| thread.push_user(text.clone(), images.clone()));
+            let ui_text = options
+                .display_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&text);
+            let item = show_user.then(|| thread.push_user(ui_text.to_string(), images.clone()));
             if show_user && thread.title == "新会话" {
                 if thread.bot_brain {
                     thread.title = "Bot 大脑".into();
                 } else if thread.bot_work.is_some() {
                     // Keep delegated input out of the optional title provider.
-                    let goal = text.lines().nth(1).unwrap_or(&text);
+                    let goal = if options.display_text.is_some() {
+                        ui_text
+                    } else {
+                        ui_text.lines().nth(1).unwrap_or(ui_text)
+                    };
                     thread.title = format!("Bot · {}", derive_title(goal, !images.is_empty()));
                     let _ = self.app.emit(EV_THREADS, json!({}));
                 } else {
-                    let fallback = derive_title(&text, !images.is_empty());
+                    let fallback = derive_title(ui_text, !images.is_empty());
                     thread.title = fallback.clone();
-                    title_job = Some((text.clone(), fallback));
+                    title_job = Some((ui_text.to_string(), fallback));
                     let _ = self.app.emit(EV_THREADS, json!({}));
                 }
             }

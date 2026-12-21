@@ -3,6 +3,8 @@ import type { PromptImage } from "./types";
 export type PromptDraft = {
   text: string;
   images: PromptImage[];
+  displayText?: string;
+  hiddenContext?: string;
 };
 
 type SessionDraft = PromptDraft & { autoSend?: boolean };

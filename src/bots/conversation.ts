@@ -524,7 +524,13 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       summary: `${phases[phase]}：${summaryLine}`,
       nextStep: failed ? "打开工作会话排查失败原因或补充说明后重试" : undefined,
     });
-    finish(bot, task, phase, failed ? summaryLine : body.slice(0, 3800));
+    delete task.attention;
+    task.phase = phase;
+    // Deliver seamlessly as a normal assistant reply without sync-to-async banner framing or work-session link.
+    line(bot, "assistant", failed ? summaryLine : body.slice(0, 3800), failed ? task.id : undefined);
+    if (!failed) {
+      bot.lines[bot.lines.length - 1].topicTask = task.id;
+    }
   } else {
     const failure = text.match(/^失败[：:][ \t]*(.+)/m)?.[1];
     const failed = report.reason !== "end_turn" || !text || !!failure;

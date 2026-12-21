@@ -104,11 +104,13 @@ fn stable_hash(value: impl AsRef<[u8]>) -> String {
 }
 
 fn new_session_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("lyra-{:x}-{:x}", nanos, std::process::id())
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("lyra-{:x}-{:x}-{:x}", nanos, std::process::id(), seq)
 }
 
 /// provider 最后一轮结束与控制通道收取需要对齐：provider 最后一轮结束与控制通道收取
@@ -744,7 +746,7 @@ async fn handle_prompt(
         }
         if bot_brain && minimal_scope.is_none() {
             tools.push(crate::bot_probe::delegate_tool());
-            dynamic_prompt.push_str("\n\n[Bot 聊天会话模式] 你正在个人 Bot 聊天中运行在完整的原生 Lyra 会话引擎上，可直接调用原生工具完成日常问答、查看目录/文件、查 git/进程状态或短命令。凡是明显的重度/长耗时工作（写代码、修 Bug、重构、多文件改动、跑完整构建/测试，或明确要续聊另一个 Nova 会话），请单独调用 delegate_work 转交独立工作会话，不要同时调用其他工具；普通查询直接自己完成即可。如果直接执行耗时较长，宿主会自动将当前会话转为后台异步任务，不会阻塞 Bot 聊天。");
+            dynamic_prompt.push_str("\n\n[Bot 聊天会话模式] 你正在个人 Bot 聊天中运行在完整的原生 Lyra 会话引擎上，可直接调用原生只读工具完成日常问答、查看目录/单个文件、查 git/进程状态等轻量快速查询。凡是涉及写代码、改文件、修 Bug、重构、多文件深度排查、跑构建/测试、长耗时命令或明确要续聊另一个 Nova 会话，请立即单独调用 delegate_work 转交由系统推断的独立工作执行器异步处理，不要在当前聊天大脑里硬扛，也不要与其他工具同轮并发调用。");
         }
         (system_prompt, dynamic_prompt, tools, acp)
     };

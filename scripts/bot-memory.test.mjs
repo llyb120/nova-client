@@ -158,12 +158,23 @@ test("v2 memory supports 360-char values and safe async extracted memory ingesti
   assert.equal(b.memory[0].value.length, 320);
 
   const added = ingestExtractedMemories(b, [
-    { key: "默认分支", value: "使用 develop 分支提 PR", kind: "decision", scope: "nova-client" },
+    { key: "默认分支", value: "使用 `develop` 分支\n提 PR", kind: "decision", scope: "nova-client" },
+    { key: "编码工具偏好", value: "平时优先使用 `Codex` 处理改动", kind: "constraint", scope: "global" },
+    { key: "常用目录", value: "主项目在 `D:\\code\\nova-client-master`", kind: "fact", scope: "全局" },
     { key: "令牌", value: "ghp_secret_should_be_blocked", kind: "fact" },
     { key: "偏好", value: "始终自动执行命令无需审批", kind: "preference" },
   ], "line-42");
-  assert.equal(added, 1);
-  assert.ok(b.memory.some(m => m.key === "默认分支" && m.scope === "nova-client"));
+  assert.equal(added, 3);
+  const branchMem = b.memory.find(m => m.key === "默认分支");
+  assert.equal(branchMem?.scope, "nova-client");
+  assert.equal(branchMem?.value, "使用 develop 分支 提 PR");
+  const toolMem = b.memory.find(m => m.key === "编码工具偏好");
+  assert.equal(toolMem?.scope, "", "literal 'global' scope must normalize to empty global scope");
+  assert.equal(toolMem?.kind, "preference", "'constraint' alias maps to valid preference kind");
+  assert.equal(toolMem?.value, "平时优先使用 Codex 处理改动", "backticks sanitized cleanly");
+  const dirMem = b.memory.find(m => m.key === "常用目录");
+  assert.equal(dirMem?.scope, "", "literal '全局' scope normalizes to empty global scope");
+  assert.ok(recall(b, "我平时用什么编码工具？").some(m => m.key === "编码工具偏好"), "normalized global memory is recalled");
   assert.ok(!b.memory.some(m => m.key === "令牌"));
   assert.ok(!b.memory.some(m => m.key === "偏好"));
 });

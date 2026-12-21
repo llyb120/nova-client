@@ -277,9 +277,39 @@ export function capture(book: MemoryBook, input: string, source: string): { loca
 export type ExtractedMemoryCandidate = {
   key: string;
   value: string;
-  kind?: Kind;
+  kind?: Kind | string;
   scope?: string;
 };
+
+const GLOBAL_SCOPE_LITERALS = new Set(["global", "all", "general", "default", "none", "null", "project", "全局", "通用", "默认", "无"]);
+const KIND_ALIASES: Record<string, Kind> = {
+  preference: "preference",
+  constraint: "preference",
+  habit: "preference",
+  style: "preference",
+  fact: "fact",
+  decision: "decision",
+  rule: "decision",
+  commitment: "commitment",
+  goal: "commitment",
+  偏好: "preference",
+  习惯: "preference",
+  约束: "preference",
+  事实: "fact",
+  决定: "decision",
+  决策: "decision",
+  承诺: "commitment",
+};
+
+function sanitizeMemoryField(raw: string, maxLen: number): string {
+  return publicText(raw)
+    .replace(/\u0060+/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+}
 
 /** Safely ingest LLM-extracted enduring memories while preserving all safety & provenance rules. */
 export function ingestExtractedMemories(
@@ -289,15 +319,21 @@ export function ingestExtractedMemories(
 ): number {
   if (!book.remember || !Array.isArray(candidates) || !candidates.length) return 0;
   let added = 0;
-  for (const item of candidates.slice(0, 3)) {
+  for (const item of candidates.slice(0, 4)) {
     if (!item || typeof item.key !== "string" || typeof item.value !== "string") continue;
-    const kind = item.kind && Object.hasOwn(memoryKinds, item.kind) ? item.kind : undefined;
+    const key = sanitizeMemoryField(item.key, 32);
+    const value = sanitizeMemoryField(item.value, 360);
+    if (!key || !value) continue;
+    const rawScope = typeof item.scope === "string" ? sanitizeMemoryField(item.scope, 32) : "";
+    const scope = rawScope && !GLOBAL_SCOPE_LITERALS.has(rawScope.toLowerCase()) ? rawScope : "";
+    const rawKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+    const kind = Object.hasOwn(KIND_ALIASES, rawKind) ? KIND_ALIASES[rawKind] : undefined;
     try {
-      if (remember(book, item.key, item.value, source, { kind, scope: item.scope, automatic: true })) {
+      if (remember(book, key, value, source, { kind, scope, automatic: true })) {
         added++;
       }
     } catch {
-      // Skip unsafe, sensitive, or oversized candidates silently.
+      // Skip unsafe, sensitive, or policy-violating candidates silently.
     }
   }
   return added;

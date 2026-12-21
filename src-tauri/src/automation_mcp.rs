@@ -1095,6 +1095,7 @@ impl AutomationMcpManager {
             tool_profile: Some(effective_profile.clone()),
             tool_scope: Some(effective_scope.clone()),
             max_tool_rounds: None,
+            display_text: None,
         };
         tauri::async_runtime::spawn(async move {
             let cancelled_before_start = manager_bg

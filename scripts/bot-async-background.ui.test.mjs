@@ -1,5 +1,6 @@
-// End-to-end test: Bot runs on full ordinary Lyra sessions and automatically
-// promotes long-running turns to background async tasks without blocking chat.
+// End-to-end test: Option 1 architecture — persistent Bot brain (no fork) +
+// silent read-only timeout handoff onto the inferred work executor (context/habits/history) +
+// sanitized background work thread UI + automatic Bot memory extraction.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { chromium } from "playwright-core";
@@ -18,19 +19,35 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
   await page.route("**/*", r => new URL(r.request().url()).hostname === "127.0.0.1" ? r.continue() : r.abort());
   await page.exposeFunction("nativeBotStore", sqlite.run);
+  // Seed user's historical session habits on /synthetic BEFORE nativeFixture boots,
+  // so load_threads & list_threads return the stronger model habit (different from Bot's lightweight brain).
+  await page.addInitScript(() => {
+    if (!sessionStorage.getItem("mock-work")) {
+      sessionStorage.setItem("mock-work", JSON.stringify([
+        { id: "hist-1", title: "历史开发 1", cwd: "/synthetic", agentKind: "lyra", model: "test/override/variant/high", createdAt: 100, updatedAt: 900, running: false, starred: false, unreadTurns: 0, items: [] },
+        { id: "hist-2", title: "历史开发 2", cwd: "/synthetic", agentKind: "lyra", model: "test/override/variant/high", createdAt: 100, updatedAt: 850, running: false, starred: false, unreadTurns: 0, items: [] },
+      ]));
+    }
+  });
   await page.addInitScript(nativeFixture);
   await page.goto(server.resolvedUrls.local[0], { waitUntil: "domcontentloaded" });
 
   const result = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts");
+    const storeMod = await import("/src/store.ts");
     // Tighten thresholds for deterministic fast test execution.
     rt.setBrainBackgroundBudget({ foregroundMs: 450, slowToolMs: 250, streamGraceMs: 700 });
+    await storeMod.refreshThreads();
 
     const api = window.__TAURI_INTERNALS__;
     const base = api.invoke;
     const brains = new Map();
+    const bgWorkers = new Map();
     const prompts = [];
-    const promotedCalls = [];
+    const rollbacks = [];
+    const workerCreates = [];
+    const workerPrompts = [];
+    const memoryExtractions = [];
 
     api.invoke = async (cmd, a = {}) => {
       if (cmd === "create_thread" && a.botBrain) {
@@ -46,65 +63,130 @@ try {
         brains.set(id, t);
         return structuredClone(t);
       }
+      if (cmd === "create_thread" && a.botLink) {
+        const created = await base(cmd, a);
+        const t = {
+          ...created,
+          id: a.botLink.requestId,
+          owner: a.botLink.botId,
+          personalWork: true,
+          botBrain: false,
+          running: false,
+          items: [],
+        };
+        bgWorkers.set(t.id, t);
+        workerCreates.push({ id: t.id, cwd: a.cwd, model: a.model, agentKind: a.agentKind });
+        return structuredClone(t);
+      }
       if (cmd === "get_thread" && brains.has(a.threadId)) {
         return structuredClone(brains.get(a.threadId));
       }
-      if (cmd === "bot_promote_brain_to_work" && brains.has(a.threadId)) {
-        const t = brains.get(a.threadId);
-        t.botBrain = false;
-        t.personalWork = true;
-        t.owner = a.botId;
-        t.title = "Bot · " + String(a.title || "后台处理").slice(0, 48);
-        promotedCalls.push({ threadId: t.id, title: t.title, requestId: a.requestId });
-        return {
-          id: t.id,
-          title: t.title,
-          running: t.running,
-          target: { agentKind: "lyra", model: t.model || "test/light" },
-          reasoningEffort: null,
-        };
+      if (cmd === "get_thread" && bgWorkers.has(a.threadId)) {
+        return structuredClone(bgWorkers.get(a.threadId));
       }
-      if (cmd === "bot_work_status" && brains.has(a.threadId)) {
+      if (cmd === "cancel_turn" && brains.has(a.threadId)) {
         const t = brains.get(a.threadId);
+        t.running = false;
+        const nextId = t.items.reduce((m, i) => Math.max(m, i.id), 0) + 1;
+        t.items.push({ id: nextId, type: "turn", stopReason: "cancelled", ts: Date.now() });
+        return;
+      }
+      if (cmd === "bot_rollback_brain_turn" && brains.has(a.threadId)) {
+        const t = brains.get(a.threadId);
+        const after = Number(a.afterItemId || 0);
+        t.items = t.items.filter(i => i.id <= after);
+        t.running = false;
+        rollbacks.push({
+          threadId: t.id,
+          afterItemId: after,
+          userInput: a.userInput,
+          remainingItems: structuredClone(t.items),
+        });
+        return;
+      }
+      if (cmd === "personal_bot_summarize") {
+        memoryExtractions.push({ input: a.input, model: a.model });
+        if (String(a.input || "").includes("D盘")) {
+          return JSON.stringify({
+            memories: [{ kind: "fact", scope: "global", key: "常用磁盘", value: "经常在 `D:\\code` 排查磁盘空间" }],
+          });
+        }
+        return JSON.stringify({ memories: [] });
+      }
+      if (cmd === "bot_work_status" && bgWorkers.has(a.threadId)) {
+        const t = bgWorkers.get(a.threadId);
         if (t.owner !== a.botId) return null;
-        const turn = t.items.find(i => i.type === "turn" && i.id > a.after);
-        const slice = turn ? t.items.filter(i => i.id > a.after && i.id < turn.id) : [];
-        const lastAsst = [...slice].reverse().find(i => i.type === "assistant" && i.text?.trim());
+        let matched = !a.expected;
+        let lastAsst = "";
+        let turn = null;
+        for (const item of t.items.filter(i => i.id > a.after)) {
+          if (item.type === "user") {
+            matched = !a.expected || item.text.trim() === String(a.expected).trim();
+            lastAsst = "";
+          } else if (item.type === "assistant" && item.text?.trim()) {
+            lastAsst = item.text;
+          } else if (item.type === "turn" && matched) {
+            turn = item;
+            break;
+          }
+        }
         return {
-          confirmed: t.model || "test/light",
+          confirmed: t.model || "",
           running: t.running,
           cursor: t.items.length,
-          target: { agentKind: "lyra", model: t.model || "test/light" },
-          report: turn ? { id: turn.id, answer: lastAsst?.text || "", reason: turn.stopReason } : null,
+          target: { agentKind: t.agentKind || "lyra", model: t.model || "" },
+          report: turn ? { id: turn.id, answer: lastAsst, reason: turn.stopReason } : null,
         };
+      }
+      if (cmd === "send_prompt" && bgWorkers.has(a.threadId)) {
+        const t = bgWorkers.get(a.threadId);
+        const push = item => t.items.push({ id: t.items.reduce((m, i) => Math.max(m, i.id), 0) + 1, ts: Date.now(), ...item });
+        push({ type: "user", text: a.displayText || a.text });
+        t.running = true;
+        workerPrompts.push({
+          threadId: t.id,
+          text: a.text,
+          displayText: a.displayText,
+          hiddenContext: a.hiddenContext,
+          uiItems: structuredClone(t.items),
+        });
+        window.finishSlowWorker = () => {
+          push({ type: "assistant", text: "扫描完成：\n\n| 目录 | 占用 |\n|---|---|\n| `D:\\code` | 42 GB |\n| `D:\\tmp` | 3 GB |" });
+          push({ type: "turn", stopReason: "end_turn" });
+          t.running = false;
+        };
+        return;
       }
       if (cmd === "send_prompt" && brains.has(a.threadId)) {
         const t = brains.get(a.threadId);
         prompts.push({ threadId: t.id, text: a.text });
-        const push = item => t.items.push({ id: t.items.length + 1, ts: Date.now(), ...item });
+        const push = item => t.items.push({ id: t.items.reduce((m, i) => Math.max(m, i.id), 0) + 1, ts: Date.now(), ...item });
         push({ type: "user", text: a.text });
         t.running = true;
         const userMsg = a.text.slice(a.text.lastIndexOf("【用户消息】")).split("\n").at(-1);
 
         if (userMsg === "重新列出d盘目录") {
-          // Fast ordinary Lyra tool turn completes inline (< budget)
-          push({ type: "tool", toolCallId: "bash-1", kind: "bash", title: "bash", status: "completed", content: [], locations: [] });
+          push({ type: "tool", toolCallId: "ls-1", kind: "search", title: "Lyra / ls", status: "completed", content: [], locations: [] });
           push({ type: "assistant", text: "D 盘一级目录：\n- `D:\\code`\n- `D:\\tmp`" });
           push({ type: "turn", stopReason: "end_turn" });
           t.running = false;
         } else if (userMsg === "扫描整个D盘占用空间") {
-          // Long-running tool stays running past slowToolMs -> must auto-promote to background
-          push({ type: "tool", toolCallId: "bash-slow", kind: "bash", title: "扫描 D 盘空间", status: "running", content: [], locations: [] });
-          window.finishSlowTask = () => {
-            t.items[t.items.length - 1].status = "completed";
-            push({ type: "assistant", text: "扫描完成：\n\n| 目录 | 占用 |\n|---|---|\n| `D:\\code` | 42 GB |\n| `D:\\tmp` | 3 GB |" });
-            push({ type: "turn", stopReason: "end_turn" });
-            t.running = false;
-          };
+          // One completed read-only clue + one slow read-only tool -> triggers Option 1 cancel + rollback + inferred worker handoff!
+          push({ type: "tool", toolCallId: "ls-clue", kind: "search", title: "Lyra / ls · D:\\", status: "completed", content: [{ text: "code, tmp" }], locations: [] });
+          push({ type: "tool", toolCallId: "du-slow", kind: "execute", title: "Lyra / bash", rawInput: { command: "Get-ChildItem D:\\" }, status: "running", content: [], locations: [] });
         } else if (userMsg === "顺便问下2+2等于几") {
           push({ type: "assistant", text: "2 + 2 = 4。" });
           push({ type: "turn", stopReason: "end_turn" });
           t.running = false;
+        } else if (userMsg === "直接修改这个小文件") {
+          // Mutating edit tool taking longer than slowToolMs must NEVER be cancelled/replayed in a new background worker!
+          push({ type: "tool", toolCallId: "edit-1", kind: "edit", title: "Lyra / edit", status: "running", content: [], locations: [] });
+          setTimeout(() => {
+            t.items[t.items.length - 1].status = "completed";
+            push({ type: "assistant", text: "已修改完成。" });
+            push({ type: "turn", stopReason: "end_turn" });
+            t.running = false;
+          }, 360);
         } else {
           push({ type: "assistant", text: "收到。" });
           push({ type: "turn", stopReason: "end_turn" });
@@ -117,66 +199,102 @@ try {
 
     const id = crypto.randomUUID();
     await rt.createBot("异步测试", id);
-    await rt.saveBot(
-      { name: "异步测试", remember: false, profile: { cwd: "/synthetic", freshScratch: false, roam: null, quote: "", agentKind: "lyra", model: "test/worker", mode: "build", reasoningEffort: "" } },
-      id,
-      rt.bots().find(b => b.id === id).revision,
-    );
 
-    // 1. Fast turn ("重新列出d盘目录") runs directly on ordinary Lyra brain and replies inline.
+    // 1. Fast turn runs directly on Bot's lightweight brain and replies inline.
     await rt.send(id, "重新列出d盘目录");
     const afterFast = structuredClone(rt.bots().find(b => b.id === id));
 
-    // 2. Long-running turn auto-promotes to background async and unblocks the Bot.
+    // 2. Long-running read-only turn cancels + rolls back persistent brain (NO FORK!)
+    //    and silently hands off to a brand-new work session using the INFERRED history executor!
+    const liveObserved = [];
+    const pollLive = setInterval(() => {
+      const l = rt.getBotLive(id);
+      if (l) liveObserved.push(structuredClone(l));
+    }, 40);
     await rt.send(id, "扫描整个D盘占用空间");
-    const afterPromote = structuredClone(rt.bots().find(b => b.id === id));
+    clearInterval(pollLive);
+    const afterHandoff = structuredClone(rt.bots().find(b => b.id === id));
 
-    // 3. While slow task is STILL running in the background, Bot immediately handles a new message!
+    // 3. While background worker runs, Bot immediately handles a new message on the EXACT SAME persistent brain!
     await rt.send(id, "顺便问下2+2等于几");
     const afterConcurrent = structuredClone(rt.bots().find(b => b.id === id));
 
-    // 4. Slow background task finishes asynchronously; watchBots/reconcile delivers full Markdown back to chat!
-    window.finishSlowTask();
-    const deadline = Date.now() + 4000;
+    // 4. Slow background worker finishes asynchronously; full Markdown delivered seamlessly + memory extracted!
+    window.finishSlowWorker();
+    const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       const cur = rt.bots().find(b => b.id === id);
-      if (cur?.tasks.some(t => t.phase === "done")) break;
+      if (cur?.tasks.some(t => t.phase === "done") && cur.memory.length > 0) break;
       await new Promise(r => setTimeout(r, 100));
     }
     const afterComplete = structuredClone(rt.bots().find(b => b.id === id));
 
-    return { afterFast, afterPromote, afterConcurrent, afterComplete, promotedCalls, prompts };
+    // 5. Mutating edit tool exceeding slowToolMs must finish in-place without cancel/replay!
+    await rt.send(id, "直接修改这个小文件");
+    const afterMutating = structuredClone(rt.bots().find(b => b.id === id));
+
+    return {
+      afterFast,
+      afterHandoff,
+      afterConcurrent,
+      afterComplete,
+      afterMutating,
+      rollbacks,
+      workerCreates,
+      workerPrompts,
+      prompts,
+      liveObserved,
+      memoryExtractions,
+    };
   });
 
-  // 1. Fast turn stayed inline without creating a background task
+  // 1. Fast turn stayed inline on Bot's lightweight brain
   assert.equal(result.afterFast.tasks.length, 0);
   assert.match(result.afterFast.lines.at(-1).text, /D:\\code/);
-  assert.ok(result.afterFast.brainThreadId, "fast turn preserves brainThreadId");
+  const brainId = result.afterFast.brainThreadId;
+  assert.ok(brainId, "fast turn creates persistent brainThreadId");
 
-  // 2. Slow turn promoted cleanly and unblocked Bot (pending cleared, brainThreadId detached)
-  assert.equal(result.promotedCalls.length, 1);
-  assert.equal(result.afterPromote.pending, undefined, "Bot must be unblocked after background promotion");
-  assert.equal(result.afterPromote.brainThreadId, undefined, "promoted thread detached from brainThreadId");
-  assert.equal(result.afterPromote.tasks.length, 1);
-  assert.equal(result.afterPromote.tasks[0].phase, "running");
-  assert.equal(result.afterPromote.tasks[0].background, true);
-  assert.match(result.afterPromote.lines.at(-1).text, /自动转入后台异步处理/);
+  // 2. Read-only timeout handoff: NO fork, brain rolled back cleanly, new worker uses INFERRED history model!
+  assert.equal(result.rollbacks.length, 1);
+  assert.equal(result.rollbacks[0].threadId, brainId);
+  assert.ok(result.rollbacks[0].remainingItems.length > 0, "prior Turn 1 preserved in persistent brain");
+  assert.equal(result.afterHandoff.brainThreadId, brainId, "Bot keeps the EXACT SAME persistent brainThreadId (no fork!)");
+  assert.equal(result.afterHandoff.pending, undefined, "Bot must be unblocked after silent handoff");
+  assert.equal(result.workerCreates.length, 1);
+  assert.equal(result.workerCreates[0].model, "test/override/variant/high", "background worker uses inferred history executor, NOT Bot's lightweight brain model");
+  assert.equal(result.workerPrompts.length, 1);
+  assert.equal(result.workerPrompts[0].uiItems.length, 1, "background work session has zero prior Bot chat history");
+  assert.equal(result.workerPrompts[0].uiItems[0].text, "扫描整个D盘占用空间", "background work session shows raw user input only");
+  assert.match(result.workerPrompts[0].hiddenContext || "", /Lyra \/ ls/, "completed read-only clue passed via hiddenContext");
+  // Silent UX: no transition notice bubble and zero tool calls exposed in Bot live status
+  assert.equal(result.afterHandoff.lines.length, result.afterFast.lines.length + 1);
+  assert.equal(result.afterHandoff.lines.at(-1).role, "user");
+  assert.ok(result.liveObserved.every(l => !l.tools?.length && !/正在执行|bash|扫描/.test(l.phase || "")), "Bot live status must never expose tool calls");
 
-  // 3. Concurrent chat message succeeded IMMEDIATELY while slow task was still running!
-  assert.equal(result.afterConcurrent.tasks[0].phase, "running", "background task still running during concurrent chat");
+  // 3. Concurrent chat message reuses the EXACT SAME persistent brainThreadId without re-seeding
+  assert.equal(result.afterConcurrent.tasks[0].phase, "running");
   assert.equal(result.afterConcurrent.lines.at(-1).text, "2 + 2 = 4。");
-  assert.notEqual(result.afterConcurrent.brainThreadId, result.afterPromote.tasks[0].id, "new brain session spawned for concurrent chat");
-  const thirdPrompt = result.prompts.at(-1).text;
-  assert.match(thirdPrompt, /当前后台运行中的任务/, "fresh brain receives active background task list");
-  assert.match(thirdPrompt, /近期对话上下文/, "fresh brain receives recent chat excerpts");
+  assert.equal(result.afterConcurrent.brainThreadId, brainId);
+  const thirdPrompt = result.prompts[2];
+  assert.equal(thirdPrompt.threadId, brainId);
+  assert.match(thirdPrompt.text, /当前后台运行中的任务/);
+  assert.doesNotMatch(thirdPrompt.text, /【近期对话上下文】/, "persistent brain keeps native history without re-seeding");
 
-  // 4. Async completion delivered full Markdown report automatically
+  // 4. Async completion delivered seamlessly as normal assistant bubble (no workUpdate, no task link) + memory extracted!
   assert.equal(result.afterComplete.tasks[0].phase, "done");
-  assert.match(result.afterComplete.lines.at(-1).text, /42 GB/);
-  assert.match(result.afterComplete.lines.at(-1).text, /3 GB/);
-  assert.doesNotMatch(result.afterComplete.lines.at(-1).text, /验证：未报告/);
+  const doneLine = result.afterComplete.lines.at(-1);
+  assert.equal(doneLine.workUpdate, undefined, "completed background reply looks like a natural assistant bubble");
+  assert.equal(doneLine.task, undefined, "completed silent background reply hides '打开工作会话' link");
+  assert.match(doneLine.text, /42 GB/);
+  assert.match(doneLine.text, /3 GB/);
+  assert.doesNotMatch(doneLine.text, /· 完成|验证：未报告/);
+  assert.ok(result.afterComplete.memory.some(m => m.key === "常用磁盘" && m.scope === "" && !m.value.includes("`")), "background completion triggers sanitized global memory extraction");
 
-  console.log("PASS: ordinary Lyra Bot brain + auto-async background promotion + non-blocking concurrent chat + full Markdown delivery");
+  // 5. Mutating edit tool was NOT cancelled or handed off (no double-execution of side effects)
+  assert.equal(result.workerCreates.length, 1, "mutating tool must not spawn duplicate background handoff");
+  assert.equal(result.afterMutating.lines.at(-1).text, "已修改完成。");
+
+  console.log("PASS: Option 1 persistent brain (no fork) + inferred history executor handoff + sanitized background UI + silent UX + auto memory extraction + mutation safety");
 } finally {
   sqlite.close();
   await browser?.close();

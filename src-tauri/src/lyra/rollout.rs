@@ -86,6 +86,111 @@ pub fn load_messages(root: &Path, session_id: &str) -> Vec<Value> {
     }
 }
 
+fn user_message_text(message: &Value) -> String {
+    if let Some(s) = message.get("content").and_then(Value::as_str) {
+        return s.trim().to_string();
+    }
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| {
+                    (p.get("type").and_then(Value::as_str) == Some("text"))
+                        .then(|| p.get("text").and_then(Value::as_str))
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn is_synthetic_user_message(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("[轮中引导]")
+        || t.starts_with("[后台命令")
+        || t.starts_with("[系统恢复提示]")
+        || t.starts_with("<turn_aborted>")
+        || t.starts_with("<compaction-summary>")
+}
+
+/// 将 `session_id` 的 rollout 日志在指定未完成轮次之前原地截断（用于 Bot 只读超时无损回滚）。
+/// 返回截断后保留的消息条数；若为 0 则删除空日志，方便下一轮重新初始化会话。
+pub fn truncate_before_turn(
+    root: &Path,
+    session_id: &str,
+    cut_prompt: Option<&str>,
+    cut_user_input: Option<&str>,
+    retained_turns: Option<usize>,
+) -> Result<usize, String> {
+    let messages = load_messages(root, session_id);
+    if messages.is_empty() {
+        return Ok(0);
+    }
+    let prompt_trimmed = cut_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let suffix_marker = cut_user_input
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("【用户消息】\n{s}"));
+
+    let cut = prompt_trimmed
+        .and_then(|target| {
+            messages.iter().rposition(|m| {
+                m.get("role").and_then(Value::as_str) == Some("user")
+                    && user_message_text(m) == target
+            })
+        })
+        .or_else(|| {
+            suffix_marker.as_deref().and_then(|marker| {
+                messages.iter().rposition(|m| {
+                    m.get("role").and_then(Value::as_str) == Some("user")
+                        && user_message_text(m).ends_with(marker)
+                })
+            })
+        })
+        .or_else(|| {
+            retained_turns.map(|keep| {
+                let mut seen = 0usize;
+                for (idx, m) in messages.iter().enumerate() {
+                    if m.get("role").and_then(Value::as_str) == Some("user")
+                        && !is_synthetic_user_message(&user_message_text(m))
+                    {
+                        if seen == keep {
+                            return idx;
+                        }
+                        seen += 1;
+                    }
+                }
+                messages.len()
+            })
+        })
+        .unwrap_or(messages.len());
+
+    let kept = &messages[..cut];
+    let target_path = rollout_path(root, session_id);
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(&target_path);
+        return Ok(0);
+    }
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let mut buf = String::new();
+    buf.push_str(
+        &json!({ "type": "session_meta", "version": 1, "sessionId": session_id }).to_string(),
+    );
+    buf.push('\n');
+    for msg in kept {
+        buf.push_str(&json!({ "type": "message", "message": msg }).to_string());
+        buf.push('\n');
+    }
+    std::fs::write(&target_path, buf.as_bytes())
+        .map_err(|e| format!("截断会话日志 {} 失败：{e}", target_path.display()))?;
+    Ok(kept.len())
+}
+
 /// 逐行重放；强杀留下的半行直接跳过。
 fn replay(text: &str) -> Vec<Value> {
     text.lines()
@@ -257,6 +362,39 @@ mod tests {
         let (_, again) = Rollout::open(&root, "s", true, None).unwrap();
         assert_eq!(again, messages);
         assert!(root.join("s.slim.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncate_before_turn_preserves_prior_turns_and_drops_aborted_turn() {
+        let root = temp_root("truncate-before-turn");
+        let (mut rollout, _) = Rollout::open(&root, "brain", false, None).unwrap();
+        rollout.append(&json!({ "role": "user", "content": [{ "type": "text", "text": "【用户消息】\n第一轮" }] }));
+        rollout.append(&json!({ "role": "assistant", "content": [{ "type": "text", "text": "第一轮回复" }] }));
+        rollout.append(&json!({ "role": "user", "content": [{ "type": "text", "text": "【用户消息】\n第二轮耗时只读查询" }] }));
+        rollout.append(&json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "c1", "name": "grep", "arguments": {} }] }));
+        rollout.append(&json!({ "role": "user", "content": [{ "type": "text", "text": "<turn_aborted>cancelled</turn_aborted>" }] }));
+        drop(rollout);
+
+        let kept = truncate_before_turn(
+            &root,
+            "brain",
+            Some("【用户消息】\n第二轮耗时只读查询"),
+            Some("第二轮耗时只读查询"),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(kept, 2);
+        let remaining = load_messages(&root, "brain");
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0]["content"][0]["text"], "【用户消息】\n第一轮");
+        assert_eq!(remaining[1]["content"][0]["text"], "第一轮回复");
+
+        // Truncating Turn 1 removes the rollout file cleanly and returns 0.
+        let kept0 = truncate_before_turn(&root, "brain", None, None, Some(0)).unwrap();
+        assert_eq!(kept0, 0);
+        assert!(!rollout_path(&root, "brain").exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

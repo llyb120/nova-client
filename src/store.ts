@@ -1677,6 +1677,7 @@ export async function createRoamingThread(
   worktreeBase = "",
   targetColumnId?: string | null,
   botLink?: SessionLink,
+  background = false,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
@@ -1698,7 +1699,7 @@ export async function createRoamingThread(
   rememberThreadSnapshot(t);
   if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
   const meta = threadMetaFromThread(t, false);
-  const stayFocused = state.currentId === initialCurrentId;
+  const stayFocused = !background && state.currentId === initialCurrentId;
   if (stayFocused) {
     ++openThreadRequest;
     flush(() => {
@@ -2301,6 +2302,7 @@ export async function createThread(
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
   botLink?: SessionLink,
+  background = false,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
@@ -2340,7 +2342,7 @@ export async function createThread(
   if (!botLink) lastUsed.setMode(storedAgentKind, t.mode ?? "");
   if (!botLink) lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
   const meta = threadMetaFromThread(t, false);
-  const stayFocused = state.currentId === initialCurrentId;
+  const stayFocused = !background && state.currentId === initialCurrentId;
   if (stayFocused) {
     ++openThreadRequest;
     flush(() => {
@@ -2391,9 +2393,9 @@ export async function createThread(
   void ensureModelOptions(storedAgentKind);
   if (worktreePrompt) {
     // 只看创建结果：后台建树失败也会清除标记，但不能因此把首条提示词发到源仓库。
-    const { text, images } = worktreePrompt;
+    const { text, images, displayText, hiddenContext } = worktreePrompt;
     if (t.worktree) stashWorktreePrompt(t.id, text, images);
-    else await sendPromptTo(t.id, text, images);
+    else await sendPromptTo(t.id, text, images, { displayText, hiddenContext });
   }
   return t.id;
 }
@@ -2405,6 +2407,7 @@ export async function createTerminalThread(
   delegateDraft?: SessionDelegateDraft | null,
   targetColumnId?: string | null,
   botLink?: SessionLink,
+  background = false,
 ): Promise<string> {
   const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
   const initialCurrentId = state.currentId;
@@ -3376,7 +3379,13 @@ export function assertBuiltinPrompt(text: string, images: PromptImage[] = []) {
  * 向指定会话投递普通提示词（含 Fire 阶段续跑）。不处理内置命令。一律 Build。
  * typed 为用户原始输入：发送内容被系统改写时，会话中默认只显示它（仅影响显示）。
  */
-async function deliverPrompt(threadId: string, text: string, images: PromptImage[], typed = text) {
+async function deliverPrompt(
+  threadId: string,
+  text: string,
+  images: PromptImage[],
+  typed = text,
+  hiddenContext?: string,
+) {
   if (isSubagentThread(threadId)) return;
   await assertThreadBackend(threadId);
   rememberPromptDisplay(text, typed);
@@ -3390,7 +3399,7 @@ async function deliverPrompt(threadId: string, text: string, images: PromptImage
     const optimisticItem = {
       type: "user",
       id: optimisticId,
-      text,
+      text: typed,
       images,
       ts: Date.now(),
     } as Item;
@@ -3426,7 +3435,8 @@ async function deliverPrompt(threadId: string, text: string, images: PromptImage
       ? fireJudgeResumePrompt(text)
       : text;
     rememberPromptDisplay(outbound, typed);
-    await api.sendPrompt(threadId, outbound, images);
+    const displayText = typed !== outbound ? typed : undefined;
+    await api.sendPrompt(threadId, outbound, images, displayText, hiddenContext);
   } catch (e) {
     optimisticRunningThreads.delete(threadId);
     if (optimisticId !== null) {
@@ -3866,10 +3876,15 @@ function stashWorktreePrompt(
  * 所有「已知 threadId 的提示词投递」应走这里，以便统一拦截 /fire 等内置命令
  * （worktree 就绪补发、以及未来其它非 Composer 入口）。
  */
-export async function sendPromptTo(threadId: string, text: string, images: PromptImage[]) {
+export async function sendPromptTo(
+  threadId: string,
+  text: string,
+  images: PromptImage[],
+  options?: { displayText?: string; hiddenContext?: string },
+) {
   if (isSubagentThread(threadId) || (!text.trim() && images.length === 0)) return;
   if (await tryBuiltinPrompt(threadId, text, images)) return;
-  await deliverPrompt(threadId, text, images);
+  await deliverPrompt(threadId, text, images, options?.displayText?.trim() || text, options?.hiddenContext);
 }
 
 export interface ChromeExtLiveStatus {

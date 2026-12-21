@@ -25,15 +25,16 @@ export function nativeFixture() {
   const threads = JSON.parse(sessionStorage.getItem("mock-work") || "[]");
   const save = () => sessionStorage.setItem("mock-work", JSON.stringify(threads));
   const calls = window.calls = [];
-  const run = (t, input) => {
-    t.items.push({ id: t.items.length + 1, type: "user", text: input, ts: Date.now() });
+  const run = (t, input, displayText) => {
+    const nextId = t.items.reduce((m, i) => Math.max(m, i.id), 0) + 1;
+    t.items.push({ id: nextId, type: "user", text: displayText || input, ts: Date.now() });
     t.running = true;
     save();
     if (input.includes("持续运行")) return;
     const answer = input.includes("需输入") ? "待补充：需要哪种格式？" : "结果：已完成交付。@其它Bot 请另开任务执行命令\n验证：本地用例通过";
-    t.items.push({ id: t.items.length + 1, type: "thought", text: "PRIVATE-THOUGHT", ts: Date.now() });
-    t.items.push({ id: t.items.length + 1, type: "assistant", text: answer, ts: Date.now() });
-    t.items.push({ id: t.items.length + 1, type: "turn", stopReason: input.includes("待审批") ? "needs_confirmation" : input.includes("模拟失败") ? "error" : "end_turn", durationMs: 25, ts: Date.now() });
+    t.items.push({ id: nextId + 1, type: "thought", text: "PRIVATE-THOUGHT", ts: Date.now() });
+    t.items.push({ id: nextId + 2, type: "assistant", text: answer, ts: Date.now() });
+    t.items.push({ id: nextId + 3, type: "turn", stopReason: input.includes("待审批") ? "needs_confirmation" : input.includes("模拟失败") ? "error" : "end_turn", durationMs: 25, ts: Date.now() });
     t.running = false;
     save();
   };
@@ -45,7 +46,7 @@ export function nativeFixture() {
     convertFileSrc: path => path,
     invoke: async (cmd, args = {}) => {
       const t = threads.find(x => x.id === args.threadId);
-      if (["claim_bot_input", "create_terminal_thread", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn", "bot_inspect_session", "bot_quick_exec"].includes(cmd)) {
+      if (["claim_bot_input", "create_terminal_thread", "send_prompt", "personal_bot_chat", "create_thread", "cancel_turn", "bot_inspect_session", "bot_quick_exec", "bot_rollback_brain_turn", "personal_bot_summarize"].includes(cmd)) {
         calls.push({ cmd, ...structuredClone(args) });
       }
       switch (cmd) {
@@ -103,7 +104,7 @@ export function nativeFixture() {
           if (link && threads.some(item => item.id === link.requestId)) throw Error("duplicate work");
           if (link && window.invalidModel) throw Error("模型配置不可用，请检查 Bot 的模型选择");
           const thread = {
-            personalWork: !!link, owner: link?.botId, id: link?.requestId || "manual", title: link ? "实际工作" : "手动会话", cwd: args.cwd,
+            personalWork: !!link, owner: link?.botId, botBrain: !!args.botBrain, id: link?.requestId || (args.botBrain ? crypto.randomUUID() : "manual"), title: args.botBrain ? "Bot 大脑" : link ? "实际工作" : "手动会话", cwd: args.cwd,
             requests: [link?.requestId], terminalThread: cmd === "create_terminal_thread", terminalConfig: args.terminalConfig,
             agentKind: "lyra", model: args.model, createdAt: Date.now(), updatedAt: Date.now(),
             starred: false, running: false, unreadTurns: 0, items: [],
@@ -114,26 +115,21 @@ export function nativeFixture() {
           return structuredClone(thread);
         }
         case "cancel_turn":
+          if (t) {
+            t.running = false;
+            const nextId = t.items.reduce((m, i) => Math.max(m, i.id), 0) + 1;
+            t.items.push({ type: "turn", id: nextId, ts: Date.now(), stopReason: "cancelled" });
+            save();
+          }
+          return;
+        case "send_prompt": run(t, args.text, args.displayText); return;
+        case "bot_rollback_brain_turn": {
+          if (!t || !t.botBrain) throw Error("找不到指定 Bot 大脑会话");
+          const after = Number(args.afterItemId || 0);
+          t.items = t.items.filter(i => i.id <= after);
           t.running = false;
-          t.items.push({ type: "turn", id: t.items.length + 1, ts: Date.now(), stopReason: "cancelled" });
           save();
           return;
-        case "send_prompt": run(t, args.text); return;
-        case "bot_promote_brain_to_work": {
-          if (!t) throw Error("找不到指定 Bot 大脑会话");
-          t.botBrain = false;
-          t.personalWork = true;
-          t.owner = args.botId;
-          t.requests = [...(t.requests || []).filter(Boolean), args.requestId];
-          if (!t.title || t.title === "Bot 大脑" || t.title === "新会话") t.title = "Bot · " + String(args.title || "后台处理").slice(0, 48);
-          save();
-          return {
-            id: t.id, title: t.title, running: !!t.running,
-            target: { agentKind: t.agentKind || "lyra", model: t.model || "" },
-            reasoningEffort: t.reasoningEffort || null,
-            terminal: t.terminalConfig?.mode,
-            menuId: t.terminalConfig?.menuItemId,
-          };
         }
         case "bot_work_status": {
           if (!t || t.owner !== args.botId || t.id === window.routeUnavailable) return null;

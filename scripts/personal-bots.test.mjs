@@ -301,6 +301,8 @@ test("promoted background brain tasks preserve full Markdown reports and surface
   const md = "D 盘根目录如下：\n\n| 目录 | 说明 |\n|---|---|\n| `D:\\code` | 代码区 |\n| `D:\\tmp` | 临时文件 |";
   applyReport(b, bg, { id: 5, reason: "end_turn", answer: md });
   assert.equal(bg.phase, "done");
+  assert.equal(b.lines.at(-1).workUpdate, undefined, "background answer renders as a seamless assistant reply");
+  assert.doesNotMatch(b.lines.at(-1).text, /· 完成/);
   assert.match(b.lines.at(-1).text, /D:\\code/);
   assert.match(b.lines.at(-1).text, /D:\\tmp/);
   assert.doesNotMatch(b.lines.at(-1).text, /验证：未报告/);
@@ -309,5 +311,6 @@ test("promoted background brain tasks preserve full Markdown reports and surface
   b.tasks.push(bgErr);
   applyReport(b, bgErr, { id: 2, reason: "error", answer: "", error: "Lyra 请求失败：上游超时" });
   assert.equal(bgErr.phase, "failed");
+  assert.equal(b.lines.at(-1).workUpdate, undefined);
   assert.match(b.lines.at(-1).text, /上游超时/);
 });
