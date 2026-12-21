@@ -138,6 +138,7 @@ pub enum Transport {
     StreamableHttp {
         url: String,
         headers: BTreeMap<String, String>,
+        use_proxy: bool,
     },
 }
 
@@ -344,12 +345,16 @@ impl McpSession {
     /// directly without bloating text governance with raw base64.
     pub async fn execute_with_archive(
         &mut self,
-        args: Value,
+        mut args: Value,
         cancel: &Arc<AtomicBool>,
         call_id: &str,
         archive_dir: Option<&Path>,
         govern: impl FnOnce(ToolOutcome) -> ToolOutcome,
     ) -> ToolOutcome {
+        // The host injects this confirmation marker into ordinary tool calls; it is not an MCP field.
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("_hostApprovedConfirmed");
+        }
         let parsed = if args.to_string().len() > MAX_WIRE_BYTES / 2 {
             Err(error(
                 "invalid_arguments",
@@ -733,11 +738,15 @@ impl Connection {
             command, args, cwd, ..
         } = &server.config.transport
         else {
-            let Transport::StreamableHttp { url, .. } = &server.config.transport else {
+            let Transport::StreamableHttp { url, use_proxy, .. } = &server.config.transport else {
                 unreachable!()
             };
             return Ok(Self {
-                wire: Wire::Http(http::Http::new(url, server.env.as_ref().map_err(|_| protocol())?)?),
+                wire: Wire::Http(http::Http::new(
+                    url,
+                    server.env.as_ref().map_err(|_| protocol())?,
+                    *use_proxy,
+                )?),
                 id: 0,
                 described: BTreeMap::new(),
                 locations: BTreeMap::new(),
@@ -1632,9 +1641,19 @@ fn map_probe_error(
                         .to_string(),
                 )
             } else {
+                let phase = e.details["phase"].as_str().unwrap_or("request");
+                let kind = e.details["kind"].as_str().unwrap_or("request");
+                let mut detail = format!("{phase}/{kind}");
+                if let Some(io_kind) = e.details["ioKind"].as_str() {
+                    detail.push_str(", ");
+                    detail.push_str(io_kind);
+                }
+                if let Some(os_code) = e.details["osCode"].as_i64() {
+                    detail.push_str(&format!(", os={os_code}"));
+                }
                 (
                     "http_error",
-                    "远程 MCP HTTP 请求失败，请检查服务地址与网络连接".to_string(),
+                    format!("远程 MCP HTTP 请求失败（{detail}），请检查服务地址、代理与网络连接"),
                 )
             }
         }
@@ -2020,7 +2039,7 @@ pub async fn probe_server(
 fn is_server_config_field(key: &str, val: &Value) -> bool {
     match key {
         "command" | "url" | "cwd" => val.is_string() || val.is_null(),
-        "enabled" | "disabled" => val.is_boolean() || val.is_null(),
+        "enabled" | "disabled" | "useProxy" => val.is_boolean() || val.is_null(),
         "args" | "readOnlyTools" => val.is_array() || val.is_null(),
         "startup_timeout_ms" | "request_timeout_ms" => val.is_number() || val.is_null(),
         "env" | "headers" => {

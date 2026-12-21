@@ -589,6 +589,9 @@ fn flat_config_validates_without_io_and_resolves_only_at_session_creation() {
         json!({"enabled":true,"command":"x","cwd":null}),
         json!({"enabled":true,"command":null,"url":"https://example.invalid"}),
         json!({"enabled":true,"command":"x","headers":{}}),
+        json!({"enabled":true,"command":"x","useProxy":true}),
+        json!({"enabled":true,"url":"https://example.invalid","useProxy":"true"}),
+        json!({"enabled":true,"url":"https://example.invalid","useProxy":null}),
         json!({"enabled":true,"url":"https://example.invalid","args":[]}),
         json!({"enabled":true,"command":"x","readOnlyTools":[" "]}),
     ] {
@@ -597,6 +600,10 @@ fn flat_config_validates_without_io_and_resolves_only_at_session_creation() {
     for url in ["http://localhost:1/mcp", "http://127.0.0.1/mcp", "http://[::1]:8/mcp", "http://example.invalid/mcp", "http://10.0.0.1/mcp", "https://example.invalid/mcp"] {
         assert!(validate_config(&json!({"mcpServers":{"ok":{"enabled":true,"url":url}}})).is_ok(), "{url}");
     }
+    let default_proxy = config_from_root(&json!({"mcpServers":{"ok":{"url":"https://example.invalid/mcp"}}})).unwrap();
+    assert!(matches!(default_proxy.servers["ok"].transport, Transport::StreamableHttp { use_proxy: false, .. }));
+    let explicit_proxy = config_from_root(&json!({"mcpServers":{"ok":{"url":"https://example.invalid/mcp","useProxy":true}}})).unwrap();
+    assert!(matches!(explicit_proxy.servers["ok"].transport, Transport::StreamableHttp { use_proxy: true, .. }));
     assert!(validate_config(&json!({})).is_ok());
     assert!(validate_config(&json!({"mcpServers":null})).is_err());
 }
@@ -1413,6 +1420,19 @@ async fn mcp_call_handles_large_wire_response_and_compacts_structured_content_cl
         .expect("image metadata must survive governance");
     assert_eq!(imgs.len(), 1);
     assert!(std::path::Path::new(imgs[0]["path"].as_str().unwrap()).is_file());
+}
+
+#[tokio::test]
+async fn host_confirmation_marker_does_not_break_mcp_wrapper_parsing() {
+    let fixture = Fixture::new("normal", &[]);
+    let mut session = fixture.session(false);
+    let out = run(
+        &mut session,
+        json!({"op":"list","server":"test","_hostApprovedConfirmed":true}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", value(&out));
+    assert_eq!(value(&out)["tools"][0]["name"], "lookup");
 }
 
 #[tokio::test]

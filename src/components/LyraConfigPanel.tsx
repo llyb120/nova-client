@@ -202,6 +202,7 @@ function emptyMcpForm(name = ""): McpServerFormState {
     env: [],
     url: "",
     headers: [],
+    useProxy: false,
     startupTimeoutMs: "",
     requestTimeoutMs: "",
     readOnlyTools: [],
@@ -724,6 +725,21 @@ function McpServerCard(props: {
                 valuePlaceholder="值，如 Bearer {env:MCP_TOKEN}"
                 onChange={(fn) => editForm((f) => fn(f.headers))}
               />
+
+              <div class="field">
+                <label class="backend-switch">
+                  <input
+                    type="checkbox"
+                    aria-label="经过代理 (useProxy)"
+                    checked={form.useProxy}
+                    onChange={(e) => editForm((f) => { f.useProxy = e.currentTarget.checked; })}
+                  />
+                  <span>经过代理 (useProxy)</span>
+                </label>
+                <span class="field-hint">
+                  默认不开启（直连并绕过系统与环境变量代理）；开启后跟随系统代理，并禁用长连接复用以兼容 xray 等代理。
+                </span>
+              </div>
             </Show>
 
             <details class="lyra-advanced lyra-mcp-advanced">

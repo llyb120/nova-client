@@ -18,7 +18,11 @@ pub(super) struct Http {
 }
 
 impl Http {
-    pub(super) fn new(url: &str, values: &BTreeMap<String, String>) -> Result<Self> {
+    pub(super) fn new(
+        url: &str,
+        values: &BTreeMap<String, String>,
+        use_proxy: bool,
+    ) -> Result<Self> {
         let mut headers = HeaderMap::new();
         for (key, value) in values {
             let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| protocol())?;
@@ -27,11 +31,18 @@ impl Http {
             headers.insert(name, value);
         }
         // Do not follow redirects carrying credentials or transparently retry a side-effecting POST.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10));
+        if use_proxy {
+            // Avoid reusing idle HTTP/1.1 proxy sockets after 202 Accepted (e.g. xray ECONNRESET).
+            builder = builder.pool_max_idle_per_host(0);
+        } else {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|_| error("http_client", "Cannot construct MCP HTTP client"))?;
         Ok(Self {

@@ -390,10 +390,12 @@ const switchedHttp = mcpDraftFromForm({
   transport: "http",
   url: "https://mcp.example.test/mcp",
   headers: [{ key: "Authorization", value: "Bearer {env:MCP_TOKEN}" }],
+  useProxy: true,
 });
 const switchedHttpObj = JSON.parse(switchedHttp.json);
 assert.equal(switchedHttpObj.url, "https://mcp.example.test/mcp");
 assert.deepEqual(switchedHttpObj.headers, { Authorization: "Bearer {env:MCP_TOKEN}" });
+assert.equal(switchedHttpObj.useProxy, true);
 assert.equal(Object.hasOwn(switchedHttpObj, "command"), false);
 assert.equal(Object.hasOwn(switchedHttpObj, "args"), false);
 assert.equal(Object.hasOwn(switchedHttpObj, "cwd"), false);
@@ -402,6 +404,15 @@ assert.deepEqual(switchedHttpObj.customMeta, { owner: "team", tags: [1, 2] });
 assert.equal(switchedHttpObj.customNull, null);
 assert.deepEqual(switchedHttpObj.readOnlyTools, ["lookup", "search"]);
 assert.equal(validateMcpServerDraft(switchedHttp, [switchedHttp], 0), null);
+
+// useProxy 默认关闭（省略输出）；切换回 stdio 时自动剥离 useProxy。
+const parsedHttpWithProxy = mcpFormFromDraft(switchedHttp);
+assert.ok(parsedHttpWithProxy);
+assert.equal(parsedHttpWithProxy.useProxy, true);
+const defaultHttpObj = JSON.parse(mcpDraftFromForm({ ...parsedHttpWithProxy, useProxy: false }).json);
+assert.equal(Object.hasOwn(defaultHttpObj, "useProxy"), false);
+const backToStdioObj = JSON.parse(mcpDraftFromForm({ ...parsedHttpWithProxy, transport: "stdio", command: "node" }).json);
+assert.equal(Object.hasOwn(backToStdioObj, "useProxy"), false);
 
 // 无效 JSON 或多服务器包装在单卡内时 mcpFormFromDraft 返回 null，交由 JSON 模式保留现场。
 assert.equal(mcpFormFromDraft({ name: "bad", json: "{" }), null);
@@ -457,6 +468,18 @@ assert.match(
 assert.match(
   validateMcpServerDraft({ name: "mix", json: '{"command":"node","headers":{"X-A":"1"}}' }, [{ name: "mix", json: '{"command":"node","headers":{"X-A":"1"}}' }], 0) ?? "",
   /headers/,
+);
+assert.match(
+  validateMcpServerDraft({ name: "mix-proxy", json: '{"command":"node","useProxy":true}' }, [{ name: "mix-proxy", json: '{"command":"node","useProxy":true}' }], 0) ?? "",
+  /useProxy/,
+);
+assert.match(
+  validateMcpServerDraft({ name: "bad-proxy", json: '{"url":"https://example.test/mcp","useProxy":"yes"}' }, [{ name: "bad-proxy", json: '{"url":"https://example.test/mcp","useProxy":"yes"}' }], 0) ?? "",
+  /useProxy.*true 或 false/,
+);
+assert.match(
+  validateMcpServerDraft({ name: "null-proxy", json: '{"url":"https://example.test/mcp","useProxy":null}' }, [{ name: "null-proxy", json: '{"url":"https://example.test/mcp","useProxy":null}' }], 0) ?? "",
+  /null/,
 );
 assert.match(
   validateMcpServerDraft({ name: "bad", json: "{" }, [{ name: "bad", json: "{" }], 0) ?? "",

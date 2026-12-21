@@ -650,3 +650,182 @@ async fn http_probe_redacts_url_query_secrets_in_server_info_tools_and_rpc_error
     assert!(!list_err_json.contains("query-secret-999"), "URL query secret leaked in list rpc_error: {list_err_json}");
     assert!(list_err.error.as_deref().unwrap().contains("[REDACTED]"));
 }
+
+#[test]
+fn http_proxy_flag_bypasses_by_default_and_avoids_reusing_proxy_connections() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if std::env::var_os("NOVA_MCP_PROXY_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lyra::mcp::http_tests::http_proxy_flag_bypasses_by_default_and_avoids_reusing_proxy_connections",
+                "--nocapture",
+            ])
+            .env("NOVA_MCP_PROXY_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "proxy subprocess test failed");
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let target = HttpFixture::new("json").await;
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_url = format!("http://{proxy_addr}");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits = proxy_hits.clone();
+        let target_addr = target
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Proxy mimics xray's bug: after returning 202 Accepted with Connection: keep-alive,
+        // any second request sent on the SAME socket is immediately closed without a response.
+        let proxy_task = tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = proxy_listener.accept() => {
+                        let Ok((mut client, _)) = accepted else { break };
+                        let hits = hits.clone();
+                        let target_addr = target_addr.clone();
+                        tasks.spawn(async move {
+                            let mut requests_on_socket = 0usize;
+                            loop {
+                                let mut buf = Vec::new();
+                                let mut byte = [0u8; 1];
+                                loop {
+                                    match client.read(&mut byte).await {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(_) => {
+                                            buf.push(byte[0]);
+                                            if buf.ends_with(b"\r\n\r\n") {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                requests_on_socket += 1;
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                if requests_on_socket > 1 {
+                                    // Drop immediately to simulate ECONNRESET on reused keep-alive socket.
+                                    return;
+                                }
+                                let head = String::from_utf8_lossy(&buf).to_string();
+                                let content_length = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim().eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                let mut body = vec![0u8; content_length];
+                                if content_length > 0 && client.read_exact(&mut body).await.is_err() {
+                                    return;
+                                }
+                                let is_notif = body_is_notification(&body);
+                                let mut upstream = TcpStream::connect(&target_addr).await.unwrap();
+                                let forward = format!(
+                                    "POST /mcp HTTP/1.1\r\nHost: {target_addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+                                );
+                                upstream.write_all(forward.as_bytes()).await.unwrap();
+                                upstream.write_all(&body).await.unwrap();
+                                let mut resp = Vec::new();
+                                upstream.read_to_end(&mut resp).await.unwrap();
+                                if is_notif {
+                                    let patched = String::from_utf8_lossy(&resp)
+                                        .replace("Connection: close", "Connection: keep-alive\r\nProxy-Connection: keep-alive");
+                                    let _ = client.write_all(patched.as_bytes()).await;
+                                    // Keep waiting on this socket so a buggy reusing client hits the drop above.
+                                } else {
+                                    let _ = client.write_all(&resp).await;
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                }
+            }
+        });
+
+        fn body_is_notification(body: &[u8]) -> bool {
+            serde_json::from_slice::<Value>(body)
+                .ok()
+                .is_some_and(|v| v.get("method").and_then(Value::as_str) == Some("notifications/initialized"))
+        }
+
+        // Route 127.0.0.1 target via a synthetic hostname? No, reqwest bypasses only NO_PROXY;
+        // clearing NO_PROXY lets HTTP_PROXY intercept 127.0.0.1 on Windows/Unix.
+        for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::set_var(key, &proxy_url);
+        }
+        std::env::remove_var("NO_PROXY");
+        std::env::remove_var("no_proxy");
+
+        let direct_res = probe_server(
+            "direct-default",
+            &json!({
+                "enabled": true,
+                "url": target.url,
+                "headers": { "Authorization": format!("Bearer {{env:{}}}", target.env_key) },
+                "startup_timeout_ms": 3000,
+                "request_timeout_ms": 3000
+            }),
+            std::path::Path::new("."),
+            false,
+        )
+        .await;
+        assert_eq!(direct_res.status, McpProbeStatus::Connected, "{direct_res:?}");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0, "default useProxy=false must bypass proxy");
+
+        let proxy_res = probe_server(
+            "via-proxy",
+            &json!({
+                "enabled": true,
+                "url": target.url,
+                "headers": { "Authorization": format!("Bearer {{env:{}}}", target.env_key) },
+                "useProxy": true,
+                "startup_timeout_ms": 3000,
+                "request_timeout_ms": 3000
+            }),
+            std::path::Path::new("."),
+            false,
+        )
+        .await;
+        assert_eq!(proxy_res.status, McpProbeStatus::Connected, "{proxy_res:?}");
+        assert!(
+            proxy_hits.load(Ordering::SeqCst) >= 3,
+            "useProxy=true must route all MCP handshake requests through proxy without reusing sockets"
+        );
+
+        proxy_task.abort();
+    });
+}
+
+#[test]
+fn map_probe_error_surfaces_safe_http_error_details() {
+    let config = config_from_root(&json!({"mcpServers":{"test":{"url":"https://secret.example/mcp?token=abc"}}})).unwrap();
+    let cfg = &config.servers["test"];
+    let mut e = error("http_error", "MCP HTTP request failed (request); URL and headers withheld");
+    e.details = json!({"phase":"request","kind":"request","ioKind":"ConnectionReset","osCode":10054});
+    let (code, msg) = map_probe_error(&e, cfg, "list", &[]);
+    assert_eq!(code, "http_error");
+    assert!(msg.contains("request/request"), "{msg}");
+    assert!(msg.contains("ConnectionReset"), "{msg}");
+    assert!(msg.contains("os=10054"), "{msg}");
+    assert!(!msg.contains("secret.example"), "{msg}");
+    assert!(!msg.contains("abc"), "{msg}");
+}

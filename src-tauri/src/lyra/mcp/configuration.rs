@@ -16,6 +16,8 @@ struct FlatServer {
     url: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default, rename = "useProxy")]
+    use_proxy: bool,
     #[serde(default = "startup_timeout")]
     startup_timeout_ms: u64,
     #[serde(default = "request_timeout")]
@@ -43,6 +45,7 @@ pub(super) fn parse_single_server(
         "cwd",
         "url",
         "headers",
+        "useProxy",
         "startup_timeout_ms",
         "request_timeout_ms",
         "readOnlyTools",
@@ -56,7 +59,7 @@ pub(super) fn parse_single_server(
         .map_err(|_| "Invalid mcpServers structure (expected named server objects)")?;
     let has = |key: &str| fields.contains_key(key);
     let transport = match (entry.command, entry.url) {
-        (Some(command), None) if !has("headers") => Transport::Stdio {
+        (Some(command), None) if !has("headers") && !has("useProxy") => Transport::Stdio {
             command,
             args: entry.args,
             cwd: entry.cwd,
@@ -66,6 +69,7 @@ pub(super) fn parse_single_server(
             Transport::StreamableHttp {
                 url,
                 headers: entry.headers,
+                use_proxy: entry.use_proxy,
             }
         }
         _ => {
@@ -169,7 +173,7 @@ pub(super) fn validate_server(name: &str, c: &ServerConfig) -> std::result::Resu
                 expand(value, false, &mut Vec::new())?;
             }
         }
-        Transport::StreamableHttp { url, headers } => {
+        Transport::StreamableHttp { url, headers, .. } => {
             let url = reqwest::Url::parse(url).map_err(|_| "Invalid MCP HTTP URL")?;
             if !matches!(url.scheme(), "http" | "https")
                 || url.host_str().is_none()
