@@ -72,6 +72,8 @@ async fn vega_real_mcp_and_git() {
     let target = field(&f, "target").unwrap();
     let config=mcp::config_from_root(&json!({"mcpServers":{"vega":{"url":f["url"],"headers":{"Authorization":format!("Bearer {}",field(&f,"token").unwrap()),"X-Nova-Desktop":"1"}}}})).unwrap();
     let client = || McpSession::new(config.clone(), cwd.into(), false).unwrap();
+    assert!(probe_vega(config.clone(), "vega").await);
+    assert!(!probe_vega(config.clone(), "missing").await);
     let call = |tool: &'static str, mut args: Value| {
         let mut session = client();
         args["target"] = json!(target);
@@ -213,31 +215,31 @@ async fn vega_real_mcp_and_git() {
 }
 
 #[test]
-fn visibility_requires_an_enabled_vega_export_not_a_matching_service_name() {
-    let id = "xm0123456789abcdef0123456789abcdef";
-    for (url, yes) in [
-        (format!("https://vega.invalid/api/mcp/{id}"), true),
-        (format!("http://127.0.0.1:8000/api/mcp/{id}"), true),
-        (format!("http://[::1]/api/mcp/{id}"), true),
-        (format!("http://vega.invalid/api/mcp/{id}"), false),
-        (format!("https://user@vega.invalid/api/mcp/{id}"), false),
-        (format!("https://vega.invalid/prefix/api/mcp/{id}"), false),
-        (format!("https://vega.invalid/api/mcp/{id}/more"), false),
-        (format!("https://vega.invalid/api/mcp/{id}?foo=bar"), false),
-        (format!("https://vega.invalid/api/mcp/{id}#frag"), false),
-        ("https://vega.invalid/api/mcp/oauth".into(), false),
-        ("https://vega.invalid/api/mcp/xm001".into(), false),
-    ] {
-        assert_eq!(super::vega_url(&url), yes, "{url}");
-    }
+fn vega_detection_does_not_depend_on_service_name_or_url_path() {
     let cfg = mcp::config_from_root(&json!({"mcpServers":{
-        "renamed":{"url":format!("https://host.invalid/api/mcp/{id}")},
-        "disabled":{"disabled":true,"url":format!("https://host.invalid/api/mcp/{id}")},
-        "vega":{"url":"https://host.invalid/mcp"},
+        "renamed":{"url":"https://host.invalid/api/vega/mcp/xm0123456789abcdef0123456789abcdef"},
+        "other-path":{"url":"https://host.invalid/custom/mcp?tenant=1"},
+        "disabled":{"disabled":true,"url":"https://host.invalid/mcp"},
+        "vega":{"command":"vega"},
         "vega-cli":{"command":"vega"}
     }})).unwrap();
-    let keys:Vec<_> = cfg.servers.iter().filter(|(_,s)| super::vega_server(s)).map(|(k,_)| k.as_str()).collect();
-    assert_eq!(keys, ["renamed"]);
+    let keys:Vec<_> = cfg.servers.iter().filter(|(_,s)| super::vega_candidate(s)).map(|(k,_)| k.as_str()).collect();
+    assert_eq!(keys, ["other-path", "renamed"]);
+}
+
+#[test]
+fn vega_probe_accepts_only_the_exact_missing_verdict() {
+    assert!(super::probe_reply(&json!({"verdict":"missing"})));
+    for wrong in [
+        json!({"verdict":"pending"}),
+        json!({"verdict":"missing","extra":true}),
+        json!({"verdict":"passed"}),
+        json!(["missing"]),
+        json!({}),
+        json!(null),
+    ] {
+        assert!(!super::probe_reply(&wrong), "{wrong}");
+    }
 }
 
 #[test]

@@ -8,8 +8,8 @@ export const localDesktop = () => isTauriRuntime() && !isStarlinkActive();
 const [available, setAvailable] = createSignal(false);
 export const vegaAvailable = available;
 
-// Mounted once by the app, not by each session or split pane. This probe
-// reads only the saved local config; it neither enumerates jobs nor calls Vega.
+// Mounted once by the app, not by each session or split pane. The local backend
+// verifies enabled HTTP MCP connections with read-only tool calls before exposing Vega handoff.
 export function trackVegaAvailability() {
   createEffect(localDesktop, (desktop) => {
     if (!desktop) return;

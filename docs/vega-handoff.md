@@ -6,7 +6,7 @@
 
 Vega 需要支持 nova_* 工具的版本。管理员事先为对外 MCP 连接、指定 Bot 和仓库配置 VEGA_NOVA_GRANTS，详见 Vega 的 docs/nova-mcp.md。Nova 与 Vega 分别使用自己的 Git 授权。不要共享 Git 令牌、个人登录态或 Nova 账号。
 
-在 Nova 的 Lyra 设置中配置现有 Vega Streamable HTTP 连接。地址使用 HTTPS 或本机回环测试地址。下例的环境变量由本机提供。
+在 Nova 的 Lyra 设置中配置并启用 Vega 的 Streamable HTTP 连接。地址以 Vega 导出为准，可用 HTTPS 或本机回环测试地址；Nova 不再根据名称或 URL 路径判断。下例的环境变量由本机提供。
 
 ```json
 {
@@ -19,7 +19,7 @@ Vega 需要支持 nova_* 工具的版本。管理员事先为对外 MCP 连接�
 }
 ```
 
-只有保存并启用了 Vega 导出的 HTTP MCP，才会显示两个交接入口并轮询已有任务。连接可以改名；入口根据配置识别，不会为了显示按钮联系 Vega，离线时仍可打开查看错误。
+只有通过只读工具验证的已启用 HTTP MCP 才会显示两个交接入口并轮询已有任务。连接可以改名、地址路径可以不同：Nova 启动、保存配置或窗口重新聚焦时，会带 `X-Nova-Desktop: 1` 调用 `list_targets`，再对绑定的员工调用 `nova_result`（固定探测请求号，只应返回 `{"verdict":"missing"}`）。只有返回精确的 Vega 回执才视为已验证；浏览器、Web、手机和 Starlink 远程会话不会发起探测。探测会短暂联系服务，离线、未授权或缺少 `nova_*` 工具时不显示入口，服务恢复后重新聚焦或保存配置即可重试。
 
 送验需要在场景模型中指定轻量 Lyra 模型。操作时显示模型名，缺少配置时不会改用默认模型。使用有基础提交的 Git 仓库，origin 的单一拉取地址和推送地址必须一致，且与 Vega 授权地址完全相同。
 
