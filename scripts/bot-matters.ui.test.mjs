@@ -50,7 +50,18 @@ try {
           push({type:"turn",stopReason:"bot_handoff"});
         };
         push({type:"user",text:a.text});
-        if (input === "导出每周统计") {
+        if (input === "另开任务检查配色") {
+          // The native turn finishes after the WebView's last observation.
+          // Only the next renderer can see that completed handoff.
+          t.running = true;
+          const threads = JSON.parse(sessionStorage.getItem("mock-work"));
+          const late = structuredClone(t);
+          late.running = false;
+          late.items.push({id:late.items.length+1,type:"tool",kind:"bot_dispatch",status:"completed",rawInput:{action:"start"}});
+          late.items.push({id:late.items.length+1,type:"turn",stopReason:"bot_handoff"});
+          sessionStorage.setItem("mock-work", JSON.stringify(threads.map(row=>row.id===late.id ? late : row)));
+          window.savedTurn = true;
+        } else if (input === "导出每周统计") {
           t.running = true;
           window.decide = () => {
             action("bot_ask",{question:"用哪种格式导出？",options:["CSV","JSON"]});
@@ -134,5 +145,26 @@ try {
   await tracker.getByText("进度",{exact:true}).waitFor();
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   if (process.env.BOT_SCREENSHOTS) await page.screenshot({path:"../bot-mobile.png"});
+  const request = await page.evaluate(async id=>{
+    const rt = await import("/src/bots/runtime.ts");
+    const key = crypto.randomUUID();
+    await rt.send(id,"另开任务检查配色",undefined,key,[],undefined,()=>{});
+    return key;
+  },id);
+  await page.waitForFunction(()=>window.savedTurn);
+  await page.reload({waitUntil:"domcontentloaded"});
+  await page.evaluate(async () => { window.reloaded = await import("/src/bots/runtime.ts"); });
+  await page.waitForFunction(({id,request})=>{
+    return window.reloaded.bots().find(b=>b.id===id)?.tasks.find(t=>t.request===request)?.phase==="done";
+  },{id,request});
+  const recovery = await page.evaluate(async id=>({
+    tasks:window.reloaded.bots().find(b=>b.id===id).tasks,
+    calls:window.calls.filter(c=>c.cmd==="send_prompt"),
+  }),id);
+  assert.equal(recovery.calls.length,1,"the model prompt is never replayed");
+  assert.equal(recovery.calls[0].threadId,request);
+  assert.equal(recovery.tasks.length,3);
+  assert.equal(new Set(recovery.tasks.map(t=>t.matter.id)).size,2);
+  console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
 } finally {store.close();await browser?.close();await server.close();}

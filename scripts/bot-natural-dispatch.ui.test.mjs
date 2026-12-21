@@ -104,7 +104,8 @@ try {
   assert.equal(remote.ack,true);assert.equal(remote.again,true);assert.equal(remote.starts,2);assert.equal(remote.workInputs.length,2);
   assert.notEqual(remote.workInputs[1].threadId,work);
   assert.deepEqual(remote.tasks.map(t=>t.matter.id),[work,work]);
-  assert.ok(remote.workInputs[1].text.includes(action));
+  for(const value of [action,fileA,fileB,brief,accept]) assert.ok(remote.workInputs[1].text.includes(value),value);
+  assert.ok(remote.tasks.every(t=>!("sourceNotes" in t)),"host-only handoff notes stay on the host");
   assert.equal(remote.workInputs[1].images[0].data,"dGVzdA==");assert.match(remote.workInputs[1].text,/能再把默认值统一一下吗/);
   assert.equal(remote.tail,"mode=local");
   await sendDesktop("按前面讨论的范围，把平台配置也一起改掉吧。","我没能确定你指的是哪一项。能给我一个关键词吗？");

@@ -504,7 +504,7 @@ function pendingMessages(bot: View) {
 
 function openQuestions(bot: View) {
   const replied = new Set([...bot.lines, ...(bot.inbox ?? [])].map(l => l.replyTo?.id));
-  return bot.lines.filter(l => l.askForm && !replied.has(l.id) && !l.task && !l.topicTask);
+  return bot.lines.filter(l => l.askForm && !replied.has(l.id) && !l.task);
 }
 
 function MattersPanel(props: {
@@ -519,8 +519,9 @@ function MattersPanel(props: {
   const matters = createMemo(() => workMatters(props.bot.tasks));
   const incoming = createMemo(() => pendingMessages(props.bot));
   const awaiting = (t: Task) => t.phase === "waiting" || waiting().includes(t.id) || state.permissions.some(p => p.threadId === t.id);
-  const phase = (t: Task) => awaiting(t) ? "待你确认" : t.attention || (active(t) && t.phase !== "starting" ? "进行中" : phases[t.phase]);
+  const phase = (t: Task) => t.answeredBy ? "已补充" : awaiting(t) ? "待你确认" : t.attention || (active(t) && t.phase !== "starting" ? "进行中" : phases[t.phase]);
   const groupPhase = (tasks: Task[]) => {
+    if (openQuestions(props.bot).some(q => tasks.some(t => t.id === q.topicTask))) return "待你确认";
     if (tasks.some(t => t.approval || waiting().includes(t.id) || state.permissions.some(p => p.threadId === t.id))) return "待你确认";
     const latest = tasks.at(-1)!;
     if (tasks.some(active) && !active(latest) && !awaiting(latest)) return "进行中";
@@ -970,7 +971,9 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
             <AskFormCard
               form={form()}
               disabled={submitting()}
-              alreadySubmitted={props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
+              alreadySubmitted={!!props.bot.tasks.find(t => t.id === l.task)?.answeredBy ||
+                props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id) ||
+                props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
               onSubmit={async text => {
                 if (!await send(id, text, undefined, uuid(), [], {
                   kind: "message",
@@ -1125,7 +1128,7 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   const displayName = () => bot()?.name || directory().find(d => d.id === props.id)?.name || "Bot";
   const matterCount = createMemo(() => {
     const b = bot();
-    return b ? workMatters(b.tasks).length + pendingMessages(b).length + openQuestions(b).length : 0;
+    return b ? workMatters(b.tasks).length + pendingMessages(b).length + openQuestions(b).filter(q => !q.topicTask).length : 0;
   });
   const hasWaitingMatter = createMemo(() => {
     const b = bot();

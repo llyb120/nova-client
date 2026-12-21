@@ -67,7 +67,7 @@ export function memoryPage(b: Bot, search: string, offset: number) {
 }
 
 function taskView(task: Task): Task {
-  const { dispatchedText, chain, ...visible } = task;
+  const { dispatchedText, sourceNotes, chain, ...visible } = task;
   return chain ? { ...visible, chain: { ...chain, next: [] } } : visible;
 }
 
