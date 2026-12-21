@@ -1225,12 +1225,6 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     const b = bot();
     return b ? workMatters(b.tasks).length : 0;
   });
-  const memoryCount = createMemo(() => {
-    const b = bot();
-    if (!b) return 0;
-    const now = Date.now();
-    return b.memory.filter(m => !m.expiresAt || m.expiresAt > now).length;
-  });
   const hasWaitingMatter = createMemo(() => {
     const b = bot();
     if (!b) return false;
@@ -1279,9 +1273,6 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
       </button>
       <button type="button" aria-pressed={view() === "memory" ? "true" : "false"} class={{ active: view() === "memory" }} onClick={() => setView("memory")}>
         <span class="bot-nav-label">记忆</span>
-        <Show when={memoryCount() > 0}>
-          <span class="bot-nav-badge" aria-hidden="true"><span>{memoryCount()}</span></span>
-        </Show>
       </button>
       <button type="button" aria-pressed={view() === "settings" ? "true" : "false"} class={{ active: view() === "settings" }} onClick={() => setView("settings")}>
         <span class="bot-nav-label">管理</span>
