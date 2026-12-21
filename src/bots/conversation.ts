@@ -1,10 +1,11 @@
 import { newBrowserUuid as uuid } from "../browserUuid.ts";
 import type { SessionProfile } from "../newSession";
-import type { TerminalMenuMode, ModelTarget } from "../types";
+import type { TerminalMenuMode, ModelTarget, Item } from "../types";
 import { capture, expire, recall, takeChanges, upsertMatterNote, type MatterNote, type MemoryBook } from "./memory.ts";
 export type { MatterNote } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
-import { type RouteChoice, type RoutingContext } from "./routing.ts";
+import type { NativeHandoff } from "./handoff.ts";
+import { isProgressQuestion, type RouteChoice, type RoutingContext } from "./routing.ts";
 export { sensitive, publicText } from "./privacy.ts";
 export { remember, forget } from "./memory.ts";
 
@@ -99,6 +100,7 @@ export type Task = {
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   matter?: { id: string; title: string };
   lastReceipt?: WorkReceipt;
+  question?: string;
 };
 export type BotSettings = {
   profile?: SessionProfile;
@@ -200,7 +202,7 @@ export function appendInput(
   bot: Bot,
   input: string,
   requestId = uuid(),
-  options?: { replyTo?: ReplyTarget; focus?: { title: string; phase?: Task["phase"] }; attachmentCount?: number },
+  options?: { replyTo?: ReplyTarget; focus?: { id?: string; title: string; phase?: Task["phase"] }; attachmentCount?: number },
 ) {
   if (bot.lines.some(l => l.id === requestId)) throw Error("此消息已处理");
   retireLegacyCoordination(bot);
@@ -230,14 +232,17 @@ export function appendInput(
   const memory = recall(bot, input, selected?.title);
   const corrections = takeChanges(bot, memory);
   if (memory.length || corrections.length) bot.lines[bot.lines.length - 1].privateContext = true;
-  const activeNotes = bot.matterNotes
+  // An explicit focus (including no matching work) scopes the model packet.
+  // An older matter note is not evidence of what this attempt has done.
+  const scoped = options && "focus" in options;
+  const activeNotes = !scoped && bot.matterNotes
     ? Object.values(bot.matterNotes)
         .sort((a, b) => b.updatedAt - a.updatedAt)
         .slice(0, 4)
         .map(n => ({ title: n.title, summary: n.summary, decisions: n.decisions.slice(-4), nextStep: n.nextStep }))
     : undefined;
   const recentReceipts = bot.tasks
-    .filter(t => t.lastReceipt)
+    .filter(t => t.lastReceipt && (!scoped || (selected?.id === t.id && t.lastReceipt.phase === t.phase)))
     .sort((a, b) => (b.lastReceipt!.at - a.lastReceipt!.at))
     .slice(0, 3)
     .map(t => ({
@@ -248,7 +253,11 @@ export function appendInput(
     }));
   const payload: Record<string, unknown> = {
     recap,
-    selected: selected && { title: selected.title, status: selected.phase ? phases[selected.phase] : undefined },
+    selected: selected && {
+      title: selected.title,
+      status: selected.phase ? phases[selected.phase] : undefined,
+      question: selected.phase === "waiting" ? bot.tasks.find(t => t.id === selected.id)?.question : undefined,
+    },
     memory,
     corrections,
     ...(activeNotes?.length ? { matterNotes: activeNotes } : {}),
@@ -269,7 +278,7 @@ export function appendInput(
 export type Decision =
   | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[] }
   | { action: "continue"; title: string; threadId: string; brief?: string; acceptance?: string; reply?: string; resolved?: RouteChoice }
-  | { action: "start"; title: string; brief?: string; acceptance?: string; cwd?: string; reply?: string };
+  | { action: "start"; title: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
   if (typeof v !== "string") return undefined;
@@ -332,14 +341,14 @@ export function parseAskForm(raw: unknown): AskForm | undefined {
   };
 }
 
-const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
+export const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
 const supplement = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:补充|更正|纠正|改为|继续|接着|顺便|改成|追加|再把|同一个|follow[- ]?up|continue\b)/i;
-const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|看一下|看下|查一下|查查|查下|实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:scan|list|search|run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
+export const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|看一下|看下|查一下|查查|查下|实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:scan|list|search|run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
 const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
 const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
 const pureQuestionPrefix = /^(?:为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
 const discussionOnly = (input: string) => {
-  if (explicitRefusal.test(input)) return true;
+  if (explicitRefusal.test(input) || isProgressQuestion(input)) return true;
   if (pureQuestionPrefix.test(input) && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
   const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
     !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
@@ -387,6 +396,40 @@ export function extractActionPayload(raw: string): { parsed?: Record<string, unk
   return { prose: cleaned };
 }
 
+// The brain can narrate before each tool call. Only the answer after the
+// last tool belongs in chat. Use the same boundary for streaming and commit.
+export function finalBrainText(items: Item[]): string {
+  const start = items.findLastIndex(item => item.type === "user" || item.type === "tool") + 1;
+  const parts: string[] = [];
+  for (let i = start; i < items.length; i++) {
+    const item = items[i];
+    if (item.type !== "assistant") continue;
+    const text = item.text.trim();
+    if (text && parts.at(-1) !== text) parts.push(text);
+  }
+  return parts.join("\n\n");
+}
+
+// Ordinary model text (including a quoted JSON example or file content) has
+// no authority. Only CLI brains lack a typed tool, so they may instead send
+// one complete, final protocol block. Never act on an embedded example.
+export function brainDecision(raw: string, cli: boolean): Extract<Decision, { action:"chat" }> | NativeHandoff {
+  const text = publicText(raw);
+  const chat = (reply: string, form?: AskForm): Extract<Decision, { action:"chat" }> =>
+    ({action:"chat", title:"", reply, ...(form ? {form} : {})});
+  if (cli && /(?:^|\n)`{3}nova-action\s*[^`]*`{3}$/i.test(text) && text.match(/`{3}/g)?.length === 2) {
+    const { parsed, prose } = extractActionPayload(text);
+    if (parsed?.action === "start" || parsed?.action === "continue") {
+      const quotes = (v: unknown) => typeof v === "string" ? (v.trim() ? [v.trim()] : []) : v;
+      return { handoff:true, packet:{ ...parsed, context:parsed.context ?? quotes(parsed.brief), acceptance:quotes(parsed.acceptance) } };
+    }
+    if (parsed?.action === "ask" || parsed?.action === "chat") {
+      return chat(cleanStr(parsed.reply, 4000) || prose || "还需要确认一项信息。", parseAskForm(parsed.form));
+    }
+  }
+  return chat(stripLiveActionFence(text) || "这次没有收到完整答复。");
+}
+
 export function decide(raw: string, input: string, selected?: Task, replyTo?: ReplyTarget, route?: RoutingContext): Decision {
   const { parsed, prose } = extractActionPayload(raw);
   return resolveBotDecision(parsed, prose, input, selected, replyTo, route, true);
@@ -418,7 +461,7 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
   const meta = { ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(reply ? { reply } : {}) };
   if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56), ...meta, ...(cwd ? { cwd } : {}) };
   const followUp = supplement.test(input) || route?.follows;
-  const answersSelected = action === "continue" && (route?.shortAnswer || selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input));
+  const answersSelected = route?.shortAnswer || (action === "continue" && selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input));
   const authorized = deliberate || followUp || answersSelected || workWords.test(input) || shortApproval.test(input) || !!reference || !!brief;
   if (!authorized) return chat(reply || "这是要派发的任务，还是先讨论？如果要续聊，请指定原会话。");
 
@@ -427,14 +470,14 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
       const name = replyTo && replyTo.kind !== "message" ? replyTo.title : undefined;
       return { action: "continue", title: name || title || "补充工作", threadId: reference, ...meta };
     }
-    if (route.named || route.matches.length || followUp || action === "continue") {
+    if (route.named || route.matches.length || followUp || answersSelected || action === "continue") {
       const target = route.target ?? (!route.named && !route.matches.length && action === "continue" ? route.previous : undefined)
         ?? (!route.named && !route.matches.length && (followUp || answersSelected) ? route.uniqueWork : undefined);
       if (target) return { action: "continue", title: target.title, threadId: target.id, ...meta, resolved: target };
       return {
         action: "chat", title: "",
-        reply: route.choices.length ? "这条要追加到哪项工作？我还没发出去。"
-          : "没找到可以确定的原会话。你想继续哪一项，还是另开工作？",
+        reply: route.choices.length ? "你想接着做哪一件？"
+          : "你指的是哪件事？告诉我一个关键词就行。",
         choices: route.choices.length ? route.choices : undefined,
       };
     }
@@ -457,14 +500,15 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
 }
 
 // Do not forward model-generated plans, extra permissions, or private memory.
-export function workInput(input: string, brief?: string, acceptance?: string) {
+export function workInput(input: string, brief?: string, acceptance?: string, background = false) {
   if (sensitive(input) || publicText(input) !== input.trim()) throw Error("请移除密钥和私有推理后再发送");
   const cleanBrief = brief && !sensitive(brief) ? publicText(brief).trim().slice(0, 1200) : "";
   const cleanAcceptance = acceptance && !sensitive(acceptance) ? publicText(acceptance).trim().slice(0, 400) : "";
   const briefBlock = cleanBrief ? `\n\n任务简报（由 Bot 基于前文讨论整理，仅供执行参考）：\n${cleanBrief}` : "";
   const acceptBlock = cleanAcceptance ? `\n验收标准：${cleanAcceptance}` : "";
   return "用户本次任务（仅按原授权执行，保留所有审批）：\n" + input + briefBlock + acceptBlock +
-    "\n\n请将日志留在此工作会话。需要用户补充时请仅回复「待补充：具体问题」。结束时用两行简述「结果：…」或「失败：…」和「验证：实际检查或未验证」，不含密钥或推理。";
+    (background ? "\n\n仅做只读调查。直接给用户完整答案，说明依据或未能核实的部分。需要补充时只回复「待补充：具体问题」。" :
+    "\n\n请将日志留在此工作会话。需要用户补充时请仅回复「待补充：具体问题」。结束时用两行简述「结果：…」或「失败：…」和「验证：实际检查或未验证」，不含密钥或推理。");
 }
 
 export type WorkUpdate = "dispatch" | keyof typeof phases;
@@ -477,6 +521,8 @@ export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string
 export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string) {
   delete task.attention;
   task.phase = phase;
+  if (phase === "waiting") task.question = publicText(text).slice(0, 360);
+  else delete task.question;
   workUpdate(bot, task, phase, task.title + " · " + phases[phase] + "\n" + text);
 }
 
@@ -516,7 +562,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       title: task.title,
       phase,
       result: summaryLine,
-      verification: failed ? "未完成" : "已完成",
+      verification: failed ? "未完成" : "未报告",
       at: Date.now(),
     };
     const matter = taskMatter(task);
@@ -526,10 +572,17 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     });
     delete task.attention;
     task.phase = phase;
-    // Deliver seamlessly as a normal assistant reply without sync-to-async banner framing or work-session link.
+    // When another turn has intervened, anchor the late answer to its
+    // original question so it cannot be mistaken for a reply to the new one.
+    const delayed = bot.lines.findLast(l => l.role === "user")?.id !== task.request;
+    const source = bot.lines.find(l => l.id === task.request && l.role === "user");
     line(bot, "assistant", failed ? summaryLine : body.slice(0, 3800), failed ? task.id : undefined);
     if (!failed) {
-      bot.lines[bot.lines.length - 1].topicTask = task.id;
+      const response = bot.lines[bot.lines.length - 1];
+      response.topicTask = task.id;
+      if (delayed) response.replyTo = {
+        kind:"message", id:task.request, role:"user", task:task.id, snippet:publicText(source?.text ?? task.title).slice(0, 120),
+      };
     }
   } else {
     const failure = text.match(/^失败[：:][ \t]*(.+)/m)?.[1];

@@ -37,7 +37,7 @@ try {
             rawInput:input===action?{action:"start",context:[fileA,fileB,brief],acceptance:[accept]}:{action:"continue"}});
           push({type:"turn",stopReason:"bot_handoff"});
         } else {
-          if(input==="按前面讨论的范围，把平台配置也一起改掉吧。"){ push({type:"assistant",text:JSON.stringify({action:"start",context:["old-task-no-longer-in-scope"]})});push({type:"turn",stopReason:"end_turn"});return; }
+          if(input==="按前面讨论的范围，把平台配置也一起改掉吧。"){ push({type:"tool",kind:"bot_dispatch",status:"completed",rawInput:{action:"start",context:["old-task-no-longer-in-scope"]}});push({type:"turn",stopReason:"bot_handoff"});return; }
           const read=input==="帮我看看这个小配置里写了什么";
           push({type:"assistant",text:read?"mode=local":input===advice?"没必要改，两个配置现在一致。":"明白。"});
           push({type:"turn",stopReason:read?"bot_quick_answer":"end_turn"});
@@ -68,6 +68,21 @@ try {
   for(const quote of [action,fileA,fileB,brief,accept])assert.ok(start.includes(quote),quote);
   assert.doesNotMatch(start,/没必要改，两个配置现在一致|明白。/);
 
+  await page.waitForFunction(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    return rt.bots().find(b=>b.id===id).tasks[0].phase==="done";
+  },id);
+  const countBefore=await page.locator(".bot-history article").count();
+  await sendDesktop("好了吗？");
+  await page.waitForFunction(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    return rt.bots().find(b=>b.id===id).lines.at(-1)?.text.includes("已完成交付");
+  },id);
+  await page.waitForFunction(n=>document.querySelectorAll(".bot-history article").length>=n+2,countBefore);
+  const history=await page.evaluate(async id=>(await import("/src/bots/runtime.ts")).bots().find(b=>b.id===id).lines,id);
+  assert.equal(history.filter(l=>l.workUpdate==="dispatch").length,0,"no duplicate acknowledgment on immediate completion");
+  assert.equal(history.at(-2).topicTask,work);
+  assert.match(history.at(-1).text,/完成/);
   // Start from the mobile transport's claim/ack/read boundary, not sendLocal.
   const remote=await page.evaluate(async({id,work})=>{
     const rt=await import("/src/bots/runtime.ts");

@@ -6,7 +6,13 @@ export type RouteChoice = Extract<ReplyTarget, { kind: "task" | "session" }>;
 const normalize = (text: string) => text.normalize("NFKC").trim().toLocaleLowerCase();
 const follow = /(?:继续|续聊|续做|补充|补上|补个|补一下|追加|更正|纠正|改为|改成|接着|顺便|再把|同一个|再查|再看|重查|重新查|再试|重试|再跑|重新跑)|\b(?:continue|follow up|add to (?:that|the same)|recheck|retry)\b/i;
 const contextual = /(?:刚才|刚刚|前面|刚说的|上一个|那项|那个|这项|这条|这个|上次)|\b(?:previous|that one|same session)\b/i;
-const answer = /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/;
+// Keep status requests observational even if the model mistakenly proposes
+// work. Only match an entire question, never a clause of a compound request.
+const progress = /^(?:(?:请问|现在|目前|刚才的|这个|那个|任务)\s*)*(?:(?:进度|进展|状态|结果)(?:如何|怎样|怎么样|呢)?|(?:完成|结束|通过|(?:做|处理|弄|搞|改|修|跑)?(?:好|完))(?:了吗|了没(?:有)?|没(?:有)?|了[？?])|(?:做|处理)?到哪一步了|怎么样了|有(?:什么)?(?:新)?进展(?:吗|没(?:有)?)?)[?？。!！\s]*$/;
+export function isProgressQuestion(input: string) {
+  const text = normalize(input);
+  return progress.test(text) || /^(?:any updates?|status(?: update)?|is (?:it|that) (?:done|ready|finished)|how(?:'s| is) it going)[?!. ]*$/i.test(text);
+}
 const citedName = /(?:在|向|给|到)\s*[「“《"]([^」”》"]{1,100})[」”》"]\s*(?:这个|那个|这条|那条)?\s*(?:会话|任务|工作)|(?:会话|任务|工作)\s*[「“《"]([^」”》"]{1,100})[」”》"]/;
 export function sessionNameInInput(input: string) {
   const match = input.match(citedName);
@@ -53,21 +59,32 @@ export function buildRouting(
   });
   if (named) matches = [...new Map([...matches, ...namedMatches].map(t => [t.id, t])).values()];
   // A more recent human turn with no work topic also overrides old focus.
-  const visibleId = (latestVisibleHumanTurn(bot) ?? bot.lastHumanTurn)?.task;
+  const human = latestVisibleHumanTurn(bot) ?? bot.lastHumanTurn;
+  const visibleId = human?.task;
   const previous = visibleId ? byId.get(visibleId) : undefined;
+  const statusOnly = isProgressQuestion(input);
   const follows = follow.test(input) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
   // Short distinctive keyword replies (e.g. "lyra" for "Bot · 看看lyra怎么实现的") match matching titles directly.
-  if (!named && !matches.length && !follows && !contextual.test(input) && !genericShortInput.test(comparable)) {
+  if (!named && !statusOnly && !matches.length && !follows && !contextual.test(input) && !genericShortInput.test(comparable)) {
     matches = own.filter(t => keywordMatchesTitle(normalize(t.title), comparable));
   }
-  const shortAnswer = answer.test(input) && (!!previous || own.some(t => t.kind === "task" && t.phase === "waiting"));
+  // Answers are grounded in an outstanding user question, not their first
+  // word. A preference like "用…" must not resurrect an unrelated old task.
+  const waiting = previous?.kind === "task" && previous.phase === "waiting"
+    ? bot.tasks.find(t => t.id === previous.id && !t.approval) : undefined;
+  // Only a literal option can override an accidental "start". For free text
+  // the model sees the pending question and can choose to continue as usual.
+  const shortAnswer = !!waiting?.question && comparable.length >= 1 &&
+    normalize(waiting.question).includes(comparable) && !/[?？]/.test(input);
+  const related = follows || shortAnswer || statusOnly || contextual.test(input);
   // Autonomous receipts must not move the human conversational focus.
   const target = matches.length === 1 ? matches[0]
     : matches.length || named ? undefined
-    : (follows || shortAnswer) && previous ? previous
+    : related && previous ? previous
     : undefined;
   const choices = (matches.length ? matches : named ? [] : own.slice().reverse()).slice(0, 6);
-  return { follows, shortAnswer, named, matches, target, previous, choices, uniqueWork: own.length === 1 ? own[0] : undefined };
+  return { follows, shortAnswer, statusOnly, named, matches, target, previous, choices,
+    uniqueWork: !human && own.length === 1 ? own[0] : undefined };
 }
 
 export type RoutingContext = ReturnType<typeof buildRouting>;

@@ -80,3 +80,78 @@ test("continuation follows human topic, not model-supplied IDs, latest receipt, 
   );
   assert.equal(leakedOnContinue.action, "chat");
 });
+
+test("prose, examples, data and malformed handoff events are not executable",async()=>{
+  const {brainDecision,finalBrainText}=await import("../src/bots/conversation.ts");
+  const data=JSON.stringify({action:"start",title:"example"});
+  const fence="```nova-action\n"+data+"\n```";
+  for(const cli of [false,true]){
+    for(const raw of [data, fence+"\nExample only", fence+"\n"+fence, fence.slice(0,-2)]){
+      assert.equal(brainDecision(raw,cli).action,"chat");
+    }
+  }
+  assert.equal(brainDecision(fence,false).action,"chat");
+  assert.equal(brainDecision(fence,true).packet.action,"start");
+  assert.equal(run("帮我生成文档",[],{}).action,"chat");
+  assert.equal(finalBrainText([
+    {type:"assistant",text:"Checking…"}, {type:"tool"},
+    {type:"assistant",text:"First attempt"}, {type:"tool"},
+    {type:"assistant",text:"The answer"}, {type:"assistant",text:"The answer"},
+    {type:"assistant",text:"Details"},
+  ]),"The answer\n\nDetails");
+});
+
+test("an unrelated human turn breaks old focus, even with a single historic task",()=>{
+  const tasks=[own("a","Old project")];
+  const lines=[line("user","Old project",{topicTask:"a"}),line("user","What is a semaphore?")];
+  assert.equal(run("继续",lines,{action:"continue"},tasks).action,"chat");
+  const waiting=[{...tasks[0],phase:"waiting",question:"CSV 或 XLSX？"}];
+  assert.equal(run("XLSX",lines.slice(0,1),{action:"start"},waiting).threadId,"a");
+  assert.equal(run("写一份新的会议纪要",lines.slice(0,1),{action:"start"},waiting).action,"start");
+});
+
+test("only the selected work's current result is included, without session IDs or unrelated notes",async()=>{
+  const {appendInput,applyReport,newBot}=await import("../src/bots/conversation.ts");
+  const b=newBot({name:"Fixture",remember:false});
+  for(const id of ["A","B"]){
+    const task={...own("thread-"+id,"task "+id),target:{model:"test"},after:0};
+    b.tasks.push(task);
+    applyReport(b,task,{id:1,reason:"end_turn",answer:"结果：result-"+id});
+  }
+  const packet=(focus)=>{
+    appendInput(b,"question",undefined,{focus});
+    return b.context.at(-1).content;
+  };
+  const scoped=packet(b.tasks[0]);
+  assert.match(scoped,/result-A/);
+  assert.doesNotMatch(scoped,/result-B|thread-|matterNotes/);
+  assert.doesNotMatch(packet(undefined),/result-|thread-|matterNotes/);
+  b.tasks[0].phase="running";
+  assert.doesNotMatch(packet(b.tasks[0]),/result-|thread-|matterNotes/);
+  applyReport(b,b.tasks[0],{id:2,reason:"end_turn",answer:"待补充：PDF or HTML?"});
+  assert.match(packet(b.tasks[0]),/PDF or HTML/);
+});
+
+test("a mistaken new-session proposal can be narrowed to the current task or a direct answer",async()=>{
+  const {checkNewGoal}=await import("../src/bots/handoff.ts");
+  const input="The captions need to explain the comparison.";
+  const current=own("first","Compare quarterly reports");
+  const b={tasks:[current,own("other","other-project")],lines:[
+    line("user","private preference",{preference:true}),
+    line("user","Compare quarterly reports",{topicTask:current.id}),
+    line("assistant","other-project finished",{workUpdate:"done",task:"other"}),
+    line("user",input,{id:request}),
+  ]};
+  const proposed={action:"start",title:input,cwd:"/unused",brief:"not transferable"};
+  const route=buildRouting({...b,lines:b.lines.slice(0,-1)}, input);
+  const check=(verdict,d=proposed)=>checkNewGoal(d,b,request,input,route,async data=>{
+    assert.doesNotMatch(data,/private preference|other-project|not transferable|unused/);
+    return JSON.stringify(verdict);
+  });
+  assert.deepEqual(await check({intent:"same",threadId:"other"}),{action:"continue",title:current.title,threadId:current.id});
+  assert.equal((await check({intent:"reply",reply:"Here is an explanation."})).reply,"Here is an explanation.");
+  assert.equal((await check({intent:"unknown"})).action,"chat");
+  assert.equal(await check({intent:"new"}),proposed);
+  const chat={action:"chat",title:"",reply:"hello"};
+  assert.equal(await check({intent:"new"},chat),chat);
+});

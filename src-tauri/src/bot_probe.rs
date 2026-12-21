@@ -47,7 +47,9 @@ struct NoArgs {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DispatchArgs {
-    action: Option<String>,
+    action: String,
+    #[serde(default)]
+    delivery: Option<String>,
     #[serde(default)]
     context: Vec<String>,
     #[serde(default)]
@@ -57,7 +59,8 @@ struct DispatchArgs {
 
 impl DispatchArgs {
     fn valid(&self) -> bool {
-        self.action.as_deref().is_none_or(|a| matches!(a, "start" | "continue"))
+        matches!(self.action.as_str(), "start" | "continue")
+            && self.delivery.as_deref().is_none_or(|d| matches!(d, "answer" | "report"))
             && self.context.len() <= 6 && self.acceptance.len() <= 3
             && self.context.iter().chain(&self.acceptance)
                 .all(|s| !s.trim().is_empty() && s.chars().count() <= 240)
@@ -105,7 +108,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "把用户本轮要求的复杂工作转普通 Nova 会话。context / acceptance 仅摘录本事项最近对话中的必要文件、约束和验收原文；不传记忆、回执、其他任务或工具输出。不得绕过权限或把咨询当成动手。",
+            Self::Delegate => "仅在用户要求执行复杂工作时调用。询问进展、讨论、简单查询、寒暄、对助手的反馈都直接回答。context / acceptance 仅摘录本事项最近对话中的必要文件、约束和验收原文；不传记忆、回执、其他任务或工具输出。不得绕过权限或把咨询当成动手。",
         }
     }
     fn schema(self) -> Value {
@@ -119,7 +122,8 @@ impl Kind {
             Self::Delegate => {
                 let quotes = |max: usize| json!({"type":"array","maxItems":max,"items":{"type":"string","minLength":1,"maxLength":240}});
                 json!({"type":"object","properties":{
-                    "action":{"type":"string","enum":["start","continue"],"description":"独立目标 start；承接当前已明确的原工作 continue。不指定会话 ID。"},
+                    "action":{"type":"string","enum":["start","continue"],"description":"只有用户提出独立的新目标才用 start。补充、纠正、回答原任务的问题或请求下一步用 continue。不要传会话 ID。"},
+                    "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，交付改动和验证结果。仅需长时间只读调查并直接返回答案时用 answer。"},
                     "context":quotes(6), "acceptance":quotes(3),
                     "cwd":{"type":"string","maxLength":260,"description":"仅用户明确指定的项目绝对路径"}
                 },"required":["action"],"additionalProperties":false})
@@ -600,7 +604,7 @@ mod tests {
             ("list_directory", json!({"path":"."})),
             ("file_info", json!({"path":"README"})),
             ("git_head", json!({})),
-            ("delegate_work", json!({})),
+            ("delegate_work", json!({"action":"start","delivery":"answer"})),
             ("delegate_work", json!({"action":"continue","context":["config/app.json"],"acceptance":["单测通过"]})),
         ] {
             assert!(advertised.contains(&name));
@@ -612,9 +616,11 @@ mod tests {
             ("read", json!({"path":"README","offset":0})),
             ("git_head", json!({"path":"anything"})),
             ("delegate_work", json!([])),
+            ("delegate_work", json!({})),
+            ("delegate_work", json!({"action":"start","delivery":"unknown"})),
             ("delegate_work", json!({"action":"shell"})),
-            ("delegate_work", json!({"threadId":"untrusted"})),
-            ("delegate_work", json!({"context":["t".repeat(241)]})),
+            ("delegate_work", json!({"action":"start","threadId":"untrusted"})),
+            ("delegate_work", json!({"action":"start","context":["t".repeat(241)]})),
         ] {
             assert!(operation(name, &input).is_err());
         }
