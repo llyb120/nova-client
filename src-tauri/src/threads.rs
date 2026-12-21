@@ -1836,12 +1836,12 @@ struct DirtyThreads {
 enum HistoryWindow { Before(Option<Cursor>), After(Cursor), Around(u64) }
 
 struct HistoryRuntime {
-    _profile_lock: fs::File,
     root: PathBuf,
     cold: HashMap<String,Cold>,
     committed_ids: Arc<Mutex<HashSet<String>>>,
     inventory: Option<Inventory>,
     live_paging: Mutex<HashMap<String,String>>,
+    _profile_lock: Arc<history_native::ProfileLock>,
 }
 
 struct SqlitePersist {
@@ -1849,6 +1849,8 @@ struct SqlitePersist {
     committed_ids:Arc<Mutex<HashSet<String>>>,
     visible_ids:HashSet<String>,
     starts:HashMap<String,usize>,
+    // A captured snapshot may write on a blocking worker after the store goes away.
+    _profile_lock: Arc<history_native::ProfileLock>,
 }
 
 pub struct ThreadPersistSnapshot {
@@ -2245,6 +2247,7 @@ impl ThreadStore {
         };
         let mut sqlite=self.history.as_ref().map(|h|SqlitePersist{
             root:h.root.clone(),committed_ids:h.committed_ids.clone(),starts:HashMap::new(),
+            _profile_lock:h._profile_lock.clone(),
             visible_ids:self.threads.iter().filter(|t|full||requested_ids.contains(&t.id)).map(|t|t.id.clone()).collect()
         });
         let mut threads=Vec::new();

@@ -8,14 +8,35 @@ use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},sync::{Arc,Once
 #[derive(Clone)]
 pub(crate) enum Source{Db,File(PathBuf),Aggregate(Arc<Thread>)}
 pub(crate) struct Cold{pub source:Source,pub cached:OnceLock<Thread>}
-#[derive(Default)]
 pub(crate) struct Inventory{
     remaining:Vec<(String,Source)>,
     signatures:HashMap<PathBuf,(u64,Option<SystemTime>)>,
     damaged:usize,
+    // The inventory writes after moving out of the active ThreadStore.
+    _profile_lock:Arc<ProfileLock>,
 }
+pub(crate) struct ProfileLock(fs::File);
+
+impl ProfileLock {
+    fn acquire(root: &Path) -> Result<Self, String> {
+        let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(root.join("session-history.lock")).map_err(e)?;
+        file.try_lock().map_err(|err|format!("另一 Nova 进程正在占用此会话目录：{err}"))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // On Unix, flock belongs to the open file description. A concurrent fork can
+        // still hold it before exec closes CLOEXEC handles. Release our lock now rather
+        // than relying on this File being the description's last remaining reference.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct OpenHistory{
-    pub lock:fs::File,pub rows:Vec<Thread>,pub cold:HashMap<String,Cold>,pub inventory:Inventory
+    pub lock:Arc<ProfileLock>,pub rows:Vec<Thread>,pub cold:HashMap<String,Cold>,pub inventory:Inventory
 }
 pub(crate) fn e(error:impl std::fmt::Display)->String{error.to_string()}
 
@@ -40,9 +61,7 @@ fn shell(mut thread:Thread)->Thread{
 }
 pub(crate) fn open(root:&Path)->Result<OpenHistory,String>{
     fs::create_dir_all(root).map_err(e)?;
-    let lock=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(root.join("session-history.lock")).map_err(e)?;
-    lock.try_lock().map_err(|err|format!("另一 Nova 进程正在占用此会话目录：{err}"))?;
+    let lock=Arc::new(ProfileLock::acquire(root)?);
     let marker=root.join(db::DIR).join("authoritative-v1");
     let conn=if marker.try_exists().map_err(e)?{
         db::open(root).map_err(|err|format!("无法打开权威 Nova 会话数据库，未用旧记录覆盖：{err}"))?
@@ -54,7 +73,7 @@ pub(crate) fn open(root:&Path)->Result<OpenHistory,String>{
     let mut rows=db::catalog(&conn).map_err(e)?.into_iter().map(serde_json::from_value)
         .collect::<Result<Vec<Thread>,_>>().map_err(e)?;
     let mut cold:HashMap<_,_>=rows.iter().map(|t|(t.id.clone(),Cold{source:Source::Db,cached:OnceLock::new()})).collect();
-    let mut inventory=Inventory::default();
+    let mut inventory=Inventory{remaining:Vec::new(),signatures:HashMap::new(),damaged:0,_profile_lock:lock.clone()};
     if db::complete(&conn).map_err(e)?{return Ok(OpenHistory{lock,rows,cold,inventory});}
     let mut excluded=db::tombstones(&conn).map_err(e)?.into_iter().collect::<HashSet<_>>();
     excluded.extend(cold.keys().cloned());
@@ -219,6 +238,60 @@ pub(crate) fn value_with_items(root:&Path,thread:&mut Thread)->Result<Value,Stri
 mod tests {
     use super::*;
     use crate::threads::{AgentKind,ThreadStore};
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_owner_unlocks_while_fork_like_file_description_is_still_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = open(temp.path()).unwrap();
+        // dup shares the same open file description, just like a fork before exec.
+        let inherited = first.lock.0.try_clone().unwrap();
+        assert!(open(temp.path()).err().unwrap().contains("另一 Nova 进程正在占用"));
+        drop(first);
+        let second = open(temp.path()).unwrap();
+        drop(inherited);
+        assert!(open(temp.path()).err().unwrap().contains("另一 Nova 进程正在占用"));
+        drop(second);
+        assert!(open(temp.path()).is_ok());
+    }
+
+    #[test]
+    fn pending_sqlite_snapshot_keeps_the_profile_locked_after_store_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut store = ThreadStore::load_runtime(root.to_owned()).unwrap();
+        let (at, inventory) = store.take_history_inventory().unwrap();
+        inventory.run(&at).unwrap();
+        let mut row = Thread::new("/fixture".into(), AgentKind::Lyra, None, None, None, false);
+        row.push_user("last background update".into(), vec![]);
+        let id = row.id.clone();
+        store.threads.push(row);
+        store.save_thread(&id);
+        let mut pending = store.take_persist_snapshot().unwrap();
+        drop(store);
+        assert!(open(root).err().unwrap().contains("另一 Nova 进程正在占用"));
+        ThreadStore::write_persist_snapshot(&mut pending).unwrap();
+        drop(pending);
+        let reopened = ThreadStore::load_runtime(root.to_owned()).unwrap();
+        assert!(matches!(reopened.get(&id).unwrap().items.as_slice(), [Item::User {text,..}] if text == "last background update"));
+    }
+
+    #[test]
+    fn detached_history_import_keeps_the_profile_locked_until_migration_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut row = Thread::new("/fixture".into(), AgentKind::Lyra, None, None, None, false);
+        row.push_user("legacy import pending".into(), vec![]);
+        let id = row.id.clone();
+        fs::write(root.join("threads.json"), serde_json::to_vec(&serde_json::json!({"threads":[row]})).unwrap()).unwrap();
+        let mut store = ThreadStore::load_runtime(root.to_owned()).unwrap();
+        let (at, inventory) = store.take_history_inventory().unwrap();
+        drop(store);
+        assert!(open(root).err().unwrap().contains("另一 Nova 进程正在占用"));
+        inventory.run(&at).unwrap();
+        let reopened = ThreadStore::load_runtime(root.to_owned()).unwrap();
+        assert!(matches!(reopened.get(&id).unwrap().items.as_slice(), [Item::User {text,..}] if text == "legacy import pending"));
+    }
 
     #[test]
     fn native_mixed_profile_migrates_restarts_and_never_lists_or_searches_bot_brain(){

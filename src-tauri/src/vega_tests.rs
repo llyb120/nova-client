@@ -296,6 +296,7 @@ fn handoff_flush_overtaking_background_preserves_disjoint_append_and_tombstone()
     store_receipt(&mut store,&stage_id,"Vega · independent receipt".into()).unwrap();
     store.flush_pending_now().unwrap(); // This write wins the revision race.
     crate::ThreadStore::write_persist_snapshot(&mut earlier).unwrap();
+    drop(earlier);
     drop(store);
     let store = crate::ThreadStore::load_runtime(temp.path().to_owned()).unwrap();
     assert!(matches!(store.get(&other_id).unwrap().items.as_slice(),[crate::Item::User{text,..}] if text == "ordinary user edit"));
