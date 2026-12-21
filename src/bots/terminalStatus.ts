@@ -2,6 +2,21 @@ import { TERMINAL_ATTACHMENT_SEPARATOR } from "../agyTerminalPrompt.ts";
 import type { AgyTurn, TerminalCliRuntimeState } from "../types";
 import type { Task, WorkStatus } from "./conversation";
 
+export function matchingTerminalTurn(turns: AgyTurn[], after: number, expected?: string) {
+  const normalize = (s: string) => s.replace(/\s+/g, " ").trim();
+  // An ordinary CLI send can prepend the session brief and append a list
+  // of file paths. Never compare against the assistant output or tool logs.
+  const goal = expected && normalize(expected);
+  return turns.findIndex((t, i) => {
+    if (i < after || !goal) return false;
+    const text = t.prompt.replace(/\r\n/g, "\n").trim();
+    if (normalize(text).endsWith(goal)) return true;
+    const at = text.lastIndexOf(TERMINAL_ATTACHMENT_SEPARATOR);
+    return at >= 0 && normalize(text.slice(0, at)).endsWith(goal) &&
+      text.slice(at + TERMINAL_ATTACHMENT_SEPARATOR.length).split("\n").every(line => line.startsWith("- "));
+  });
+}
+
 // Turn numbers are local to this terminal. The stored cursor and matching
 // prompt keep an unrelated manual turn from completing the Bot's request.
 export function projectTerminal(
@@ -11,18 +26,7 @@ export function projectTerminal(
   const result = { ...receipt, cursor: turns.length };
   result.report = null;
   const phase = live?.phase;
-  const normalize = (s: string) => s.replace(/\s+/g, " ").trim();
-  // An ordinary CLI send can prepend the session brief and append a list
-  // of file paths. Never compare against the assistant output or tool logs.
-  const goal = expected && normalize(expected);
-  const index = turns.findIndex((t, i) => {
-    if (i < task.after || !goal) return false;
-    const text = t.prompt.replace(/\r\n/g, "\n").trim();
-    if (normalize(text).endsWith(goal)) return true;
-    const at = text.lastIndexOf(TERMINAL_ATTACHMENT_SEPARATOR);
-    return at >= 0 && normalize(text.slice(0, at)).endsWith(goal) &&
-      text.slice(at + TERMINAL_ATTACHMENT_SEPARATOR.length).split("\n").every(line => line.startsWith("- "));
-  });
+  const index = matchingTerminalTurn(turns, task.after, expected);
   const turn = turns[index];
   const last = index === turns.length - 1;
   const pending = turn?.asks?.some(a => a.status === "pending");

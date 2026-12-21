@@ -751,15 +751,10 @@ function Conversation(props: { bot: View; pendingReply?: ReplyTarget; onReplyCon
     }
     if (submitting() || sent() || props.bot.pending) return;
     const typed = draft().trim();
-    let text = typed || original?.text?.trim() || "继续处理";
-    // If the paused user message was just a short keyword picking this target (e.g. "lyra" after "再查下"),
-    // carry the preceding user intent so the worker gets the actual request.
-    if (!typed && original && target.kind !== "message") {
-      const cleanOrig = original.text.trim().toLowerCase();
-      if (cleanOrig.length <= 24 && target.title.toLowerCase().includes(cleanOrig)) {
-        const prevUser = props.bot.lines.slice(0, origIdx).findLast(m => m.role === "user" && !m.preference);
-        if (prevUser?.text.trim()) text = prevUser.text.trim();
-      }
+    const text = typed || original?.text?.trim();
+    if (!text) {
+      pickReply(target);
+      return;
     }
     const model = override();
     const key = uuid();

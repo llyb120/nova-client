@@ -41,6 +41,7 @@ try {
         if(request==="检查无法及时完成") await new Promise(r=>window.unblock=r);
         const quick=request.includes("第3行")?"READY=true":request.includes("文件大小")?"52 字节":request.includes("仓库分支")?"develop":"{\"action\":\"start\",\"title\":\"不得派单\"}";
         if(deny)t.items.push({id:n+1,type:"system",level:"error",text:"目标机拒绝访问"});
+        else if(terminal==="bot_handoff") t.items.push({id:n+1,type:"tool",kind:"bot_dispatch",status:"completed",rawInput:{action:"start"}});
         else t.items.push({id:n+1,type:"assistant",text:terminal==="bot_quick_answer"?quick:terminal==="end_turn"?"你好，我们聊聊。":"这不是可以当作完成的结果"});
         t.items.push({id:n+2,type:"turn",stopReason:terminal});return;
       }

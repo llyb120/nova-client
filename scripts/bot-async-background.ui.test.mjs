@@ -1,6 +1,4 @@
-// End-to-end test: Option 1 architecture — persistent Bot brain (no fork) +
-// silent read-only timeout handoff onto the inferred work executor (context/habits/history) +
-// sanitized background work thread UI + automatic Bot memory extraction.
+// End-to-end test: explicit research and noisy foreground turns on the same brain.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { chromium } from "playwright-core";
@@ -35,8 +33,6 @@ try {
   const result = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts");
     const storeMod = await import("/src/store.ts");
-    // Tighten thresholds for deterministic fast test execution.
-    rt.setBrainBackgroundBudget({ foregroundMs: 450, slowToolMs: 250, streamGraceMs: 700 });
     await storeMod.refreshThreads();
 
     const api = window.__TAURI_INTERNALS__;
@@ -171,22 +167,32 @@ try {
           push({ type: "turn", stopReason: "end_turn" });
           t.running = false;
         } else if (userMsg === "扫描整个D盘占用空间") {
-          // One completed read-only clue + one slow read-only tool -> triggers Option 1 cancel + rollback + inferred worker handoff!
-          push({ type: "tool", toolCallId: "ls-clue", kind: "search", title: "Lyra / ls · D:\\", status: "completed", content: [{ text: "code, tmp" }], locations: [] });
-          push({ type: "tool", toolCallId: "du-slow", kind: "execute", title: "Lyra / bash", rawInput: { command: "Get-ChildItem D:\\" }, status: "running", content: [], locations: [] });
+          push({ type:"tool", toolCallId:"research", kind:"bot_dispatch", status:"completed",
+            rawInput:{action:"start", delivery:"answer", context:["重新列出d盘目录"]} });
+          push({ type:"turn", stopReason:"bot_handoff" });
+          t.running = false;
+        } else if (userMsg === "查一下小文件，不要另开会话") {
+          push({ type:"assistant", text:"我先打开文件。" });
+          push({ type:"tool", toolCallId:"slow", kind:"read", status:"running" });
+          setTimeout(() => {
+            t.items.at(-1).status = "completed";
+            push({ type:"assistant", text:"文件里只有一行。" });
+            push({ type:"turn", stopReason:"end_turn" });
+            t.running = false;
+          }, 6500);
         } else if (userMsg === "顺便问下2+2等于几") {
           push({ type: "assistant", text: "2 + 2 = 4。" });
           push({ type: "turn", stopReason: "end_turn" });
           t.running = false;
         } else if (userMsg === "？？不是告诉你了吗") {
-          // Pure thinking turn (0 tools) lasting longer than foregroundMs must NEVER hand off to a background work session!
+          // A pure thinking turn must NEVER hand off to a background work session!
           setTimeout(() => {
             push({ type: "assistant", text: "抱歉刚才没接上，我马上接着看 lyra 的实现。" });
             push({ type: "turn", stopReason: "end_turn" });
             t.running = false;
           }, 520);
         } else if (userMsg === "直接修改这个小文件") {
-          // Mutating edit tool taking longer than slowToolMs must NEVER be cancelled/replayed in a new background worker!
+          // Mutating edit tool must NEVER be cancelled/replayed in a new background worker!
           push({ type: "tool", toolCallId: "edit-1", kind: "edit", title: "Lyra / edit", status: "running", content: [], locations: [] });
           setTimeout(() => {
             t.items[t.items.length - 1].status = "completed";
@@ -211,7 +217,7 @@ try {
     await rt.send(id, "重新列出d盘目录");
     const afterFast = structuredClone(rt.bots().find(b => b.id === id));
 
-    // 2. Long-running read-only turn cancels + rolls back persistent brain (NO FORK!)
+    // 2. A deliberate research delegation frees the persistent brain.
     //    and silently hands off to a brand-new work session using the INFERRED history executor!
     const liveObserved = [];
     const pollLive = setInterval(() => {
@@ -240,11 +246,14 @@ try {
     await rt.send(id, "？？不是告诉你了吗");
     const afterPureThink = structuredClone(rt.bots().find(b => b.id === id));
 
-    // 6. Mutating edit tool exceeding slowToolMs must finish in-place without cancel/replay!
+    // 6. Mutating edit tool must finish in-place without cancel/replay!
     await rt.send(id, "直接修改这个小文件");
     const afterMutating = structuredClone(rt.bots().find(b => b.id === id));
 
+    await rt.send(id, "查一下小文件，不要另开会话");
+    const afterSlow = structuredClone(rt.bots().find(b => b.id === id));
     return {
+      afterSlow,
       afterFast,
       afterHandoff,
       afterConcurrent,
@@ -266,10 +275,8 @@ try {
   const brainId = result.afterFast.brainThreadId;
   assert.ok(brainId, "fast turn creates persistent brainThreadId");
 
-  // 2. Read-only timeout handoff: NO fork, brain rolled back cleanly, new worker uses INFERRED history model!
-  assert.equal(result.rollbacks.length, 1);
-  assert.equal(result.rollbacks[0].threadId, brainId);
-  assert.ok(result.rollbacks[0].remainingItems.length > 0, "prior Turn 1 preserved in persistent brain");
+  // 2. Explicit delegation does not cancel or rewrite the original turn.
+  assert.equal(result.rollbacks.length, 0);
   assert.equal(result.afterHandoff.brainThreadId, brainId, "Bot keeps the EXACT SAME persistent brainThreadId (no fork!)");
   assert.equal(result.afterHandoff.pending, undefined, "Bot must be unblocked after silent handoff");
   assert.equal(result.workerCreates.length, 1);
@@ -277,8 +284,8 @@ try {
   assert.equal(result.workerPrompts.length, 1);
   assert.equal(result.workerPrompts[0].uiItems.length, 1, "background work session has zero prior Bot chat history");
   assert.equal(result.workerPrompts[0].uiItems[0].text, "扫描整个D盘占用空间", "background work session shows raw user input only");
-  assert.match(result.workerPrompts[0].hiddenContext || "", /Lyra \/ ls/, "completed read-only clue passed via hiddenContext");
-  assert.match(result.workerPrompts[0].hiddenContext || "", /重新列出d盘目录/, "recent Bot conversation context passed via hiddenContext");
+  assert.match(result.workerPrompts[0].text, /重新列出d盘目录/);
+  assert.doesNotMatch(result.workerPrompts[0].text, /D 盘一级目录|code|tmp/);
   // Silent UX: no transition notice bubble and zero tool calls exposed in Bot live status
   assert.equal(result.afterHandoff.lines.length, result.afterFast.lines.length + 1);
   assert.equal(result.afterHandoff.lines.at(-1).role, "user");
@@ -290,7 +297,8 @@ try {
   assert.equal(result.afterConcurrent.brainThreadId, brainId);
   const thirdPrompt = result.prompts[2];
   assert.equal(thirdPrompt.threadId, brainId);
-  assert.match(thirdPrompt.text, /当前后台运行中的任务/);
+  assert.match(thirdPrompt.text, /扫描整个D盘占用空间/);
+  assert.doesNotMatch(thirdPrompt.text, /历史开发|hist-1|近期普通 Nova 会话/);
   assert.doesNotMatch(thirdPrompt.text, /【近期对话上下文】/, "persistent brain keeps native history without re-seeding");
 
   // 4. Async completion delivered seamlessly as normal assistant bubble (no workUpdate, no task link) + memory extracted!
@@ -298,12 +306,13 @@ try {
   const doneLine = result.afterComplete.lines.at(-1);
   assert.equal(doneLine.workUpdate, undefined, "completed background reply looks like a natural assistant bubble");
   assert.equal(doneLine.task, undefined, "completed silent background reply hides '打开工作会话' link");
+  assert.equal(doneLine.replyTo.id, result.afterHandoff.lines.at(-1).id, "late answer quotes its own request");
   assert.match(doneLine.text, /42 GB/);
   assert.match(doneLine.text, /3 GB/);
   assert.doesNotMatch(doneLine.text, /· 完成|验证：未报告/);
   assert.ok(result.afterComplete.memory.some(m => m.key === "常用磁盘" && m.scope === "" && !m.value.includes("`")), "background completion triggers sanitized global memory extraction");
 
-  // 5. Pure thinking turn (> foregroundMs, 0 tools) stayed in Bot chat and did NOT spawn a work session
+  // 5. Pure thinking turn stayed in Bot chat and did NOT spawn a work session
   assert.equal(result.workerCreates.length, 1, "pure thinking turn must never spawn a background work session");
   assert.match(result.afterPureThink.lines.at(-1).text, /抱歉刚才没接上/);
 
@@ -311,7 +320,10 @@ try {
   assert.equal(result.workerCreates.length, 1, "mutating tool must not spawn duplicate background handoff");
   assert.equal(result.afterMutating.lines.at(-1).text, "已修改完成。");
 
-  console.log("PASS: Option 1 persistent brain (no fork) + inferred history executor handoff + sanitized background UI + silent UX + auto memory extraction + mutation safety");
+  assert.equal(result.afterSlow.lines.at(-1).text, "文件里只有一行。");
+  assert.equal(result.afterSlow.brainThreadId, brainId);
+  assert.doesNotMatch(result.prompts.at(-1).text, /42 GB|扫描完成|后台处理|近期普通/);
+  console.log("PASS research handoff, interleaved chat, delayed reply attribution, slow read and mutation safety");
 } finally {
   sqlite.close();
   await browser?.close();

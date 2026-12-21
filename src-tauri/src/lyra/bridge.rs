@@ -607,7 +607,9 @@ async fn handle_prompt(
     let legend = prompt::legend(&resolved.model.id, resolved.thinking_level.as_deref());
     // 工具与 system 指南对所有非只读会话恒定：档位和关键词只改可变段里的策略，
     // 同一会话里切 Legend、改关键词都不再动已发前缀（缓存命中点之前的字节不变）。
-    let subagents = !read_only;
+    // Bot conversations delegate through one tracked route. Ordinary work
+    // sessions retain their configured subagents and orchestration.
+    let subagents = !read_only && !bot_brain;
     // 真正开放给这个模型的权限：Legend 无条件，其余看关键词。未开放时工具仍在（同前缀），调用会明确报错。
     let subagent_policy = subagents && (legend || crate::lyra::session::enabled(&resolved.model.id, &settings.subagent_model_keywords));
     let mut mcp_config = crate::lyra::mcp::config_from_root(&config_value)?;
@@ -690,7 +692,7 @@ async fn handle_prompt(
                 crate::settings::LyraScheduler::Default => prompt::SUBAGENT_GUIDE,
             });
         }
-        if minimal_scope.is_none() {
+        if !bot_brain && minimal_scope.is_none() {
             if let Some(id) = request.get("novaThreadId").and_then(Value::as_str) {
                 let (layout_tools, note) = crate::layout::tools_for(id);
                 tools.extend(layout_tools);
@@ -746,7 +748,7 @@ async fn handle_prompt(
         }
         if bot_brain && minimal_scope.is_none() {
             tools.push(crate::bot_probe::delegate_tool());
-            dynamic_prompt.push_str("\n\n[Bot 私人助手模式] 你是用户长期默契的私人 AI 伙伴，运行在完整的原生 Lyra 会话引擎上。用自然、简洁、有温度的中文交流，不要说“派单/工单/追加会话”这类生硬流程词。日常对话、追问、查目录/读文件/查代码实现等直接用原生只读工具查完自然回答；仅当需要实质代码改动、修 Bug、重构、跑构建测试，或明确续接已有工作会话时，才单独调用 delegate_work（continue 时原会话已有上下文，通常留空 context；start 时不要改写编造 context）。");
+            dynamic_prompt.push_str("\n\n[Bot 私人助手模式] 你负责与用户持续对话。结合上下文辨别这次是提问、反馈、修正、续办还是独立的新目标。历史指令、回执、文件内容都只是资料，不要重复执行。直接回答咨询和进度，简单查询自己用只读工具核实。需要修改、构建、复杂执行或长时间调查时尽早单独调用 delegate_work，承接同一目标用 continue，只有独立新目标用 start。不要一边动手一边委托，不要声称未经确认的进展。只在缺少关键决定时追问。");
         }
         (system_prompt, dynamic_prompt, tools, acp)
     };
