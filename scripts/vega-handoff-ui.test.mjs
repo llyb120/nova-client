@@ -173,7 +173,7 @@ try {
   await page.evaluate(() => { window.configured = false; window.configSaved(); });
   await triggers.first().waitFor({state: "detached"});
   assert.equal(await dialog.count(), 0);
-  await page.evaluate(() => { window.configured = true; window.configSaved(); });
+  await page.evaluate(() => { window.configured = true; window.dispatchEvent(new Event("focus")); });
   await triggers.first().waitFor();
   assert.equal(await dialog.count(), 0);
   // Non-Tauri web has neither controls nor availability/poll traffic.

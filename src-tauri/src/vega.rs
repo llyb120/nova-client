@@ -95,43 +95,33 @@ fn vega_candidate(s: &mcp::ServerConfig) -> bool {
     s.enabled && matches!(s.transport, Transport::StreamableHttp { .. })
 }
 
-fn desktop_http(server: &str) -> R<(mcp::McpConfig, String)> {
-    let mut cfg = mcp::config_from_root(&get_lyra_config()?)?;
-    cfg.servers.retain(|k, s| k == server && vega_candidate(s));
-    let selected = cfg.servers.get_mut(server).ok_or("请选择已启用的 HTTP MCP")?;
-    let Transport::StreamableHttp { url, headers } = &mut selected.transport else {
+// Select a single configured export. Do not synthesize identity/authorization headers:
+// discovery and operations must see the same authenticated inventory as ordinary MCP.
+fn configured_http(cfg: &mcp::McpConfig, server: &str) -> R<(mcp::McpConfig, String)> {
+    let selected = cfg.servers.get(server).filter(|s| vega_candidate(s))
+        .ok_or("请选择已启用的 HTTP MCP")?;
+    let Transport::StreamableHttp { url, .. } = &selected.transport else {
         return Err("需要 HTTP MCP".into());
     };
-    headers.insert("X-Nova-Desktop".into(), "1".into());
     let key = hash(url.as_bytes());
-    Ok((cfg, key))
+    let one = mcp::McpConfig { servers: [(server.to_owned(), selected.clone())].into() };
+    Ok((one, key))
 }
 
 fn endpoint(server: &str) -> R<(mcp::McpConfig, String)> {
-    let (mut cfg, key) = desktop_http(server)?;
-    if let Some(selected) = cfg.servers.get_mut(server) {
+    let cfg = mcp::config_from_root(&get_lyra_config()?)?;
+    let (mut one, key) = configured_http(&cfg, server)?;
+    if let Some(selected) = one.servers.get_mut(server) {
         selected.request_timeout_ms = selected.request_timeout_ms.max(120000);
     }
-    Ok((cfg, key))
+    Ok((one, key))
 }
 
-// The connection is a handoff candidate only if Desktop-mode tools/list exposes Vega's
-// complete Nova toolset. Extra tools, order, employee data and grants are not probed here.
+// Provider-advertised tool names describe availability, not caller permissions.
 fn has_vega_tools(names: &[String]) -> bool {
     VEGA_HANDOFF_TOOLS
         .iter()
         .all(|required| names.iter().any(|name| name == *required))
-}
-
-// Versioned handshake marker emitted by Vega Desktop MCP. Absence keeps legacy
-// tools/list fallback; a malformed or unsupported declaration fails closed.
-fn declared_vega(experimental: Option<&Value>) -> Option<bool> {
-    let marker = experimental?.as_object()?.get("vega.novaDesktop")?;
-    let Some(obj) = marker.as_object() else { return Some(false) };
-    if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Some(false);
-    }
-    Some(obj.get("enabled").and_then(Value::as_bool) == Some(true))
 }
 
 async fn probe_vega(mut cfg: mcp::McpConfig, server: &str) -> bool {
@@ -140,20 +130,19 @@ async fn probe_vega(mut cfg: mcp::McpConfig, server: &str) -> bool {
     selected.request_timeout_ms = selected.request_timeout_ms.min(VEGA_PROBE_TIMEOUT_MS);
     let Ok(mut session) = McpSession::new(cfg, PathBuf::new(), false) else { return false };
     let Ok(names) = session.desktop_tool_names(server).await else { return false };
-    let experimental = session.desktop_experimental(server);
-    if declared_vega(experimental.as_ref()) == Some(false) {
-        return false;
-    }
     has_vega_tools(&names)
 }
 
 async fn verified_servers() -> Vec<String> {
     let Ok(raw) = get_lyra_config() else { return Vec::new() };
     let Ok(cfg) = mcp::config_from_root(&raw) else { return Vec::new() };
+    verified_from(&cfg).await
+}
+
+async fn verified_from(cfg: &mcp::McpConfig) -> Vec<String> {
     let mut ready = Vec::new();
-    for (name, s) in &cfg.servers {
-        if !vega_candidate(s) { continue; }
-        let Ok((one, _)) = desktop_http(name) else { continue };
+    for name in cfg.servers.keys() {
+        let Ok((one, _)) = configured_http(cfg, name) else { continue };
         if tokio::time::timeout(VEGA_PROBE_BUDGET, probe_vega(one, name))
             .await
             .unwrap_or(false)
