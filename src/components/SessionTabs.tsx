@@ -4,6 +4,7 @@ import { Portal } from "@solidjs/web";
 import { hostTabSession, hostWindowTabs, hostWindowTabsNotice, savedCli } from "../starlink/windowTabs";
 import { isMobileViewport, mobileTabMenu, setMobileTabMenu } from "../responsive";
 import { api } from "../ipc";
+import { setPanel as setBotPanel } from "../bots/runtime";
 import {
   ALL_COLUMNS_SCOPE,
   activeTabRootId,
@@ -1307,7 +1308,10 @@ export function SessionTabs(props: SessionTabsProps) {
         title="新建会话 (Ctrl+T)"
         aria-label="新建会话"
         onPointerDown={(e) => e.stopPropagation()}
-        onClick={() => openNewSessionInColumn(colId())}
+        onClick={() => {
+          setBotPanel(false);
+          openNewSessionInColumn(colId());
+        }}
       >
         <IconPlus size={14} />
       </button>
@@ -1414,6 +1418,7 @@ export function SessionTabs(props: SessionTabsProps) {
                     const key = gm().group.key;
                     const targetColId = gm().ownerColumnId;
                     setGroupCtxMenu(null);
+                    setBotPanel(false);
                     openNewSessionForProject(key, targetColId);
                   }}
                 >

@@ -20,7 +20,14 @@ import { PaneColumnsHost } from "./components/PaneColumnsHost";
 import { GlobalRightDock, rightDockDocked } from "./components/GlobalRightDock";
 import { HomeView } from "./components/HomeView";
 import { BotPanel } from "./components/BotPanel";
-import { available as botsAvailable, botId, panel as botPanelOpen, select as openBot } from "./bots/runtime";
+import {
+  available as botsAvailable,
+  botId,
+  collapsed as botCollapsed,
+  panel as botPanelOpen,
+  select as openBot,
+  setPanel as setBotPanel,
+} from "./bots/runtime";
 import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
@@ -185,6 +192,7 @@ function AppToastChip(props: { toast: ToastPayload }) {
 }
 
 function FullScreenStageView(props: {
+  hideBody?: boolean;
   onOpenStarlinkSettings: () => void;
 }) {
   let barEl: HTMLElement | undefined;
@@ -204,25 +212,27 @@ function FullScreenStageView(props: {
         />
       </header>
       <div class="app-fullview-body">
-        <Show
-          when={state.view === "home"}
-          fallback={
-            <Show
-              when={state.view === "schedule"}
-              fallback={
-                <Show
-                  when={state.view === "knowledge" && state.settings?.knowledgeGraphEnabled}
-                  fallback={<Loading><JianpuView /></Loading>}
-                >
-                  <Loading><KnowledgeGraphView /></Loading>
-                </Show>
-              }
-            >
-              <Loading><ScheduleView /></Loading>
-            </Show>
-          }
-        >
-          <HomeView />
+        <Show when={!props.hideBody}>
+          <Show
+            when={state.view === "home"}
+            fallback={
+              <Show
+                when={state.view === "schedule"}
+                fallback={
+                  <Show
+                    when={state.view === "knowledge" && state.settings?.knowledgeGraphEnabled}
+                    fallback={<Loading><JianpuView /></Loading>}
+                  >
+                    <Loading><KnowledgeGraphView /></Loading>
+                  </Show>
+                }
+              >
+                <Loading><ScheduleView /></Loading>
+              </Show>
+            }
+          >
+            <HomeView />
+          </Show>
         </Show>
       </div>
     </div>
@@ -374,9 +384,10 @@ export default function App() {
         if (disposed) remove();
         else unlistens.push(remove);
       });
-    onGlobalShortcut("session-shortcut:new-session", () =>
-      openNewSessionInColumn(focusedColumnId(), selectedChatText()),
-    );
+    onGlobalShortcut("session-shortcut:new-session", () => {
+      setBotPanel(false);
+      openNewSessionInColumn(focusedColumnId(), selectedChatText());
+    });
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
     onGlobalShortcut<{ toggle?: boolean } | null>("session-shortcut:open-search", (payload) => {
       if (payload?.toggle) {
@@ -402,7 +413,10 @@ export default function App() {
   });
 
   mountBrowserTabShortcuts({
-    onNewSession: () => openNewSessionInColumn(focusedColumnId(), selectedChatText()),
+    onNewSession: () => {
+      setBotPanel(false);
+      openNewSessionInColumn(focusedColumnId(), selectedChatText());
+    },
     onCloseTab: () => {
       if (!state.currentId) return;
       const rootId = activeTabRootId(focusedColumnId());
@@ -432,17 +446,20 @@ export default function App() {
 
   // 新会话页（!state.currentId）与日程/知识图谱永远保持全屏单视图，不进入分屏。
   const showSplitWorkbench = () => state.view === "home" && Boolean(state.currentId);
+  // Bot 与首页（及无会话工具视图）绝不同屏：仅在有活动会话时才与聊天分屏，否则独占主舞台。
+  const botFullStage = () => botsAvailable() && botPanelOpen() && !botCollapsed() && !showSplitWorkbench();
 
   return (
     <div
       class={{
         app: true,
-        "app-in-session": inAnySession(),
+        "app-in-session": inAnySession() || botFullStage(),
         "app-multi-pane": showSplitWorkbench() && paneColumns().length > 1,
+        "app-bot-full": botFullStage(),
       }}
     >
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
-      <Show when={effectsReady()}><SkyBackdrop atlas={state.view === "home" && !state.currentId} /></Show>
+      <Show when={effectsReady()}><SkyBackdrop atlas={state.view === "home" && !state.currentId && !botFullStage()} /></Show>
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
 
       <Show when={isWebStarlinkMode()}><Portal><WebDialogHost /></Portal></Show>
@@ -476,12 +493,12 @@ export default function App() {
           />
         </div>
 
-        <BotPanel />
+        <BotPanel fullStage={botFullStage()} />
         {/* 主工作区：自 TitleBar 顶部开始竖向分列，新会话页与工具视图永远全屏 */}
         <div class="app-main-stage">
           <Show
             when={showSplitWorkbench()}
-            fallback={<FullScreenStageView onOpenStarlinkSettings={() => openSettings("starlink")} />}
+            fallback={<FullScreenStageView hideBody={botFullStage()} onOpenStarlinkSettings={() => openSettings("starlink")} />}
           >
             <PaneColumnsHost
               rightDockOpen={rightDockDocked()}

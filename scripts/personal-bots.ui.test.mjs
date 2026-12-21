@@ -86,7 +86,8 @@ try {
   assert.equal(await message.inputValue(), "先聊聊", "failed commit must preserve draft");
   assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.cmd==="personal_bot_chat").length),0);
   await page.evaluate(()=>window.failStoreWrite=false);
-  assert.ok((await bot.boundingBox()).x < (await page.locator(".app-main-stage").boundingBox()).x);
+  assert.equal(await page.locator(".home").count(), 0, "Bot must not share the screen with Home view");
+  assert.ok((await bot.boundingBox()).width >= initial.width - 1, "Bot fills the main stage when no chat session is active");
   await send("叫我小松");
   const createReplay = await page.evaluate(async () => {
     const { bots, createBot, current } = await import("/src/bots/runtime.ts");

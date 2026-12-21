@@ -1,4 +1,5 @@
 import { BotRail } from "./BotPanel";
+import { setPanel as setBotPanel } from "../bots/runtime";
 import { getVersion } from "@tauri-apps/api/app";
 import { createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
@@ -60,7 +61,12 @@ export function Sidebar(props: {
   const onlineCount = createMemo(() => onlinePeers().length);
 
   // ===== 主视图切换 =====
+  const goHome = () => {
+    setBotPanel(false);
+    openNewSession();
+  };
   const switchView = (view: typeof state.view) => {
+    setBotPanel(false);
     setView(view);
     closeThread();
   };
@@ -77,7 +83,7 @@ export function Sidebar(props: {
                 class="rail-brand-btn"
                 title={version() ? `Nova v${version()} · 点击返回首页` : "Nova"}
                 aria-label="Nova 主页"
-                onClick={() => openNewSession()}
+                onClick={goHome}
               >
                 <IconNovaMark size={19} class="brand-icon" />
                 <Show when={state.relay.enabled && state.relay.connected}>
@@ -140,7 +146,7 @@ export function Sidebar(props: {
             class="rail-btn"
             title="新建会话 (Ctrl+T)"
             aria-label="新建会话"
-            onClick={() => openNewSession()}
+            onClick={goHome}
           >
             <IconPlus size={18} />
           </button>
