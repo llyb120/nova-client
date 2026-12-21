@@ -51,6 +51,11 @@ fn origin(cwd: &str) -> R<String> {
     )?;
     Ok(url)
 }
+pub(super) fn repo_at(path: &str) -> R<(String,String)> {
+    let cwd = gitwt::repo_root(path).map_err(|_|"请选择已有提交的本地 Git 仓库")?;
+    let repo = origin(&cwd)?;
+    Ok((cwd,repo))
+}
 fn clean_path(p: &str) -> bool {
     !p.is_empty()
         && !p.contains(['\\', ':'])

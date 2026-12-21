@@ -1003,7 +1003,6 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
         </header>
         </Show>
 
-        <Show when={!editor && !roaming()}><VegaHandoff project={cwd()} /></Show>
         <div class="home-composer-shell">
           <div
             class={["home-composer", { "is-dragging": attach.dragging() }]}
@@ -1161,6 +1160,7 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
             </Show>
             </Show>
             <div class="composer-actions">
+              <Show when={!editor && !roaming()}><VegaHandoff project={cwd()} /></Show>
               <Show when={supportsSessionDelegate()}>
                 <SessionDelegateBar draftMode localDraft={editor ? { read: delegate, write: d => { setDelegate(d); } } : undefined} />
               </Show>

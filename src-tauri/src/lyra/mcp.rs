@@ -2149,6 +2149,19 @@ impl McpSession {
         Err("MCP tools/list 分页超过上限".into())
     }
 
+    /// Fingerprint the actual resolved HTTP authentication of this pinned session.
+    /// Keep the unsalted fingerprint in the host only, never model context or an IPC response.
+    pub(crate) fn http_identity(&self, server: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let server = self.servers.get(server)?;
+        let Transport::StreamableHttp { url, use_proxy, .. } = &server.config.transport else {
+            return None;
+        };
+        let headers = server.env.as_ref().ok()?;
+        let route = serde_json::to_vec(&(url, headers, use_proxy)).ok()?;
+        Some(format!("{:x}", Sha256::digest(route)))
+    }
+
     pub(crate) async fn desktop_call(&mut self, server: &str, tool: &str, arguments: Value) -> std::result::Result<Value, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.dispatch(Request::Describe { server: server.into(), tool: tool.into() }, &cancel)
