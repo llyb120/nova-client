@@ -72,12 +72,16 @@ jobs:
         run: |
           node --test extensions/nova-chrome/worker.test.mjs scripts/chrome-tools.test.mjs scripts/jianlai-tools.test.mjs scripts/automation-schema.test.mjs
           node bench/automation-fixtures/run-bench.mjs --self-test
+          node --test scripts/thread-history-paging.test.mjs scripts/session-switch.test.mjs scripts/thread-snapshot-cache.test.mjs scripts/fork-thread.test.mjs scripts/session-export.test.mjs
 
       - name: Python delta generator unit tests
         run: python -m unittest discover -s scripts -p "test_generate_deltas.py" -v
 
       - name: Rust nova-delta unit tests
         run: cargo test --manifest-path crates/nova-delta/Cargo.toml
+
+      - name: Ordinary history SQLite unit tests
+        run: cargo test --manifest-path crates/nova-history-store/Cargo.toml
 
       - name: Cargo check tests (cross-platform gate)
         run: cargo check --manifest-path src-tauri/Cargo.toml --tests
@@ -88,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           unset NOVA_AUTOMATION_MCP_URL NOVA_AUTOMATION_MCP_TOKEN
-          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: automation_mcp tool_experience session_diagnostics visual_guard; do
+          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: automation_mcp tool_experience session_diagnostics visual_guard history_native::tests threads::tests vega::; do
             cargo test --manifest-path src-tauri/Cargo.toml --lib "$filter"
           done
 

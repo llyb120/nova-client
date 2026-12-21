@@ -2259,6 +2259,332 @@ pub(crate) fn responses_usage(usage: &Value) -> Value {
     normalized
 }
 
+fn parse_dsml_attrs(raw: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') {
+            i += 1;
+        }
+        if i == k_start {
+            i += 1;
+            continue;
+        }
+        let key = raw[k_start..i].to_string();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            attrs.push((key, raw[v_start..i].to_string()));
+            if i < bytes.len() {
+                i += 1;
+            }
+        }
+    }
+    attrs
+}
+
+struct DsmlTag {
+    start: usize,
+    end: usize,
+    closing: bool,
+    name: String,
+    attrs: Vec<(String, String)>,
+}
+
+fn scan_dsml_tags(text: &str) -> Vec<DsmlTag> {
+    let mut tags = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find('<') {
+        let start = pos + rel;
+        let Some(end_rel) = text[start + 1..].find('>') else {
+            break;
+        };
+        let end = start + 1 + end_rel + 1;
+        let inner = &text[start + 1..end - 1];
+        let mut rest = inner.trim_start();
+        let closing = if let Some(after) = rest.strip_prefix('/') {
+            rest = after.trim_start();
+            true
+        } else {
+            false
+        };
+        let mut saw_left_pipe = false;
+        while let Some(ch) = rest.chars().next() {
+            if ch == '|' || ch == '｜' {
+                saw_left_pipe = true;
+                rest = &rest[ch.len_utf8()..];
+            } else if ch.is_whitespace() {
+                rest = &rest[ch.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+        if saw_left_pipe && rest.starts_with("DSML") {
+            rest = &rest[4..];
+            let mut saw_right_pipe = false;
+            while let Some(ch) = rest.chars().next() {
+                if ch == '|' || ch == '｜' {
+                    saw_right_pipe = true;
+                    rest = &rest[ch.len_utf8()..];
+                } else if ch.is_whitespace() {
+                    rest = &rest[ch.len_utf8()..];
+                } else {
+                    break;
+                }
+            }
+            if saw_right_pipe {
+                let name_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                if name_end > 0 {
+                    let name = rest[..name_end].to_ascii_lowercase();
+                    let attrs = if closing {
+                        Vec::new()
+                    } else {
+                        parse_dsml_attrs(&rest[name_end..])
+                    };
+                    tags.push(DsmlTag { start, end, closing, name, attrs });
+                }
+            }
+        }
+        pos = end;
+    }
+    tags
+}
+
+fn dsml_attr<'a>(tag: &'a DsmlTag, key: &str) -> Option<&'a str> {
+    tag.attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// 当上游（如 CodeBuddy / DeepSeek-V4.1）偶发未将 DSML 标签转为结构化 `tool_calls`
+/// 而直接泄露到文本时，仅对已声明工具且参数完整的调用做安全恢复并清理原始标签。
+fn recover_dsml_tool_calls(
+    result: &mut StreamResult,
+    calls: &mut Vec<ToolCallAccum>,
+    supplied_tools: &[Value],
+    finish_reason: &mut Option<String>,
+    strict: bool,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+) {
+    if !calls.is_empty() || supplied_tools.is_empty() || finish_reason.as_deref() == Some("length") {
+        return;
+    }
+    let mut recovered: Vec<ToolCallAccum> = Vec::new();
+    let mut updated_parts: Vec<(usize, String)> = Vec::new();
+
+    for (part_idx, part) in result.content.iter().enumerate() {
+        if part.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        let Some(text) = part.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if !text.contains("DSML") {
+            continue;
+        }
+        let tags = scan_dsml_tags(text);
+        if tags.is_empty() {
+            continue;
+        }
+        let mut strip_spans: Vec<(usize, usize)> = Vec::new();
+        let mut part_calls: Vec<ToolCallAccum> = Vec::new();
+        let mut idx = 0;
+        let mut valid_all = true;
+
+        while idx < tags.len() {
+            let tag = &tags[idx];
+            if !tag.closing && matches!(tag.name.as_str(), "function_calls" | "calls") {
+                let block_start = tag.start;
+                let mut j = idx + 1;
+                let mut block_end = None;
+                let mut block_calls = Vec::new();
+                while j < tags.len() {
+                    if tags[j].closing && tags[j].name == tag.name {
+                        block_end = Some(tags[j].end);
+                        j += 1;
+                        break;
+                    }
+                    if !tags[j].closing && tags[j].name == "invoke" {
+                        if let Some((call, next_j)) = parse_dsml_invoke(text, &tags, j, supplied_tools, recovered.len() + part_calls.len() + block_calls.len()) {
+                            block_calls.push(call);
+                            j = next_j;
+                            continue;
+                        } else {
+                            valid_all = false;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !valid_all || block_end.is_none() || block_calls.is_empty() {
+                    valid_all = false;
+                    break;
+                }
+                strip_spans.push((block_start, block_end.unwrap()));
+                part_calls.extend(block_calls);
+                idx = j;
+                continue;
+            }
+            if !tag.closing && tag.name == "invoke" {
+                let block_start = tag.start;
+                if let Some((call, next_j)) = parse_dsml_invoke(text, &tags, idx, supplied_tools, recovered.len() + part_calls.len()) {
+                    let block_end = tags[next_j - 1].end;
+                    strip_spans.push((block_start, block_end));
+                    part_calls.push(call);
+                    idx = next_j;
+                    continue;
+                } else {
+                    valid_all = false;
+                    break;
+                }
+            }
+            idx += 1;
+        }
+
+        if valid_all && !part_calls.is_empty() {
+            let mut cleaned = String::with_capacity(text.len());
+            let mut cursor = 0;
+            for (s, e) in strip_spans {
+                if s > cursor {
+                    cleaned.push_str(&text[cursor..s]);
+                }
+                cursor = e;
+            }
+            if cursor < text.len() {
+                cleaned.push_str(&text[cursor..]);
+            }
+            updated_parts.push((part_idx, cleaned.trim().to_string()));
+            recovered.extend(part_calls);
+        }
+    }
+
+    if recovered.is_empty() {
+        return;
+    }
+    for (part_idx, cleaned) in updated_parts {
+        if let Some(obj) = result.content[part_idx].as_object_mut() {
+            obj.insert("text".into(), Value::String(cleaned));
+        }
+    }
+    result.content.retain(|part| {
+        !(part.get("type").and_then(Value::as_str) == Some("text")
+            && part.get("text").and_then(Value::as_str).is_some_and(|s| s.is_empty()))
+    });
+    for call in &recovered {
+        on_event(StreamEvent::ToolCallStart);
+        if !strict {
+            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
+                on_event(StreamEvent::ToolCallDone {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: args,
+                });
+            }
+        }
+    }
+    calls.extend(recovered);
+    *finish_reason = Some("tool_calls".into());
+}
+
+fn parse_dsml_invoke(
+    text: &str,
+    tags: &[DsmlTag],
+    start_idx: usize,
+    supplied_tools: &[Value],
+    call_seq: usize,
+) -> Option<(ToolCallAccum, usize)> {
+    let open = &tags[start_idx];
+    let name = dsml_attr(open, "name")?.trim();
+    let tool = supplied_tools
+        .iter()
+        .find(|t| t["function"]["name"].as_str() == Some(name))?;
+    let props = tool["function"]["parameters"]["properties"].as_object();
+    let mut args = serde_json::Map::new();
+    let mut j = start_idx + 1;
+    let mut closed = false;
+
+    while j < tags.len() {
+        if tags[j].closing && tags[j].name == "invoke" {
+            closed = true;
+            j += 1;
+            break;
+        }
+        if !tags[j].closing && tags[j].name == "parameter" {
+            let p_name = dsml_attr(&tags[j], "name")?.trim().to_string();
+            let string_flag = dsml_attr(&tags[j], "string");
+            let val_start = tags[j].end;
+            let mut k = j + 1;
+            while k < tags.len() && !(tags[k].closing && tags[k].name == "parameter") {
+                k += 1;
+            }
+            if k >= tags.len() {
+                return None;
+            }
+            let raw_val = &text[val_start..tags[k].start];
+            let schema_type = props
+                .and_then(|p| p.get(&p_name))
+                .and_then(|s| s.get("type"))
+                .and_then(Value::as_str);
+            let parsed_val = if string_flag == Some("false")
+                || (string_flag != Some("true")
+                    && matches!(schema_type, Some("integer" | "number" | "boolean" | "array" | "object")))
+            {
+                serde_json::from_str::<Value>(raw_val.trim())
+                    .unwrap_or_else(|_| Value::String(raw_val.to_string()))
+            } else {
+                Value::String(raw_val.to_string())
+            };
+            args.insert(p_name, parsed_val);
+            j = k + 1;
+            continue;
+        }
+        j += 1;
+    }
+    if !closed {
+        return None;
+    }
+    if let Some(required) = tool["function"]["parameters"]["required"].as_array() {
+        for req in required.iter().filter_map(Value::as_str) {
+            if !args.contains_key(req) {
+                return None;
+            }
+        }
+    }
+    let serialized = Value::Object(args).to_string();
+    Some((
+        ToolCallAccum {
+            id: format!("dsml-call-{call_seq}"),
+            name: name.to_string(),
+            arguments: serialized.clone(),
+            argument_deltas: serialized,
+            ..Default::default()
+        },
+        j,
+    ))
+}
+
 fn finalize_tool_calls(calls: Vec<ToolCallAccum>, result: &mut StreamResult) {
     for call in calls {
         if call.name.is_empty() {
@@ -2502,6 +2828,14 @@ pub(super) async fn stream_completions(
         result.stop_reason = "aborted".into();
         return Ok(result);
     }
+    recover_dsml_tool_calls(
+        &mut result,
+        &mut calls,
+        &supplied_tools,
+        &mut finish_reason,
+        strict,
+        on_event,
+    );
     if strict {
         if !matches!(finish_reason.as_deref(), Some("stop" | "length" | "tool_calls")) {
             return Err("CodeBuddy 响应缺少有效结束状态".into());
@@ -4075,6 +4409,52 @@ mod tests {
         let ambiguous = ToolCallAccum { arguments: r#"{"path":"a"}"#.into(),
             argument_deltas: r#"{"path":"b"}"#.into(), ..Default::default() };
         assert!(parse_codebuddy_arguments(&ambiguous).is_none());
+    }
+
+    #[test]
+    fn dsml_leaked_tool_calls_are_recovered_for_declared_tools_only() {
+        let tools = [json!({
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        })];
+        let leaked = "先读一下配置文件。\n< | | DSML | | calls>\n< | | DSML | | invoke name=\"read\">\n< | | DSML | | parameter name=\"path\" string=\"true\">D:\\code\\nova\\package.json</ | | DSML | | parameter>\n< | | DSML | | parameter name=\"limit\" string=\"false\">12</ | | DSML | | parameter>\n</ | | DSML | | invoke>\n</ | | DSML | | calls>";
+        let mut result = StreamResult::empty();
+        result.content.push(json!({ "type": "text", "text": leaked }));
+        let mut calls = Vec::new();
+        let mut reason = Some("stop".to_string());
+        let mut emitted = Vec::new();
+        recover_dsml_tool_calls(&mut result, &mut calls, &tools, &mut reason, false, &mut |ev| {
+            if let StreamEvent::ToolCallDone { name, arguments, .. } = ev {
+                emitted.push((name, arguments));
+            }
+        });
+        assert_eq!(reason.as_deref(), Some("tool_calls"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].1, json!({ "path": "D:\\code\\nova\\package.json", "limit": 12 }));
+        assert_eq!(result.content[0]["text"], "先读一下配置文件。");
+
+        // Undeclared tools must never be executed or stripped as calls.
+        let mut bad = StreamResult::empty();
+        bad.content.push(json!({
+            "type": "text",
+            "text": "<｜DSML｜function_calls><｜DSML｜invoke name=\"undeclared\"><｜DSML｜parameter name=\"x\" string=\"true\">1</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"
+        }));
+        let mut bad_calls = Vec::new();
+        let mut bad_reason = Some("stop".to_string());
+        recover_dsml_tool_calls(&mut bad, &mut bad_calls, &tools, &mut bad_reason, true, &mut |_| {});
+        assert!(bad_calls.is_empty());
+        assert_eq!(bad_reason.as_deref(), Some("stop"));
     }
 
     #[test]

@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
+use crate::history_native::{self,Cold,Inventory,Source};
+use nova_history_store::{self as history_db,Cursor,Page};
+
 
 
 pub fn now_ms() -> i64 {
@@ -724,6 +727,9 @@ pub struct Thread {
     /// Local dispatch receipts only. No Bot memory or conversation is part of the work prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_work: Option<crate::personal_bot::Binding>,
+    /// Dedicated backing session for a Personal Bot brain (e.g. CLI session). Hidden from ordinary lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bot_brain: bool,
     /// MCP 会话来源及任务类型（chrome / desktop / both）；不决定 Lyra 工具权限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_scope: Option<String>,
@@ -836,7 +842,7 @@ fn subagent_metadata_defaults_and_roundtrips() {
 
 impl Thread {
     pub fn visible_in_history(&self, show_mcp: bool) -> bool {
-        show_mcp || self.automation_scope.is_none()
+        !self.bot_brain && (show_mcp || self.automation_scope.is_none())
     }
 
     pub fn new(
@@ -886,6 +892,7 @@ impl Thread {
             vega_verification: false,
             auto_scene: None,
             bot_work: None,
+            bot_brain: false,
             automation_scope: None,
             scheduled_task_id: None,
             scheduled_task_name: None,
@@ -1821,10 +1828,29 @@ impl ThreadTrashStore {
 struct DirtyThreads {
     all: bool,
     ids: HashSet<String>,
+    first:HashMap<String,usize>,
 }
 
 /// 一次后台持久化的不可变会话快照。快照在 ThreadStore 锁内只做必要 clone，
 /// JSON 序列化与文件 IO 均在锁外的 blocking worker 完成。
+enum HistoryWindow { Before(Option<Cursor>), After(Cursor), Around(u64) }
+
+struct HistoryRuntime {
+    _profile_lock: fs::File,
+    root: PathBuf,
+    cold: HashMap<String,Cold>,
+    committed_ids: Arc<Mutex<HashSet<String>>>,
+    inventory: Option<Inventory>,
+    live_paging: Mutex<HashMap<String,String>>,
+}
+
+struct SqlitePersist {
+    root:PathBuf,
+    committed_ids:Arc<Mutex<HashSet<String>>>,
+    visible_ids:HashSet<String>,
+    starts:HashMap<String,usize>,
+}
+
 pub struct ThreadPersistSnapshot {
     writer: Arc<Mutex<u64>>,
     revision: u64,
@@ -1832,6 +1858,7 @@ pub struct ThreadPersistSnapshot {
     threads: Vec<Thread>,
     requested_ids: HashSet<String>,
     full: bool,
+    sqlite:Option<SqlitePersist>,
 }
 
 pub struct ThreadStore {
@@ -1843,6 +1870,7 @@ pub struct ThreadStore {
     dirty: Arc<Mutex<DirtyThreads>>,
     /// 唤醒后台 flusher（notify_one 在无等待者时会存一个 permit，不丢通知）
     save_notify: Arc<Notify>,
+    history:Option<HistoryRuntime>,
 }
 
 const THREAD_ARTIFACT_SUFFIXES: [&str; 3] = [".parts", ".json.previous", ".json.backup"];
@@ -1875,6 +1903,149 @@ fn sweep_orphan_thread_artifacts(dir: &Path) {
 }
 
 impl ThreadStore {
+    pub(crate) fn load_runtime(data_dir:PathBuf)->Result<Self,String>{
+        let history_native::OpenHistory{lock,mut rows,cold,inventory}=history_native::open(&data_dir)?;
+        let known=rows.iter().map(|t|t.id.clone()).collect();
+        for t in &mut rows{normalize_history_paths(t);}
+        let mut store=Self{
+            dir:data_dir.join("threads"),threads:rows,writer:Arc::new(Mutex::new(0)),
+            revision:std::sync::atomic::AtomicU64::new(0),dirty:Arc::new(Mutex::new(DirtyThreads::default())),
+            save_notify:Arc::new(Notify::new()),history:Some(HistoryRuntime{
+                _profile_lock:lock,root:data_dir,cold,committed_ids:Arc::new(Mutex::new(known)),
+                inventory:Some(inventory),live_paging:Mutex::new(HashMap::new()),
+            }),
+        };
+        if !store.purge_ephemeral().is_empty(){store.save();}
+        Ok(store)
+    }
+
+    pub(crate) fn take_history_inventory(&mut self)->Option<(PathBuf,Inventory)>{
+        let h=self.history.as_mut()?;h.inventory.take().map(|work|(h.root.clone(),work))
+    }
+    pub(crate) fn promote_history(&mut self,rows:Vec<Thread>){
+        let Some(h)=self.history.as_mut() else{return;};
+        for mut shell in rows{
+            let Some(cold)=h.cold.get_mut(&shell.id) else{continue;};
+            if let Some(row)=self.threads.iter_mut().find(|t|t.id==shell.id){
+                normalize_history_paths(&mut shell);*row=shell;cold.source=Source::Db;
+                let _=cold.cached.take();
+            }
+        }
+    }
+    pub(crate) fn get_metadata(&self,id:&str)->Option<&Thread>{
+        self.threads.iter().find(|row|row.id==id)
+    }
+    pub(crate) fn owned_metadata(&mut self,id:&str)->Option<Thread>{
+        let row=self.threads.iter_mut().find(|t|t.id==id)?;
+        let items=std::mem::take(&mut row.items);let meta=row.clone();row.items=items;Some(meta)
+    }
+    pub(crate) fn history_page(&self,id:&str,before:Option<Cursor>)->Result<Option<Page>,String>{
+        self.history_window(id,HistoryWindow::Before(before))
+    }
+    pub(crate) fn history_page_after(&self,id:&str,after:Cursor)->Result<Option<Page>,String>{
+        self.history_window(id,HistoryWindow::After(after))
+    }
+    pub(crate) fn history_at(&self,id:&str,item:u64)->Result<Option<Page>,String>{
+        self.history_window(id,HistoryWindow::Around(item))
+    }
+    fn history_window(&self,id:&str,window:HistoryWindow)->Result<Option<Page>,String>{
+        let anchor=matches!(window,HistoryWindow::Around(_));
+        let Some(meta)=self.get_metadata(id).filter(|t|!t.bot_brain) else{
+            return if anchor{Ok(None)}else{Err("会话不存在".into())};
+        };
+        let Some(h)=self.history.as_ref() else{return Ok(None);};
+        if let Some(cold)=h.cold.get(id){
+            let db=history_db::open(&h.root).map_err(history_native::e)?;
+            let result=match window{
+                HistoryWindow::Before(c)=>history_db::page(&db,id,c,history_db::PAGE),
+                HistoryWindow::After(c)=>history_db::page_after(&db,id,c,history_db::PAGE),
+                HistoryWindow::Around(item)=>history_db::around(&db,id,item,history_db::PAGE),
+            }.map_err(history_native::e)?;
+            if result.is_some()||anchor||!matches!(cold.source,Source::Db){return Ok(result);}
+            return Err("会话数据库记录缺失；未使用旧记录覆盖".into());
+        }
+        let mut epochs=h.live_paging.lock().map_err(history_native::e)?;
+        let revision=epochs.entry(id.to_owned()).or_insert_with(||format!("live-{}",uuid::Uuid::new_v4())).clone();
+        let count=meta.items.len();
+        let valid=|cursor:Cursor|->Result<usize,String>{
+            if cursor.revision!=revision||cursor.before<0||cursor.before as usize>count{
+                Err(history_db::STALE.into())
+            }else{Ok(cursor.before as usize)}
+        };
+        let (start,end)=match window{
+            HistoryWindow::Before(c)=>{let end=c.map(valid).transpose()?.unwrap_or(count);(end.saturating_sub(history_db::PAGE),end)},
+            HistoryWindow::After(c)=>{let start=valid(c)?;(start,start.saturating_add(history_db::PAGE).min(count))},
+            HistoryWindow::Around(item)=>{
+                let ordinal=history_db::open(&h.root).ok()
+                    .and_then(|db|history_db::anchor_ordinal(&db,id,item).ok().flatten())
+                    .and_then(|seq|usize::try_from(seq).ok())
+                    .filter(|&seq|meta.items.get(seq).is_some_and(|row|row.id()==item));
+                let Some(seq)=ordinal.or_else(||meta.items.iter().position(|row|row.id()==item)) else{return Ok(None);};
+                let (start,end)=history_db::anchor_window(count as i64,seq as i64,history_db::PAGE as i64);
+                (start as usize,end as usize)
+            }
+        };
+        let items=meta.items[start..end].iter().map(|item|{
+            let v=serde_json::to_value(item).map_err(history_native::e)?;
+            Ok(history_db::summary(&v).unwrap_or(v))
+        }).collect::<Result<Vec<_>,String>>()?;
+        Ok(Some(Page{items,history_before:(start>0).then(||Cursor{before:start as i64,revision:revision.clone()}),
+            history_after:(end<count).then(||Cursor{before:end as i64,revision:revision.clone()}),history_revision:revision}))
+    }
+    pub(crate) fn history_items(&self,id:&str,ids:&[u64])->Result<Vec<Item>,String>{
+        if !self.get_metadata(id).is_some_and(|row|!row.bot_brain){return Err("会话不存在".into());}
+        if let Some(h)=self.history.as_ref(){
+            if let Some(cold)=h.cold.get(id){
+                let db=history_db::open(&h.root).map_err(history_native::e)?;
+                if matches!(cold.source,Source::Db)||history_db::has_record(&db,id).map_err(history_native::e)?{
+                    return history_db::raw(&db,id,ids).map_err(history_native::e)?.into_iter()
+                        .map(serde_json::from_value).collect::<Result<_,_>>().map_err(history_native::e);
+                }
+            }
+        }
+        let row=self.get(id).ok_or("无法读取会话记录")?;
+        let ids=ids.iter().copied().collect::<HashSet<_>>();
+        Ok(row.items.iter().filter(|item|ids.contains(&item.id())).cloned().collect())
+    }
+    pub(crate) fn indexed_candidates(&self,query:&str)->Option<HashSet<String>>{
+        let h=self.history.as_ref()?;
+        let db=history_db::open(&h.root).ok()?;
+        if !history_db::complete(&db).ok()?{return None;}
+        let mut ids=history_db::search_candidates(&db,query).ok()?.into_iter().collect::<HashSet<_>>();
+        ids.extend(self.threads.iter().filter(|t|!t.bot_brain&&!h.cold.contains_key(&t.id)).map(|t|t.id.clone()));
+        Some(ids)
+    }
+    pub(crate) fn history_search(&self,id:&str,query:&str,max_hits:usize)->Option<ThreadSearch>{
+        let meta=self.get_metadata(id).filter(|t|!t.bot_brain)?;
+        if let Some(h)=self.history.as_ref(){
+            if h.cold.contains_key(id){
+                if let Ok(db)=history_db::open(&h.root){
+                    if let Ok(Some(hit))=history_db::search_rows(&db,id,query,max_hits){
+                        let mut result=search_thread_entries(id,&meta.title,hit.matched.iter().map(|(n,s)|(*n,s.as_str())),query,max_hits)?;
+                        result.total=hit.total;return Some(result);
+                    }
+                }
+            }
+        }
+        self.get(id).and_then(|row|search_thread(row,query,max_hits))
+    }
+    pub(crate) fn usage_thread(&self,id:&str)->Option<Thread>{
+        let current=self.get_metadata(id)?;
+        if let Some(h)=self.history.as_ref(){
+            if let Some(cold)=h.cold.get(id){
+                if let Ok(db)=history_db::open(&h.root){
+                    if let Ok(Some(turns))=history_db::turns(&db,id){
+                        let mut row=current.clone();
+                        row.items=turns.into_iter().map(serde_json::from_value).collect::<Result<_,_>>().ok()?;
+                        return Some(row);
+                    }
+                }
+                return history_native::read_full(&h.root,id,&cold.source).ok();
+            }
+        }
+        let mut row=current.clone();row.items.retain(|i|matches!(i,Item::Turn{..}));Some(row)
+    }
+
     pub fn load(data_dir: PathBuf) -> Self {
         let dir = data_dir.join("threads");
         let legacy_path = data_dir.join("threads.json");
@@ -1934,6 +2105,7 @@ impl ThreadStore {
             revision: std::sync::atomic::AtomicU64::new(0),
             dirty: Arc::new(Mutex::new(DirtyThreads::default())),
             save_notify: Arc::new(Notify::new()),
+            history:None,
         };
         // Migrate one conversation at a time, without cloning the entire historical store.
         let mut migrated = !legacy_blocked;
@@ -2003,12 +2175,17 @@ impl ThreadStore {
 
     /// 磁盘上存在的会话索引 id（含无法读入内存的），供衍生数据对账时保守保留。
     pub fn indexed_ids(&self) -> HashSet<String> {
+        if let Some(h)=self.history.as_ref(){
+            if history_db::open(&h.root).ok().and_then(|db|history_db::complete(&db).ok()).unwrap_or(false){
+                return self.threads.iter().map(|t|t.id.clone()).collect();
+            }
+        }
         fs::read_dir(&self.dir).into_iter().flatten().flatten()
             .filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
             .collect()
     }
 
-    fn thread_file_name(id: &str) -> String {
+    pub(crate) fn thread_file_name(id: &str) -> String {
         if !id.is_empty()
             && id
                 .chars()
@@ -2035,60 +2212,54 @@ impl ThreadStore {
 
     /// 请求全量持久化（异步节流）。用于会话集合发生结构变化的路径，例如删除。
     /// 普通单会话更新应调用 save_thread，避免一个工具事件重写全部历史。
-    pub fn save(&self) {
-        let mut dirty = self.dirty.lock().unwrap();
-        dirty.all = true;
-        dirty.ids.clear();
-        drop(dirty);
+    pub fn save(&self){
+        let mut dirty=self.dirty.lock().unwrap();
+        dirty.all=true;dirty.ids.clear();dirty.first.clear();drop(dirty);
+        if let Some(h)=self.history.as_ref(){h.live_paging.lock().unwrap().clear();}
         self.save_notify.notify_one();
     }
 
-    /// 只标记一个会话待持久化。登记和唤醒均为常量开销，可安全用于流式/工具热路径。
-    pub fn save_thread(&self, id: &str) {
-        if id.is_empty() {
-            self.save();
-            return;
-        }
-        let mut dirty = self.dirty.lock().unwrap();
-        if !dirty.all {
-            dirty.ids.insert(id.to_string());
+    pub fn save_thread(&self,id:&str){self.save_thread_from(id,0);}
+    /// An audited append/replace knows the first changed ordinal and never clones the old prefix.
+    pub(crate) fn save_thread_from(&self,id:&str,first:usize){
+        if id.is_empty(){self.save();return;}
+        let mut dirty=self.dirty.lock().unwrap();
+        if !dirty.all{
+            dirty.ids.insert(id.to_owned());
+            dirty.first.entry(id.to_owned()).and_modify(|n|*n=(*n).min(first)).or_insert(first);
         }
         drop(dirty);
+        if let Some(h)=self.history.as_ref(){
+            let last=self.get_metadata(id).map_or(0,|t|t.items.len().saturating_sub(1));
+            if first==0||first<last{h.live_paging.lock().unwrap().remove(id);}
+        }
         self.save_notify.notify_one();
     }
+    pub(crate) fn save_thread_meta(&self,id:&str){self.save_thread_from(id,usize::MAX);}
 
-    /// 取走当前脏集合并在 ThreadStore 锁内创建最小快照。取走后发生的新更新会重新
-    /// 登记并留下 notify permit，因此当前快照写盘期间的更新不会丢失。
-    pub fn take_persist_snapshot(&self) -> Option<ThreadPersistSnapshot> {
-        let (full, requested_ids) = {
-            let mut dirty = self.dirty.lock().unwrap();
-            if !dirty.all && dirty.ids.is_empty() {
-                return None;
-            }
-            let full = dirty.all;
-            dirty.all = false;
-            let ids = std::mem::take(&mut dirty.ids);
-            (full, ids)
+    pub fn take_persist_snapshot(&mut self)->Option<ThreadPersistSnapshot>{
+        let (full,requested_ids,first)={
+            let mut dirty=self.dirty.lock().unwrap();
+            if !dirty.all&&dirty.ids.is_empty(){return None;}
+            (std::mem::take(&mut dirty.all),std::mem::take(&mut dirty.ids),std::mem::take(&mut dirty.first))
         };
-        let threads = if full {
-            self.threads.clone()
-        } else {
-            self.threads
-                .iter()
-                .filter(|thread| requested_ids.contains(&thread.id))
-                .cloned()
-                .collect()
-        };
-        Some(ThreadPersistSnapshot {
-            writer: self.writer.clone(),
-            revision: self
-                .revision
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1,
-            dir: self.dir.clone(),
-            threads,
-            requested_ids,
-            full,
+        let mut sqlite=self.history.as_ref().map(|h|SqlitePersist{
+            root:h.root.clone(),committed_ids:h.committed_ids.clone(),starts:HashMap::new(),
+            visible_ids:self.threads.iter().filter(|t|full||requested_ids.contains(&t.id)).map(|t|t.id.clone()).collect()
+        });
+        let mut threads=Vec::new();
+        for row in self.threads.iter_mut().filter(|t|full||requested_ids.contains(&t.id)){
+            if self.history.as_ref().is_some_and(|h|h.cold.contains_key(&row.id)){continue;}
+            if let Some(sql)=sqlite.as_mut(){
+                let from=if full{0}else{first.get(&row.id).copied().unwrap_or(0).min(row.items.len())};
+                sql.starts.insert(row.id.clone(),from);
+                let items=std::mem::take(&mut row.items);
+                let mut delta=row.clone();delta.items=items[from..].to_vec();row.items=items;threads.push(delta);
+            }else{threads.push(row.clone());}
+        }
+        Some(ThreadPersistSnapshot{
+            writer:self.writer.clone(),revision:self.revision.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1,
+            dir:self.dir.clone(),threads,requested_ids,full,sqlite,
         })
     }
 
@@ -2098,8 +2269,10 @@ impl ThreadStore {
         if snapshot.full {
             dirty.all = true;
             dirty.ids.clear();
+            dirty.first.clear();
         } else if !dirty.all {
             dirty.ids.extend(snapshot.requested_ids.iter().cloned());
+            for id in &snapshot.requested_ids {dirty.first.insert(id.clone(),0);}
         }
         drop(dirty);
         self.save_notify.notify_one();
@@ -2115,6 +2288,23 @@ impl ThreadStore {
     pub fn write_persist_snapshot(snapshot: &mut ThreadPersistSnapshot) -> Result<(), String> {
         let mut committed = snapshot.writer.lock().map_err(|e| e.to_string())?;
         if snapshot.revision <= *committed {
+            return Ok(());
+        }
+        if let Some(sql)=snapshot.sqlite.as_ref(){
+            let mut db=history_db::open(&sql.root).map_err(history_native::e)?;
+            let tx=db.transaction_with_behavior(history_db::TransactionBehavior::Immediate).map_err(history_native::e)?;
+            let mut known=sql.committed_ids.lock().map_err(history_native::e)?;
+            let deleted=known.iter().filter(|id|!sql.visible_ids.contains(*id)&&(snapshot.full||snapshot.requested_ids.contains(*id)))
+                .cloned().collect::<Vec<_>>();
+            for id in &deleted{history_db::delete(&tx,id).map_err(history_native::e)?;}
+            for row in &mut snapshot.threads{
+                let value=history_native::value_with_items(&sql.root,row)?;
+                history_db::put_suffix(&tx,&value,sql.starts[&row.id]).map_err(history_native::e)?;
+            }
+            tx.commit().map_err(history_native::e)?;
+            for id in &deleted{known.remove(id);}
+            known.extend(snapshot.threads.iter().map(|t|t.id.clone()));
+            *committed=snapshot.revision;
             return Ok(());
         }
         fs::create_dir_all(&snapshot.dir).map_err(|e| e.to_string())?;
@@ -2155,6 +2345,23 @@ impl ThreadStore {
         Ok(())
     }
 
+    /// Caller has the store lock. A synchronous incremental snapshot can overtake an
+    /// older disjoint snapshot already captured by the background writer. Its global
+    /// monotonic revision would then discard those older changes (including deletes).
+    /// Only in that case capture the entire authoritative live set and outstanding deletions.
+    pub(crate) fn flush_pending_now(&mut self) -> Result<(), String> {
+        let captured = self.revision.load(std::sync::atomic::Ordering::Relaxed);
+        let committed = *self.writer.lock().map_err(|e| e.to_string())?;
+        if captured != committed { self.save(); }
+        if let Some(mut snapshot) = self.take_persist_snapshot() {
+            if let Err(error) = Self::write_persist_snapshot(&mut snapshot) {
+                self.retry_persist_snapshot(&snapshot);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub fn save_now(&mut self) {
         self.save();
         if let Some(mut snapshot) = self.take_persist_snapshot() {
@@ -2165,12 +2372,30 @@ impl ThreadStore {
         }
     }
 
-    pub fn get(&self, id: &str) -> Option<&Thread> {
-        self.threads.iter().find(|t| t.id == id)
+    pub fn get(&self,id:&str)->Option<&Thread>{
+        let meta=self.get_metadata(id)?;
+        if let Some(h)=self.history.as_ref(){
+            if let Some(cold)=h.cold.get(id){
+                if let Some(row)=cold.cached.get(){return Some(row);}
+                return match history_native::read_full(&h.root,id,&cold.source){
+                    Ok(mut row)=>{normalize_history_paths(&mut row);Some(cold.cached.get_or_init(||row))},
+                    Err(err)=>{eprintln!("[threads] 会话历史不可读，未写入空记录：{err}");None},
+                };
+            }
+        }
+        Some(meta)
     }
-
-    pub fn get_mut(&mut self, id: &str) -> Option<&mut Thread> {
-        self.threads.iter_mut().find(|t| t.id == id)
+    pub fn get_mut(&mut self,id:&str)->Option<&mut Thread>{
+        let pos=self.threads.iter().position(|row|row.id==id)?;
+        if self.history.as_ref().is_some_and(|h|h.cold.contains_key(id)){
+            let full=self.get(id)?.clone();
+            let h=self.history.as_mut()?;
+            let seed=h.cold.get(id).is_some_and(|c|!matches!(c.source,Source::Db))&&
+                !history_db::open(&h.root).ok().and_then(|db|history_db::has_record(&db,id).ok()).unwrap_or(false);
+            h.cold.remove(id);self.threads[pos]=full;
+            if seed{self.save_thread(id);}
+        }
+        Some(&mut self.threads[pos])
     }
 
     /// 复制当前节点所在的整条 Stage 树；只登记副本，不触碰源会话及其运行时。
@@ -2220,7 +2445,7 @@ impl ThreadStore {
         sources.sort_by_key(|t| t.created_at);
         let now = now_ms();
         let copies: Vec<Thread> = sources.iter().enumerate().map(|(index, source)| {
-            let mut copy = (*source).clone();
+            let mut copy = self.get(&source.id).ok_or("源会话不可读，未创建副本")?.clone();
             copy.id = ids[source.id.as_str()].clone();
             copy.parent_thread_id = source.parent_thread_id.as_deref().and_then(|id| ids.get(id)).cloned();
             copy.stage_source_thread_id = source.stage_source_thread_id.as_deref().and_then(|id| ids.get(id)).cloned();
@@ -2246,8 +2471,8 @@ impl ThreadStore {
             copy.title_locked = false;
             copy.created_at = now + index as i64;
             copy.updated_at = copy.created_at;
-            copy
-        }).collect();
+            Ok(copy)
+        }).collect::<Result<_,&str>>()?;
         let selected = copies.iter().find(|t| t.id == ids[thread_id]).unwrap().clone();
         for copy in copies {
             self.save_thread(&copy.id);
@@ -2273,10 +2498,14 @@ impl ThreadStore {
     }
 
     pub fn thread_by_session_mut(&mut self, session_id: &str) -> Option<&mut Thread> {
-        self.threads
-            .iter_mut()
-            .find(|t| t.acp_session_id.as_deref() == Some(session_id))
+        let id=self.threads.iter().find(|t|t.acp_session_id.as_deref()==Some(session_id))?.id.clone();
+        self.get_mut(&id)
     }
+}
+
+fn normalize_history_paths(thread:&mut Thread){
+    thread.cwd=plain_path(&thread.cwd);
+    if let Some(w)=thread.worktree.as_mut(){w.repo=plain_path(&w.repo);w.path=plain_path(&w.path);}
 }
 
 // ===== 上下文接力：把已有会话历史渲染成注入给新 agent 的上下文 =====
@@ -3233,4 +3462,27 @@ fn clip_blocks_to_budget(
     }
     parts.extend(tail);
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+#[test]
+fn native_100k_append_captures_only_the_new_item(){
+    let root=tempfile::tempdir().unwrap();
+    let mut store=ThreadStore::load_runtime(root.path().to_path_buf()).unwrap();
+    let mut thread=Thread::new("/synthetic".into(),AgentKind::Lyra,None,None,None,false);
+    let id=thread.id.clone();
+    thread.items=(1..=100_000).map(|id|Item::Assistant{id,ts:id as i64,text:"真实历史".repeat(30)}).collect();
+    store.threads.push(thread);store.save_thread(&id);
+    ThreadStore::write_persist_snapshot(&mut store.take_persist_snapshot().unwrap()).unwrap();
+    let conn=history_db::open(root.path()).unwrap();
+    conn.execute_batch("CREATE TABLE writes(k TEXT); CREATE TRIGGER report_insert AFTER INSERT ON events BEGIN INSERT INTO writes VALUES('insert'); END; CREATE TRIGGER report_update AFTER UPDATE ON events BEGIN INSERT INTO writes VALUES('update'); END;").unwrap();
+    let thread=store.get_mut(&id).unwrap();let start=thread.items.len();
+    thread.push_user("只新增一条".into(),vec![]);store.save_thread_from(&id,start);
+    let t=std::time::Instant::now();let mut snapshot=store.take_persist_snapshot().unwrap();let capture=t.elapsed();
+    assert_eq!(snapshot.threads[0].items.len(),1);
+    assert_eq!(snapshot.sqlite.as_ref().unwrap().starts[&id],100_000);
+    let t=std::time::Instant::now();ThreadStore::write_persist_snapshot(&mut snapshot).unwrap();
+    assert_eq!(conn.query_row("SELECT count(*) FROM writes",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(conn.query_row("SELECT k FROM writes",[],|r|r.get::<_,String>(0)).unwrap(),"insert");
+    eprintln!("native 100k live append: capture_us={} transaction_us={} one insert, no prior rewrites",capture.as_micros(),t.elapsed().as_micros());
 }

@@ -21,6 +21,7 @@ export function OnboardingWizard(props: {
   step: OnboardingStep;
   onStepChange: (step: OnboardingStep) => void;
   onSelectManual: () => void;
+  onOpenBots?: () => void;
   onFinish: () => void;
 }) {
   const initialSettings = untrack(() => snapshot(state.settings));
@@ -308,7 +309,7 @@ export function OnboardingWizard(props: {
                             : dep().connected && dep().outdated
                               ? `检测到旧版扩展（当前 ${dep().installedVersion ?? "旧版"}，最新 ${dep().bundledVersion}），建议一键更新。`
                               : "已检测到 Google Chrome，尚未连接 Nova 扩展。"
-                          : "未检测到 Google Chrome，请先安装 Chrome 浏览器，之后可在「设置 → 剑来」中随时安装扩展。"}
+                          : "未检测到 Google Chrome，请先安装 Chrome 浏览器，之后可在「设置 → 浏览器 / 电脑」中随时安装扩展。"}
                       </>
                     )}
                   </Show>
@@ -324,6 +325,9 @@ export function OnboardingWizard(props: {
         <div class="modal-foot">
           <Show when={props.step === "choose"}>
             <span class="field-hint">选择任一模式继续</span>
+            <Show when={props.onOpenBots}>
+              <button type="button" class="btn secondary" onClick={() => props.onOpenBots?.()}>先打开个人 Bot</button>
+            </Show>
           </Show>
           <Show when={props.step === "simple"}>
             <button

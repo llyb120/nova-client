@@ -116,11 +116,18 @@ let failWindowRead = false;
 let dropEditAck = false;
 let liveTerminals = [];
 let busyCli = false;
+let customCliTurns = null;
+let customCliState = null;
+let detachPty;
 let snapshotDelay = 0;
+let rejectResumeFor = "";
+let beforeHostResume = null;
+let mockResumeStarts = 0;
 let exitPty;
 let invalidateWindowTabs;
 let progressItems;
 let emitProgress;
+let holdProgressRead;
 const longHistory = Array.from({ length: 12 }, (_, i) => [
   { id: 3 * i + 1, type: "user", text: `第 ${i + 1} 轮检查` },
   { id: 3 * i + 2, type: "assistant", text: "请保留切换前正在阅读的轮次和段落。".repeat(7) },
@@ -131,17 +138,76 @@ const threadItems = id => id === "progress" ? progressItems
   ? [{ id: 1, type: "user", text: "仅出现在目标机子阶段的内容" }]
   : id === restoredThreads[1].id ? longHistory : demoThreadFull.items;
 let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ title, tag: "tab-" + (i + 1) }));
-function handleMockCommand(cmd, payload) {
+let legacyBots = [{ id: "host-bot", name: "配对助手", body: "目标机历史" },
+  { id: "second-bot", name: "第二助手", body: "第二段聊天" }];
+let otherBots = [{ id: "host-bot", name: "另一目标机助手", body: "另一目标机正文" }];
+let nativeBrainApproval;
+const nativeBrainId = "paired-bot-native-brain";
+let rejectedBotRead = "";
+let rejectedBotIndex = false;
+let holdBotReply;
+function handleMockCommand(cmd, payload, device) {
   switch (cmd) {
     case "get_host_window_tabs":
+      if (device === "B" && windowTabs?.personalBotIndex) {
+        return { ...windowTabs, source: "bot-host-B", editSession: "phone-B" };
+      }
       if (failWindowRead) throw new Error("Host read failed");
       return windowTabs;
+    case "host_bot_request": {
+      assert.equal(payload.session, device === "B" ? "phone-B" : windowTabs.editSession);
+      const { kind, revision } = payload.action;
+      const list = device === "B" ? otherBots : legacyBots;
+      const index = list.map(({ id, name }) => ({ id, name }));
+      if (kind === "index") {
+        assert.equal(windowTabs.personalBotIndex, true);
+        if (rejectedBotIndex) throw Error("Synthetic directory error");
+        return index;
+      }
+      if (kind === "create") {
+        const { name, request } = payload.action;
+        assert.ok(!list.some(b => b.id === request));
+        list.push({ id: request, name, body: "网页新建正文" });
+        return request;
+      }
+      if (kind === "send") return true; // Host receipt; tests count writes at the real relay boundary.
+      if (kind === "approval") {
+        assert.deepEqual([device, payload.action.id, payload.action.task], ["A", "host-bot", nativeBrainId]);
+        return nativeBrainApproval ? [nativeBrainApproval] : [];
+      }
+      if (kind === "memory") return { items: [{key:"时区", value:"测试地区", scope:"", kind:"fact", version:1}], more:false };
+      assert.equal(kind, "read");
+      if (rejectedBotRead && rejectedBotRead === payload.action.id) throw Error("Synthetic read error");
+      const entry = list.find(b => b.id === payload.action.id) ?? list[0];
+      const brain = device === "A" && entry?.id === "host-bot" && entry.padded;
+      const waiting = brain && nativeBrainApproval ? [nativeBrainId] : [];
+      if (!entry || (revision === 1 && entry.id === payload.action.id)) return { index, waiting };
+      const lines = entry.padded ? Array.from({length:24}, (_,i) => ({
+        id:"history-"+i, role:"assistant", text:"长聊天第 " + i + " 条。".repeat(40),
+      })) : [];
+      lines.push({id:"host-line", role:"assistant", text:entry.body});
+      return { index, waiting, lineCount:lines.length, taskCursor:0, bot: {
+        id:entry.id, name:entry.name, revision:1, remember:true, tasks:[],
+        ...(brain ? { brainThreadId:nativeBrainId } : {}),
+        lines,
+      }};
+    }
     case "edit_host_window_tab": {
       const { action, rootId, threadId, window, session, revision, source } = payload;
       assert.deepEqual([window, session, revision, source],
         ["main", windowTabs.editSession, windowTabs.revision, windowTabs.source]);
       const tabs = windowTabs.tabs.slice();
       const tab = tabs.find(t => t.rootId === rootId);
+      if (action.kind === "resumeTerminal") {
+        assert.equal(tab.threadId, threadId);
+        if (rejectResumeFor && rejectResumeFor === threadId) throw Error("原 CLI 会话存档不可用");
+        beforeHostResume?.(threadId);
+        if (!liveTerminals.some(t => t.threadId === threadId)) {
+          mockResumeStarts++;
+          liveTerminals.push({ id: "restored-pty", threadId, cliKind: action.mode, running: false });
+        }
+        return null;
+      }
       if (action.kind === "open") {
         assert.ok(!tab);
         tabs.push({ rootId, threadId, pinned: false });
@@ -173,12 +239,58 @@ function handleMockCommand(cmd, payload) {
         current: windowTabs.current === tab.threadId ? tabs[0]?.threadId ?? null : windowTabs.current };
       return null;
     }
+    case "starlink_ping":
+      return true;
+    case "create_terminal_thread": {
+      const id = "created-cli-" + Date.now();
+      const created = {
+        ...demoThreadMeta,
+        id,
+        title: payload.title || "反重力 CLI",
+        cwd: payload.cwd || demoThreadMeta.cwd,
+        terminalThread: true,
+        terminalConfig: payload.terminalConfig ?? { mode: "antigravity" },
+        running: false,
+      };
+      listedThreads = [created, ...listedThreads];
+      return created;
+    }
+    case "terminal_create": {
+      const thread = listedThreads.find(t => t.id === payload.threadId);
+      const cliKind = thread?.terminalConfig?.mode === "antigravity"
+        ? "antigravity"
+        : thread?.terminalConfig?.mode === "codex"
+          ? "codex"
+          : thread?.terminalConfig?.mode === "devin"
+            ? "devin"
+            : undefined;
+      return {
+        sessionId: payload.id,
+        viewerId: 1,
+        primary: true,
+        altScreen: cliKind === "antigravity" || cliKind === "codex",
+        cliKind,
+        reused: false,
+        cols: payload.cols ?? 104,
+        rows: payload.rows ?? 30,
+      };
+    }
+    case "save_terminal_attachments":
+      return (payload.attachments ?? []).map((att, idx) => {
+        if (!att?.data) return null;
+        return `C:\\Users\\Host\\AppData\\Local\\Temp\\Nova-attachments\\t-${idx}\\${att.name}`;
+      }).filter(Boolean);
+    case "terminal_paste_agy_images":
+      return { pastedPaths: payload.paths ?? [], fallbackPaths: [] };
+    case "terminal_write_prompt":
+      return null;
     case "terminal_runtime_snapshot":
       if (snapshotDelay > 0) { snapshotDelay--; return []; }
       return liveTerminals;
     case "terminal_attach":
       return { sessionId: payload.id, viewerId: 7, primary: false, altScreen: false, cols: 80, rows: 24 };
     case "get_terminal_cli_state":
+      if (customCliState) return customCliState;
       return busyCli ? { phase: "working", coordinatorBusy: true, hasSwarm: true, subagentCount: 2, taskCount: 2 } : null;
     case "get_agy_terminal_swarm":
       return busyCli ? {
@@ -188,6 +300,7 @@ function handleMockCommand(cmd, payload) {
         })),
       } : null;
     case "get_agy_terminal_turns":
+      if (customCliTurns) return customCliTurns;
       if (busyCli) return Array.from({ length: 4 }, (_, i) => ({
         index: i, prompt: "验证长标题、任务进度与终端重连 " + (i + 1), promptTimestamp: Date.now() - 7000 + i * 500,
         response: i === 3 ? null : "已核对。正在检查移动端布局。",
@@ -195,6 +308,9 @@ function handleMockCommand(cmd, payload) {
       return [{ index: 0, prompt: "已保存的问题", promptTimestamp: 100, response: "保留下来的回答", responseTimestamp: 200 }];
     case "get_settings":
       return mockSettings;
+    case "set_settings":
+      mockSettings.headlessBrowserEnabled = payload.settings.headlessBrowserEnabled;
+      return null;
     case "get_status":
       return { connected: true, agent: "lyra" };
     case "get_backend_availability":
@@ -319,8 +435,8 @@ const clients = new Set();
 const baseUrl = `http://127.0.0.1:${relayPort}`;
 
 // 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
-const connectHost = (device = "A", code = pairingCode, version = buildVersion) => new Promise((resolve, reject) => {
-  const socket = net.connect({ host: "127.0.0.1", port: relayPort });
+const connectHost = (device = "A", code = pairingCode, version = buildVersion, port = relayPort) => new Promise((resolve, reject) => {
+  const socket = net.connect({ host: "127.0.0.1", port });
   const wsKey = crypto.randomBytes(16).toString("base64");
   let headerBuf = Buffer.alloc(0);
   socket.on("error", reject);
@@ -328,7 +444,7 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
   socket.on("connect", () => {
     socket.write([
       `GET /v2/starlink/host HTTP/1.1`,
-      `Host: 127.0.0.1:${relayPort}`,
+      `Host: 127.0.0.1:${port}`,
       `Upgrade: websocket`,
       `Connection: Upgrade`,
       `Sec-WebSocket-Key: ${wsKey}`,
@@ -403,7 +519,7 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
               ? { ...mockSettings, theme: "ink-light" }
               : device === "B" && frame.cmd === "list_threads"
               ? [{ ...demoThreadMeta, title: "Only on machine B" }]
-              : handleMockCommand(frame.cmd, frame.payload);
+              : handleMockCommand(frame.cmd, frame.payload, device);
             const reply = () => ws.send({
               op: "invoke.res",
               clientId: frame.clientId,
@@ -412,7 +528,9 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
               kind: "json",
               data: JSON.stringify(result),
             });
-            if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
+            if (frame.cmd === "get_thread_view" && frame.payload.threadId === "progress" && holdProgressRead?.(reply)) { /* controlled reconnect snapshot */ }
+            else if (frame.cmd === "host_bot_request" && holdBotReply?.(device, frame.payload.action, reply)) { /* released by the fixture */ }
+            else if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
             else if (frame.cmd === "headless_browser_view" && frame.payload.tabTag === "tab-1") setTimeout(reply, 250);
             else reply();
             if (frame.cmd === "terminal_create" || frame.cmd === "terminal_attach") {
@@ -421,10 +539,22 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
                 op: "channel", clientId: frame.clientId, kind: "json",
                 chId: Number(frame.payload.onEvent.replace("__CHANNEL__:", "")),
               };
+              let nextIdx = 1;
               ws.send({ ...channel, index: 0,
                 data: { type: "data", data: [...Buffer.from(frame.cmd === "terminal_create" ? "PTY READY\r\n" : "HOST PTY\r\n")] },
               });
-              exitPty = () => ws.send({ ...channel, index: 1, data: { type: "exit", code: 0 } });
+              detachPty = () => ws.send({ ...channel, index: nextIdx++, data: { type: "detached", message: "后台输出积压" } });
+              exitPty = () => ws.send({ ...channel, index: nextIdx++, data: { type: "exit", code: 0 } });
+              if (frame.cmd === "terminal_create" && result?.cliKind === "antigravity") {
+                setTimeout(() => {
+                  ws.send({
+                    op: "event",
+                    clientId: frame.clientId,
+                    event: "terminal:agy-state",
+                    payload: { threadId: frame.payload.threadId, sessionId: frame.payload.id, state: "idle" },
+                  });
+                }, 80);
+              }
             }
           } catch (err) {
             ws.send({
@@ -767,6 +897,21 @@ async function testMobileProgress(page) {
   windowTabs = hostLayout("progress-demo", 1, listedThreads, live);
   const items = [{ id: 1, type: "user", text: "检查目录" }];
   progressItems = items;
+  // Close only the client socket; retain the live document and real IPC bridge.
+  await page.addInitScript(() => {
+    const NativeWebSocket = window.WebSocket;
+    const sockets = new Set();
+    window.dropProgressTransport = () => { for (const ws of sockets) ws.close(4001, "simulated connection loss"); };
+    window.WebSocket = class extends NativeWebSocket {
+      constructor(...args) {
+        super(...args);
+        if (new URL(this.url).pathname === "/v2/starlink/client") {
+          sockets.add(this);
+          this.addEventListener("close", () => sockets.delete(this), { once: true });
+        }
+      }
+    };
+  });
   await page.reload();
   const turn = page.locator(".html-turn").last();
   const body = turn.locator(".ht-thought-body");
@@ -798,12 +943,25 @@ async function testMobileProgress(page) {
   thought.text += "切换后继续。";
   await select(live);
   await turn.locator(".ht-live-preview").filter({ hasText: "切换后继续。" }).waitFor();
+  // Exercise incremental answer text and tool updates in the same production renderer.
+  const output = { id: 4, type: "assistant", text: "检查" };
+  for (const item of [
+    { id: 3, type: "tool", kind: "read", title: "检查文件", toolCallId: "test", status: "in_progress", locations: [], content: [] },
+    output,
+  ]) { items.push(item); emit({ t: "upsert", item }); }
+  for (const text of ["**完", "成**。"]) { output.text += text; emit({ t: "delta", itemId: output.id, text }); }
+  await turn.locator(".ht-assistant strong").filter({ hasText: "完成" }).waitFor();
+  // Live, no turn-finished event. 2,200 chars are below the size guard but
+  // would take over 2.7 s at the old max reveal rate (0.8 chars/ms).
+  const slowTail = "x".repeat(2200) + "流式同步标记";
+  output.text += slowTail; emit({ t: "delta", itemId: output.id, text: slowTail });
+  await turn.locator(".ht-assistant").filter({ hasText: "流式同步标记" }).waitFor({ timeout: 2000 });
   for (const item of [
     { id: 3, type: "tool", kind: "read", title: "检查文件", toolCallId: "test", status: "completed", locations: [], content: [] },
-    { id: 4, type: "assistant", text: "检查完成。" },
     { id: 5, type: "turn", durationMs: 2300 },
   ]) {
-    items.push(item);
+    const index = items.findIndex(existing => existing.id === item.id);
+    if (index < 0) items.push(item); else items[index] = item;
     emit({ t: "upsert", item });
   }
   live.running = false;
@@ -814,13 +972,46 @@ async function testMobileProgress(page) {
     await finished.waitFor();
     assert.equal(await body.count(), 0);
     await finished.tap();
+    assert.equal(await body.count(), 0, "opening the turn must not expand every nested thought");
+    await fold.tap();
+    const thoughtButton = turn.locator(".ht-thought-fold");
+    await thoughtButton.waitFor();
+    assert.equal(await thoughtButton.getAttribute("aria-expanded"), "false");
+    await thoughtButton.tap();
     await body.filter({ hasText: summary }).waitFor();
+    if (history) {
+      const until = async fn => {
+        const end = Date.now() + 12_000;
+        while (!await fn()) { assert.ok(Date.now() < end, "same-target reconnect timed out"); await new Promise(r => setTimeout(r, 25)); }
+      };
+      let release;
+      output.text += "已校准。"; // only in the reconnect snapshot, not a prior event
+      holdProgressRead = reply => { release = reply; return true; };
+      try {
+        await page.evaluate(() => window.dropProgressTransport());
+        await until(() => release);
+        assert.equal(await thoughtButton.getAttribute("aria-expanded"), "true", "same-host reconnect keeps explicit disclosure");
+        assert.equal(await turn.locator(".ht-assistant strong").textContent(), "完成");
+        holdProgressRead = undefined; release();
+        await turn.locator(".ht-assistant").filter({ hasText: "已校准。" }).waitFor();
+        // A subsequent event proves the reconnected socket is live.
+        output.text += "重连后。"; emit({ t: "delta", itemId: output.id, text: "重连后。" });
+        await turn.locator(".ht-assistant").filter({ hasText: "重连后。" }).waitFor();
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 844 });
+          assert.equal(await thoughtButton.getAttribute("aria-expanded"), "true");
+          assert.equal(await turn.locator(".ht-assistant").count(), 1);
+        }
+      } finally { holdProgressRead = undefined; }
+    }
+    await thoughtButton.tap();
+    await fold.tap();
     await finished.tap();
     await body.waitFor({ state: "hidden" });
     await turn.locator(".ht-assistant").filter({ hasText: "检查完成。" }).waitFor();
   }
   progressItems = undefined;
-  console.log("PASS mobile progress / status / live summary / delta / switch / completed / history");
+  console.log("PASS mobile progress / nested disclosure / streaming Markdown / completed history / same-target reconnect");
 }
 
 // A browser Back may skip history created before the first interaction. A trusted Escape
@@ -1085,6 +1276,324 @@ async function testWritableHostTabs(page) {
   console.log("PASS target tab opens, lost ACK, order, pin, close and newly created chat");
 }
 
+async function testPairedBot(page) {
+  await page.addInitScript(() => {
+    const NativeSocket = window.WebSocket;
+    let client;
+    window.dropBotSocket = () => client.close(4001, "simulated background suspension");
+    window.WebSocket = class extends NativeSocket {
+      constructor(...args) {
+        super(...args);
+        if (new URL(this.url).pathname === "/v2/starlink/client") client = this;
+      }
+    };
+  });
+  const [a] = restoredThreads;
+  const button = name => page.getByRole("button", {name, exact:true});
+  const prior = calls.length;
+  const actions = () => calls.slice(prior).filter(([cmd]) => cmd === "host_bot_request").map(([,p]) => p.action.kind);
+  assert.equal(await page.locator(".bot-rail").count(), 0, "old Host cannot serve Bots");
+  windowTabs = { ...hostLayout("bots",1,[a],a), editSession:"phone", personalBots:1 };
+  await page.reload();
+  await button("打开导航").tap();
+  await button("个人 Bot").tap();
+  await page.getByText(/请升级目标机 Nova/).first().waitFor();
+  assert.deepEqual(actions(), [], "old Bot host requires upgrade before creating");
+  legacyBots[0].padded = true;
+  windowTabs = { ...windowTabs, personalBots:2 };
+  await page.reload();
+  await button("打开导航").tap();
+  await button("个人 Bot").waitFor();
+  assert.deepEqual(actions(), [], "no eager Bot transfer");
+  await button("个人 Bot").tap();
+  await page.locator(".bot-history").getByText("目标机历史").waitFor();
+  assert.ok(!actions().includes("memory"));
+  const draft = page.getByLabel("Bot 消息");
+  await draft.fill("临时私人草稿");
+  const choose = page.getByLabel("选择 Bot", {exact:true});
+  await choose.selectOption("second-bot");
+  await page.locator(".bot-history").getByText("第二段聊天").waitFor();
+  assert.equal(await draft.inputValue(),"");
+  await choose.selectOption("host-bot");
+  await page.locator(".bot-history").getByText("目标机历史").waitFor();
+  assert.equal(await draft.inputValue(),"临时私人草稿");
+  const rect = await page.locator(".bot-panel").boundingBox();
+  assert.equal(rect.width, page.viewportSize().width);
+  await button("记忆").tap();
+  await page.locator(".bot-form section").getByText("测试地区").waitFor();
+  assert.ok(actions().includes("memory"));
+  await button("返回聊天").tap();
+  windowTabs = {...windowTabs,revision:2};
+  invalidateWindowTabs();
+  await page.waitForTimeout(300);
+  assert.equal(await draft.inputValue(), "临时私人草稿");
+  assert.equal(await page.evaluate(async () =>
+    (await indexedDB.databases()).some(d => d.name === "nova-personal-bots") ||
+    JSON.stringify([localStorage, sessionStorage]).includes("临时私人草稿")), false);
+  const send = button("发送给 Bot");
+  const original = await draft.elementHandle();
+  const scroll = await page.locator(".bot-history").evaluate(el => {
+    el.scrollTop = 95; el.dispatchEvent(new Event("scroll"));
+    return el.scrollTop;
+  });
+  assert.ok(scroll > 0, "fixture has a scrollable Bot conversation");
+  const hostCalls = () => calls.slice(prior).filter(([cmd]) => cmd === "host_bot_request").map(([, p]) => p);
+  const wait = async condition => {
+    for (let n=0; n<160; n++) { if (condition()) return; await page.waitForTimeout(40); }
+    assert.fail("Expected the paired Host request");
+  };
+  let heldRead, lostAck;
+  try {
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !heldRead) { heldRead = reply; return true; }
+      return false;
+    };
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted:true}));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted:true}));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await wait(() => heldRead);
+    assert.equal(await send.isDisabled(), true, "cached content is read-only until the fresh snapshot");
+    assert.equal(await draft.inputValue(), "临时私人草稿");
+    heldRead(); holdBotReply = undefined;
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="发送给 Bot"]').disabled);
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "send") { lostAck = reply; return true; }
+      return false;
+    };
+    await send.tap(); await wait(() => lostAck);
+    await draft.fill("断线前新写的草稿");
+    windowTabs = {...windowTabs, editSession:"next",revision:3};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => hostCalls().some(p=>p.session === "next" && p.action.kind === "read" && p.action.revision === undefined));
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="发送给 Bot"]').disabled);
+    lostAck(); holdBotReply = undefined;
+    assert.ok(await original.evaluate(node => node === document.querySelector('textarea[aria-label="Bot 消息"]')),
+      "same-host reconnect preserves the conversation DOM");
+    assert.equal(await draft.inputValue(), "断线前新写的草稿");
+    assert.ok(Math.abs(await page.locator(".bot-history").evaluate(el => el.scrollTop) - scroll) <= 2,
+      "retain the reading position rather than jumping to the newest reply");
+    assert.equal(hostCalls().filter(p=>p.action.kind === "send").length, 1, "never replay an uncertain write");
+    await send.tap();
+    await page.waitForFunction(() => document.querySelector('textarea[aria-label="Bot 消息"]').value === "");
+    assert.deepEqual(hostCalls().filter(p=>p.action.kind === "send").map(p=>[p.session,p.action.text]), [
+      ["phone","临时私人草稿"], ["next","断线前新写的草稿"],
+    ]);
+    // The Host gets a native-brain approval while the phone's stream is disconnected.
+    nativeBrainApproval = {
+      threadId:nativeBrainId, requestKey:"paired-native-permission",
+      toolCall:{ title:"测试操作待确认", rawInput:"fixture only" },
+      options:[{ optionId:"once", name:"本次允许", kind:"allow_once" }],
+    };
+    const card = page.locator(".bot-inline-approval");
+    const decisions = () => hostCalls().filter(p => p.action.kind === "respond_approval");
+    const approvalReads = () => hostCalls().filter(p => p.action.kind === "approval");
+    let reconnectRead;
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !reconnectRead) { reconnectRead = reply; return true; }
+      return false;
+    };
+    windowTabs = {...windowTabs, editSession:"brain-pending",revision:4};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => reconnectRead);
+    assert.equal(await card.count(), 0);
+    assert.equal(approvalReads().length, 0, "no approval lookup before the fresh Bot snapshot");
+    reconnectRead(); holdBotReply = undefined;
+    await card.getByText("需要确认 · 测试操作待确认").waitFor();
+    assert.equal(await card.count(), 1, "restore exactly one current Host approval");
+    assert.deepEqual(approvalReads().map(p => p.session), ["brain-pending"]);
+    assert.equal(decisions().length, 0, "reading never answers or replays a permission");
+
+    // Resolve on the desktop while the phone loses its connection again.
+    nativeBrainApproval = undefined;
+    reconnectRead = undefined;
+    holdBotReply = (_device, action, reply) => {
+      if (action.kind === "read" && action.revision === undefined && !reconnectRead) { reconnectRead = reply; return true; }
+      return false;
+    };
+    windowTabs = {...windowTabs, editSession:"brain-resolved",revision:5};
+    await page.evaluate(() => window.dropBotSocket());
+    await wait(() => reconnectRead);
+    await card.waitFor({state:"detached"});
+    await draft.fill("保留这条草稿");
+    assert.equal(await send.isDisabled(), true);
+    reconnectRead(); holdBotReply = undefined;
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="发送给 Bot"]').disabled);
+    assert.equal(await card.count(), 0, "an approval resolved by the Host stays gone after reconnect");
+    assert.deepEqual(approvalReads().map(p => p.session), ["brain-pending"]);
+    assert.equal(decisions().length, 0);
+    assert.equal(await draft.inputValue(), "保留这条草稿");
+  } finally {
+    holdBotReply = undefined; nativeBrainApproval = undefined;
+    delete legacyBots[0].padded; await original.dispose();
+  }
+  await button("退出 Bot 模式").tap();
+  console.log("PASS paired phone Bot on-demand reads, BFCache, socket rotation, stable draft, current approval and no write replay");
+}
+
+async function testBotSidebarAndRecovery(page) {
+  const [a] = restoredThreads;
+  const button = name => page.getByRole("button", { name, exact: true });
+  const panes = page.locator(".bot-panel");
+  const chat = page.locator(".bot-history");
+  const menu = () => button("打开导航").tap();
+  const dismissMenu = () => button("收起导航").tap({ position: { x: page.viewportSize().width - 10, y: 100 } });
+  const choose = page.getByLabel("选择 Bot", { exact: true });
+  const count = calls.length;
+  const actions = (kind, session) => calls.slice(count).filter(([cmd, p]) =>
+    cmd === "host_bot_request" && p.action.kind === kind && (!session || p.session === session));
+  const until = async condition => {
+    for (let n = 0; n < 100; n++) {
+      if (condition()) return;
+      await page.waitForTimeout(30);
+    }
+    assert.fail("Host did not receive the expected request");
+  };
+  const previous = windowTabs;
+  const previousBots = legacyBots;
+  legacyBots = [];
+  windowTabs = { ...hostLayout("bot-index", 1, [a], a), editSession: "phone-A", personalBots: 2, personalBotIndex: true };
+  let second, secondRelay;
+  try {
+    await page.reload();
+    await menu();
+    await button("个人 Bot").tap();
+    await page.getByLabel("Bot 名称", { exact: true }).waitFor();
+    assert.equal(actions("read").length, 0, "an empty new host can create without a detail read");
+    await button("退出 Bot 模式").tap();
+    legacyBots = [
+      { id: "host-bot", name: "目标机助手", body: "目标机独有对话" },
+      { id: "second-bot", name: "第二台位", body: "第二助手独有对话" },
+    ];
+    await menu();
+    await button("选择 目标机助手").waitFor();
+    assert.deepEqual(actions("index")[0][1].action, { kind: "index" });
+    assert.equal(actions("read").length, 0, "cold drawer must not pull any conversations");
+
+    let releaseOld;
+    holdBotReply = (device, action, reply) => {
+      if (device === "A" && action.kind === "read" && action.id === "host-bot" && !releaseOld) {
+        releaseOld = reply;
+        return true;
+      }
+      return false;
+    };
+    await button("选择 目标机助手").tap();
+    await until(() => releaseOld);
+    await choose.selectOption("second-bot");
+    await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+    releaseOld();
+    holdBotReply = undefined;
+    const afterSwitch = actions("read").length;
+    await page.waitForTimeout(4200);
+    assert.ok(await chat.getByText("第二助手独有对话", { exact: true }).isVisible());
+    assert.equal(await chat.getByText("目标机独有对话", { exact: true }).count(), 0);
+    assert.ok(actions("read").length - afterSwitch <= 3, "stable selection must reuse detail, not restart reads");
+
+    await button("退出 Bot 模式").tap();
+    const stopped = actions("read").length;
+    legacyBots.push({ id: "new-on-host", name: "电脑新 Bot", body: "电脑正文" });
+    await menu();
+    await button("选择 电脑新 Bot").waitFor();
+    assert.equal(actions("read").length, stopped, "closed panel must not poll details");
+    await button("选择 电脑新 Bot").tap();
+    await chat.getByText("电脑正文", { exact: true }).waitFor();
+
+    rejectedBotRead = "second-bot";
+    await choose.selectOption("second-bot");
+    const error = panes.getByRole("alert");
+    await error.getByText(/无法读取目标机 Bot/).waitFor();
+    assert.equal(await panes.locator(".bot-loading").count(), 0);
+    const failed = actions("read").length;
+    await page.waitForTimeout(700);
+    assert.ok(actions("read").length - failed <= 1, "failure may not spin in a tight loop");
+    rejectedBotRead = "";
+    await error.getByRole("button", { name: "重试" }).tap();
+    await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+
+    await button("创建 Bot").tap();
+    await page.getByLabel("Bot 名称", { exact: true }).fill("网页新 Bot");
+    await panes.getByRole("button", { name: "创建", exact: true }).tap();
+    await chat.getByText("网页新建正文", { exact: true }).waitFor();
+    assert.equal(legacyBots.filter(b => b.name === "网页新 Bot").length, 1);
+    await menu();
+    await button("选择 网页新 Bot").waitFor();
+    await dismissMenu();
+    await button("退出 Bot 模式").tap();
+
+    rejectedBotIndex = true;
+    await menu();
+    await button("重读 Bot 列表").waitFor();
+    assert.ok(await button("选择 网页新 Bot").isVisible(), "same-connection failure retains its last known directory");
+    rejectedBotIndex = false;
+    await button("重读 Bot 列表").tap();
+    await button("重读 Bot 列表").waitFor({ state: "detached" });
+    await dismissMenu();
+
+    // Drop any response from the previous connection, including a menu
+    // update. The new connection owns every row, even for a reused Bot ID.
+    let lateIndex;
+    holdBotReply = (device, action, reply) => {
+      if (device === "A" && action.kind === "index" && !lateIndex) { lateIndex = reply; return true; }
+      return false;
+    };
+    await menu();
+    await until(() => lateIndex);
+    legacyBots = [{ id: "host-bot", name: "重连后助手", body: "重连后正文" }];
+    windowTabs = { ...windowTabs, editSession: "phone-A-reconnected", revision: 2 };
+    invalidateWindowTabs();
+    await button("选择 重连后助手").waitFor();
+    lateIndex();
+    holdBotReply = undefined;
+    await page.waitForTimeout(200);
+    assert.equal(await button("选择 网页新 Bot").count(), 0);
+    assert.equal(await button("选择 目标机助手").count(), 0);
+    await button("选择 重连后助手").tap();
+    await chat.getByText("重连后正文", { exact: true }).waitFor();
+
+    const otherCode = "sl1_" + crypto.randomBytes(16).toString("hex");
+    // The development relay intentionally accepts only one device.
+    secondRelay = createStarlinkRelayServer({ hostToken: "mobile-test-token" });
+    await new Promise(resolve => secondRelay.listen(0, "127.0.0.1", resolve));
+    const otherPort = secondRelay.address().port;
+    second = await connectHost("B", otherCode, buildVersion, otherPort);
+    await page.goto(`http://127.0.0.1:${otherPort}/starlink/#token=${otherCode}`, { waitUntil: "commit" });
+    await page.locator('meta[name="test-host"][content="B"]').waitFor({ state: "attached" });
+    await menu();
+    await button("选择 另一目标机助手").waitFor();
+    assert.equal(await button("选择 重连后助手").count(), 0);
+    assert.equal(actions("read", "phone-B").length, 0);
+    await button("选择 另一目标机助手").tap();
+    await chat.getByText("另一目标机正文", { exact: true }).waitFor();
+    assert.equal(await chat.getByText("重连后正文", { exact: true }).count(), 0);
+    assert.equal(await page.evaluate(async () =>
+      (await indexedDB.databases()).some(d => d.name === "nova-personal-bots") ||
+      JSON.stringify([localStorage, sessionStorage]).includes("另一目标机助手")), false);
+  } finally {
+    holdBotReply = undefined;
+    rejectedBotRead = "";
+    rejectedBotIndex = false;
+    legacyBots = previousBots;
+    windowTabs = previous;
+    try {
+      if (second) {
+        await page.goto("about:blank");
+        await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+        // The initial commit can be the pairing page. Wait for its redirect
+        // and for Host A's interface before the next test reloads this page.
+        await page.locator('meta[name="test-host"][content="A"]').waitFor({ state: "attached" });
+        await button("打开导航").waitFor();
+      }
+    } finally {
+      second?.destroy();
+      secondRelay?.closeAllConnections();
+      secondRelay?.close();
+    }
+  }
+  console.log("PASS Bot cold index, new on Host/web, selected details, stable reads, errors, reconnect and target switch");
+}
+
 async function testMirroredTerminal(page) {
   const [a] = restoredThreads;
   const shell = { ...a, id: "desktop-shell", title: "桌面 Bash", terminalThread: true, terminalConfig: {} };
@@ -1302,6 +1811,164 @@ async function testHttpContent(page) {
   console.log("PASS HTTP creates a chat and imports an XLSX without randomUUID");
 }
 
+async function testResumeHostTerminal(page) {
+  const cli = {
+    ...demoThreadMeta, id: "saved-terminal", title: "反重力历史", terminalThread: true,
+    terminalConfig: { mode: "antigravity", agyAccountId: "isolated" }, agyConversationId: "saved-conversation",
+  };
+  const shell = { ...cli, id: "custom-shell", agyConversationId: null, terminalConfig: { mode: "command", initCommand: "never replay" } };
+  const before = calls.length;
+  listedThreads = [cli, shell];
+  windowTabs = { ...hostLayout("resume", 1, listedThreads, cli), editSession: "viewer", canResumeTerminal: true };
+  const button = name => page.getByRole("button", { name, exact: true });
+  const notice = page.locator(".remote-terminal-notice");
+  const resume = button("恢复目标机 CLI");
+  const commands = cmd => calls.slice(before).filter(([c]) => c === cmd).map(([, p]) => p);
+  await page.reload();
+  await resume.waitFor();
+  await page.locator(".html-turn").filter({ hasText: "保留下来的回答" }).waitFor();
+  await button("重连终端").tap();
+  await resume.waitFor();
+  await resume.tap();
+  await page.locator(".web-dialog-modal .secondary").tap();
+  assert.equal(commands("edit_host_window_tab").length, 0);
+  // The viewer must never carry an open confirmation across snapshot changes.
+  await resume.tap();
+  windowTabs = { ...windowTabs, revision: 2, editSession: "new-viewer" };
+  const reads = commands("get_host_window_tabs").length;
+  invalidateWindowTabs();
+  await page.waitForFunction(() => !!document.querySelector(".web-dialog-modal"));
+  for (let n = 0; n < 50 && commands("get_host_window_tabs").length === reads; n++) await page.waitForTimeout(25);
+  await button("确认启动").tap();
+  await notice.filter({ hasText: "已变化" }).waitFor();
+  assert.equal(commands("edit_host_window_tab").length, 0);
+  await resume.tap();
+  await button("确认启动").tap();
+  await button("放大终端").tap();
+  await page.locator(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
+  const [request] = commands("edit_host_window_tab");
+  assert.deepEqual(request.action, { kind: "resumeTerminal", mode: "antigravity", binding: cli.agyConversationId });
+  assert.equal(request.threadId, cli.id);
+  assert.equal(request.session, "new-viewer");
+  assert.deepEqual(commands("terminal_attach").map(p => [p.id, p.expectedThreadId, p.expectedMode]),
+    [["restored-pty", cli.id, "antigravity"]]);
+  liveTerminals = [];
+  exitPty();
+  await resume.waitFor();
+  liveTerminals = [{ id: "late", threadId: cli.id, cliKind: "antigravity", running: false }];
+  emitProgress("terminal:available", cli.id);
+  await notice.waitFor({ state: "hidden" });
+  for (let n = 0; n < 50 && commands("terminal_attach").length < 2; n++) await page.waitForTimeout(30);
+  assert.deepEqual(commands("terminal_attach").map(p => p.id), ["restored-pty", "late"]);
+  assert.equal(commands("edit_host_window_tab").length, 1);
+  windowTabs = { ...windowTabs, current: shell.id, revision: 3 };
+  await page.reload();
+  await notice.filter({ hasText: "自定义启动命令" }).waitFor();
+  assert.equal(await button("启动目标机终端").count(), 0);
+  for (const cmd of ["terminal_create", "terminal_close", "terminal_write", "terminal_write_prompt", "create_thread"]) {
+    assert.equal(commands(cmd).length, 0, cmd);
+  }
+  liveTerminals = [];
+  windowTabs = null;
+  console.log("PASS target CLI resume, stale confirmation, late PTY, custom command and no replay");
+}
+
+// Exercise the public selection surfaces, not the explicit recovery button.
+async function testSelectHistoryCli(page) {
+  const a = { ...demoThreadMeta, id: "select-cli-A", title: "历史 CLI A", terminalThread: true,
+    terminalConfig: { mode: "antigravity", agyAccountId: "original-account" }, agyConversationId: "original-A" };
+  const b = { ...a, id: "select-cli-B", title: "历史 CLI B", agyConversationId: "original-B" };
+  const text = t => page.getByRole("button", {name:t, exact:true});
+  const tab = async t => {
+    await text("已打开标签").tap();
+    await page.locator(".mobile-tab-main").filter({hasText:t.title}).tap();
+  };
+  const history = async t => {
+    await text("搜索会话").tap();
+    await page.locator(".session-manager-row").filter({hasText:t.title}).locator(".session-search-recent-main").tap();
+  };
+  listedThreads = [a, b];
+  // B is the restored view; A exists only in history until deliberately selected.
+  windowTabs = { ...hostLayout("selection", 1, [b], b), editSession:"bound-viewer", canResumeTerminal:true };
+  const start = calls.length;
+  const seen = cmd => calls.slice(start).filter(([c]) => c === cmd).map(([,args]) => args);
+  const resumes = () => seen("edit_host_window_tab").filter(p => p.action.kind === "resumeTerminal");
+  const observed = async (predicate, message) => {
+    for (let n=0; n<120 && !predicate(); n++) await page.waitForTimeout(40);
+    assert.ok(predicate(), message);
+  };
+  liveTerminals = [];
+  try {
+    await page.reload();
+    await text("恢复目标机 CLI").waitFor();
+    await text("重连终端").tap();
+    await text("恢复目标机 CLI").waitFor();
+    assert.equal(resumes().length, 0, "passive restore and attach retry must not launch B");
+
+    await history(a);
+    await text("放大终端").waitFor();
+    await observed(() => seen("terminal_attach").some(p => p.expectedThreadId === a.id && p.id === "restored-pty"), "A attached");
+    assert.deepEqual(resumes().map(p => [p.rootId,p.threadId,p.action]),
+      [[a.id,a.id,{kind:"resumeTerminal", mode:"antigravity", binding:"original-A"}]]);
+    assert.ok(seen("edit_host_window_tab").some(p => p.action.kind === "open" && p.threadId === a.id));
+    assert.equal(await page.locator(".web-dialog-modal").count(), 0);
+    await page.waitForFunction(() => !window.history.state?.novaMobile?.layer);
+    await page.goBack();
+    await page.locator(`[data-pane-thread-id="${b.id}"]`).waitFor();
+    await text("恢复目标机 CLI").waitFor();
+    assert.equal(resumes().length, 1, "Back must not start B");
+    await tab(a);
+    await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+    await text("放大终端").waitFor();
+    assert.equal(resumes().length, 1, "selecting a live A only attaches");
+
+    // The other stopped tab is not touched until it too is explicitly selected.
+    rejectResumeFor = b.id;
+    await tab(b);
+    await page.locator(".app-toast").filter({hasText:"原 CLI 会话存档不可用"}).waitFor();
+    await text("恢复目标机 CLI").waitFor();
+    await page.locator(".html-turn").filter({hasText:"保留下来的回答"}).waitFor();
+    await page.waitForTimeout(900);
+    assert.deepEqual(resumes().map(p => p.threadId), [a.id,b.id], "never replay a failed recovery");
+    // A second independently paired mobile viewer also starts passively. Model
+    // a desktop opening the same B between the browser's snapshot and Host
+    // claim. Both viewers must attach the desktop PTY, never launch A again.
+    rejectResumeFor = "";
+    const other = await browser.newContext({ viewport:{ width:390, height:844 }, hasTouch:true, isMobile:true });
+    try {
+      const p2 = await other.newPage();
+      p2.setDefaultTimeout(12000);
+      await p2.goto(baseUrl + "/starlink/#token=" + pairingCode, {waitUntil:"commit"});
+      await p2.getByRole("button", {name:"恢复目标机 CLI",exact:true}).waitFor();
+      assert.deepEqual(resumes().map(p => p.threadId), [a.id,b.id]);
+      const count = mockResumeStarts;
+      let desktopStarts = 0;
+      beforeHostResume = id => {
+        assert.equal(id,b.id);
+        beforeHostResume = null;
+        desktopStarts++;
+        liveTerminals.push({id:"desktop-B",threadId:id,cliKind:"antigravity",running:false});
+      };
+      const openB = async p => {
+        await p.getByRole("button",{name:"已打开标签",exact:true}).tap();
+        await p.locator(".mobile-tab-main").filter({hasText:b.title}).tap();
+        await p.getByRole("button",{name:"放大终端",exact:true}).waitFor();
+      };
+      await Promise.all([openB(page), openB(p2)]);
+      await observed(() => seen("terminal_attach").filter(p => p.id === "desktop-B" && p.expectedThreadId === b.id).length === 2,
+        "both web viewers attached the same desktop PTY");
+      assert.equal(desktopStarts,1);
+      assert.equal(mockResumeStarts,count);
+      assert.equal(seen("terminal_attach").filter(p => p.id === "desktop-B" && p.expectedThreadId === b.id).length,2);
+      assert.deepEqual(liveTerminals.map(t => t.threadId),[a.id,b.id]);
+    } finally { beforeHostResume = null; await other.close(); }
+    for (const cmd of ["terminal_create","terminal_close","terminal_write","terminal_write_prompt","create_thread"]) {
+      assert.deepEqual(seen(cmd), [], cmd);
+    }
+    console.log("PASS explicit history and tab selection restore only the original CLI; passive Back/retry, live attach, missing archive and no replay");
+  } finally { beforeHostResume = null; rejectResumeFor = ""; windowTabs = null; liveTerminals = []; }
+}
+
 async function testCompactCli(page) {
   const cli = { ...demoThreadMeta, id: "active-cli", title: "反重力 CLI · 工作区 · " + "长会话标题".repeat(6),
     terminalThread: true, terminalConfig: { mode: "antigravity" }, agyConversationId: "fixture", running: true };
@@ -1399,6 +2066,156 @@ async function testCompactCli(page) {
   console.log("PASS busy mobile CLI, tasks, stage navigation, More, keyboard-sized viewport, draft and desktop layout");
 }
 
+async function testMobileCliResumeAutoSendAndImages(page) {
+  const cli = {
+    ...demoThreadMeta,
+    id: "mobile-resume-cli",
+    title: "反重力 CLI · 后台恢复",
+    terminalThread: true,
+    terminalConfig: { mode: "antigravity", bypassPermissions: true },
+    agyConversationId: "conv-resume",
+    running: true,
+  };
+  const originalSettings = { ...mockSettings, terminalMenuItems: [...(mockSettings.terminalMenuItems ?? [])] };
+  mockSettings.terminalMenuItems = [
+    {
+      id: "preset-agy",
+      name: "反重力 CLI",
+      mode: "antigravity",
+      command: "",
+      shell: "",
+      args: [],
+      bypassPermissions: true,
+      model: "",
+    },
+  ];
+  listedThreads = [cli];
+  windowTabs = hostLayout("cli-resume", 1, [cli], cli);
+  liveTerminals = [{ id: "resume-pty", cliKind: "antigravity", threadId: cli.id, running: true }];
+  customCliState = { phase: "working", coordinatorBusy: true, hasSwarm: false, subagentCount: 0, taskCount: 0 };
+  customCliTurns = [
+    { index: 1, prompt: "后台切回前第 1 轮", promptTimestamp: 1000, response: null },
+  ];
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await page.locator(".html-transcript").filter({ hasText: "后台切回前第 1 轮" }).waitFor();
+  for (let i = 0; i < 40 && !calls.some(([cmd, p]) => cmd === "terminal_attach" && p.id === "resume-pty"); i++) {
+    await page.waitForTimeout(50);
+  }
+
+  // 1) 模拟手机切后台（pagehide + visibilityState=hidden），后台期间 Host 完成回复并触发慢速副视图驱逐。
+  const beforeBg = calls.length;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(120);
+  assert.equal(
+    calls.slice(beforeBg).some(([cmd]) => cmd === "terminal_detach" || cmd === "terminal_close"),
+    false,
+    "移动端 pagehide 不应销毁远端终端标签",
+  );
+
+  // 模拟后台期间任务完成并因输出积压收到 Detached 通知。
+  cli.running = false;
+  customCliState = { phase: "idle", coordinatorBusy: false, hasSwarm: false, subagentCount: 0, taskCount: 0 };
+  customCliTurns = [
+    { index: 1, prompt: "后台切回前第 1 轮", promptTimestamp: 1000, response: "后台期间完成的新回答", responseTimestamp: 2000 },
+  ];
+  detachPty?.();
+  await page.waitForTimeout(80);
+
+  // 2) 切回前台（visibilityState=visible + pageshow）：应保留终端、重挂 PTY、探活并刷新最新轮次。
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await page.locator(".html-transcript").filter({ hasText: "后台期间完成的新回答" }).waitFor();
+  for (let i = 0; i < 40 && !calls.slice(beforeBg).some(([cmd]) => cmd === "terminal_attach"); i++) {
+    await page.waitForTimeout(50);
+  }
+  assert.ok(calls.slice(beforeBg).some(([cmd]) => cmd === "starlink_ping"), "前台切回应发送 starlink_ping 保活探针");
+  assert.ok(calls.slice(beforeBg).some(([cmd]) => cmd === "terminal_attach"), "后台被驱逐后切回前台应自动重挂 PTY");
+  await page.locator(".terminal-composer-input").fill("切回后仍可发送");
+  assert.ok(await page.locator(".terminal-composer .composer-btn.send").isEnabled());
+  await page.locator(".terminal-composer-input").fill("");
+
+  // 3) 新建 CLI 会话带手机点号名 JPEG 图片（无 MIME）：应自动发送并走原生图片粘贴而非纯文本路径。
+  customCliTurns = [];
+  customCliState = null;
+  await page.locator('.mobile-bar button[aria-label="新建会话"]').tap();
+  await page.locator(".home-composer").filter({ hasText: "反重力 CLI" }).waitFor();
+
+  const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const [homeChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.locator('.home-composer button[aria-label="添加附件"]').tap(),
+  ]);
+  await homeChooser.setFiles([{ name: "IMG.2026.12.20", mimeType: "", buffer: jpgBytes }]);
+  await page.locator(".home-composer .image-chip img").waitFor();
+
+  const beforeNewCli = calls.length;
+  await page.locator(".home-composer textarea.composer-input").fill("帮我看看这张图");
+  await page.locator(".home-composer .composer-btn.send").tap();
+
+  for (let i = 0; i < 80 && !calls.slice(beforeNewCli).some(([cmd]) => cmd === "terminal_write_prompt"); i++) {
+    await page.waitForTimeout(100);
+  }
+  const newCliCalls = calls.slice(beforeNewCli);
+  const saveCall = newCliCalls.find(([cmd]) => cmd === "save_terminal_attachments");
+  const pasteCall = newCliCalls.find(([cmd]) => cmd === "terminal_paste_agy_images");
+  const writeCall = newCliCalls.find(([cmd]) => cmd === "terminal_write_prompt");
+  assert.ok(saveCall, "新建 CLI 会话应自动保存附件并自动发送");
+  assert.equal(saveCall[1].attachments[0].name, "IMG.2026.12.20.jpg");
+  assert.equal(saveCall[1].attachments[0].mimeType, "image/jpeg");
+  assert.equal(saveCall[1].attachments[0].data, jpgBytes.toString("base64"));
+  assert.equal(saveCall[1].attachments[0].uri, undefined);
+  assert.ok(pasteCall, "图片应通过 terminal_paste_agy_images 原生图片通道发送");
+  assert.ok(pasteCall[1].paths[0].endsWith("IMG.2026.12.20.jpg"));
+  assert.ok(writeCall, "新建 CLI 会话应自动调用 terminal_write_prompt 提交首轮消息");
+  assert.equal(writeCall[1].text, "帮我看看这张图");
+  assert.equal(writeCall[1].submit, "enter");
+
+  // 4) 在 CLI 输入框直接点击「附件」按钮选择无扩展名 Android PNG：应内联预览为图片并走原生图片通道。
+  const pngBytes = Buffer.from(DEMO_PNG_BASE64, "base64");
+  const [cliChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.locator(".terminal-composer .terminal-composer-attach").first().tap(),
+  ]);
+  await cliChooser.setFiles([{ name: "1000012345", mimeType: "application/octet-stream", buffer: pngBytes }]);
+  await page.locator(".terminal-composer .image-chip img").waitFor();
+  assert.equal(await page.locator(".terminal-composer .file-chip").count(), 0);
+
+  const beforeCliImg = calls.length;
+  await page.locator(".terminal-composer .composer-btn.send").tap();
+  for (let i = 0; i < 60 && !calls.slice(beforeCliImg).some(([cmd]) => cmd === "terminal_write_prompt"); i++) {
+    await page.waitForTimeout(100);
+  }
+  const cliImgCalls = calls.slice(beforeCliImg);
+  const cliSave = cliImgCalls.find(([cmd]) => cmd === "save_terminal_attachments");
+  const cliPaste = cliImgCalls.find(([cmd]) => cmd === "terminal_paste_agy_images");
+  const cliWrite = cliImgCalls.find(([cmd]) => cmd === "terminal_write_prompt");
+  assert.ok(cliSave, "CLI 附件按钮选择的图片应带 base64 落盘");
+  assert.equal(cliSave[1].attachments[0].name, "1000012345.png");
+  assert.equal(cliSave[1].attachments[0].mimeType, "image/png");
+  assert.equal(cliSave[1].attachments[0].data, DEMO_PNG_BASE64);
+  assert.ok(cliPaste && cliPaste[1].paths[0].endsWith("1000012345.png"));
+  assert.ok(cliWrite && cliWrite[1].text === "请查看图片" && !cliWrite[1].text.includes("附件文件"));
+
+  Object.assign(mockSettings, originalSettings);
+  listedThreads = [demoThreadMeta];
+  windowTabs = null;
+  liveTerminals = [];
+  customCliTurns = null;
+  customCliState = null;
+  console.log("PASS mobile CLI background resume, new CLI auto-send, and native image paste over Starlink");
+}
+
 async function testHttpTerminal(page) {
   // http://localhost 和回环 IP 都是可信来源，无法复现局域网 HTTP 的 Web Crypto 环境。
   const cli = { ...demoThreadMeta, id: "test-agy", title: "反重力 CLI", terminalThread: true, terminalConfig: { mode: "antigravity" } };
@@ -1448,7 +2265,7 @@ let hostSocket = await connectHost();
 const noProxy = [process.env.no_proxy || process.env.NO_PROXY, "starlink.test"].filter(Boolean).join(",");
 const browser = await chromium.launch({
   headless: true,
-  args: relayServer ? ["--host-resolver-rules=MAP starlink.test 127.0.0.1"] : [],
+  args: relayServer ? ["--host-resolver-rules=MAP starlink.test 127.0.0.1", "--no-proxy-server"] : [],
   env: relayServer ? { ...process.env, NO_PROXY: noProxy, no_proxy: noProxy } : undefined,
   executablePath: process.env.TEST_BROWSER || process.env.CHROME_BIN,
   channel: process.env.PLAYWRIGHT_CHANNEL,
@@ -1471,6 +2288,28 @@ try {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
+  if (process.argv.includes("--resume-only")) {
+    page.setDefaultTimeout(12000);
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await testMirroredTerminal(page);
+    await testResumeHostTerminal(page);
+    await testSelectHistoryCli(page);
+    assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
+  } else if (process.argv.includes("--progress-only")) {
+    page.setDefaultTimeout(12000);
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await testMobileProgress(page);
+    assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
+  } else if (process.argv.includes("--bot-only")) {
+    page.setDefaultTimeout(12000);
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await testPairedBot(page);
+    await testBotSidebarAndRecovery(page);
+    assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
+  } else {
   // 1) 未带 Cookie 访问 `/starlink/`：直接返回中转站内置 20 行 Token 登录壳，无横向溢出。
   await page.goto(`${baseUrl}/starlink/`, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.locator('form[action="./login"] input[name="token"]').waitFor({ state: "visible", timeout: 10_000 });
@@ -1568,7 +2407,40 @@ try {
     await page.getByRole("button", { name: "打开导航", exact: true }).click();
     await snapshot("nav");
     await page.locator('.rail-btn[aria-label="设置"]').click();
-    if (relayServer) await testTerminalSettings(page);
+    if (relayServer) {
+      const openMode = async () => {
+        await page.locator(".settings-tab").getByText("浏览器 / 电脑", {exact: true}).click();
+        return page.getByRole("combobox", {name: /默认浏览器模式/});
+      };
+      const reopenSettings = async () => {
+        if (!(await page.locator('.rail-btn[aria-label="设置"]').isVisible())) {
+          await page.getByRole("button", {name: "打开导航", exact: true}).click();
+        }
+        await page.locator('.rail-btn[aria-label="设置"]').click();
+      };
+      assert.equal(await page.getByLabel("无头浏览器（双引擎智能模式）", {exact:true}).count(), 0);
+      const previous = mockSettings.headlessBrowserEnabled ? "smart" : "headed";
+      const alternate = previous === "smart" ? "headed" : "smart";
+      const mode = await openMode();
+      assert.equal(await mode.inputValue(), previous);
+      await mode.selectOption(alternate);
+      await page.locator('.settings-modal .modal-foot').getByRole("button", {name:"取消", exact:true}).click();
+      await reopenSettings();
+      assert.equal(await (await openMode()).inputValue(), previous);
+      await mode.selectOption(alternate);
+      await page.locator('.settings-modal .modal-foot').getByRole("button", {name:"保存", exact:true}).click();
+      await page.locator(".settings-modal").waitFor({state:"hidden"});
+      assert.equal(mockSettings.headlessBrowserEnabled, alternate === "smart");
+      await reopenSettings();
+      assert.equal(await (await openMode()).inputValue(), alternate);
+      await mode.selectOption(previous);
+      await page.locator('.settings-modal .modal-foot').getByRole("button", {name:"保存", exact:true}).click();
+      await page.locator(".settings-modal").waitFor({state:"hidden"});
+      assert.equal(mockSettings.headlessBrowserEnabled, previous === "smart");
+      await reopenSettings();
+      console.log("PASS host browser mode only in settings, cancel and persist both modes");
+      await testTerminalSettings(page);
+    }
     await page.locator(".settings-tab").getByText("高级选项", { exact: true }).click();
     const scheduler = page.locator(".settings-group").filter({ hasText: "Lyra 调度" }).locator("select");
     await scheduler.waitFor();
@@ -1599,8 +2471,13 @@ try {
       await testMobileHistory(page);
       await testCloseHostTab(page);
       await testWritableHostTabs(page);
+      await testPairedBot(page);
+      await testBotSidebarAndRecovery(page);
       await testMirroredTerminal(page);
+      await testResumeHostTerminal(page);
+      await testSelectHistoryCli(page);
       await testCompactCli(page);
+      await testMobileCliResumeAutoSendAndImages(page);
       await testHttpTerminal(page);
       await testHttpContent(page);
       await testThemeReload(browser);
@@ -1628,6 +2505,7 @@ try {
     console.error({ pageErrors, failedUrls, commands: calls.map(([cmd]) => cmd).slice(-40) });
     console.error((await page.locator("body").innerText()).slice(0, 600));
     throw error;
+  }
   }
 } finally {
   await browser.close();

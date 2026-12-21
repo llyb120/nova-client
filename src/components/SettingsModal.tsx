@@ -208,7 +208,7 @@ const TABS: { id: SettingsTab; name: string; group: string }[] = [
   { id: "appearance", name: "外观", group: "常规" },
   { id: "vault", name: "密码本", group: "常规" },
   { id: "meteor", name: "Meteor", group: "工具与协作" },
-  { id: "jianlai", name: "剑来", group: "工具与协作" },
+  { id: "jianlai", name: "浏览器 / 电脑", group: "工具与协作" },
   { id: "worktree", name: "Worktree", group: "工具与协作" },
   { id: "team", name: "团队", group: "工具与协作" },
   { id: "starlink", name: "Starlink", group: "工具与协作" },
@@ -237,6 +237,9 @@ const ONBOARDING_STEPS: { title: string; tabs: SettingsTab[] }[] = [
 
 export function SettingsModal(props: { onClose: () => void; initialTab?: SettingsTab; onEnterSimpleMode?: () => void; onboarding?: boolean; onBackToModeChoice?: () => void }) {
   const s = untrack(() => snapshot(state.settings));
+  // Only override this setting when edited here. Other windows can change it while the dialog is open.
+  const [browserModeDraft, setBrowserModeDraft] = createSignal<boolean | undefined>(undefined);
+  const browserModeEnabled = () => browserModeDraft() ?? state.settings?.headlessBrowserEnabled ?? false;
   const [step, setStep] = createSignal(0);
   const [chromeDep, setChromeDep] = createSignal<Awaited<ReturnType<typeof api.chromeDependencyStatus>> | null>(null);
   const [chromeDepBusy, setChromeDepBusy] = createSignal(false);
@@ -349,6 +352,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     s?.lyraScheduler === "ctf" ? "ctf" : "default",
   );
   const [effortGovernorEnabled, setEffortGovernorEnabled] = createSignal(s?.effortGovernorEnabled ?? false);
+  const [interleavedToolsEnabled, setInterleavedToolsEnabled] = createSignal(s?.interleavedToolsEnabled ?? false);
   const [ponytailLevel, setPonytailLevel] = createSignal<"lite" | "full" | "ultra">(
     s?.ponytailLevel === "lite" ? "lite" : s?.ponytailLevel === "ultra" ? "ultra" : "full",
   );
@@ -1475,11 +1479,10 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     ponytailEnabled: ponytailEnabled(),
     lyraScheduler: lyraScheduler(),
     effortGovernorEnabled: effortGovernorEnabled(),
+    interleavedToolsEnabled: interleavedToolsEnabled(),
     ponytailLevel: ponytailLevel(),
     checkpointEnabled: checkpointEnabled(),
-    // 新会话页的开关，设置页不编辑，只保留原值。
-    // 这些字段弹窗里不直接编辑：读实时值，避免旧快照把另一处的改动回滚。
-    headlessBrowserEnabled: state.settings?.headlessBrowserEnabled ?? false,
+    headlessBrowserEnabled: browserModeEnabled(),
     contextRetrievalMode: contextRetrievalMode(),
     contextCompaction: contextCompaction(),
     projectMemoryEnabled: false,
@@ -2158,7 +2161,18 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           </Show>
           <Show when={tab() === "jianlai"}>
             <section class="settings-group">
-              <h3 class="settings-group-title">剑来 · Chrome 依赖</h3>
+              <h3 class="settings-group-title">浏览器模式</h3>
+              <label class="field">
+                <span class="field-label">默认浏览器模式</span>
+                <select value={browserModeEnabled() ? "smart" : "headed"} onChange={e => setBrowserModeDraft(e.currentTarget.value === "smart")}>
+                  <option value="headed">仅有头</option>
+                  <option value="smart">双引擎智能</option>
+                </select>
+                <span class="field-hint">仅有头：使用真实 Chrome，不启动无头进程。双引擎智能：还可在后台预览页面，并按需切到有头。保存后应用于这台电脑上的会话。</span>
+              </label>
+            </section>
+            <section class="settings-group">
+              <h3 class="settings-group-title">Chrome 依赖</h3>
               <p class="settings-group-desc">
                 browser_* 工具操作真实 Chrome 时需要本机安装 Google Chrome 并加载 Nova 自带的 Chrome 扩展。自动安装会使用「电脑操作」场景模型在临时目录开启新会话，由剑来操作 Chrome 完成安装并开启无痕模式。
               </p>
@@ -3268,6 +3282,21 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </label>
                 <span class="field-hint">
                   默认关闭。开启后，连续几轮只调工具、不解释却思考很久时自动降一档思考强度；出错、截断、收尾或收到新指令立刻回到原档。上下文压缩不影响它。保存后对新会话生效。
+                </span>
+              </div>
+              <div class="field">
+                <span class="field-label">交错推理（实验）</span>
+                <label class="backend-switch">
+                  <input
+                    type="checkbox"
+                    aria-label="交错推理（实验）"
+                    checked={interleavedToolsEnabled()}
+                    onChange={(e) => setInterleavedToolsEnabled(e.currentTarget.checked)}
+                  />
+                  <span>启用</span>
+                </label>
+                <span class="field-hint">
+                  默认关闭。支持推理流的 Lyra 会话可提前请求当前可用的任一工具；工作区安全读取和预算查询可直接运行，其他请求须逐次确认。工具完成后仅用已确认的结果续推，不恢复模型内部思考。不支持的协议仍按原流程运行。保存后从下一轮普通 Lyra 请求生效。
                 </span>
               </div>
               <div class="field">

@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, decide, forget, line, newBot, publicText, remember, workInput,
+  appendInput, applyReport, decide, forget, line, newBot, publicText, remember, stripLiveActionFence, workInput, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
+
+import { buildRouting, latestVisibleHumanTurn } from "../src/bots/routing.ts";
 
 const settings = { name: "test", model: "local/light", worker: { agentKind: "lyra", model: "local/work/variant/high" }, cwd: "", remember: true };
 const packet = bot => JSON.parse(bot.context.at(-1).content);
@@ -97,7 +99,7 @@ test("reports, mentions and imperatives are bounded data for their own task, nev
   assert.doesNotMatch(bot.lines[0].text, /private|long log/);
   appendInput(bot, "说明结果");
   assert.equal(packet(bot).input, "说明结果");
-  assert.equal(packet(bot).results.length, 1);
+  assert.equal(packet(bot).results, undefined);
   for (const [reason, answer, phase] of [
     ["needs_confirmation", "", "waiting"], ["end_turn", "待补充：要哪种格式？", "waiting"],
     ["error", "结果：不应声称交付", "failed"], ["end_turn", "失败：测试失败\n验证：失败", "failed"],
@@ -120,4 +122,167 @@ test("an unexpected executor effort is a visible failure, never a successful han
   assert.equal(work.phase, "failed");
   assert.match(bot.lines.at(-1).text, /推理档与请求不符/);
   assert.equal(bot.tasks.length, 1);
+});
+
+const target = (id, title) => ({ ...task(), id, title });
+
+test("the concierge routes by user reference, never by a proposed thread or plan", () => {
+  const a = target("task-a", "原工作 A"), b = target("task-b", "原工作 B");
+  const reply = { kind: "task", id: a.id, title: a.title };
+  const proposed = JSON.stringify({ action: "continue", title: "继续 B", threadId: b.id, prompt: "not user input" });
+  assert.equal(decide(proposed, "补充测试", b, reply).threadId, a.id);
+  assert.equal(decide(proposed, "验证已有会话", b, { kind: "session", id: "ordinary", title: "普通会话" }).threadId, "ordinary");
+  assert.equal(decide(proposed, "在某其他会话里继续验证", b).action, "chat");
+  assert.equal(decide(proposed, "另外补测一下").action, "chat");
+  assert.equal(decide(proposed, "另开一个会话验证", b, reply).action, "start");
+  assert.equal(decide(proposed, "先只讨论，不要执行", b, reply).action, "chat");
+  assert.equal(decide(proposed, "为什么要测试？", b, reply).action, "chat");
+  assert.equal(decide(proposed, "请帮我取消当前任务", b, reply).action, "chat");
+  for (const action of ["direct", "inspect", "chain"]) {
+    const output = JSON.stringify({ action, title:"不可信动作", steps: [1,2], cwd: "/fixture" });
+    assert.equal(decide(output, "请运行检查", b).action, "chat");
+  }
+  assert.doesNotMatch(workInput("执行验证"), /not user input|task-b/);
+});
+
+test("explicitly related distinct sessions share one matter, and supplement reuses its item", () => {
+  const a = target("a", "派单事项"), b = target("b", "另开的复核会话");
+  b.matter = taskMatter(a);
+  const other = target("c", "独立事项");
+  const matter = workMatters([a,b,other]);
+  assert.deepEqual(matter.map(m => m.tasks.map(t => t.id)), [["c"],["a","b"]]);
+  a.phase = "waiting";
+  assert.equal(workMatters([a,b,other])[1].tasks[0].phase, "waiting");
+});
+
+test("legacy plans stay visible and are paused once; old private packets cannot reenter provider context", () => {
+  const a = newBot(settings);
+  delete a.conciergeContextStart;
+  a.context.push({ role:"user", content: JSON.stringify({sessions:[{lastUser:"UNRELATED_PRIVATE"}]}) });
+  line(a,"assistant","UNRELATED_PRIVATE","history-task");
+  remember(a,"语言","中文","manual");
+  const old = target("old", "旧工作");
+  old.phase = "done";
+  old.chain = { id:"old-plan", name:"旧计划", step:1, total:2, next:[{action:"start",title:"旧后继"}] };
+  const abandoned = target("stranded", "已清后继");
+  abandoned.phase = "done";
+  abandoned.chain = { id:"stranded-plan", name:"旧断链", step:1, total:2, next:[] };
+  a.tasks.push(old, abandoned);
+  assert.equal(retireLegacyCoordination(a), true);
+  assert.equal(retireLegacyCoordination(a), false);
+  assert.equal(old.phase, "done");
+  assert.equal(old.chain.retired, true);
+  assert.equal(old.chain.next.length, 1);
+  assert.equal(a.lines.filter(l=>l.text.includes("不会自动派发")).length, 1);
+  assert.equal(a.lines.filter(l=>l.text.includes("仅确认到工作会话的第 1/2 步")).length, 1);
+  for(let i=0;i<130;i++) appendInput(a,"用什么语言？ "+i);
+  assert.doesNotMatch(JSON.stringify(a.context), /UNRELATED_PRIVATE|旧后继|"sessions"|"projects"/);
+  assert.equal(a.lines[0].text,"UNRELATED_PRIVATE");
+  assert.equal(a.memory[0].value,"中文");
+});
+
+test("only the current Bot metadata and user-selected reference are sent, not inventories", () => {
+  const a = newBot(settings);
+  appendInput(a,"你好");
+  const prefix = structuredClone(a.context);
+  appendInput(a,"确认什么进度？",undefined,{ replyTo:{kind:"session", id:"work-private-id", title:"本轮指定会话"} });
+  assert.deepEqual(a.context.slice(0,-1), prefix);
+  assert.deepEqual(packet(a).reference,{kind:"session",title:"本轮指定会话"});
+  assert.doesNotMatch(JSON.stringify(a.context), /work-private-id|sessions|projects|directResult/);
+});
+
+test("contextual routing uses the user's recent topic, not the latest receipt or a model ID", async () => {
+  const { buildRouting, routePacket } = await import("../src/bots/routing.ts");
+  const a = { ...task(), id:"a", title:"旧表格报告", phase:"done" };
+  const b = { ...task(), id:"b", title:"新网页验证", phase:"waiting" };
+  const bot = { selected:"b", tasks:[a,b], lines:[
+    { id:"u", role:"user", text:"旧表格报告状态？", topicTask:"a" },
+    { id:"p", role:"assistant", text:"这段工作内容不能离开工作会话", task:"b" },
+  ] };
+  const propose = '{ "action":"continue", "threadId":"b", "title":"补充" }';
+  const followUp = (input, value = bot, reply) => decide(propose, input, b, reply, buildRouting(value,input));
+  assert.equal(followUp("刚才那个补充一项").threadId, "a");
+  assert.equal(followUp("再补充一项", bot, { kind:"task", id:"b", title:b.title }).threadId, "b");
+  assert.equal(followUp("另开一个会话补充一项").action,"start");
+  assert.equal(followUp("先聊聊，不要执行").action,"chat");
+  assert.equal(followUp("请不要继续旧表格报告").action,"chat");
+  assert.deepEqual(followUp("继续加一项",{...bot,lines:[]}).choices.map(c=>c.id),["b","a"]);
+  assert.equal(followUp("在「找不到」会话里继续测试").action,"chat");
+  assert.deepEqual(routePacket(buildRouting(bot,"刚才那个补充一项")),[{title:a.title,status:"done"}]);
+  assert.equal(followUp("继续加一项",{tasks:[],lines:[]}).action,"chat");
+  assert.equal(followUp("请独立生成邮件",{...bot,tasks:[a],lines:[]}).action,"chat");
+});
+
+test("stored human topic can outlive the bounded tail without overriding a newer human turn", () => {
+  const old = {...task(), id:"one", title:"第一件工作"}, latest = {...task(), id:"two", title:"另一件工作"};
+  const bot = newBot(settings);
+  bot.tasks.push(old, latest);
+  bot.lines.push({id:"human", role:"user", text:"第一件工作的结果？", topicTask:"one"});
+  bot.lastHumanTurn = latestVisibleHumanTurn(bot);
+  assert.deepEqual(bot.lastHumanTurn,{id:"human",task:"one"});
+  bot.lines = Array.from({length:32},(_,i)=>({id:"passive"+i,role:"assistant",task:"two",text:"自动回执"}));
+  assert.equal(buildRouting(bot,"刚才那个补充回归检查").target?.id,"one");
+  bot.lines.push({id:"preference",role:"user",preference:true,text:"叫我松"});
+  assert.equal(buildRouting(bot,"刚才那个补充回归检查").target?.id,"one");
+  bot.lines.push({id:"new",role:"user",text:"只是闲聊"});
+  assert.equal(buildRouting(bot,"刚才那个补充回归检查").target,undefined);
+});
+
+test("v2 dual-format nova-action block, brief/acceptance handoff, and MatterNote receipts", () => {
+  const b = newBot(settings);
+  const replyWithBlock = `好的，我先整理了改动范围。\n\n\`\`\`nova-action\n{"action":"start","title":"修复登录态刷新","brief":"检查 auth.ts 中 token 过期逻辑","acceptance":"单测全部通过"}\n\`\`\``;
+  const d = decide(replyWithBlock, "帮我修复登录态刷新的 bug", b);
+  assert.equal(d.action, "start");
+  assert.equal(d.title, "修复登录态刷新");
+  assert.equal(d.brief, "检查 auth.ts 中 token 过期逻辑");
+  assert.equal(d.acceptance, "单测全部通过");
+
+  const wt = workInput("帮我修复登录态刷新的 bug", d.brief, d.acceptance);
+  assert.match(wt, /任务简报/);
+  assert.match(wt, /检查 auth\.ts 中 token 过期逻辑/);
+  assert.match(wt, /验收标准：单测全部通过/);
+
+  // Plain-text CLI reply without nova-action stays chat
+  const plain = decide("我看过 auth.ts 了，核心问题是 refresh 锁没有释放。", "帮我看下 auth.ts", b);
+  assert.equal(plain.action, "chat");
+  assert.match(plain.reply, /refresh 锁/);
+
+  // applyReport updates task.lastReceipt and bot.matterNotes without polluting bot.context
+  const t = target("t-v2", "修复登录态刷新");
+  t.phase = "running";
+  b.tasks.push(t);
+  applyReport(b, t, { id: 1, reason: "end_turn", answer: "结果：已修复 token 刷新锁\n验证：npm test 全部通过" });
+  assert.equal(b.context.length, 0);
+  assert.equal(t.lastReceipt?.result, "已修复 token 刷新锁");
+  assert.ok(b.matterNotes?.["t-v2"]?.summary.includes("已修复 token 刷新锁"));
+
+  // Next user turn injects matterNotes and recentReceipts into context payload
+  appendInput(b, "顺便检查下登出逻辑");
+  const pkt = JSON.parse(b.context.at(-1).content);
+  assert.ok(Array.isArray(pkt.matterNotes) && pkt.matterNotes.length === 1);
+  assert.ok(Array.isArray(pkt.recentReceipts) && pkt.recentReceipts.length === 1);
+});
+
+test("ask action, polite action questions, short approvals, trailing prose, and DSML stripping work cleanly", () => {
+  const askRaw = `先确认一下分支。\n\n\`\`\`nova-action\n{"action":"ask","reply":"请选择目标分支","form":{"title":"确认分支","fields":[{"id":"branch","label":"分支","kind":"radio","options":["develop","main"]}]}}\n\`\`\``;
+  const asked = decide(askRaw, "帮我发布一下");
+  assert.equal(asked.action, "chat");
+  assert.equal(asked.reply, "请选择目标分支");
+  assert.equal(asked.form?.fields[0]?.id, "branch");
+
+  const startWithProse = `这个问题涉及多处改动，我开个工作会话专门处理。\n\n\`\`\`nova-action\n{"action":"start","title":"修复 Bot 派单","brief":"修 terminalMenuId 与审批白名单"}\n\`\`\`\n\n完成后我会把结果发回来。`;
+  for (const input of ["做", "行", "好的", "OK", "用deepseek", "能帮我把这个问题修一下吗？", "可以帮我重构一下这里吗？"]) {
+    const d = decide(startWithProse, input);
+    assert.equal(d.action, "start", input);
+    assert.equal(d.title, "修复 Bot 派单");
+    assert.match(d.reply ?? "", /我开个工作会话专门处理/);
+    assert.match(d.reply ?? "", /完成后我会把结果发回来/);
+  }
+
+  // Raw DSML markup and in-progress nova-action fences must never leak into chat text or live preview.
+  const leaked = "先读下配置。\n< | | DSML | | calls>\n< | | DSML | | invoke name=\"bot_read_file\">\n< | | DSML | | parameter name=\"path\" string=\"true\">package.json</ | | DSML | | parameter>\n</ | | DSML | | invoke>\n</ | | DSML | | calls>";
+  assert.equal(publicText(leaked), "先读下配置。");
+
+  const streaming = "好的，我来安排一个工作会话。\n\n```nova-action\n{\"action\":\"start\",\"title\":\"未写完";
+  assert.equal(stripLiveActionFence(streaming), "好的，我来安排一个工作会话。");
 });

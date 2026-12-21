@@ -228,7 +228,7 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
   assert.ok(stats);
   assert.ok(hasUsage);
   const code = transformSync(`const ${hasUsage.getText(file)}; const view = ${stats.getText(file)};`, { loader: "tsx", jsxFactory: "h", jsxFragment: "Fragment", target: "esnext" }).code;
-  const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", `${code}; return view;`);
+  const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", "historyCacheLabel", `${code}; return view;`);
   const h = (tag, props, ...children) => typeof tag === "function" ? tag({ ...props, children }) : children.join("");
   const Show = ({ when, children, fallback }) => when ? children.map(child => typeof child === "function" ? child(() => when) : child).join("") : fallback ?? "";
   for (const running of [true, false]) for (const used of [null, 0, 128000]) for (const limit of [null, 1000000]) for (const cached of [false, true]) {
@@ -237,7 +237,7 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
     const context = `上下文 ${used ?? "—"}/${limit ?? "—"}`;
     for (const waiting of [false, true]) for (const total of [0, 120]) {
       const sessionUsage = { rawTokens: () => total, tokens: () => total, costText: () => " · $0.50", title: () => "会话用量" };
-      const text = render({ sessionUsage }, h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting ? "等待结果" : "", String, String);
+      const text = render({ sessionUsage }, h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting ? "等待结果" : "", String, String, () => "缓存命中率（当前会话累计）");
       const base = running ? `1:23·${context}·${waiting ? "等待结果" : "≈35 tok/s"}` : context;
       assert.equal(text, `${base}${cache ? "·50.0%" : running ? "·—%" : ""}${total ? "·120 tokens · $0.50" : ""}`);
     }
@@ -314,16 +314,62 @@ test("空闲子 Agent 重新打开时校准快照，显示后台追加的排队�
   assert.equal(skipRefresh({ subagent: false }, true, true, new Set(), "ordinary"), false);
 });
 
-test("过期缓存不先上屏：等一次权威快照，旧尾巴不会在切过去后原地跳一下", () => {
-  const expression = store.match(/const staleCache = ([^\n]+);/)[1];
-  const staleCache = new Function("cached", "staleThreadSnapshots", "id", `return ${expression};`);
-  assert.equal(staleCache(undefined, new Set(), "x"), false, "缓存未命中走冷启动");
-  assert.equal(staleCache({ subagent: true }, new Set(), "x"), true, "分身每次都校准快照");
-  assert.equal(staleCache({ subagent: false }, new Set(["x"]), "x"), true, "后台跑过的会话缓存已过期");
-  assert.equal(staleCache({ subagent: false }, new Set(["y"]), "x"), false, "未过期缓存仍然立即上屏");
-  // 过期缓存必须同时跳过“清屏”和“立即上屏”，否则会先画旧尾巴再被替换。
-  assert.match(store, /if \(switching && \(!cached \|\| staleCache\)\) \{/);
-  assert.match(store, /if \(cached && !staleCache\) \{/);
+test("切换时不画过期缓存，同会话静默校准保留内容和折叠", async () => {
+  const source = store.slice(store.indexOf("export async function openThread("), store.indexOf("export function closeThread("));
+  const noop = () => {};
+  const oldItem = { id: 1, text: "原来正在阅读的消息" };
+  const cacheItem = { id: 2, text: "缓存消息" };
+  const hostItem = { id: 3, text: "权威消息" };
+
+  for (const [label, currentId, cacheState, options, before, resetBefore, final, resetFinal] of [
+    ["冷切换", "old", "none", undefined, [], true, [hostItem], true],
+    ["过期", "old", "stale", undefined, [], true, [hostItem], true],
+    ["分身", "old", "subagent", undefined, [], true, [hostItem], true],
+    ["仍在运行", "old", "running", undefined, [], true, [hostItem], true],
+    ["新鲜缓存", "old", "fresh", undefined, [cacheItem], true, [cacheItem], true],
+    ["普通重开", "target", "fresh", undefined, [cacheItem], true, [hostItem], true],
+    ["重连有缓存", "target", "fresh", { viewOnly: true, refreshVisible: true }, [oldItem], false, [hostItem], false],
+    ["重连无缓存", "target", "none", { viewOnly: true, refreshVisible: true }, [oldItem], false, [hostItem], false],
+    ["刷新不可串会话", "old", "fresh", { viewOnly: true, refreshVisible: true }, [cacheItem], true, [cacheItem], true],
+  ]) {
+    const target = { id: "target", agentKind: "lyra", items: [hostItem] };
+    const cached = cacheState === "none" ? undefined : { ...target, subagent: cacheState === "subagent", items: [cacheItem] };
+    const state = {
+      currentId, items: [oldItem], expanded: { "thought-1": true }, loadingThread: false, threadLoadError: null,
+      unreadTurns: {}, running: { target: cacheState === "running" }, threads: [target],
+    };
+    let finish;
+    let reads = 0;
+    const heldReply = new Promise(resolve => { finish = resolve; });
+    const deps = {
+      state, hostWindowTabs: () => false, markThreadSwitchStart: noop, setUnreadTurns: noop,
+      flushPendingStreamUpdates: noop, flushPendingPaneDeltas: noop, rememberCurrentThreadSnapshot: noop,
+      discardPendingStreamUpdates: noop, traceThreadSwitch: noop, visibleThreadIdsForReport: noop,
+      paneThreads: {}, isPendingThreadId: () => false, visiblePaneThreadIds: new Set(), staleThreadSnapshots: new Set(cacheState === "stale" ? ["target"] : []),
+      threadSnapshots: new Map(), liveUsageByThread: new Map(),
+      getThreadSnapshot: () => cached, setState: fn => fn(state), flush: fn => fn(), resetExpanded: () => { state.expanded = {}; },
+      showThreadSnapshot: (thread, loading) => { state.currentId = thread.id; state.items = thread.items; state.loadingThread = loading; },
+      api: { reportActivity: async () => {}, getThreadView: () => { reads++; return heldReply; } },
+      rememberThreadSnapshot: noop, ensureModelOptions: noop, applyOp: noop,
+      showToast: label => assert.fail(label),
+    };
+    const open = new Function(...Object.keys(deps), `let openThreadRequest = 0, switchTraceStart = 0, lastActivityReport = 0, snapshotToolUpdates;
+${js(source.replace("export ", ""))}
+return openThread;`)(...Object.values(deps));
+    const pending = open("target", options);
+    assert.equal(state.currentId, "target", label);
+    assert.deepEqual(state.items, before, label);
+    assert.equal(state.loadingThread, before.length === 0, label);
+    assert.deepEqual(state.expanded, resetBefore ? {} : { "thought-1": true }, label);
+    await new Promise(setImmediate);
+    assert.equal(reads, final[0] === cacheItem ? 0 : 1, label);
+    assert.deepEqual(state.items, before, `${label}：等待权威快照期间不得显示旧缓存`);
+    finish(target);
+    await pending;
+    assert.deepEqual(state.items, final, label);
+    assert.deepEqual(state.expanded, resetFinal ? {} : { "thought-1": true }, label);
+    assert.equal(state.loadingThread, false, label);
+  }
 });
 
 test("多 stage 同链反复切换复用导航列表，新增阶段后更新，断链和成环不挂起", () => {
@@ -369,9 +415,9 @@ test("search reveal waits for bottom-follow state to commit and ignores a depart
   createRoot(dispose => {
     t.after(dispose);
     const st = { get currentId() { return id(); }, loadingThread: false };
-    new Function('createEffect', 'searchReveal', 'setSearchReveal', 'state', 'threadId', 'view', 'transcriptReady', 'previewItems', 'cancelBottomFollow', 'transcriptRef', source)(
+    new Function('createEffect', 'searchReveal', 'setSearchReveal', 'state', 'threadId', 'view', 'transcriptReady', 'previewItems', 'cancelBottomFollow', 'transcriptRef', 'revealOlderThreadItem', 'let revealGeneration = 0;\n' + source)(
       createEffect, hit, setHit, st, () => st.currentId, { loadingThread: () => st.loadingThread }, () => true, () => null,
-      () => { setFollowing(false); }, { revealMatch(...args) { assert.equal(following(), false); calls.push(args); } });
+      () => { setFollowing(false); }, { revealMatch(...args) { assert.equal(following(), false); calls.push(args); } }, async () => true);
   });
   flush(() => setHit({ threadId: 'a', itemId: 42, query: 'target' }));
   await new Promise(setImmediate);

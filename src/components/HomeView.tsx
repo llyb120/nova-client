@@ -27,7 +27,6 @@ import {
   refreshSlashCommands,
   resolveAvailableModel,
   roamingPeers,
-  setHeadlessBrowserEnabled,
   state,
   takePendingNewSessionSeed,
 } from "../store";
@@ -70,24 +69,6 @@ import { TypewriterText } from "./TypewriterText";
 
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
-
-/** 开关图标：斜切轨道 + 语义小图标；开启态由 `input:checked ~` 在 CSS 里换色并推动滑块 */
-function BrowserSwitchGlyph() {
-  return (
-    <>
-      <svg class="switch-glyph" width="22" height="13" viewBox="0 0 22 13" aria-hidden="true">
-        <g transform="skewX(-13)">
-          <rect class="switch-track" x="3.4" y="1" width="17.5" height="11" rx="1.2" />
-          <rect class="switch-thumb" x="4.4" y="2.6" width="5" height="7.8" rx="0.8" />
-        </g>
-      </svg>
-      <svg class="switch-mark" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-        <rect x="1.6" y="2.4" width="8.8" height="7.2" rx="1" />
-        <path d="M1.6 5.2h8.8" />
-      </svg>
-    </>
-  );
-}
 
 /** codex 风格草稿首页：输入任务 + 选择项目/模型/模式，回车即开干 */
 export interface ProfileEditor {
@@ -1126,19 +1107,6 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
             />
           </div>
           <div class="composer-bar">
-            <label
-              class="pill composer-auto"
-              title="智能双引擎浏览器：开启后同时支持真实 Chrome 已有标签与后台无头预览（无头画面可一键「切到有头」打开真实 Chrome 并切换 AI 控制）；关闭则为纯有头模式，不启动无头进程"
-            >
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label="无头浏览器（双引擎智能模式）"
-                checked={!!state.settings?.headlessBrowserEnabled}
-                onChange={(e) => setHeadlessBrowserEnabled(e.currentTarget.checked)}
-              />
-              <BrowserSwitchGlyph />
-            </label>
             <Show when={!simpleMode()}>
             <ProjectPicker
               value={cwd()}

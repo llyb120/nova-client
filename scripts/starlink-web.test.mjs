@@ -300,6 +300,65 @@ test("WebStarlinkClient supports cookie-auth connect and multiplexes invoke, raw
   assert.equal(client.isActive(), false);
 });
 
+test("paired history shares SQLite search hits without listing a native private Bot brain",
+  { skip: !process.env.NOVA_HISTORY_FIXTURE, timeout: 15000 }, async t => {
+  const { spawn } = await import("node:child_process");
+  const { createInterface } = await import("node:readline");
+  const native=spawn(process.env.NOVA_HISTORY_FIXTURE,[],{stdio:["pipe","pipe","inherit"]});
+  const pending=[];
+  const lines=createInterface({input:native.stdout});
+  lines.on("line",line=>{
+    const next=pending.shift();
+    if (!next) return;
+    const result=JSON.parse(line);
+    if (result.error) next.reject(Error(result.error)); else next.resolve(result.ok);
+  });
+  const ipc=(cmd,args={})=>new Promise((resolve,reject)=>{
+    pending.push({resolve,reject});native.stdin.write(JSON.stringify({cmd,args})+"\n");
+  });
+  native.on("error",error=>{for (const req of pending.splice(0)) req.reject(error);});
+  t.after(()=>{native.stdin.end();lines.close();});
+  const token="sl1_0123456789abcdef0123456789abcdef";
+  const relay=createStarlinkRelayServer({hostToken:"history-fixture-host"});
+  await new Promise(resolve=>relay.listen(0,"127.0.0.1",resolve));
+  const port=relay.address().port;
+  t.after(()=>{relay.closeAllConnections?.();relay.close();});
+  let ready;
+  const hostReady=new Promise(resolve=>{ready=resolve;});
+  const host=await connectRawWs(port,"/v2/starlink/host",{
+    Authorization:"Bearer history-fixture-host","X-Starlink-Pairing":token,
+    "X-Relay-Version":"0.1.999","X-Relay-Device":"history-host",
+  },{onFrame(frame){
+    if(frame.op==="host.ready") ready();
+    if(frame.op==="invoke"){
+      void ipc(frame.cmd,frame.payload).then(data=>host.ws.send({op:"invoke.res",id:frame.id,
+        clientId:frame.clientId,kind:"json",ok:true,data:JSON.stringify(data)}),
+      error=>host.ws.send({op:"invoke.res",id:frame.id,clientId:frame.clientId,ok:false,error:String(error)}));
+    }
+  }});
+  t.after(()=>host.socket.destroy());await hostReady;
+  const paired=await fetch(`http://127.0.0.1:${port}/starlink/login`,{method:"POST",body:new URLSearchParams({token}),redirect:"manual"});
+  assert.equal(paired.status,303);
+  const auth=paired.headers.get("set-cookie").split(";")[0];
+  const replies=new Map();let readyClient;
+  const clientReady=new Promise(resolve=>{readyClient=resolve;});
+  const viewer=await connectRawWs(port,"/v2/starlink/client",{Cookie:auth},{onFrame(frame){
+    if(frame.op==="ready") readyClient();
+    if(frame.op==="invoke.res") { replies.get(frame.id)?.(frame);replies.delete(frame.id); }
+  }});
+  t.after(()=>viewer.socket.destroy());await clientReady;
+  let request=0;
+  const invoke=(cmd,payload)=>new Promise(resolve=>{
+    const id=++request;replies.set(id,resolve);viewer.ws.send({op:"invoke",id,cmd,payload});
+  }).then(frame=>{assert.equal(frame.ok,true,frame.error);return JSON.parse(frame.data);});
+  for (const showAutomationMcpSessions of [false,true]){
+    assert.deepEqual(await invoke("list_threads",{showAutomationMcpSessions}),["history-a","history-b"]);
+    assert.deepEqual(await invoke("search_threads",{query:"共同检索词",showAutomationMcpSessions}),["history-a"]);
+  }
+  assert.deepEqual(await invoke("search_threads",{query:"private-synthetic-only"}),[]);
+  assert.equal((await ipc("get_thread",{threadId:"history-private-brain"})).acpSessionId,"private-resume-id");
+});
+
 test("pure-relay server relays frontend via Host web.asset with (version, path) cache and Cookie WS auth", async () => {
   const relay = createStarlinkRelayServer({ hostToken: "pure-relay-tok" });
   await new Promise((resolve) => relay.listen(0, "127.0.0.1", resolve));
@@ -620,4 +679,250 @@ test("cookie relay rejects cross-origin form and websocket requests", async t =>
   });
   assert.equal(same.status, 401);
   assert.equal(same.headers.get("set-cookie"), null);
+});
+
+async function loadAttachmentNormalizeModule() {
+  const result = await build({
+    entryPoints: [path.resolve("src/attachmentNormalize.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+  });
+  const code = result.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+  return import(dataUrl);
+}
+
+async function loadWebFilesModule() {
+  const result = await build({
+    entryPoints: [path.resolve("src/starlink/webFiles.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+  });
+  const code = result.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+  return import(dataUrl);
+}
+
+function installMockMobileLifecycle(t) {
+  const winListeners = new Map();
+  const docListeners = new Map();
+  let visibilityState = "visible";
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.window = {
+    location: { origin: "https://relay.test" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of [...(winListeners.get(type) ?? [])]) fn(event);
+    },
+  };
+  globalThis.document = {
+    get visibilityState() { return visibilityState; },
+    setVisibility(next) { visibilityState = next; },
+    querySelector() { return null; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of [...(docListeners.get(type) ?? [])]) fn(event);
+    },
+  };
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window; else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document; else globalThis.document = prevDocument;
+  });
+  return { window: globalThis.window, document: globalThis.document };
+}
+
+test("mobile foreground resume probes half-open WS_OPEN socket and forces reconnect on timeout", { timeout: 5000 }, async t => {
+  const { document } = installMockMobileLifecycle(t);
+  const sockets = [];
+  const client = new mod.WebStarlinkClient(() => {
+    const ws = {
+      sent: [],
+      readyState: 1,
+      closed: false,
+      send(data) { this.sent.push(JSON.parse(data)); },
+      close() { this.closed = true; this.readyState = 3; },
+    };
+    sockets.push(ws);
+    queueMicrotask(() => ws.onmessage?.({ data: JSON.stringify({ op: "ready", targetId: "mobile-host" }) }));
+    return ws;
+  }, { livenessTimeoutMs: 60 });
+  t.after(() => client.disconnect());
+  await client.connect("https://relay.test");
+  client.subscribe("terminal:agy-turns");
+  const states = [];
+  const reconnected = new Promise(resolve => client.onStatusChange(status => {
+    states.push(status.state);
+    if (states.includes("reconnecting") && status.state === "connected") resolve();
+  }));
+  // 模拟手机切后台后回到前台，原 WebSocket 处于半开（readyState=1 但不再回包）。
+  document.setVisibility("hidden");
+  document.dispatch("visibilitychange");
+  document.setVisibility("visible");
+  document.dispatch("visibilitychange");
+  await reconnected;
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[0].closed, true);
+  assert.ok(sockets[0].sent.some(f => f.op === "invoke" && f.cmd === "starlink_ping"));
+  assert.ok(states.includes("reconnecting"));
+  assert.equal(client.getStatus().state, "connected");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(sockets[1].sent.some(f => f.op === "subscribe" && f.event === "terminal:agy-turns"));
+});
+
+test("mobile foreground resume keeps socket alive when host replies to starlink_ping (new or legacy error)", { timeout: 5000 }, async t => {
+  const { window, document } = installMockMobileLifecycle(t);
+  const sockets = [];
+  let pingReplyMode = "ok";
+  const client = new mod.WebStarlinkClient(() => {
+    const ws = {
+      sent: [],
+      readyState: 1,
+      closed: false,
+      send(data) {
+        const frame = JSON.parse(data);
+        this.sent.push(frame);
+        if (frame.op === "invoke" && frame.cmd === "starlink_ping") {
+          queueMicrotask(() => ws.onmessage?.({
+            data: JSON.stringify(
+              pingReplyMode === "ok"
+                ? { op: "invoke.res", id: frame.id, ok: true, kind: "json", data: "true" }
+                : { op: "invoke.res", id: frame.id, ok: false, error: "Starlink 控制命令不能在远端执行" },
+            ),
+          }));
+        }
+      },
+      close() { this.closed = true; this.readyState = 3; },
+    };
+    sockets.push(ws);
+    queueMicrotask(() => ws.onmessage?.({ data: JSON.stringify({ op: "ready", targetId: "mobile-host" }) }));
+    return ws;
+  }, { livenessTimeoutMs: 80 });
+  t.after(() => client.disconnect());
+  await client.connect("https://relay.test");
+
+  // 1) 新主机返回 ok: true
+  document.setVisibility("hidden");
+  document.dispatch("visibilitychange");
+  document.setVisibility("visible");
+  document.dispatch("visibilitychange");
+  await new Promise(resolve => setTimeout(resolve, 130));
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].closed, false);
+
+  // 2) 旧主机返回 invoke.res ok: false，同样证明连接存活，不误断线
+  pingReplyMode = "legacy-err";
+  window.dispatch("pageshow", { persisted: true });
+  await new Promise(resolve => setTimeout(resolve, 130));
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].closed, false);
+  assert.equal(sockets[0].sent.filter(f => f.cmd === "starlink_ping").length, 2);
+});
+
+test("mobile foreground resume abandons socket stuck in CONNECTING and reconnects immediately", { timeout: 5000 }, async t => {
+  const { document } = installMockMobileLifecycle(t);
+  const sockets = [];
+  const client = new mod.WebStarlinkClient(() => {
+    const idx = sockets.length;
+    const ws = {
+      sent: [],
+      readyState: idx === 1 ? 0 : 1, // 第二次连接模拟停在 CONNECTING
+      closed: false,
+      send(data) { this.sent.push(JSON.parse(data)); },
+      close() { this.closed = true; this.readyState = 3; },
+    };
+    sockets.push(ws);
+    if (idx !== 1) {
+      queueMicrotask(() => ws.onmessage?.({ data: JSON.stringify({ op: "ready", targetId: "mobile-host" }) }));
+    }
+    return ws;
+  }, { livenessTimeoutMs: 60 });
+  t.after(() => client.disconnect());
+  await client.connect("https://relay.test");
+  // 先触发一次断线进入 CONNECTING 态（由 scheduleReconnect 或强制断线模拟）
+  sockets[0].onclose?.({ code: 1006 });
+  // 模拟立即回到前台拉起第二条（卡在 CONNECTING），再从后台切回前台应立刻放弃它并建第三条。
+  document.setVisibility("visible");
+  document.dispatch("visibilitychange");
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[1].readyState, 0);
+  const recovered = new Promise(resolve => client.onStatusChange(status => {
+    if (status.state === "connected") resolve();
+  }));
+  document.setVisibility("hidden");
+  document.dispatch("visibilitychange");
+  document.setVisibility("visible");
+  document.dispatch("visibilitychange");
+  await recovered;
+  assert.equal(sockets.length, 3);
+  assert.equal(sockets[1].closed, true);
+  assert.equal(client.getStatus().state, "connected");
+});
+
+test("attachment normalization sniffs mobile image magic bytes and repairs extensions for native CLI paste", async () => {
+  const norm = await loadAttachmentNormalizeModule();
+  const webFiles = await loadWebFilesModule();
+
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+  const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+  const heicBytes = new Uint8Array([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63,
+    0x00, 0x00, 0x00, 0x00, 0x6d, 0x69, 0x66, 0x31, 0x68, 0x65, 0x69, 0x63,
+  ]);
+  const avifBytes = new Uint8Array([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66,
+    0x00, 0x00, 0x00, 0x00, 0x6d, 0x69, 0x66, 0x31, 0x61, 0x76, 0x69, 0x66,
+  ]);
+
+  assert.equal(norm.sniffImageMimeFromBytes(pngBytes), "image/png");
+  assert.equal(norm.sniffImageMimeFromBytes(jpgBytes), "image/jpeg");
+  assert.equal(norm.sniffImageMimeFromBytes(webpBytes), "image/webp");
+  assert.equal(norm.sniffImageMimeFromBytes(heicBytes), "image/heic");
+  assert.equal(norm.sniffImageMimeFromBytes(avifBytes), "image/avif");
+
+  // 普通文本文件即使以 <svg 开头也不能误判为图片。
+  const svgSnippet = new TextEncoder().encode("<svg><rect/></svg>");
+  assert.equal(norm.normalizeAttachmentMime("text/plain", "notes.txt", svgSnippet), "text/plain");
+  assert.equal(norm.normalizeAttachmentMime("application/octet-stream", "notes.txt", svgSnippet), "text/plain");
+  assert.equal(norm.normalizeAttachmentMime("application/octet-stream", "icon", svgSnippet), "image/svg+xml");
+
+  // 无扩展名 / 点号日期名 / jfif / svg+xml 都补齐为 CLI 原生可识别扩展名。
+  assert.equal(norm.ensureImageAttachmentName("1000012345", "image/jpeg"), "1000012345.jpg");
+  assert.equal(norm.ensureImageAttachmentName("IMG.2026.12.20", "image/png"), "IMG.2026.12.20.png");
+  assert.equal(norm.ensureImageAttachmentName("photo.jfif", "image/jpeg"), "photo.jpg");
+  assert.equal(norm.ensureImageAttachmentName("IMG_0001.HEIC", "image/jpeg"), "IMG_0001.jpg");
+  assert.equal(norm.ensureImageAttachmentName("clipboard.svg+xml", "image/svg+xml"), "clipboard.svg");
+  assert.equal(norm.ensureImageAttachmentName("shot.jpeg", "image/jpeg"), "shot.jpeg");
+
+  // 端到端通过虚拟文件句柄读取手机相册无扩展名/点号名图片。
+  const androidFile = new File([jpgBytes], "1000012345", { type: "" });
+  const androidPath = webFiles.registerVirtualFile(androidFile);
+  const androidAtt = await webFiles.readVirtualAttachment(androidPath);
+  assert.equal(androidAtt.mimeType, "image/jpeg");
+  assert.equal(androidAtt.name, "1000012345.jpg");
+  assert.equal(androidAtt.data, Buffer.from(jpgBytes).toString("base64"));
+
+  const dottedFile = new File([pngBytes], "IMG.2026.12.20", { type: "application/octet-stream" });
+  const dottedPath = webFiles.registerVirtualFile(dottedFile);
+  const dottedAtt = await webFiles.readVirtualAttachment(dottedPath);
+  assert.equal(dottedAtt.mimeType, "image/png");
+  assert.equal(dottedAtt.name, "IMG.2026.12.20.png");
+  assert.equal(dottedAtt.data, Buffer.from(pngBytes).toString("base64"));
 });

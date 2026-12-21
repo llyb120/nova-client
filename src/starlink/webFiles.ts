@@ -2,6 +2,8 @@
  * 浏览器端虚拟文件选择、下载与模态对话框桥接（供 Web Starlink 模式下 dialogShim 与本地命令复用）。
  */
 import { createSignal } from "solid-js";
+import { blobToNormalizedAttachment, guessMimeTypeFromName } from "../attachmentNormalize";
+import { MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
 import type { PromptImage } from "../types";
 
 export interface WebDialogFilter {
@@ -38,23 +40,7 @@ function acceptFromFilters(filters?: WebDialogFilter[]): string {
 }
 
 function guessMimeType(name: string): string {
-  const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  switch (ext) {
-    case "png": return "image/png";
-    case "jpg":
-    case "jpeg": return "image/jpeg";
-    case "gif": return "image/gif";
-    case "webp": return "image/webp";
-    case "bmp": return "image/bmp";
-    case "svg": return "image/svg+xml";
-    case "pdf": return "application/pdf";
-    case "json": return "application/json";
-    case "zip": return "application/zip";
-    case "md":
-    case "markdown": return "text/markdown";
-    case "txt": return "text/plain";
-    default: return "application/octet-stream";
-  }
+  return guessMimeTypeFromName(name);
 }
 
 export function isVirtualFilePath(path: string): boolean {
@@ -142,13 +128,10 @@ function fileToBase64(file: File): Promise<string> {
 export async function readVirtualAttachment(path: string): Promise<PromptImage> {
   const file = virtualFiles.get(path);
   if (!file) throw new Error("浏览器本地文件句柄已过期，请重新选择文件");
-  const data = await fileToBase64(file);
-  return {
-    name: file.name || "附件",
-    mimeType: file.type || guessMimeType(file.name),
-    data,
-    size: file.size,
-  };
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`附件过大：单个附件不能超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`);
+  }
+  return blobToNormalizedAttachment(file, file.name || "附件");
 }
 
 export async function readVirtualLocalFile(path: string): Promise<{ name: string; dataBase64: string }> {

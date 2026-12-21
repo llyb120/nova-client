@@ -9,6 +9,8 @@
 //!
 //! 帧格式是 `{op, clientId, ...}`；`clientId` 是唯一由中转站解释的字段（定向/广播）。
 
+pub(crate) mod bots;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -66,6 +68,8 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "starlink_connect",
     "starlink_disconnect",
     "starlink_publish_window_tabs",
+    "starlink_claim_bot",
+    "starlink_finish_bot",
     "starlink_claim_tab_edit",
     "starlink_finish_tab_edit",
     "starlink_set_host_enabled",
@@ -986,6 +990,7 @@ enum TabAction {
     Close,
     Pin { pinned: bool },
     Move { anchor: String, after: bool },
+    ResumeTerminal { mode: crate::settings::TerminalMenuMode, binding: Option<String> },
 }
 
 // Only dispatch_invoke can enqueue edits. The main WebView resolves open
@@ -1037,6 +1042,17 @@ async fn request_tab_edit(
     host: &StarlinkHost, app: &AppHandle, client: &str, payload: Value,
 ) -> Result<(), String> {
     let tab: TabEdit = serde_json::from_value(payload).map_err(|_| "无效的目标标签")?;
+    if let TabAction::ResumeTerminal { mode, binding } = &tab.action {
+        // Consume this connection's sequence before waiting for the PTY lock.
+        // No command, cwd, account or process ID is accepted from the viewer.
+        let window = app.get_webview("main").ok_or("目标机主窗口未就绪")?;
+        crate::workspace_terminal::require_main(&window)?;
+        host.check_tab_edit(app, client, &tab, true)?;
+        return crate::workspace_terminal::resume_starlink_pty(
+            app, &tab.thread_id, *mode, binding.as_deref(),
+            &|| host.check_tab_edit(app, client, &tab, false),
+        ).await;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let (reply, rx) = oneshot::channel();
     {
@@ -1104,6 +1120,7 @@ pub fn starlink_finish_tab_edit(
 }
 
 pub struct StarlinkHost {
+    bot_requests: Mutex<HashMap<String, bots::Pending>>,
     pending_edit: Mutex<Option<PendingTabEdit>>,
     window_tabs: Mutex<WindowTabs>,
     conn: Mutex<Option<HostConn>>,
@@ -1126,6 +1143,7 @@ impl StarlinkHost {
     fn new() -> Self {
         Self {
             window_tabs: Mutex::new(WindowTabs::new()),
+            bot_requests: Mutex::new(HashMap::new()),
             pending_edit: Mutex::new(None),
             conn: Mutex::new(None),
             pairing: Mutex::new(None),
@@ -1433,6 +1451,7 @@ impl StarlinkHost {
                 *slot = None;
             }
         }
+        self.clear_bot_client(client_id);
         let dropped: Vec<u32> = {
             let channels = self.channels.lock().unwrap();
             channels
@@ -1578,6 +1597,7 @@ impl StarlinkHost {
             result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx) => result,
         };
         *self.conn.lock().unwrap() = None;
+        self.bot_requests.lock().unwrap().clear();
         *self.pending_edit.lock().unwrap() = None;
         *self.window_tabs.lock().unwrap() = WindowTabs::new();
         self.relay_binary.store(false, Ordering::Relaxed);
@@ -1658,6 +1678,26 @@ impl StarlinkHost {
                                     }
                                 }
                                 "invoke" => {
+                                    if frame["cmd"] == "host_bot_request" {
+                                        let client = frame["clientId"].as_str().unwrap_or_default().to_owned();
+                                        let host = self.clone();
+                                        let session = host.client_caps(&client).tabs.id;
+                                        let app = app.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            host.dispatch_bot(&app, &client, session, frame).await;
+                                        });
+                                        continue;
+                                    }
+                                    // `starlink_ping`：移动端切回前台时的连接活性探针，同步内联回复，不经 webview 且无副作用。
+                                    if frame.get("cmd").and_then(Value::as_str) == Some("starlink_ping") {
+                                        let client_id = frame.get("clientId").and_then(Value::as_str).unwrap_or_default();
+                                        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                                        let _ = self.send(
+                                            client_id,
+                                            json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": "true"}),
+                                        );
+                                        continue;
+                                    }
                                     // `report_activity` 同步内联处理：
                                     //   1) 严格保证先于紧随其后的 `send_prompt` / `get_thread_view` 生效，绝不竞态丢首段流式输出；
                                     //   2) 按 clientId 独立登记在 `client_active_threads`，不覆盖本机主窗口的 `active_thread`；
@@ -1936,6 +1976,12 @@ async fn dispatch_invoke(
     if cmd == "vega_action" {
         return fail_text("Vega 交接仅允许在本机桌面操作".into());
     }
+    if matches!(cmd.as_str(), "bot_drive_listing" | "personal_bot_store" | "personal_bot_lightweight" | "claim_bot_input" | "bot_work_status" | "bot_inspect_session" | "bot_mark_brain_thread" | "personal_bot_summarize")
+        || !frame["payload"]["botLink"].is_null()
+        || frame["payload"]["botBrain"].as_bool() == Some(true)
+    {
+        return fail_text("请由目标机主窗口管理 Bot".into());
+    }
     if cmd == "get_host_window_tabs" {
         let mut snapshot = json!(get_host_window_tabs(app));
         if snapshot.is_object() {
@@ -1943,7 +1989,10 @@ async fn dispatch_invoke(
             if session.is_nil() {
                 return fail_text("目标窗口未连接".into());
             }
+            snapshot["personalBots"] = json!(2);
+            snapshot["personalBotIndex"] = Value::Bool(true);
             snapshot["editSession"] = Value::String(session.to_string());
+            snapshot["canResumeTerminal"] = Value::Bool(true);
         }
         return InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": snapshot.to_string()}));
     }
@@ -2120,7 +2169,7 @@ pub async fn starlink_write_local_file(
 }
 
 fn valid_event_name(event: &str) -> bool {
-    !event.is_empty()
+    event != bots::WAKE && !event.is_empty()
         && event.len() <= 128
         && event
             .bytes()
@@ -2313,7 +2362,9 @@ fn decode_ws_msg(message: Message) -> Result<Value, String> {
 }
 
 async fn read_asset(path: &str) -> Result<(String, Vec<u8>), String> {
-    const ALLOWED: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif"];
+    const ALLOWED: [&str; 11] = [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif", "tif", "tiff",
+    ];
     let file = std::path::Path::new(path);
     let extension = file
         .extension()
@@ -2338,6 +2389,7 @@ async fn read_asset(path: &str) -> Result<(String, Vec<u8>), String> {
         "svg" => "image/svg+xml".to_string(),
         "ico" => "image/x-icon".to_string(),
         "jpg" | "jpeg" => "image/jpeg".to_string(),
+        "tif" | "tiff" => "image/tiff".to_string(),
         other => format!("image/{other}"),
     };
     Ok((mime, bytes))
@@ -3004,6 +3056,34 @@ mod tests {
         assert!(serde_json::from_value::<WindowTab>(json!({
             "rootId":"a", "threadId":"a", "pinned":false, "draft":"private"
         })).is_err());
+    }
+
+    #[test]
+    fn terminal_resume_is_scoped_to_the_exact_window_and_connection() {
+        let mut snapshot = WindowTabs::new();
+        snapshot.update(vec![WindowTab {
+            root_id: "root".into(), thread_id: "stage".into(), pinned: true,
+        }], None);
+        let mut client = TabSession::new();
+        let action = json!({"kind": "resumeTerminal", "mode": "antigravity", "binding": "saved"});
+        let req = TabEdit {
+            session: client.id.to_string(), sequence: 1, action: serde_json::from_value(action.clone()).unwrap(),
+            source: snapshot.source.clone(), window: "main".into(), revision: snapshot.revision,
+            root_id: "root".into(), thread_id: "stage".into(),
+        };
+        assert!(req.validate(&snapshot).is_ok());
+        for field in ["command", "args", "cwd", "account", "ptyId"] {
+            let mut invalid = action.clone();
+            invalid[field] = json!("client-controlled");
+            assert!(serde_json::from_value::<TabAction>(invalid).is_err());
+        }
+        assert!(TabEdit { thread_id: "root".into(), ..req.clone() }.validate(&snapshot).is_err());
+        assert!(TabEdit { source: "other".into(), ..req.clone() }.validate(&snapshot).is_err());
+        assert!(client.check(&req, true).is_ok());
+        assert!(client.check(&req, true).is_err());
+        assert!(TabSession::new().check(&req, false).is_err());
+        snapshot.update(vec![], None);
+        assert!(req.validate(&snapshot).is_err());
     }
 
     #[test]

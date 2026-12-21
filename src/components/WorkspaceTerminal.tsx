@@ -1,6 +1,8 @@
 import { createEffect, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { canStartHistoryTerminal, hostWindowTarget } from "../starlink/windowTabs";
+import { state } from "../store";
+import { holdTerminalPromptQueue } from "../terminalPromptQueue";
+import { canStartHistoryTerminal, savedCli, editHostTab, hostTabSession, hostWindowTabs, hostWindowTarget } from "../starlink/windowTabs";
 import { isMobileViewport, isTouchDevice } from "../responsive";
 import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalKeySteps, setTerminalGroupFontSize, retryMirroredTerminal, type TerminalCliKind, type TerminalTab } from "../terminalSessions";
 import "@xterm/xterm/css/xterm.css";
@@ -46,8 +48,8 @@ function canStart(tab: TerminalTab) {
     tab.target === hostWindowTarget() && canStartHistoryTerminal(tab.threadId);
 }
 
-// Existing history outside the target strip supports an intentional start.
-// A mirrored desktop tab is attach-only even after its process exits.
+// Standalone history has no authoritative window. It retains its explicit
+// launch flow. A window-backed viewer never replaces its mirror with a creator.
 export async function confirmRemoteStart(tab: TerminalTab, cli: boolean) {
   if (!canStart(tab)) return false;
   const ok = await confirm(cli
@@ -59,13 +61,83 @@ export async function confirmRemoteStart(tab: TerminalTab, cli: boolean) {
 }
 
 export function RemoteTerminalNotice(props: { tab: TerminalTab; cli?: boolean; start: () => void }) {
+  const [busy, setBusy] = createSignal(false);
+  const [failure, setFailure] = createSignal("");
+  let disposed = false;
+  onCleanup(() => { disposed = true; });
+  const recovery = () => {
+    const { threadId, target } = props.tab;
+    const snapshot = hostWindowTabs();
+    if (!threadId || !target || target !== hostWindowTarget() || props.tab.disposed ||
+        props.tab.mirrorState() !== "missing" || !snapshot?.canResumeTerminal || !hostTabSession()) return;
+    const item = snapshot.tabs.find(t => t.threadId === threadId);
+    const meta = state.threads.find(t => t.id === threadId);
+    const cfg = meta?.terminalConfig;
+    if (!item || !meta?.terminalThread || !cfg || meta.roamingRole === "guest" || meta.subagent) return;
+    const mode = cfg.mode ?? "command";
+    if (mode === "command") {
+      if (props.cli || cfg.initCommand?.trim() || cfg.args?.length) return;
+      return { snapshot, item, mode, binding: null };
+    }
+    const cli = savedCli(meta);
+    if (props.cli && cli) return { snapshot, item, mode: cli.mode, binding: cli.binding };
+  };
+  const resume = async () => {
+    const plan = recovery();
+    if (busy() || !plan) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      const ok = await confirm(props.cli
+        ? "将在目标电脑上按原配置恢复这条 CLI 会话。已有进程将直接连接，不会重发之前的输入。"
+        : "原 Shell 进程已退出。将在目标电脑上的同一标签启动新 Shell，不会重放之前的命令。", {
+        title: props.cli ? "恢复目标机 CLI" : "启动目标机终端", kind: "warning",
+        okLabel: "确认启动", cancelLabel: "取消",
+      });
+      if (!ok || disposed) return;
+      const current = recovery();
+      if (current?.snapshot !== plan.snapshot || current.mode !== plan.mode || current.binding !== plan.binding) {
+        setFailure("目标标签或连接已变化，请重新确认");
+        return;
+      }
+      const { rootId, threadId } = plan.item;
+      if (props.cli) holdTerminalPromptQueue(threadId);
+      await editHostTab(plan.snapshot, rootId, threadId, {
+        kind: "resumeTerminal", mode: plan.mode, binding: plan.binding,
+      });
+      if (!disposed && props.tab.mirrorState() === "missing") retryMirroredTerminal(props.tab);
+    } catch (error) {
+      if (!disposed) setFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (!disposed) setBusy(false);
+    }
+  };
+  const label = () => {
+    if (failure()) return failure();
+    if (busy()) return "正在请求目标机启动终端…";
+    if (props.tab.mirrorState() === "ambiguous") return "无法确定对应的终端，请在目标电脑检查";
+    if (props.tab.mirrorState() === "offline") return "暂时无法连接目标机终端";
+    if (!recovery() && !canStart(props.tab)) {
+      const snapshot = hostWindowTabs();
+      if (!snapshot?.canResumeTerminal) return "目标机终端未运行，请在目标电脑启动后重连";
+      if (!snapshot.tabs.some(t => t.threadId === props.tab.threadId)) return "目标机终端未运行，请先打开对应的目标标签";
+      if (!props.cli) return "目标机终端未运行，自定义启动命令需在目标电脑确认";
+      return "目标机终端未运行，缺少可续接的原会话或账号绑定。可查看历史，或在目标电脑确认后重连。";
+    }
+    return props.cli ? "目标机终端未运行，可查看会话记录" : "目标机终端未运行";
+  };
   return <div class="remote-terminal-notice" role="status">
-    <span>{props.tab.mirrorState() === "ambiguous" ? "无法确定对应的终端，请在目标电脑检查" :
-      props.tab.mirrorState() === "offline" ? "暂时无法连接目标机终端" :
-      props.cli ? "目标机终端未运行，可查看会话记录" : "目标机终端未运行"}</span>
-    <button type="button" class="btn secondary" onClick={() => retryMirroredTerminal(props.tab)}>重连终端</button>
-    <Show when={canStart(props.tab)}>
-      <button type="button" class="btn secondary" onClick={props.start}>{props.cli ? "恢复 CLI 会话" : "启动新终端"}</button>
+    <span>{label()}</span>
+    <button type="button" class="btn secondary" disabled={busy()} title="仅连接已有进程，不启动终端"
+      onClick={() => retryMirroredTerminal(props.tab)}>重连终端</button>
+    <Show when={recovery()} fallback={
+      <Show when={canStart(props.tab)}>
+        <button type="button" class="btn secondary" onClick={props.start}>{props.cli ? "恢复 CLI 会话" : "启动新终端"}</button>
+      </Show>
+    }>
+      <button type="button" class="btn primary" disabled={busy()} onClick={() => void resume()}>
+        {props.cli ? "恢复目标机 CLI" : "启动目标机终端"}
+      </button>
     </Show>
   </div>;
 }

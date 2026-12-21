@@ -41,6 +41,7 @@ interface HtmlTranscriptProps {
   positions?: Map<string, TranscriptPosition>;
   onScroll?: (top: number, max: number, user: boolean) => void;
   loadItems?: (ids: number[]) => Promise<void>;
+  historyPager?: { busy: boolean; failed: boolean; load: () => void };
   onBrowseDetail?: () => void;
   renderTurnExtras?: (group: Group, index: number) => JSX.Element;
   ref?: (handle: HtmlTranscriptHandle) => void;
@@ -575,8 +576,29 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         const index = at(host.scrollTop + 32);
         readingAnchor = { index, inset: host.scrollTop - offset(index) };
       }
+      const prepended = !props.preview && previous.length && groups.length > previous.length
+        && groupId(previous[0]) !== groupId(groups[0]);
+      if (prepended && readingAnchor) {
+        const stable = groupId(previous[readingAnchor.index]);
+        const index = groups.findIndex(group => stable != null &&
+          (groupId(group) === stable || group.body.some(item => item.id === stable) || group.turn?.id === stable));
+        if (index >= 0) {
+          const oldSizes = new Map(previous.map((group,i) => [groupId(group), {group,height:heights.get(i)}]));
+          heights.reset(groups.length);
+          for (let i = 0; i < groups.length; i++) {
+            const saved = oldSizes.get(groupId(groups[i]));
+            if (saved && saved.group.user?.id === groups[i].user?.id && saved.group.body.length === groups[i].body.length) {
+              heights.set(i,saved.height);
+            }
+          }
+          readingAnchor = { index, inset: readingAnchor.inset };
+          jump = detailAnchor = null;
+          measurements.clear();
+          for (const mounted of rows.keys()) unmeasured.add(mounted);
+        }
+      }
       heights.resize(groups.length);
-      for (let i = 0; i < groups.length; i++) {
+      for (let i = 0; i < groups.length && !prepended; i++) {
         const old = previous[i], next = groups[i];
         // Keep a growing turn's measured height; replacing history/preview invalidates only changed rows.
         if (old && old !== next && (old.user?.id !== next.user?.id || old.turn || next.turn)) {
@@ -601,6 +623,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           setTop(offset(saved.index) + saved.inset);
         }
         if (keepBottom) pinToBottom(true);
+        else if (readingAnchor) setTop(offset(readingAnchor.index) + readingAnchor.inset);
         updateWindow(host.scrollTop, firstContent);
         const pending = match;
         if (pending?.pending) queueMicrotask(() => {
@@ -809,6 +832,11 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     <Show when={windowLoading()}><div class="html-transcript-loading" role="status">正在加载会话…</div></Show>
     <div ref={space} class="html-transcript-space" aria-busy={windowLoading() ? "true" : "false"}
       style={{ height: `${(revision(), heights.total + TOP + BOTTOM)}px`, visibility: windowLoading() ? "hidden" : undefined }}>
+      <Show when={props.historyPager}>{pager =>
+        <button class="html-transcript-history-page" type="button" disabled={pager().busy} onClick={pager().load}>
+          {pager().busy ? "正在加载更早记录…" : pager().failed ? "较早记录加载失败 · 重试" : "查看更早记录"}
+        </button>
+      }</Show>
       <Show when={props.groups.length} fallback={
         <div
           class="html-transcript-empty"

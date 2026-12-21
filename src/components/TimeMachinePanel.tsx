@@ -60,6 +60,17 @@ export function TimeMachinePanel(props: {
   const [restoringCheckpoint, setRestoringCheckpoint] = createSignal<string | null>(null);
   const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number; node: GraphNode } | null>(null);
   const [showTimeNotes, setShowTimeNotes] = createSignal(false);
+  const [olderPrompts, setOlderPrompts] = createSignal<{ id: string; prompts: TimeMachinePrompt[] }>();
+  createEffect(() => [tid(),timeMachineChangedSignal(),view.loadingThread(),view.hasPartialHistory()] as const, ([id,,loading,partial]) => {
+    setOlderPrompts(undefined);
+    if (!id || loading || !partial) return;
+    let cancelled = false;
+    // Explicit timeline opening requires ancestral prompt ordinals; discard all other full payload once derived.
+    void api.getThread(id).then(thread => {
+      if (!cancelled) setOlderPrompts({id,prompts:thread.items.flatMap(item => item.type === "user" ? [{id:item.id,text:item.text}] : [])});
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  });
 
   let previewRequest = 0;
   let previewTimer: ReturnType<typeof setTimeout> | undefined;
@@ -159,9 +170,12 @@ export function TimeMachinePanel(props: {
       return parent;
     };
     for (const checkpoint of checkpoints) insertPath(checkpoint.prompts, checkpoint, false);
-    const currentPrompts = view.items().flatMap((item) =>
-      item.type === "user" ? [{ id: item.id, text: item.text }] : [],
-    );
+    const visiblePrompts = view.items().flatMap(item => item.type === "user" ? [{id:item.id,text:item.text}] : []);
+    const full = olderPrompts();
+    const prior = full?.id === tid() ? full.prompts : undefined;
+    const visibleStart = prior?.findIndex(prompt => prompt.id === visiblePrompts[0]?.id) ?? -1;
+    const currentPrompts = prior && view.canLoadNewerHistory() ? prior
+      : prior && visibleStart >= 0 ? [...prior.slice(0,visibleStart),...visiblePrompts] : visiblePrompts;
     const currentEnd = insertPath(currentPrompts, null, true);
     currentEnd.current = true;
 
@@ -296,10 +310,12 @@ export function TimeMachinePanel(props: {
     if (!threadId || restoringCheckpoint()) return;
     if (node.onCurrentPath) {
       const request = ++previewRequest;
-      try { await ensureHistoryItems(itemsThroughPrompt(view.items(), node.promptCount).map(item => item.id), threadId); }
-      catch { return; }
-      if (request !== previewRequest || tid() !== threadId) return;
-      switchPreview(threadId, itemsThroughPrompt(view.items(), node.promptCount), node.id);
+      try {
+        const items = view.hasPartialHistory() ? (await api.getThread(threadId)).items
+          : await ensureHistoryItems(itemsThroughPrompt(view.items(),node.promptCount).map(item => item.id),threadId).then(() => view.items());
+        if (request !== previewRequest || tid() !== threadId) return;
+        switchPreview(threadId,itemsThroughPrompt(items,node.promptCount),node.id);
+      } catch { return; }
       return;
     }
     const checkpoint = node.previewCheckpoint;
@@ -315,19 +331,19 @@ export function TimeMachinePanel(props: {
     }
   };
 
-  const scrollToCurrentPrompt = (promptIndex: number) => {
+  const scrollToCurrentPrompt = (promptIndex: number,itemId?: number) => {
     const threadId = tid();
     previewRequest++;
     if (previewTimer) clearTimeout(previewTimer);
     setTimeMachineEditTarget(null);
     if (!preview()) {
-      scrollTimeMachineToPrompt(threadId, promptIndex);
+      scrollTimeMachineToPrompt(threadId,promptIndex,itemId);
       return;
     }
     previewTimer = setTimeout(() => {
       clearTimeMachinePreview(threadId);
       requestAnimationFrame(() => {
-        requestAnimationFrame(() => scrollTimeMachineToPrompt(threadId, promptIndex));
+        requestAnimationFrame(() => scrollTimeMachineToPrompt(threadId,promptIndex,itemId));
       });
     }, 90);
   };
@@ -503,7 +519,7 @@ export function TimeMachinePanel(props: {
                 onClick={() => {
                   setContextMenu(null);
                   if (node.currentPromptIndex !== null) {
-                    scrollToCurrentPrompt(node.currentPromptIndex);
+                    scrollToCurrentPrompt(node.currentPromptIndex,node.branchPrompts[node.currentPromptIndex]?.id);
                   } else if (node.previewCheckpoint) {
                     setTimeMachineEditTarget({
                       threadId: tid(),

@@ -16,7 +16,7 @@ export type SessionProfile = PendingNewSessionSeed & StartOptions & {
 export type SessionInput = { text: string; images: PromptImage[] };
 
 export function terminalMenu(id?: string) {
-  if (id === undefined) return;
+  if (!id || !id.trim()) return;
   const preset = state.settings?.terminalMenuItems?.find(m => m.id === id && m.name.trim());
   if (!preset) throw Error("所选终端菜单已移除，请重新选择");
   return preset;
@@ -28,30 +28,34 @@ export async function menuRevision(id?: string) {
   const preset = terminalMenu(id);
   if (!preset) return;
   const bytes = new TextEncoder().encode(JSON.stringify(preset));
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  // HTTP Starlink pages may lack SubtleCrypto. Keep the identical preset fingerprint.
+  const digest = crypto.subtle ? await crypto.subtle.digest("SHA-256", bytes)
+    : (await import("@noble/hashes/sha2.js")).sha256(bytes);
   return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
 }
 
-export async function startNewSession(seed: SessionProfile, input: SessionInput, link?: SessionLink) {
+export async function startNewSession(seed: SessionProfile, input: SessionInput, link?: SessionLink, assertActive?: () => void) {
   const { agentKind, mode, reasoningEffort, terminalMenuId, delegate, roam } = seed;
   const simple = !!state.settings?.simpleMode;
   let model = seed.model;
   if (simple) {
     const managed = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
-    if (link && (terminalMenuId !== undefined || roam || model !== managed.model || agentKind !== managed.agentKind)) {
+    if (link && (!!terminalMenuId?.trim() || roam || model !== managed.model || agentKind !== managed.agentKind)) {
       throw Error("简易模式的模型配置已变化，请重新选择新建会话。");
     }
     model = managed.model;
   }
   if (link && seed.simple !== undefined && seed.simple !== simple) throw Error("会话模式已变化，请重新确认配置");
   const cwd = simple || (!roam && seed.freshScratch) ? await api.scratchDir() : seed.cwd;
+  assertActive?.(); // The Bot may have been stopped while resolving its target scratch directory.
   const quote = seed.quote.trim();
   const prompt = quote ? "<nova_quote>\n" + quote + "\n</nova_quote>\n\n" + input.text.trim() : input.text.trim();
   const { images } = input;
-  if (terminalMenuId !== undefined) {
+  if (terminalMenuId && terminalMenuId.trim()) {
     if (link && seed.menuRevision !== await menuRevision(terminalMenuId)) {
       throw Error("终端预设已变化，请重新确认账号、模型和权限");
     }
+    assertActive?.(); // Checking a terminal preset can be asynchronous.
     const preset = terminalMenu(terminalMenuId)!;
     return createTerminalThread(cwd, preset, { text: quote ? prompt : input.text, images }, delegate, null, link);
   }
@@ -67,6 +71,7 @@ export async function startNewSession(seed: SessionProfile, input: SessionInput,
     }
     const id = await createRoamingThread(peer, roam.folder, agentKind, model, mode, prompt,
       worktree, branch, base, null, link);
+    assertActive?.();
     await sendPromptTo(id, prompt, images);
     return id;
   }

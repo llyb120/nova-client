@@ -66,7 +66,7 @@ pub struct LyraRuntime {
     turn_started: Mutex<HashMap<String, Instant>>,
     /// 最近已结算的本轮用量，异常出口没有 done 帧时仍能存入 Turn。
     turn_usage: Mutex<HashMap<String, Value>>,
-    pending_permissions: Mutex<HashMap<String, (String, String)>>,
+    pending_permissions: Mutex<HashMap<String, (String, String, bool)>>,
     /// 后台 MCP 暂停等待确认的高风险操作，按 threadId 存储，供 `automation_mcp` 读取返回 `needs_confirmation`。
     pending_confirmations: Mutex<HashMap<String, Value>>,
     model_options: Mutex<Option<Value>>,
@@ -180,7 +180,7 @@ impl LyraRuntime {
             return false;
         }
         let mut title_job: Option<(String, String)> = None;
-        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work) = {
+        let (cwd, model, mode, reasoning_effort, context, session_id, bot_work, bot_brain) = {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
             let Some(thread) = store.get_mut(&thread_id) else {
@@ -194,18 +194,22 @@ impl LyraRuntime {
             }
             let context = thread.take_prompt_context("Lyra");
             let session_id = thread.acp_session_id.clone();
+            let first=thread.items.len();
             let item = show_user.then(|| thread.push_user(text.clone(), images.clone()));
             if show_user && thread.title == "新会话" {
-                if thread.bot_work.is_some() {
+                if thread.bot_brain {
+                    thread.title = "Bot 大脑".into();
+                } else if thread.bot_work.is_some() {
                     // Keep delegated input out of the optional title provider.
                     let goal = text.lines().nth(1).unwrap_or(&text);
                     thread.title = format!("Bot · {}", derive_title(goal, !images.is_empty()));
+                    let _ = self.app.emit(EV_THREADS, json!({}));
                 } else {
                     let fallback = derive_title(&text, !images.is_empty());
                     thread.title = fallback.clone();
                     title_job = Some((text.clone(), fallback));
+                    let _ = self.app.emit(EV_THREADS, json!({}));
                 }
-                let _ = self.app.emit(EV_THREADS, json!({}));
             }
             if let Some(item) = &item {
                 let _ = self.emit_update(&thread_id, item);
@@ -218,8 +222,9 @@ impl LyraRuntime {
                 context,
                 session_id,
                 thread.bot_work.is_some(),
+                thread.bot_brain,
             );
-            store.save_thread(&thread_id);
+            store.save_thread_from(&thread_id,first);
             values
         };
         if let Some((prompt, fallback)) = title_job {
@@ -265,7 +270,7 @@ impl LyraRuntime {
                         }
                     }
                     if appended {
-                        store.save_thread(&thread_id);
+                        store.save_thread_meta(&thread_id);
                     }
                     appended
                 };
@@ -302,6 +307,7 @@ impl LyraRuntime {
             "lightweightModel": lightweight_model,
             "parts": parts
         });
+        if bot_brain { request["botBrain"] = json!(true); }
         if bot_work { request["botWork"] = json!(true); }
         if let Some(profile) = options.tool_profile.filter(|s| !s.is_empty()) {
             request["toolProfile"] = json!(profile);
@@ -391,7 +397,7 @@ impl LyraRuntime {
             if let Some(thread) = store.get_mut(thread_id) {
                 thread.handoff_from = Some(AgentKind::Lyra);
             }
-            store.save_thread(&thread_id);
+            store.save_thread_meta(&thread_id);
         }
         self.finish_turn(thread_id, "cancelled", None);
     }
@@ -483,7 +489,7 @@ impl LyraRuntime {
                         }
                     }
                     if appended {
-                        store.save_thread(thread_id);
+                        store.save_thread_meta(thread_id);
                     }
                     appended
                 };
@@ -504,9 +510,10 @@ impl LyraRuntime {
             let Some(thread) = store.get_mut(thread_id) else {
                 return;
             };
+            let first=thread.items.len();
             let item = thread.push_user(text.clone(), images.clone());
             let _ = self.emit_update(thread_id, &item);
-            store.save_thread(thread_id);
+            store.save_thread_from(thread_id,first);
         }
 
         let parts = prompt_parts(&text, &images);
@@ -706,7 +713,7 @@ impl LyraRuntime {
             if let Some(thread) = store.get_mut(&thread_id) {
                 if thread.title == "新会话" || thread.title == fallback {
                     thread.title = title;
-                    store.save_thread(&thread_id);
+                    store.save_thread_meta(&thread_id);
                     let _ = manager.app.emit(EV_THREADS, json!({}));
                 }
             }
@@ -898,6 +905,11 @@ impl LyraRuntime {
                 }
                 Some("plan") => self.apply_plan(thread_id, &event["plan"]),
                 Some("permission") => self.emit_permission(thread_id, &event["permission"]),
+                Some("permission_resolved") => {
+                    if let Some(id) = event["id"].as_str() {
+                        self.clear_permission(thread_id, id);
+                    }
+                }
                 Some("usage") => self.publish_usage(thread_id, &event["usage"]),
                 Some("done") => {
                     let usage = event.get("usage").cloned();
@@ -911,6 +923,10 @@ impl LyraRuntime {
                         "cancelled"
                     } else if event.get("pendingConfirmation").is_some_and(Value::is_object) {
                         "needs_confirmation"
+                    } else if event["botHandoff"] == true {
+                        "bot_handoff"
+                    } else if event["botQuickAnswer"] == true {
+                        "bot_quick_answer"
                     } else {
                         "end_turn"
                     };
@@ -936,7 +952,7 @@ impl LyraRuntime {
             if let Some(thread) = store.get_mut(thread_id) {
                 thread.cwd = cwd.clone();
             }
-            store.save_thread(thread_id);
+            store.save_thread_meta(thread_id);
         }
         // touch 同时覆盖“已有则切换到最前、没有则创建”，并持久化 projects.json。
         state.projects.lock().unwrap().touch(&cwd);
@@ -954,7 +970,7 @@ impl LyraRuntime {
         if let Some(thread) = store.get_mut(thread_id) {
             thread.acp_session_id = Some(session_id.to_string());
         }
-        store.save_thread(thread_id);
+        store.save_thread_meta(thread_id);
     }
 
     pub(crate) fn apply_item(&self, thread_id: &str, value: &Value, ids: &mut HashMap<String, u64>) {
@@ -1017,12 +1033,14 @@ impl LyraRuntime {
             return;
         };
         let mut update = Some(json!({ "t": "upsert", "item": item }));
+        let mut first=thread.items.len();
         if existing.is_some() {
-            if let Some(slot) = thread
-                .items
-                .iter_mut()
-                .find(|candidate| candidate.id() == id)
-            {
+            let index=if thread.items.last().is_some_and(|row|row.id()==id) {
+                thread.items.len().checked_sub(1)
+            }else{thread.items.iter().position(|row|row.id()==id)};
+            if let Some(index)=index{
+                first=index;
+                let slot=&mut thread.items[index];
                 let mut item = item;
                 if let (Item::Tool { ts: started_at, .. }, Item::Tool { ts, call, .. }) =
                     (&*slot, &mut item)
@@ -1049,7 +1067,7 @@ impl LyraRuntime {
         if let Some(op) = update {
             let _ = self.emit_op(thread_id, op);
         }
-        store.save_thread(thread_id);
+        store.save_thread_from(thread_id,first);
     }
 
     fn apply_plan(&self, thread_id: &str, plan: &Value) {
@@ -1065,7 +1083,7 @@ impl LyraRuntime {
         thread.plan = Some(plan.clone());
         thread.updated_at = now_ms();
         let _ = self.emit_op(thread_id, json!({ "t": "plan", "plan": plan }));
-        store.save_thread(thread_id);
+        store.save_thread_meta(thread_id);
     }
 
     fn emit_permission(&self, thread_id: &str, permission: &Value) {
@@ -1075,10 +1093,18 @@ impl LyraRuntime {
         // Provider tool IDs may repeat across turns. A stale click must never
         // resolve a later tool with the same provider ID.
         let request_key = format!("lyr-perm-{thread_id}-{}", uuid::Uuid::new_v4());
+        let one_shot = permission["metadata"]["interleavedOneShot"] == true;
         self.pending_permissions.lock().unwrap().insert(
             request_key.clone(),
-            (thread_id.to_string(), request_id.to_string()),
+            (thread_id.to_string(), request_id.to_string(), one_shot),
         );
+        let once = json!({ "optionId": "once", "name": "允许一次", "kind": "allow_once" });
+        let reject = json!({ "optionId": "reject", "name": "拒绝", "kind": "reject_once" });
+        let options = if one_shot {
+            vec![once, reject]
+        } else {
+            vec![once, json!({ "optionId": "session", "name": "本会话信任", "kind": "allow_always" }), reject]
+        };
         let _ = self.app.emit(crate::acp::EV_PERMISSION, json!({
             "threadId": thread_id,
             "agentKind": "lyra",
@@ -1088,12 +1114,20 @@ impl LyraRuntime {
                 "kind": "other",
                 "rawInput": permission.get("metadata").cloned().unwrap_or(Value::Null)
             },
-            "options": [
-                { "optionId": "once", "name": "允许一次", "kind": "allow_once" },
-                { "optionId": "session", "name": "本会话信任", "kind": "allow_always" },
-                { "optionId": "reject", "name": "拒绝", "kind": "reject_once" }
-            ]
+            "options": options
         }));
+    }
+
+    fn clear_permission(&self, thread_id: &str, request_id: &str) {
+        let mut removed = Vec::new();
+        self.pending_permissions.lock().unwrap().retain(|key, (owner, id, _)| {
+            let matched = owner == thread_id && id == request_id;
+            if matched { removed.push(key.clone()); }
+            !matched
+        });
+        for key in removed {
+            let _ = self.app.emit(crate::acp::EV_PERMISSION_RESOLVED, json!({ "requestKey": key }));
+        }
     }
 
     pub async fn respond_permission(
@@ -1101,7 +1135,7 @@ impl LyraRuntime {
         request_key: &str,
         option_id: &str,
     ) -> Result<(), String> {
-        let (thread_id, request_id) = self
+        let (thread_id, request_id, one_shot) = self
             .pending_permissions
             .lock()
             .unwrap()
@@ -1115,8 +1149,9 @@ impl LyraRuntime {
             .map(|bridge| bridge.control.clone())
             .ok_or("Lyra 会话已结束")?;
         let reply = match option_id {
-            "once" | "allow_once" => "once",
-            "session" | "allow_always" => "session",
+            "once" => "once",
+            "allow_once" if !one_shot => "once",
+            "session" | "allow_always" if !one_shot => "session",
             _ => "reject",
         };
         write_control(&control, &json!({ "action": "permission", "requestId": request_id, "reply": reply })).await?;
@@ -1131,10 +1166,11 @@ impl LyraRuntime {
         let state = self.app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(thread_id) {
-            let item = thread.push_system(text, level);
-            let _ = self.emit_update(thread_id, &item);
+            let first=thread.items.len();
+            let item=thread.push_system(text,level);
+            let _=self.emit_update(thread_id,&item);
+            store.save_thread_from(thread_id,first);
         }
-        store.save_thread(thread_id);
     }
 
     pub(crate) fn set_running(&self, thread_id: &str, running: bool, stop_reason: Option<&str>) {
@@ -1152,7 +1188,7 @@ impl LyraRuntime {
         } else {
             self.running.lock().unwrap().remove(thread_id);
             let mut expired = Vec::new();
-            self.pending_permissions.lock().unwrap().retain(|key, (owner, _)| {
+            self.pending_permissions.lock().unwrap().retain(|key, (owner, _, _)| {
                 if owner == thread_id { expired.push(key.clone()); }
                 owner != thread_id
             });
@@ -1164,7 +1200,17 @@ impl LyraRuntime {
             EV_TURN,
             json!({ "threadId": thread_id, "running": running, "stopReason": stop_reason }),
         );
-        let _ = self.app.emit(EV_THREADS, json!({}));
+        let is_bot_brain = self
+            .app
+            .state::<AppState>()
+            .store
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .is_some_and(|t| t.bot_brain);
+        if !is_bot_brain {
+            let _ = self.app.emit(EV_THREADS, json!({}));
+        }
     }
 
     pub(crate) fn publish_usage(&self, thread_id: &str, raw: &Value) {
@@ -1191,15 +1237,16 @@ impl LyraRuntime {
         let state = self.app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if let Some(thread) = store.get_mut(thread_id) {
-            for item in complete_pending_tools(thread) {
-                let _ = self.emit_update(thread_id, &item);
+            let mut first=thread.items.len();
+            for (idx,item) in complete_pending_tools(thread){
+                first=first.min(idx);
+                let _=self.emit_update(thread_id,&item);
             }
-            let item = thread.push_turn(duration, usage.as_ref(), stop_reason, true);
-            let _ = self.emit_update(thread_id, &item);
-            // 请求用量已实时入账；这里仅登记轮次和记忆前缀统计。
+            let item=thread.push_turn(duration,usage.as_ref(),stop_reason,true);
+            let _=self.emit_update(thread_id,&item);
             state.usage.lock().unwrap().account(thread);
+            store.save_thread_from(thread_id,first);
         }
-        store.save_thread(thread_id);
         drop(store);
         state.usage.lock().unwrap().flush();
         self.set_running(thread_id, false, Some(stop_reason));
@@ -1382,6 +1429,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
         ),
         kind: match tool {
             "bash" | "shell" => "execute",
+            "delegate_work" => "bot_dispatch",
             "read" | "load_skill" => "read",
             "edit" | "write" => "edit",
             "grep" | "find" | "ls" | "glob" => "search",
@@ -1716,17 +1764,17 @@ fn set_tool_duration(call: &mut ToolCall, duration_ms: u64) {
     }
 }
 
-fn complete_pending_tools(thread: &mut crate::threads::Thread) -> Vec<Item> {
+fn complete_pending_tools(thread: &mut crate::threads::Thread) -> Vec<(usize,Item)> {
     let mut changed = Vec::new();
     let finished_at = now_ms();
-    for item in &mut thread.items {
+    for (idx,item) in thread.items.iter_mut().enumerate() {
         let Item::Tool { ts, call, .. } = item else {
             continue;
         };
         if call.status == "pending" || call.status == "in_progress" {
             call.status = "completed".to_string();
             set_tool_duration(call, finished_at.saturating_sub(*ts) as u64);
-            changed.push(item.clone());
+            changed.push((idx,item.clone()));
         }
     }
     changed

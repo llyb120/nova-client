@@ -30,6 +30,7 @@ import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "
 import { isThemePref, type ThemePref } from "./themes";
 import { canStartHistoryTerminal, hostWindowTarget, isHostWindowThread } from "./starlink/windowTabs";
 import { isStarlinkActive, isStarlinkReloading, onStarlinkReconnected } from "./starlink/bridge";
+import { isTauriRuntime } from "./starlink/env";
 import type { AgyTurn, TerminalCliKind } from "./types";
 
 export type { TerminalCliKind };
@@ -40,6 +41,7 @@ export type TerminalEvent =
   | { type: "replay"; data: number[] }
   | { type: "role"; primary: boolean }
   | { type: "data"; data: number[] }
+  | { type: "detached"; message: string }
   | { type: "exit"; code: number | null }
   | { type: "error"; message: string };
 export type TerminalCreateInfo = {
@@ -103,8 +105,10 @@ export const terminalApi = {
       allowResume: !!allowResume,
     }),
   /** 接上目标机上已在运行的 PTY（不重新拉起 CLI）；后端回放最近历史输出。 */
-  attach: (id: string, onEvent: Channel<TerminalEvent>) =>
-    invoke<TerminalAttachInfo>("terminal_attach", { id, onEvent }),
+  attach: (id: string, onEvent: Channel<TerminalEvent>, expectedThreadId?: string, cli?: TerminalCliKind | null) =>
+    invoke<TerminalAttachInfo>("terminal_attach", {
+      id, onEvent, expectedThreadId, expectedMode: cli === null ? "command" : cli,
+    }),
   /** 只解除本视图订阅，保留对端进程。 */
   detach: (id: string, viewerId: number) => invoke<void>("terminal_detach", { id, viewerId }),
   /** 同尺寸重附着时一次性 nudge，让 TUI 立刻全屏重绘。 */
@@ -600,7 +604,7 @@ function normalizeInitCommand(command?: string): string {
 let newRemoteTerminal: { target: string; threadId: string } | undefined;
 export function noteNewRemoteTerminal(threadId: string) {
   const target = hostWindowTarget();
-  if (target) newRemoteTerminal = { target, threadId };
+  if (target || isStarlinkActive()) newRemoteTerminal = { target, threadId };
 }
 
 type MirrorState = "missing" | "ambiguous" | "offline";
@@ -630,7 +634,7 @@ async function attachExisting(
       continue;
     }
     try {
-      return await terminalApi.attach(candidate.id, channel);
+      return await terminalApi.attach(candidate.id, channel, threadId, expected);
     } catch (error) {
       // The process exited between snapshot and attach. Never retry writes.
       if (!isTerminalGoneError(error)) throw error;
@@ -649,7 +653,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   const confirmed = !!options?.confirmedStart && !!threadId && untrack(() => canStartHistoryTerminal(threadId));
   // Publishing a freshly created tab may finish before the first mount.
   // Only the creating viewer consumes this one-time launch intent.
-  const mirror = !!options?.attachOnly || (!!threadId && !newlyCreated && !confirmed &&
+  let mirror = !!options?.attachOnly || (!!threadId && !newlyCreated && !confirmed &&
     (untrack(() => isHostWindowThread(threadId)) || !!target || untrack(isStarlinkActive)));
   const [mirrorState, setMirrorState] = createSignal<MirrorState | null>(null);
   // A stable label keeps shell OSC title/progress updates out of the tab bar.
@@ -689,6 +693,10 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     id, threadId, cwd, terminal, fit, mirror, host: document.createElement("div"),
     title, status, setStatus, error, setError, cliReady, setCliReady,
     target, mirrorState, setMirrorState,
+    /// 仅限本视图本次主动新建的远端终端首次自动发送草稿；重连、历史会话与复用终端一律禁止。
+    allowInitialAutoSend: newlyCreated,
+    hasStarted: false,
+    needsReattachOnVisible: false,
     initCommand: normalizedInit,
     effectiveInitCommand: mirror ? "" : normalizedInit,
     allowResume: !!options?.allowResume,
@@ -896,11 +904,29 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
           // xterm's streaming decoder preserves UTF-8 characters split across reads.
           tab.terminal.write(Uint8Array.from(event.data), () => {
             if (!tab.disposed && gen === tab.attachGen && tab.status() !== "exited") void terminalApi.ack(tab.id, event.data.length, tab.viewerId).catch((error) => {
-              if (!tab.disposed && tab.status() !== "exited") tab.setError(String(error));
+              if (!tab.disposed && gen === tab.attachGen && tab.status() !== "exited") tab.setError(String(error));
             });
             if (tab.effectiveInitCommand && !tab.initSent) tab.scheduleInitCommand(150);
           });
+        } else if (event.type === "detached") {
+          tab.allowInitialAutoSend = false;
+          if (mirror) {
+            if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+              tab.needsReattachOnVisible = true;
+            } else if (tab.attached || isThreadGuardedFromReclaim(tab.threadId)) {
+              retryMirroredTerminal(tab);
+            } else {
+              tab.setCliReady(false);
+              tab.setStatus("exited");
+              setMirrorState("offline");
+              tab.terminal.options.disableStdin = true;
+            }
+          } else {
+            tab.setError(event.message);
+          }
         } else if (event.type === "exit") {
+          tab.allowInitialAutoSend = false;
+          tab.needsReattachOnVisible = false;
           tab.setCliReady(false);
           tab.setStatus("exited");
           if (mirror) setMirrorState("missing");
@@ -919,7 +945,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         const gen = tab.attachGen;
         const current = () => !tab.disposed && gen === tab.attachGen && !!target && hostWindowTarget() === target;
         if (!threadId || !current()) throw new MirrorUnavailable("offline");
-        const attached = await attachExisting(threadId, options?.expectedCli, tab.attachedExisting ? tab.id : undefined, channel, current);
+        const attached = await attachExisting(threadId, options?.expectedCli, (tab.attachedExisting || tab.hasStarted) ? tab.id : undefined, channel, current);
         if (!attached || !current()) {
           if (attached && target === hostWindowTarget() && tab.viewerId !== attached.viewerId) {
             await terminalApi.detach(attached.sessionId, attached.viewerId).catch(() => {});
@@ -932,6 +958,9 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         created = await terminalApi.create(
           tab.id, threadId, cwd, cols, rows, channel, tab.initCommand || null, tab.allowResume,
         );
+        // Creation was a one-time explicit action. Once it succeeds, the
+        // original web viewer has exactly the same reconnect/exit semantics.
+        if (target && threadId) tab.mirror = mirror = true;
       }
       if (tab.disposed || terminal.options.disableStdin) return;
       if (created?.sessionId) {
@@ -940,8 +969,11 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         if (typeof created.primary === "boolean") tab.suppressAutoReplies = !created.primary;
       }
       if (created?.reused) {
-        // 已有 PTY：直接当运行中，绝不重发 initCommand（否则会重开 conversation 打断对端）。
+        // 已有 PTY：直接当运行中，绝不重发 initCommand 或自动发送首轮草稿（否则会打断对端）。
+        tab.allowInitialAutoSend = false;
         tab.attachedExisting = true;
+        tab.hasStarted = true;
+        tab.needsReattachOnVisible = false;
         tab.effectiveInitCommand = "";
         tab.initSent = true;
         if (created.cliKind === "antigravity" || created.cliKind === "devin" || created.cliKind === "codex") {
@@ -966,6 +998,8 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         tab.setAltScreen(true);
       }
       ptySize = { cols, rows };
+      tab.hasStarted = true;
+      tab.needsReattachOnVisible = false;
       tab.lastActiveAt = Date.now();
       setStatus("running");
       // Don't gate input on resize: ConPTY can wait for a cursor reply.
@@ -981,13 +1015,15 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       while (ptySize && !tab.disposed && !terminal.options.disableStdin && (!mirror || status() === "running")) {
         const { cols, rows } = terminal;
         if (cols === ptySize.cols && rows === ptySize.rows) break;
+        const gen = tab.attachGen;
         try {
           await terminalApi.resize(tab.id, cols, rows);
+          if (tab.disposed || gen !== tab.attachGen) break;
           ptySize = { cols, rows };
           tab.lastResizeAt = Date.now();
           if (status() === "running" && error()) setError("");
         } catch (error) {
-          if (!tab.disposed && !terminal.options.disableStdin) setError(String(error));
+          if (!tab.disposed && gen === tab.attachGen && !terminal.options.disableStdin) setError(String(error));
           if (cols === terminal.cols && rows === terminal.rows) break;
         }
       }
@@ -1667,18 +1703,23 @@ function activeThreadTerminalTab(threadId: string): TerminalTab | undefined {
 /** Rebind the viewer only. No init command is eligible on this path. */
 export function retryMirroredTerminal(tab: TerminalTab) {
   if (!tab.mirror || tab.disposed || !tab.target || tab.target !== hostWindowTarget()) return;
+  tab.allowInitialAutoSend = false;
+  tab.needsReattachOnVisible = false;
   tab.ready = undefined;
   tab.viewerId = undefined;
   tab.setError("");
   tab.setCliReady(false);
   tab.setStatus("starting");
   tab.terminal.options.disableStdin = false;
-  void ensureTerminalTabStarted(tab).catch(() => {});
+  void ensureTerminalTabStarted(tab, { resetOnFirstChunk: true }).catch(() => {});
   tab.setMirrorState(null);
 }
 
 /** 启动终端 tab 背后的 PTY（若尚未启动）；允许在未挂载 DOM 时提前 headless 启动。 */
-export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
+export function ensureTerminalTabStarted(
+  tab: TerminalTab,
+  opts?: { resetOnFirstChunk?: boolean },
+): Promise<void> {
   if (tab.ready) return tab.ready;
   if (!tab.attached && !tab.opened) {
     // 未挂载 DOM 提前 headless 启动时，使用与画中画一致的干净桌面尺寸（104×30），
@@ -1688,10 +1729,13 @@ export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
     }
   }
   const channel = new Channel<TerminalEvent>();
-  tab.bindTerminalChannel(channel, { resetOnFirstChunk: tab.mirror && tab.attachedExisting });
+  tab.bindTerminalChannel(channel, {
+    resetOnFirstChunk: opts?.resetOnFirstChunk ?? (tab.mirror && (tab.attachedExisting || tab.hasStarted)),
+  });
   const gen = tab.attachGen;
   tab.ready = tab.startPty(channel).catch((error) => {
     if (!tab.disposed && gen === tab.attachGen) {
+      tab.allowInitialAutoSend = false;
       tab.setCliReady(false);
       if (tab.mirror) {
         tab.setStatus("exited");
@@ -2240,6 +2284,22 @@ function isTerminalGoneError(error: unknown): boolean {
 if (typeof window !== "undefined") {
   const settlingCliReadyIds = new Set<string>();
   try {
+    // A slow desktop launch can finish after the bounded snapshot probes.
+    // Treat this event only as a hint. Re-read the current Host and attach
+    // by exact thread/kind, never by an event-supplied process ID.
+    void listen<string>("terminal:available", ({ payload: threadId }) => {
+      const group = groups.get(`thread:${threadId}`);
+      if (!group) return;
+      for (const tab of untrack(group.tabs)) {
+        if (!tab.mirror || tab.disposed || tab.threadId !== threadId || !tab.ready ||
+            (!tab.attached && !isThreadGuardedFromReclaim(threadId))) continue;
+        const ready = tab.ready;
+        const retry = () => {
+          if (tab.ready === ready && untrack(tab.mirrorState) === "missing") retryMirroredTerminal(tab);
+        };
+        void ready.then(retry, retry);
+      }
+    }).catch(() => {});
     void listen<{ threadId: string; sessionId: string; state: string }>("terminal:agy-state", (event) => {
       const tab = findTerminalTabById(event.payload.sessionId);
       if (!tab || tab.disposed || untrack(tab.cliReady)) return;
@@ -2276,7 +2336,40 @@ if (typeof window !== "undefined") {
   } catch {
     // 非 Starlink 环境忽略
   }
-  window.addEventListener("pagehide", () => {
+  let terminalPageHidden = false;
+  const resumeMirroredTerminalsOnForeground = () => {
+    if (!terminalPageHidden) return;
+    terminalPageHidden = false;
+    if (!isStarlinkActive()) return;
+    for (const group of groups.values()) {
+      for (const tab of untrack(() => group.tabs())) {
+        if (tab.disposed || !tab.mirror || !tab.ready) continue;
+        if (!tab.attached && !isThreadGuardedFromReclaim(tab.threadId)) continue;
+        if (tab.needsReattachOnVisible || untrack(tab.mirrorState) === "offline") {
+          retryMirroredTerminal(tab);
+        }
+      }
+    }
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        terminalPageHidden = true;
+      } else if (document.visibilityState === "visible") {
+        resumeMirroredTerminalsOnForeground();
+      }
+    });
+  }
+  window.addEventListener("pageshow", (event) => {
+    if ((event as PageTransitionEvent).persisted || terminalPageHidden) {
+      resumeMirroredTerminalsOnForeground();
+    }
+  });
+  window.addEventListener("pagehide", (event) => {
+    terminalPageHidden = true;
+    // 移动端切后台或 bfcache 挂起会触发 pagehide；Web Starlink 下真实关闭页面由 Host 的
+    // drop_client 自动解绑频道，不能在此销毁终端标签与回收定时器，否则切回前台后终端永久失联。
+    if (event.persisted || !isTauriRuntime()) return;
     if (reclaimDebounceTimer !== undefined) {
       clearTimeout(reclaimDebounceTimer);
       reclaimDebounceTimer = undefined;

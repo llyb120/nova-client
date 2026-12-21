@@ -1,3 +1,4 @@
+import type { TerminalMenuMode, ThreadMeta } from "../types";
 import { createSignal } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -11,7 +12,10 @@ export interface WindowTab {
 interface WindowTabs {
   version: 1;
   canClose?: boolean;
+  canResumeTerminal?: boolean;
   editSession?: string;
+  personalBots?: number;
+  personalBotIndex?: boolean;
   window: "main";
   source: string;
   revision: number;
@@ -58,7 +62,8 @@ export function isHostWindowThread(threadId: string): boolean {
 // pending/failed window read cannot make a mirrored tab launchable.
 export function canStartHistoryTerminal(threadId: string): boolean {
   const snapshot = hostWindowTabs();
-  return snapshot === unsupported || (!!snapshot?.revision && !isHostWindowThread(threadId));
+  return snapshot === unsupported ||
+    (!!snapshot?.revision && !snapshot.editSession && !isHostWindowThread(threadId));
 }
 
 interface WindowReader {
@@ -113,9 +118,24 @@ export async function refreshHostWindowTabs() {
     previous && previous.source === snapshot.source && previous.editSession === snapshot.editSession && previous.revision >= snapshot.revision ? previous : snapshot);
 }
 
+/** Only a managed CLI with an existing host-owned identity can resume on selection.
+ * A command shell (even an empty one) would be a new process, not a resumable conversation. */
+export function savedCli(meta?: ThreadMeta) {
+  if (!meta?.terminalThread || meta.subagent || meta.roamingRole === "guest") return;
+  const cfg = meta.terminalConfig;
+  if (!cfg) return;
+  const mode = cfg.mode;
+  if (mode !== "antigravity" && mode !== "codex" && mode !== "devin") return;
+  const account = mode === "antigravity" ? cfg.agyAccountId : mode === "codex" ? cfg.codexAccountId : null;
+  const binding = mode === "antigravity" ? meta.agyConversationId : mode === "codex" ? meta.codexSessionId : meta.devinSessionId;
+  if (!binding?.trim() || (mode !== "devin" && !account?.trim())) return;
+  return {mode, binding, account};
+}
+
 type CloseRequest = Pick<WindowTabs, "window" | "source" | "revision"> & Pick<WindowTab, "rootId" | "threadId">;
 
-type TabAction = { kind: "open" } | { kind: "close" } | { kind: "pin"; pinned: boolean } |
+type TabAction = { kind: "resumeTerminal"; mode: TerminalMenuMode; binding: string | null } |
+  { kind: "open" } | { kind: "close" } | { kind: "pin"; pinned: boolean } |
   { kind: "move"; anchor: string; after: boolean };
 type EditRequest = CloseRequest & { session: string; sequence: number; action: TabAction };
 
@@ -130,11 +150,12 @@ const opening = new Map<string, Promise<void>>();
 
 // Serialize edits from one viewer. Never replay after a timeout or carry a
 // queued action into another connection. A snapshot alone drives the strip.
-export function editHostTab(snapshot: WindowTabs, rootId: string, threadId: string, action: TabAction) {
+export function editHostTab(snapshot: WindowTabs, rootId: string, threadId: string, action: TabAction, stillSelected?: () => boolean) {
   const connection = reader;
   const session = snapshot.editSession;
   const run = async () => {
     const current = hostWindowTabs();
+    if (stillSelected && !stillSelected()) return;
     if (!connection || reader !== connection || !snapshotTarget || connection.target() !== snapshotTarget ||
         !current || current.source !== snapshot.source || current.editSession !== session ||
         (current !== snapshot && action.kind !== "open")) {

@@ -102,6 +102,7 @@ import {
   unregisterCurrentSessionActions,
 } from "../sessionTabsStore";
 import "./HtmlTurn.css";
+import { isStarlinkActive, onStarlinkReconnected } from "../starlink/bridge";
 import { hostWindowTarget } from "../starlink/windowTabs";
 import WorkspaceTerminal, { confirmRemoteStart, RemoteTerminalNotice, type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
@@ -450,6 +451,8 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       setAgyPhase(running ? "working" : null);
       setPhaseSessionId(undefined);
       setIdleSessionId(undefined);
+      setSettledIdleSessionId(undefined);
+      setTerminalInteracted(false);
       setAgyLiveTaskCount(null);
       setAgyLiveSubagentCount(null);
       setAgyCoordinatorBusy(running);
@@ -526,6 +529,57 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     },
   );
 
+  const refreshCliTurns = (tid: string, opts?: { silent?: boolean }) => {
+    if (!opts?.silent) {
+      setTurnsLoadedThreadId((prev) => (prev === tid ? prev : null));
+    }
+    const seq = ++turnRequestSeq;
+    void api.getAgyTerminalTurns(tid)
+      .then((turns) => {
+        if (disposedView || seq !== turnRequestSeq || untrack(() => props.threadId) !== tid) return;
+        setAgyTurns(turns);
+        setTurnsLoadedThreadId(tid);
+        pruneOptimisticForThread(tid, turns);
+      })
+      .catch(() => {
+        if (disposedView || seq !== turnRequestSeq || untrack(() => props.threadId) !== tid) return;
+        if (!opts?.silent) {
+          setAgyTurns([]);
+          setTurnsLoadedThreadId(tid);
+        }
+      });
+  };
+
+  const refreshCliSwarm = (tid: string, opts?: { silent?: boolean }) => {
+    const seq = ++swarmRequestSeq;
+    void api.getAgyTerminalSwarm(tid)
+      .then((swarm) => {
+        if (disposedView || seq !== swarmRequestSeq || untrack(() => props.threadId) !== tid) return;
+        setAgySwarm(swarm ?? null);
+        if (swarm) setAgyHasSwarm(true);
+      })
+      .catch(() => {
+        if (disposedView || seq !== swarmRequestSeq || untrack(() => props.threadId) !== tid) return;
+        if (!opts?.silent) {
+          setAgySwarm(null);
+        }
+      });
+  };
+
+  const refreshLiveCliSnapshot = (syncThreads: boolean) => {
+    if (disposedView) return;
+    const tid = untrack(() => props.threadId);
+    if (!tid || !untrack(isCliSession)) return;
+    refreshCliTurns(tid, { silent: true });
+    if (untrack(isAgySession)) {
+      refreshCliSwarm(tid, { silent: true });
+    }
+    syncCliPhaseFromBackend(tid, untrack(activeTerminalTab));
+    if (syncThreads) {
+      void refreshThreads().catch(() => {});
+    }
+  };
+
   createEffect(
     () => [props.threadId, cliConversationId(), isCliSession()] as const,
     ([tid, , cli]) => {
@@ -534,20 +588,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         setTurnsLoadedThreadId(null);
         return;
       }
-      setTurnsLoadedThreadId((prev) => (prev === tid ? prev : null));
-      const seq = ++turnRequestSeq;
-      void api.getAgyTerminalTurns(tid)
-        .then((turns) => {
-          if (seq !== turnRequestSeq || props.threadId !== tid) return;
-          setAgyTurns(turns);
-          setTurnsLoadedThreadId(tid);
-          pruneOptimisticForThread(tid, turns);
-        })
-        .catch(() => {
-          if (seq !== turnRequestSeq || props.threadId !== tid) return;
-          setAgyTurns([]);
-          setTurnsLoadedThreadId(tid);
-        });
+      refreshCliTurns(tid);
     },
   );
 
@@ -558,17 +599,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         setAgySwarm(null);
         return;
       }
-      const seq = ++swarmRequestSeq;
-      void api.getAgyTerminalSwarm(tid)
-        .then((swarm) => {
-          if (seq !== swarmRequestSeq || props.threadId !== tid) return;
-          setAgySwarm(swarm ?? null);
-          if (swarm) setAgyHasSwarm(true);
-        })
-        .catch(() => {
-          if (seq !== swarmRequestSeq || props.threadId !== tid) return;
-          setAgySwarm(null);
-        });
+      refreshCliSwarm(tid);
     },
   );
 
@@ -724,8 +755,46 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         else unlistenSwarm = dispose;
       })
       .catch(() => {});
+    const offReconnect = onStarlinkReconnected(() => {
+      if (disposed) return;
+      refreshLiveCliSnapshot(false);
+    });
+    let wasHidden = false;
+    let lastResumeRefreshAt = 0;
+    const triggerForegroundRefresh = () => {
+      const now = Date.now();
+      if (now - lastResumeRefreshAt < 400) return;
+      lastResumeRefreshAt = now;
+      if (isStarlinkActive()) refreshLiveCliSnapshot(true);
+    };
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        wasHidden = true;
+      } else if (document.visibilityState === "visible" && wasHidden) {
+        wasHidden = false;
+        triggerForegroundRefresh();
+      }
+    };
+    const onPageHide = () => {
+      wasHidden = true;
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (disposed) return;
+      if (event.persisted || wasHidden) {
+        wasHidden = false;
+        triggerForegroundRefresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
     return () => {
       disposed = true;
+      offReconnect();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
       unlistenState?.();
       unlistenTurns?.();
       unlistenSwarm?.();
@@ -785,7 +854,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
 
   const autoSendState = () => {
     const tab = activeTerminalTab();
-    if (tab?.mirror || terminalInteracted() || tab?.error() || tab?.status() === "error" || tab?.status() === "exited") return "cancelled" as const;
+    if ((tab?.mirror && !tab.allowInitialAutoSend) || terminalInteracted() || tab?.error() || tab?.status() === "error" || tab?.status() === "exited") return "cancelled" as const;
     // shortcut: 除空闲信号外额外等待短暂输出静默，避开 TUI 初始化/resize 未稳态导致首字被吞。
     const readyByMode = isManagedCliMode();
     return readyByMode && tab?.status() === "running" && idleSessionId() === tab.id && settledIdleSessionId() === tab.id
@@ -1028,6 +1097,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   ): Promise<boolean> => {
     const tab = activeTerminalTab();
     if (!tab) return false;
+    tab.allowInitialAutoSend = false;
     const tid = props.threadId;
     if (isManagedCliMode() && !await waitForAgyStartupReady(tid, tab)) return false;
     const agy = isCliSession();

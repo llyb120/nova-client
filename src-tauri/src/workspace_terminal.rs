@@ -64,6 +64,10 @@ pub enum TerminalEvent {
     Role {
         primary: bool,
     },
+    /// 慢速副视图因后台长期未 ack 被摘除时通知其待前台恢复后重挂，不误判为进程退出。
+    Detached {
+        message: String,
+    },
 }
 
 struct OutputSubscriber {
@@ -5525,7 +5529,7 @@ fn parse_devin_log_line(line: &str, current: Option<AgyAgentPhase>) -> (Option<S
     (session_id, phase)
 }
 
-async fn read_devin_session_title(program: &Path, cwd: &Path, session_id: &str) -> Option<String> {
+async fn lookup_devin_session(program: &Path, cwd: &Path, session_id: &str) -> Option<serde_json::Value> {
     let is_batch = cfg!(windows)
         && program
             .extension()
@@ -5560,14 +5564,14 @@ async fn read_devin_session_title(program: &Path, cwd: &Path, session_id: &str) 
         return None;
     }
     let list = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout).ok()?;
-    list.into_iter()
-        .find(|item| item["id"].as_str() == Some(session_id))
-        .and_then(|item| {
-            item["title"]
-                .as_str()
-                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                .filter(|s| !s.is_empty())
-        })
+    list.into_iter().find(|item| item["id"].as_str() == Some(session_id))
+}
+
+async fn read_devin_session_title(program: &Path, cwd: &Path, session_id: &str) -> Option<String> {
+    lookup_devin_session(program, cwd, session_id).await?["title"]
+        .as_str()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
 }
 
 fn apply_devin_thread_update(
@@ -7201,15 +7205,16 @@ where
         redrawing: AtomicBool::new(false),
         prompt_editor: OnceLock::new(),
     });
-    sessions.insert(id.clone(), session.clone());
-    drop(sessions);
-    // 首视图必须在读线程启动前接上：`WindowsPty` 要先于任何输出送达前端。
+    // Publish only after the initial subscriber owns viewer 1. A concurrent
+    // snapshot/attach must not take the temporary background viewer's ID.
     if let Err(error) = session.attach(&id, channel_id, is_remote, Box::new(send)) {
+        drop(sessions);
         session.stop();
         let _ = child.wait();
-        manager.close(&id)?;
         return Err(error);
     }
+    sessions.insert(id.clone(), session.clone());
+    drop(sessions);
     let (exit_tx, exit_rx) = std::sync::mpsc::channel();
     let live = session.clone();
     let cleanup = manager.clone();
@@ -7268,8 +7273,11 @@ where
                         while index < hub.subscribers.len() {
                             let delivered = {
                                 let sub = &hub.subscribers[index];
-                                // 积压失控的视图直接摘掉，不让它掩埋 Starlink WS 发送队列。
+                                // 积压失控的视图摘除前发一条轻量通知，便于手机端切回前台时主动重挂回放。
                                 if multi && sub.pending >= SECONDARY_MAX_PENDING {
+                                    let _ = (sub.send)(TerminalEvent::Detached {
+                                        message: "后台输出积压，切回前台后将自动重连".into(),
+                                    });
                                     false
                                 } else {
                                     (sub.send)(TerminalEvent::Data {
@@ -7372,24 +7380,112 @@ pub async fn terminal_create(
     allow_resume: Option<bool>,
 ) -> Result<TerminalCreateResult, String> {
     require_main(&webview)?;
-    create_terminal_pty(
-        app, state, manager, id, thread_id, cwd, cols, rows, on_event, init_command, allow_resume, false,
-    ).await
+    let created = create_terminal_pty(
+        app.clone(), state, manager, id, thread_id.clone(), cwd, cols, rows, on_event,
+        init_command, allow_resume, Launch::Viewer,
+    ).await?;
+    if !created.reused {
+        if let Some(tid) = thread_id {
+            let _ = app.emit("terminal:available", tid);
+        }
+    }
+    Ok(created)
 }
 
-/// Background advisors use the same launch, account isolation, session watchers
-/// and resume logic as the UI. Detach the temporary viewer to avoid backpressure.
+enum Launch<'a> {
+    Viewer,
+    Advisor,
+    Starlink(&'a (dyn Fn() -> Result<(), String> + Sync)),
+}
+
+impl Launch<'_> {
+    fn recheck(&self) -> Result<(), String> {
+        if let Self::Starlink(check) = self {
+            check()?;
+        }
+        Ok(())
+    }
+}
+
+fn check_resume_binding(
+    thread: &crate::threads::Thread,
+    mode: crate::settings::TerminalMenuMode,
+    binding: Option<&str>,
+) -> Result<(), String> {
+    use crate::settings::TerminalMenuMode::*;
+    let cfg = thread.terminal_config.as_ref().ok_or("缺少终端配置，请在目标电脑检查")?;
+    if !thread.terminal_thread || thread.roaming_role.as_deref() == Some("guest")
+        || thread.subagent || cfg.mode != mode
+    {
+        return Err("当前标签不支持恢复此终端".into());
+    }
+    let saved = match mode {
+        Command => {
+            if !cfg.init_command.trim().is_empty() || !cfg.args.is_empty()
+                || binding.is_some() || is_cli_terminal_thread(thread)
+            {
+                return Err("自定义启动命令需在目标电脑确认".into());
+            }
+            return Ok(());
+        }
+        Antigravity => {
+            if cfg.agy_account_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                return Err("请先在目标电脑确认反重力账号".into());
+            }
+            thread.agy_conversation_id.as_deref()
+        }
+        Codex => {
+            if cfg.codex_account_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                return Err("请先在目标电脑确认 Codex 账号".into());
+            }
+            thread.codex_session_id.as_deref()
+        }
+        Devin => thread.devin_session_id.as_deref(),
+    };
+    if saved.is_none_or(|id| id.trim().is_empty()) || saved != binding {
+        return Err("原 CLI 会话标识已变化或缺失，请在目标电脑确认".into());
+    }
+    Ok(())
+}
+
+/// Only the authenticated, revision-checked main window edit path calls this.
+/// A disconnected viewer reattaches normally after startup, never owns the PTY.
+pub(crate) async fn resume_starlink_pty(
+    app: &AppHandle,
+    tid: &str,
+    mode: crate::settings::TerminalMenuMode,
+    binding: Option<&str>,
+    authorize: &(dyn Fn() -> Result<(), String> + Sync),
+) -> Result<(), String> {
+    let check = || {
+        authorize()?;
+        let state = app.state::<AppState>();
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        check_resume_binding(store.get(tid).ok_or("终端会话不存在")?, mode, binding)
+    };
+    start_background_pty(app, tid, Launch::Starlink(&check)).await
+}
+
 pub(crate) async fn ensure_advisor_pty(app: &AppHandle, tid: &str) -> Result<(), String> {
-    let manager = app.state::<TerminalManager>();
-    if manager.has_live_session_for_thread(tid) {
+    if app.state::<TerminalManager>().has_live_session_for_thread(tid) {
         return Ok(());
     }
+    start_background_pty(app, tid, Launch::Advisor).await
+}
+
+// Share desktop startup and its per-thread lock. Drop only the temporary
+// viewer so a concurrent desktop, advisor or paired client keeps its process.
+async fn start_background_pty(app: &AppHandle, tid: &str, launch: Launch<'_>) -> Result<(), String> {
+    let manager = app.state::<TerminalManager>();
     let created = create_terminal_pty(
         app.clone(), app.state(), manager.clone(), uuid::Uuid::new_v4().to_string(),
-        Some(tid.to_owned()), None, 120, 36, Channel::new(|_| Ok(())), None, Some(true), true,
+        Some(tid.to_owned()), None, 120, 36, Channel::new(|_| Ok(())), None, Some(true), launch,
     ).await?;
     if let (Some(id), Some(viewer)) = (created.session_id, created.viewer_id) {
         manager.detach_viewer(&id, viewer)?;
+    }
+    if !created.reused {
+        let _ = app.emit("terminal:available", tid);
     }
     Ok(())
 }
@@ -7407,8 +7503,10 @@ async fn create_terminal_pty(
     on_event: Channel<TerminalEvent>,
     init_command: Option<String>,
     allow_resume: Option<bool>,
-    advisor: bool,
+    launch: Launch<'_>,
 ) -> Result<TerminalCreateResult, String> {
+    let advisor = matches!(launch, Launch::Advisor);
+    let remote_resume = matches!(launch, Launch::Starlink(_));
     uuid::Uuid::parse_str(&id).map_err(|_| "无效的终端标识")?;
     let size = size(cols, rows)?;
     let channel_id = Some(on_event.id());
@@ -7418,10 +7516,11 @@ async fn create_terminal_pty(
         Some(tid) => Some(manager.lock_thread_create(tid).await),
         None => None,
     };
+    launch.recheck()?;
     if let Some(tid) = thread_id.as_deref() {
         if let Some((existing_id, existing_session)) = manager.find_live_session_for_thread(tid) {
             // Never evict a real UI viewer if it opened the thread during startup.
-            if advisor {
+            if advisor || remote_resume {
                 return Ok(TerminalCreateResult {
                     init_command: None, alt_screen: existing_session.alt_screen,
                     cli_kind: existing_session.cli_kind.map(TerminalCliKind::as_str),
@@ -7432,24 +7531,25 @@ async fn create_terminal_pty(
             let (cur_cols, cur_rows) = existing_session.current_size();
             let viewer = on_event.clone();
             let target = existing_id.clone();
-            if let Ok((viewer_id, primary)) = existing_session.attach(
+            // A failed subscriber is not evidence that the process exited.
+            // Propagate the error instead of spawning a second process.
+            let (viewer_id, primary) = existing_session.attach(
                 &target,
                 Some(viewer.id()),
                 is_remote,
                 Box::new(move |event| viewer.send(event).map_err(|e| e.to_string())),
-            ) {
-                return Ok(TerminalCreateResult {
-                    init_command: None,
-                    alt_screen: existing_session.alt_screen,
-                    cli_kind: existing_session.cli_kind.map(TerminalCliKind::as_str),
-                    session_id: Some(existing_id),
-                    viewer_id: Some(viewer_id),
-                    reused: true,
-                    primary,
-                    cols: Some(cur_cols),
-                    rows: Some(cur_rows),
-                });
-            }
+            )?;
+            return Ok(TerminalCreateResult {
+                init_command: None,
+                alt_screen: existing_session.alt_screen,
+                cli_kind: existing_session.cli_kind.map(TerminalCliKind::as_str),
+                session_id: Some(existing_id),
+                viewer_id: Some(viewer_id),
+                reused: true,
+                primary,
+                cols: Some(cur_cols),
+                rows: Some(cur_rows),
+            });
         }
     }
     let session_id = id.clone();
@@ -7512,7 +7612,7 @@ async fn create_terminal_pty(
             on_event,
             cfg,
             allow_resume.unwrap_or(false),
-            advisor,
+            &launch,
         )
         .await;
     }
@@ -7647,6 +7747,9 @@ async fn create_terminal_pty(
         None
     };
 
+    if remote_resume && is_direct_agy && resume_id.is_none() {
+        return Err("原反重力会话存档不可用，请在目标电脑检查账号和记录".into());
+    }
     if advisor && is_direct_agy && has_saved_agy_id && resume_id.is_none() {
         return Err("无法恢复反重力 CLI 历史，请检查账号及会话记录，或重置指挥会话绑定".into());
     }
@@ -7692,6 +7795,7 @@ async fn create_terminal_pty(
         let id_for_attach = id.clone();
         let manager_for_attach = manager_ref.clone();
         let alt_screen = effective_settings.is_some();
+        launch.recheck()?;
         tauri::async_runtime::spawn_blocking(move || {
             let mut command = agy_command(
                 &program,
@@ -7785,6 +7889,17 @@ async fn create_terminal_pty(
     };
 
     if let Some(program) = direct_devin_program {
+        if remote_resume {
+            let sid = devin_resume_id.as_deref().ok_or("原 Devin 会话存档不可用，请在目标电脑检查记录")?;
+            // sessions.db alone does not identify a particular conversation.
+            let transcript = devin_cli_root.as_deref().is_some_and(|dir| {
+                dir.join("transcripts").join(format!("{sid}.json")).is_file()
+            });
+            if !transcript && lookup_devin_session(&program, &cwd, sid).await.is_none() {
+                return Err("无法确认原 Devin 会话，请在目标电脑检查记录".into());
+            }
+        }
+        launch.recheck()?;
         if advisor && has_saved_devin_id && devin_resume_id.is_none() {
             return Err("无法恢复 Devin CLI 历史，请检查会话记录，或重置指挥会话绑定".into());
         }
@@ -7971,6 +8086,10 @@ async fn create_terminal_pty(
     let orchestrator_ctx_for_spawn = orchestrator_context.clone();
     let cwd_for_spawn = cwd.clone();
     let alt_screen = agy_settings_path.is_some();
+    if remote_resume && !args.is_empty() {
+        return Err("自定义 Shell 参数需在目标电脑确认".into());
+    }
+    launch.recheck()?;
     let shell_spawn_result = tauri::async_runtime::spawn_blocking(move || {
         let mut command = shell_command(&shell, &args, &cwd_for_spawn)?;
         apply_terminal_env(&mut command, env_cli_kind);
@@ -8472,9 +8591,24 @@ pub async fn terminal_attach(
     manager: State<'_, TerminalManager>,
     id: String,
     on_event: Channel<TerminalEvent>,
+    expected_thread_id: Option<String>,
+    expected_mode: Option<crate::settings::TerminalMenuMode>,
 ) -> Result<TerminalAttachResult, String> {
     require_main(&webview)?;
     let session = manager.get(&id)?;
+    if let Some(tid) = expected_thread_id {
+        if session.thread_id.as_deref() != Some(tid.as_str()) || expected_mode.is_some_and(|mode| {
+            use crate::settings::TerminalMenuMode::*;
+            session.cli_kind != match mode {
+                Command => None,
+                Antigravity => Some(TerminalCliKind::Antigravity),
+                Codex => Some(TerminalCliKind::Codex),
+                Devin => Some(TerminalCliKind::Devin),
+            }
+        }) {
+            return Err("目标终端与所选会话不匹配".into());
+        }
+    }
     let (cols, rows) = session.current_size();
     let alt_screen = session.alt_screen;
     let cli_kind = session.cli_kind.map(TerminalCliKind::as_str);
@@ -8776,24 +8910,86 @@ pub fn get_agy_terminal_swarm(
     Ok(read_agy_swarm_state(&dir, &cid, live_session, live_subagent_count))
 }
 
-fn ensure_attachment_extension(name: &str, mime_type: &str) -> String {
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]) {
+        return Some("image/tiff");
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok()?;
+    let trimmed = head.trim_start_matches('\u{FEFF}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<svg")
+        && lower
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+    {
+        return Some("image/svg+xml");
+    }
+    if lower.starts_with("<?xml") && lower.contains("<svg") {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+pub(crate) fn ensure_attachment_extension(name: &str, mime_type: &str) -> String {
     let trimmed = name.trim();
     let base = if trimmed.is_empty() {
         "attachment"
     } else {
         trimmed
     };
+    let normalized_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let image_ext: Option<&str> = match normalized_mime.as_str() {
+        "image/png" | "image/x-png" => Some("png"),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/jfif" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        "image/tiff" | "image/tif" => Some("tiff"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    };
+    if let Some(preferred) = image_ext {
+        if let Some(dot) = base.rfind('.') {
+            if dot > 0 && dot + 1 < base.len() {
+                let ext = base[dot + 1..].to_ascii_lowercase();
+                if matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg"
+                ) {
+                    return base.to_string();
+                }
+                if matches!(ext.as_str(), "jfif" | "svg+xml" | "heic" | "heif" | "avif" | "ico") {
+                    return format!("{}.{preferred}", &base[..dot]);
+                }
+            }
+        }
+        return format!("{base}.{preferred}");
+    }
     if Path::new(base).extension().is_some() {
         return base.to_string();
     }
-    let ext = match mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
-        "image/png" => Some("png"),
-        "image/jpeg" | "image/jpg" => Some("jpg"),
-        "image/webp" => Some("webp"),
-        "image/gif" => Some("gif"),
-        "image/bmp" => Some("bmp"),
-        "image/tiff" | "image/tif" => Some("tiff"),
-        "image/svg+xml" => Some("svg"),
+    let ext = match normalized_mime.as_str() {
         "application/pdf" => Some("pdf"),
         "text/plain" => Some("txt"),
         "text/markdown" => Some("md"),
@@ -8990,8 +9186,36 @@ pub(crate) fn format_terminal_prompt_with_paths(text: &str, paths: &[String]) ->
 pub(crate) fn save_remote_terminal_attachments(
     attachments: Vec<crate::threads::PromptImage>,
 ) -> Result<Vec<String>, String> {
+    use base64::Engine as _;
     let mut paths = Vec::with_capacity(attachments.len());
     for mut img in attachments {
+        // Starlink/远端附件携带 data 时优先按字节落盘，避免与目标机同名本机 uri 意外冲突。
+        if let Some(data) = img.data.as_deref().filter(|d| !d.is_empty()) {
+            let mime_lower = img
+                .mime_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let needs_sniff = mime_lower.is_empty()
+                || matches!(
+                    mime_lower.as_str(),
+                    "application/octet-stream" | "binary/octet-stream" | "image/*"
+                );
+            if needs_sniff {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+                    if let Some(sniffed) = sniff_image_mime(&decoded) {
+                        img.mime_type = sniffed.to_string();
+                    }
+                }
+            }
+            img.name = ensure_attachment_extension(&img.name, &img.mime_type);
+            let saved = crate::threads::save_attachment_to_temp(&img)
+                .ok_or_else(|| format!("保存附件「{}」到临时文件失败", img.name))?;
+            paths.push(saved);
+            continue;
+        }
         if let Some(uri) = img.uri.as_deref() {
             if let Some(local) = crate::threads::file_uri_to_local_path(uri) {
                 if Path::new(&local).exists() {
@@ -8999,12 +9223,6 @@ pub(crate) fn save_remote_terminal_attachments(
                     continue;
                 }
             }
-        }
-        if img.data.is_some() {
-            img.name = ensure_attachment_extension(&img.name, &img.mime_type);
-            let saved = crate::threads::save_attachment_to_temp(&img)
-                .ok_or_else(|| format!("保存附件「{}」到临时文件失败", img.name))?;
-            paths.push(saved);
         }
     }
     Ok(paths)
@@ -10938,7 +11156,10 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                     }
                 }
                 TerminalEvent::Error { message } => panic!("{message}"),
-                TerminalEvent::Attached { .. } | TerminalEvent::Replay { .. } | TerminalEvent::Role { .. } => {}
+                TerminalEvent::Attached { .. }
+                | TerminalEvent::Replay { .. }
+                | TerminalEvent::Role { .. }
+                | TerminalEvent::Detached { .. } => {}
                 TerminalEvent::Exit { code } => {
                     return (String::from_utf8_lossy(&output).into_owned(), code)
                 }
@@ -11270,6 +11491,51 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             "回放末尾必须是解析器复位序列"
         );
         manager.close(&id).unwrap();
+    }
+
+    #[test]
+    fn starlink_resume_requires_the_saved_binding_and_never_runs_custom_commands() {
+        use crate::settings::TerminalMenuMode::*;
+        let mut thread = crate::threads::Thread::new(
+            ".".into(), crate::threads::AgentKind::Lyra, None, None, None, false,
+        );
+        thread.terminal_thread = true;
+        thread.terminal_config = Some(crate::threads::TerminalSessionConfig::default());
+        assert!(check_resume_binding(&thread, Command, None).is_ok());
+        thread.terminal_config.as_mut().unwrap().init_command = "do-not-run".into();
+        assert!(check_resume_binding(&thread, Command, None).is_err());
+        thread.terminal_config = Some(crate::threads::TerminalSessionConfig {
+            args: vec!["-c".into(), "do-not-run".into()], ..Default::default()
+        });
+        assert!(check_resume_binding(&thread, Command, None).is_err());
+        for mode in [Antigravity, Codex, Devin] {
+            thread.terminal_config = Some(crate::threads::TerminalSessionConfig {
+                mode, agy_account_id: Some("a".into()), codex_account_id: Some("c".into()),
+                ..Default::default()
+            });
+            thread.agy_conversation_id = None;
+            thread.codex_session_id = None;
+            thread.devin_session_id = None;
+            assert!(check_resume_binding(&thread, mode, None).is_err());
+            match mode {
+                Antigravity => thread.agy_conversation_id = Some("saved".into()),
+                Codex => thread.codex_session_id = Some("saved".into()),
+                Devin => thread.devin_session_id = Some("saved".into()),
+                Command => unreachable!(),
+            }
+            assert!(check_resume_binding(&thread, mode, Some("saved")).is_ok());
+            assert!(check_resume_binding(&thread, mode, Some("other")).is_err());
+            assert!(check_resume_binding(&thread, Command, None).is_err());
+            thread.roaming_role = Some("guest".into());
+            assert!(check_resume_binding(&thread, mode, Some("saved")).is_err());
+            thread.roaming_role = None;
+            if matches!(mode, Antigravity | Codex) {
+                let cfg = thread.terminal_config.as_mut().unwrap();
+                cfg.agy_account_id = None;
+                cfg.codex_account_id = None;
+                assert!(check_resume_binding(&thread, mode, Some("saved")).is_err());
+            }
+        }
     }
 
     #[test]
@@ -13145,5 +13411,63 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             String::from_utf8(flat).unwrap(),
             "你好世界\x1b\r第二行\x1b\r第三行"
         );
+    }
+
+    #[test]
+    fn ensure_attachment_extension_normalizes_mobile_image_names_for_native_paste() {
+        assert_eq!(ensure_attachment_extension("1000012345", "image/jpeg"), "1000012345.jpg");
+        assert_eq!(ensure_attachment_extension("IMG.2026.12.20", "image/png"), "IMG.2026.12.20.png");
+        assert_eq!(ensure_attachment_extension("photo.jfif", "image/jpeg"), "photo.jpg");
+        assert_eq!(ensure_attachment_extension("IMG_001.HEIC", "image/jpeg"), "IMG_001.jpg");
+        assert_eq!(ensure_attachment_extension("clipboard.svg+xml", "image/svg+xml"), "clipboard.svg");
+        assert_eq!(ensure_attachment_extension("keep.jpeg", "image/jpeg"), "keep.jpeg");
+        assert_eq!(ensure_attachment_extension("report.v2", "application/pdf"), "report.v2");
+        assert_eq!(ensure_attachment_extension("report", "application/pdf"), "report.pdf");
+    }
+
+    #[test]
+    fn save_remote_terminal_attachments_prefers_data_and_sniffs_image_magic_bytes() {
+        use base64::Engine as _;
+        let png: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        let jpg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let dir = tempfile::tempdir().unwrap();
+        let decoy = dir.path().join("decoy.txt");
+        std::fs::write(&decoy, b"not an image").unwrap();
+        let decoy_uri = format!(
+            "file:///{}",
+            decoy.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+
+        let saved = save_remote_terminal_attachments(vec![
+            crate::threads::PromptImage {
+                name: "IMG.2026.12.20".into(),
+                mime_type: "application/octet-stream".into(),
+                data: Some(base64::engine::general_purpose::STANDARD.encode(png)),
+                uri: Some(decoy_uri),
+                size: Some(png.len() as u64),
+            },
+            crate::threads::PromptImage {
+                name: "1000012345".into(),
+                mime_type: "".into(),
+                data: Some(base64::engine::general_purpose::STANDARD.encode(jpg)),
+                uri: None,
+                size: Some(jpg.len() as u64),
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(saved.len(), 2);
+        assert!(is_agy_native_image_path(&saved[0]), "expected native PNG path, got {}", saved[0]);
+        assert!(saved[0].ends_with("IMG.2026.12.20.png"));
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), png);
+        assert!(is_agy_native_image_path(&saved[1]), "expected native JPG path, got {}", saved[1]);
+        assert!(saved[1].ends_with("1000012345.jpg"));
+        assert_eq!(std::fs::read(&saved[1]).unwrap(), jpg);
+
+        for p in saved {
+            if let Some(parent) = std::path::Path::new(&p).parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
     }
 }

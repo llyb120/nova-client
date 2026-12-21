@@ -239,3 +239,68 @@ fn visibility_requires_an_enabled_vega_export_not_a_matching_service_name() {
     let keys:Vec<_> = cfg.servers.iter().filter(|(_,s)| super::vega_server(s)).map(|(k,_)| k.as_str()).collect();
     assert_eq!(keys, ["renamed"]);
 }
+
+#[test]
+fn sqlite_receipts_reopen_once_without_losing_the_parent_or_stage_role() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = crate::ThreadStore::load_runtime(temp.path().to_owned()).unwrap();
+    let (root, inventory) = store.take_history_inventory().unwrap();
+    store.promote_history(inventory.run(&root).unwrap());
+    let mut parent = Thread::new("/fixture".into(), AgentKind::Lyra, None, None, None, false);
+    let mut stage = parent.clone();
+    stage.id = id();
+    stage.vega_verification = true;
+    stage.parent_thread_id = Some(parent.id.clone());
+    stage.stage_source_thread_id = Some(parent.id.clone());
+    for i in 0..150 { parent.push_user(format!("history {i}"), vec![]); }
+    let ids = [parent.id.clone(), stage.id.clone()];
+    store.threads.extend([parent, stage]);
+    for id in &ids { store.save_thread(id); }
+    store.flush_pending_now().unwrap();
+    let receipt_ids: Vec<_> = ids.iter().map(|id| store_receipt(&mut store,id,"Vega · fixture".into()).unwrap().unwrap().id()).collect();
+    store.flush_pending_now().unwrap();
+    drop(store);
+    let mut store = crate::ThreadStore::load_runtime(temp.path().to_owned()).unwrap();
+    for (id, expected) in ids.iter().zip(receipt_ids) { assert_eq!(store_receipt(&mut store,id,"Vega · fixture".into()).unwrap().unwrap().id(), expected); }
+    assert!(store_receipt(&mut store,"deleted","Vega · fixture".into()).unwrap().is_none());
+    store.flush_pending_now().unwrap();
+    drop(store);
+    let store = crate::ThreadStore::load_runtime(temp.path().to_owned()).unwrap();
+    assert_eq!(store.get(&ids[0]).unwrap().items.len(),151);
+    let stage = store.get(&ids[1]).unwrap();
+    assert_eq!(stage.items.len(),1);
+    assert!(stage.vega_verification);
+    assert_eq!(stage.stage_source_thread_id.as_ref(),Some(&ids[0]));
+    assert!(store.get_metadata("deleted").is_none());
+}
+
+#[test]
+fn handoff_flush_overtaking_background_preserves_disjoint_append_and_tombstone() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = crate::ThreadStore::load_runtime(temp.path().to_owned()).unwrap();
+    let (root, inventory) = store.take_history_inventory().unwrap();
+    store.promote_history(inventory.run(&root).unwrap());
+    let make = || Thread::new("/fixture".into(), AgentKind::Lyra, None, None, None, false);
+    let (other, removed, stage) = (make(), make(), make());
+    let (other_id, removed_id, stage_id) = (other.id.clone(), removed.id.clone(), stage.id.clone());
+    store.threads.extend([other, removed, stage]);
+    store.save();
+    store.flush_pending_now().unwrap();
+    store.get_mut(&other_id).unwrap().push_user("ordinary user edit".into(),vec![]);
+    store.save_thread_from(&other_id,0);
+    store.threads.retain(|row|row.id != removed_id);
+    store.save_thread(&removed_id);
+    // The background flusher has already drained both disjoint dirty entries,
+    // but deliberately hasn't written its snapshot yet.
+    let mut earlier = store.take_persist_snapshot().unwrap();
+    store_receipt(&mut store,&stage_id,"Vega · independent receipt".into()).unwrap();
+    store.flush_pending_now().unwrap(); // This write wins the revision race.
+    crate::ThreadStore::write_persist_snapshot(&mut earlier).unwrap();
+    drop(store);
+    let store = crate::ThreadStore::load_runtime(temp.path().to_owned()).unwrap();
+    assert!(matches!(store.get(&other_id).unwrap().items.as_slice(),[crate::Item::User{text,..}] if text == "ordinary user edit"));
+    assert!(matches!(store.get(&stage_id).unwrap().items.as_slice(),[crate::Item::System{text,..}] if text == "Vega · independent receipt"));
+    assert!(store.get_metadata(&removed_id).is_none());
+    let db=nova_history_store::open(temp.path()).unwrap();
+    assert!(nova_history_store::tombstones(&db).unwrap().contains(&removed_id));
+}

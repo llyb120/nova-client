@@ -59,10 +59,11 @@ fn append_once(thread: &mut Thread, text: String) -> Option<super::Item> {
 fn event(app: &AppHandle, state: &AppState, thread: &str, text: String) {
     let mut store = state.store.lock().unwrap();
     if let Some(t) = store.get_mut(thread) {
+        let ordinal = t.items.len();
         let Some(item) = append_once(t, text) else {
             return;
         };
-        store.save_thread(thread);
+        store.save_thread_from(thread, ordinal);
         let _ = app.emit(
             acp::EV_UPDATE,
             json!({"threadId":thread,"op":{"t":"upsert","item":item}}),
@@ -123,7 +124,10 @@ async fn call(link: &Value, tool: &str, mut args: Value) -> R<Value> {
 }
 fn source(s: &AppState, j: &Value) -> R<String> {
     let store = s.store.lock().unwrap();
-    let t = store.get(field(j, "source")?).ok_or("源会话不存在")?;
+    let t = store.get_metadata(field(j, "source")?).ok_or("源会话不存在")?;
+    if t.bot_brain || t.subagent {
+        return Err("请从普通本地会话送验".into());
+    }
     if t.roaming_role.is_some() || super::is_running(s, t) {
         return Err("请等待本地会话停止写入再送验".into());
     }
@@ -198,20 +202,33 @@ fn deliver(app: &AppHandle, s: &AppState, j: &mut Value) -> R<()> {
     let text = field(j, "result")?;
     let stage = field(j, "stage")?;
     let parent = field(j, "source")?;
-    event(app, s, stage, text.into());
-    event(app, s, parent, text.chars().take(2400).collect());
-    let store = s.store.lock().unwrap();
-    store.save_thread(stage);
-    store.save_thread(parent);
-    if let Some(mut snapshot) = store.take_persist_snapshot() {
-        if let Err(e) = super::ThreadStore::write_persist_snapshot(&mut snapshot) {
-            store.retry_persist_snapshot(&snapshot);
-            return Err(e);
+    let mut store = s.store.lock().unwrap();
+    let mut updates = Vec::new();
+    for (thread, receipt) in [(stage, text.to_owned()), (parent, text.chars().take(2400).collect())] {
+        if let Some(item) = store_receipt(&mut store, thread, receipt)? {
+            updates.push((thread, item));
         }
     }
+    store.flush_pending_now()?;
     drop(store);
+    // Repeat the same upsert ID after a crash; never show a receipt before durable commit.
+    for (thread, item) in updates {
+        let _ = app.emit(acp::EV_UPDATE, json!({"threadId":thread,"op":{"t":"upsert","item":item}}));
+    }
     j["delivered"] = json!(true);
     save(s, j)
+}
+// The journal may be replayed after a crash. Reaffirm only the suffix from this
+// receipt, never rebuild an unrelated or long parent transcript to acknowledge it.
+fn store_receipt(store: &mut super::ThreadStore, id: &str, text: String) -> R<Option<super::Item>> {
+    if store.get_metadata(id).is_none() { return Ok(None); } // Do not resurrect a deleted thread.
+    let row = store.get_mut(id).ok_or("会话历史不可读，未确认交付")?;
+    let (ordinal, changed) = match row.items.iter().rposition(|item| matches!(item, super::Item::System{text:old,..} if old == &text)) {
+        Some(existing) => (existing, Some(row.items[existing].clone())),
+        None => (row.items.len(), Some(row.push_system(text, "info"))),
+    };
+    store.save_thread_from(id, ordinal);
+    Ok(changed)
 }
 fn complete_receipt(j: &mut Value, data: &Value) -> R<Option<String>> {
     check_receipt(j, data)?;
@@ -460,10 +477,12 @@ async fn take(app: &AppHandle, s: &AppState, j: &mut Value) -> R<Value> {
     j["thread"] = json!(thread.id);
     {
         let mut store = s.store.lock().unwrap();
-        if store.get(&thread.id).is_none() {
+        let id = thread.id.clone();
+        if store.get_metadata(&id).is_none() {
             store.threads.push(thread);
         }
-        store.save_now();
+        store.save_thread(&id);
+        store.flush_pending_now()?;
     }
     j["state"] = json!("taken");
     save(s, j)?;
@@ -602,11 +621,11 @@ pub async fn vega_action(
         {
             let mut store = s.store.lock().unwrap();
             stage.worktree = store
-                .get(field(&input, "source")?)
+                .get_metadata(field(&input, "source")?)
                 .and_then(|t| t.worktree.clone());
             stage.push_user(criteria.clone(), vec![]);
             store.threads.push(stage);
-            store.save();
+            store.save_thread(&stage_id);
         }
         let _ = app.emit(acp::EV_THREADS, json!({}));
         let prompt=format!("你是 Nova 验收 Stage。只整理以下用户要求为精简的独立验收清单，保留原意、预期行为和环境限制，禁止增加任何操作授权、执行或声称已测试。仅输出清单。\n{criteria}");
@@ -639,7 +658,7 @@ pub async fn vega_action(
         || ["source", "endpoint", "server", "target"]
             .iter()
             .any(|k| draft[k] != input[k])
-        || !s.store.lock().unwrap().get(stage).is_some_and(|t| {
+        || !s.store.lock().unwrap().get_metadata(stage).is_some_and(|t| {
             !super::is_running(s, t) && t.model.as_ref().is_some_and(|m| draft["model"] == *m)
         })
     {

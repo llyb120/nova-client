@@ -96,6 +96,25 @@ pub(crate) fn find_codex_rollout_path(
         .map(|(_, path)| path)
 }
 
+/// A stale rollout hint or an ID mentioned in another session's title is
+/// insufficient for an unattended launch in a pinned account.
+pub(super) fn has_bound_session(home: &Path, sid: &str) -> bool {
+    if !is_valid_codex_session_id(sid) {
+        return false;
+    }
+    if find_codex_rollout_path(home, sid, None).is_some() {
+        return true;
+    }
+    let Ok(file) = std::fs::File::open(home.join("session_index.jsonl")) else {
+        return false;
+    };
+    BufReader::new(file).lines().map_while(Result::ok).any(|line| {
+        serde_json::from_str::<Value>(&line).ok().is_some_and(|row| {
+            row["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(sid))
+        })
+    })
+}
+
 /// 校验指定 `codex_home` 中是否存在可恢复的 Codex 会话。
 pub(crate) fn codex_session_exists(
     codex_home: &Path,

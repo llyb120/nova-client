@@ -30,6 +30,8 @@ mod nova_tools_native;
 mod nova_control;
 mod path_env;
 mod personal_bot;
+mod bot_history;
+mod bot_probe;
 mod relay;
 mod relay_socket;
 mod remote;
@@ -43,6 +45,7 @@ mod starlink;
 mod sys_notify;
 mod team_skills;
 mod threads;
+mod history_native;
 mod thread_storage;
 mod session_diagnostics;
 mod time_machine;
@@ -363,14 +366,10 @@ fn run_session_auto_cleanup(app: &tauri::AppHandle) -> usize {
             .collect()
     };
     let deletable = collect_deletable_thread_ids(&state, thread_ids, true);
-    let threads: Vec<Thread> = {
-        let store = state.store.lock().unwrap();
-        store
-            .threads
-            .iter()
-            .filter(|thread| deletable.contains(&thread.id))
-            .cloned()
-            .collect()
+    let threads:Vec<Thread>={
+        let store=state.store.lock().unwrap();
+        let Some(rows)=deletable.iter().map(|id|store.get(id).cloned()).collect::<Option<Vec<_>>>() else{return 0;};
+        rows
     };
     if threads.is_empty() {
         return 0;
@@ -873,15 +872,14 @@ fn list_threads(state: State<'_, AppState>) -> Vec<ThreadMeta> {
 /// （异步命令带引用参数时必须返回 Result，这里的失败分支实际不会走到。）
 #[tauri::command]
 async fn usage_stats(state: State<'_, AppState>, days: Option<u32>) -> Result<usage::UsageStats, String> {
-    let store = state.store.lock().unwrap();
-    let mut ledger = state.usage.lock().unwrap();
-    for thread in store.threads.iter() {
-        ledger.account(thread);
+    let ids=state.store.lock().unwrap().threads.iter().map(|t|t.id.clone()).collect::<Vec<_>>();
+    for id in ids {
+        let turn_projection=state.store.lock().unwrap().usage_thread(&id);
+        if let Some(row)=turn_projection{state.usage.lock().unwrap().account(&row);}
+        tokio::task::yield_now().await;
     }
-    let stats = ledger.stats(days);
-    drop(store);
-    ledger.flush();
-    Ok(stats)
+    let mut ledger=state.usage.lock().unwrap();
+    let stats=ledger.stats(days);ledger.flush();Ok(stats)
 }
 
 /// 当前会话各轮用量的官方价合计。对不上价目就返回空，前端不把缺口显示成 $0。
@@ -905,6 +903,7 @@ async fn search_threads(state: State<'_, AppState>, query: String) -> Result<Vec
     let config_dir = state.config_dir.clone();
     let candidates: Vec<Candidate> = {
         let store = state.store.lock().unwrap();
+        let indexed=store.indexed_candidates(&query);
         let mut threads_sorted: Vec<&threads::Thread> = store.threads.iter()
             .filter(|t| !t.experience_thread && !t.employee_thread && t.visible_in_history(show_mcp))
             .collect();
@@ -914,11 +913,10 @@ async fn search_threads(state: State<'_, AppState>, query: String) -> Result<Vec
         for t in threads_sorted {
             if workspace_terminal::is_cli_terminal_thread(t) {
                 out.push(Candidate::Cli(t.clone()));
-            } else if let Some(hit) = threads::search_thread(t, &query, 5) {
-                out.push(Candidate::Hit(hit));
-                ready_hits += 1;
-                if ready_hits >= 50 {
-                    break;
+            } else if indexed.as_ref().is_none_or(|ids|ids.contains(&t.id)) {
+                if let Some(hit)=store.history_search(&t.id,&query,5){
+                    out.push(Candidate::Hit(hit));ready_hits+=1;
+                    if ready_hits>=50{break;}
                 }
             }
         }
@@ -1017,15 +1015,7 @@ fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
 fn load_threads(state: State<'_, AppState>) -> (Vec<ThreadMeta>, Vec<Thread>) {
     let metas = thread_metas(&state);
     let store = state.store.lock().unwrap();
-    let by_id: HashMap<&str, &Thread> = store
-        .threads
-        .iter()
-        .map(|thread| (thread.id.as_str(), thread))
-        .collect();
-    let threads = metas
-        .iter()
-        .filter_map(|meta| by_id.get(meta.id.as_str()).map(|thread| (*thread).clone()))
-        .collect();
+    let threads=metas.iter().filter_map(|m|store.get(&m.id).cloned()).collect();
     (metas, threads)
 }
 
@@ -1039,32 +1029,64 @@ fn get_thread(state: State<'_, AppState>, thread_id: String) -> Result<Thread, S
 }
 
 #[tauri::command]
-async fn get_thread_view(state: State<'_, AppState>, thread_id: String) -> Result<Value, String> {
-    let thread = state.store.lock().unwrap().get(&thread_id).cloned().ok_or("线程不存在")?;
-    if thread.agent_kind == AgentKind::Antigravity
-        && state.settings.lock().unwrap().antigravity_enabled
-    {
-        state
-            .antigravity
-            .warm_thread_if_cold(&thread_id, std::path::Path::new(&thread.cwd));
-    }
-    let assets = state.config_dir.join("thread-assets");
-    tauri::async_runtime::spawn_blocking(move || thread_storage::view(thread, &assets))
-        .await.map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn get_thread_items(state: State<'_, AppState>, thread_id: String, item_ids: Vec<u64>) -> Result<Vec<Value>, String> {
-    if item_ids.len() > 256 { return Err("一次最多读取 256 条历史记录".into()); }
-    let ids: HashSet<u64> = item_ids.into_iter().collect();
-    let items: Vec<Item> = {
-        let store = state.store.lock().unwrap();
-        let thread = store.get(&thread_id).ok_or("线程不存在")?;
-        thread.items.iter().filter(|item| ids.contains(&item.id())).cloned().collect()
+async fn get_thread_view(app:tauri::AppHandle,state:State<'_,AppState>,thread_id:String)->Result<Value,String>{
+    let (agent,cwd)={
+        let store=state.store.lock().unwrap();
+        let row=store.get_metadata(&thread_id).filter(|t|!t.bot_brain).ok_or("会话不存在")?;
+        (row.agent_kind.clone(),row.cwd.clone())
     };
-    let assets = state.config_dir.join("thread-assets");
-    tauri::async_runtime::spawn_blocking(move || items.into_iter().map(|item| thread_storage::view_item(item, &assets)).collect())
-        .await.map_err(|e| e.to_string())?
+    if agent==AgentKind::Antigravity&&state.settings.lock().unwrap().antigravity_enabled{
+        state.antigravity.warm_thread_if_cold(&thread_id,Path::new(&cwd));
+    }
+    let assets=state.config_dir.join("thread-assets");
+    tauri::async_runtime::spawn_blocking(move||{
+        let state=app.state::<AppState>();
+        let mut store=state.store.lock().unwrap();
+        if let Some(page)=store.history_page(&thread_id,None)?{
+            let metadata=store.owned_metadata(&thread_id).ok_or("会话不存在")?;
+            drop(store);
+            let mut view=serde_json::to_value(metadata).map_err(|e|e.to_string())?;
+            let page=serde_json::to_value(page).map_err(|e|e.to_string())?;
+            for (field,value) in page.as_object().ok_or("历史页无效")?{view[field]=value.clone();}
+            Ok(view)
+        }else{
+            let thread=store.get(&thread_id).cloned().ok_or("会话不存在")?;
+            drop(store);thread_storage::view(thread,&assets)
+        }
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn get_thread_history_page(app:tauri::AppHandle,thread_id:String,before:i64,revision:String,direction:Option<String>)
+    ->Result<nova_history_store::Page,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        if revision.len()>96{return Err(nova_history_store::STALE.into());}
+        let state=app.state::<AppState>();let store=state.store.lock().unwrap();
+        let cursor=nova_history_store::Cursor{before,revision};
+        let page=match direction.as_deref(){
+            None|Some("before")=>store.history_page(&thread_id,Some(cursor)),
+            Some("after")=>store.history_page_after(&thread_id,cursor),
+            _=>Err("无效历史翻页方向".into()),
+        }?;
+        page.ok_or_else(||nova_history_store::STALE.into())
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn get_thread_history_at(app:tauri::AppHandle,thread_id:String,item_id:u64)->Result<Option<nova_history_store::Page>,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let state=app.state::<AppState>();let store=state.store.lock().unwrap();
+        store.history_at(&thread_id,item_id)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn get_thread_items(app:tauri::AppHandle,thread_id:String,mut item_ids:Vec<u64>)->Result<Vec<Value>,String>{
+    if item_ids.len()>256{return Err("一次最多读取 256 条历史记录".into());}
+    item_ids.sort_unstable();item_ids.dedup();
+    tauri::async_runtime::spawn_blocking(move||{
+        let state=app.state::<AppState>();
+        let items=state.store.lock().unwrap().history_items(&thread_id,&item_ids)?;
+        let assets=state.config_dir.join("thread-assets");
+        items.into_iter().map(|item|thread_storage::view_item(item,&assets)).collect()
+    }).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
@@ -1921,6 +1943,7 @@ async fn create_thread(
     parent_thread_id: Option<String>,
     auto_scene: Option<String>,
     bot_link: Option<personal_bot::SessionLink>,
+    bot_brain: Option<bool>,
 ) -> Result<Thread, String> {
     let dir = std::path::Path::new(&cwd);
     if !dir.is_dir() {
@@ -1949,6 +1972,7 @@ async fn create_thread(
         ephemeral.unwrap_or(false),
     );
     thread.parent_thread_id = parent_thread_id.filter(|id| !id.trim().is_empty());
+    thread.bot_brain = bot_brain.unwrap_or(false);
     if !simple {
         if let Some(value) = auto_scene.as_deref().filter(|v| !v.trim().is_empty()) {
             if settings::Scene::parse(value) != Some(settings::Scene::Computer) {
@@ -2115,13 +2139,15 @@ async fn create_thread(
         personal_bot::insert_session(&mut store, &mut thread, bot_link.as_ref())?;
     }
     state.relay.publish_roaming_stage(&thread);
-    // 临时会话目录不进入最近项目列表
-    if !project_dir.contains(SCRATCH_MARK) {
-        state.projects.lock().unwrap().touch(&project_dir);
-        // 项目列表变化后同步广播，供在线用户漫游选择
-        state.relay.publish_folders();
+    // 临时会话与 Bot 隐藏大脑会话不进入最近项目列表或侧栏
+    if !thread.bot_brain {
+        if !project_dir.contains(SCRATCH_MARK) {
+            state.projects.lock().unwrap().touch(&project_dir);
+            // 项目列表变化后同步广播，供在线用户漫游选择
+            state.relay.publish_folders();
+        }
+        let _ = app.emit(acp::EV_THREADS, json!({}));
     }
-    let _ = app.emit(acp::EV_THREADS, json!({}));
     Ok(thread)
 }
 
@@ -3082,11 +3108,12 @@ fn sweep_orphan_lyra_session_files(
 
 /// 从正常会话存储移除，并清理关联的运行时与 Lyra session；返回完整会话快照供回收站持久化。
 fn remove_threads(app: &tauri::AppHandle, state: &AppState, deletable: Vec<String>) -> Vec<Thread> {
-    for id in &deletable {
-        state.relay.notify_host_thread_deleted(id);
-    }
-    let (removed, retained_session_ids) = {
-        let mut store = state.store.lock().unwrap();
+    let (removed, retained_session_ids)={
+        let mut store=state.store.lock().unwrap();
+        if deletable.iter().any(|id|store.get_metadata(id).is_some()&&store.get_mut(id).is_none()){
+            eprintln!("[threads] 无法读取将被删除的历史，未清理源文件");
+            return vec![];
+        }
         let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut store.threads)
             .into_iter()
             .partition(|thread| deletable.contains(&thread.id));
@@ -3103,6 +3130,7 @@ fn remove_threads(app: &tauri::AppHandle, state: &AppState, deletable: Vec<Strin
         }
         (removed, retained_session_ids)
     };
+    for row in &removed{state.relay.notify_host_thread_deleted(&row.id);}
     // 落盘放在 store 锁外，别让台账 IO 卡住会话热路径。
     state.usage.lock().unwrap().flush();
     for thread in &removed {
@@ -3312,11 +3340,15 @@ fn guess_attachment_mime_type(name: &str) -> String {
         .unwrap_or_default();
     let mime = match ext.as_str() {
         "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
         "json" => "application/json",
         "md" => "text/markdown",
         "txt" => "text/plain",
@@ -3342,16 +3374,27 @@ fn read_local_attachment(path: String) -> Result<PromptImage, String> {
         return Err("附件过大：单个附件不能超过 20MB".into());
     }
     let bytes = std::fs::read(&abs).map_err(|error| format!("读取文件失败：{error}"))?;
-    let name = abs
+    let raw_name = abs
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .unwrap_or("attachment")
         .to_string();
+    let mut mime_type = guess_attachment_mime_type(&raw_name);
+    if mime_type == "application/octet-stream" {
+        if let Some(sniffed) = workspace_terminal::sniff_image_mime(&bytes) {
+            mime_type = sniffed.to_string();
+        }
+    }
+    let name = if mime_type.starts_with("image/") {
+        workspace_terminal::ensure_attachment_extension(&raw_name, &mime_type)
+    } else {
+        raw_name
+    };
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(PromptImage {
-        mime_type: guess_attachment_mime_type(&name),
+        mime_type,
         name,
         data: Some(data),
         uri: None,
@@ -5672,7 +5715,7 @@ pub fn run() {
             // 不再在启动时强制替换重启。若本地已有暂存好的新版本：前端会显示「可更新」角标，
             // 后端的空闲提示定时器会在没有任务时弹窗让用户选择是否现在更新（用户主导）。
 
-            let mut store = ThreadStore::load(dir.clone());
+            let mut store = ThreadStore::load_runtime(dir.clone())?;
             let thread_trash = ThreadTrashStore::load(&dir);
             let mut projects = ProjectStore::load(&dir);
             // 迁移：项目列表为空时从既有会话提取目录
@@ -5741,8 +5784,6 @@ pub fn run() {
 
             // 先补齐旧轮次；按模型 ID 重算旧金额一次，没有新版价表则等待首次同步。
             let mut usage = usage::UsageLedger::load(&dir);
-            usage.bootstrap(&store.threads);
-            for thread in &store.threads { usage.account(thread); }
             usage.reprice_history();
             usage.flush();
             let usage = Arc::new(Mutex::new(usage));
@@ -5836,6 +5877,17 @@ pub fn run() {
                 }
             }
 
+            let history_plan=app.state::<AppState>().store.lock().unwrap().take_history_inventory();
+            if let Some((root,work))=history_plan{
+                let owner=app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move||{
+                    match work.run(&root){
+                        Ok(rows)=>owner.state::<AppState>().store.lock().unwrap().promote_history(rows),
+                        Err(err)=>eprintln!("[threads] 历史导入暂未结束，保留旧数据，重启可续：{err}"),
+                    }
+                });
+            }
+
             // 会话后台落盘器：普通更新仅克隆并写入脏会话；删除等结构变化才做全量快照。
             // ThreadStore 锁内不再执行 JSON 序列化，工具完成事件不会被大历史阻塞。
             {
@@ -5853,7 +5905,7 @@ pub fn run() {
                         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                         let snapshot = {
                             let state = flush_app.state::<AppState>();
-                            let store = state.store.lock().unwrap();
+                            let mut store = state.store.lock().unwrap();
                             store.take_persist_snapshot()
                         };
                         if let Some(mut snapshot) = snapshot {
@@ -6046,6 +6098,8 @@ pub fn run() {
             get_thread,
             session_diagnostics::export_thread_diagnostics,
             get_thread_view,
+            get_thread_history_page,
+            get_thread_history_at,
             get_thread_items,
             inspect_thread_context,
             inspect_project_memory,
@@ -6086,9 +6140,14 @@ pub fn run() {
             export_codex_accounts,
             import_codex_accounts,
             create_thread,
-            personal_bot::personal_bot_chat,
+            personal_bot::personal_bot_lightweight,
+            personal_bot::bot_drive_listing,
+            bot_history::personal_bot_store,
             personal_bot::claim_bot_input,
             personal_bot::bot_work_status,
+            personal_bot::bot_inspect_session,
+            personal_bot::bot_mark_brain_thread,
+            personal_bot::personal_bot_summarize,
             create_terminal_thread,
             create_stage_thread,
             vega::vega_action,
@@ -6199,6 +6258,8 @@ pub fn run() {
             regenerate_automation_mcp_token,
             starlink::starlink_status,
             starlink::starlink_publish_window_tabs,
+            starlink::bots::starlink_claim_bot,
+            starlink::bots::starlink_finish_bot,
             starlink::starlink_claim_tab_edit,
             starlink::starlink_finish_tab_edit,
             starlink::get_host_window_tabs,

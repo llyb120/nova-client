@@ -183,6 +183,28 @@ pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
     }
 }
 
+/// Early framed reads are acquired through a workspace directory capability,
+/// not through the normal tool's ambient pathname/filename fallback logic.
+pub(crate) async fn read_interleaved_workspace(cwd: &Path, args: &Value, ctf_enabled: bool) -> ToolOutcome {
+    let Some(path) = args.get("path").and_then(Value::as_str) else {
+        return ToolOutcome::error("read 缺少 path");
+    };
+    let ranges = if ctf_enabled {
+        match parse_ctf_read_ranges(args) {
+            Ok(ranges) => ranges,
+            Err(error) => return ToolOutcome::error(error),
+        }
+    } else { None };
+    let line = |key| args.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    let (offset, limit) = (line("offset"), line("limit"));
+    let (cwd, path) = (cwd.to_path_buf(), path.to_owned());
+    match tokio::task::spawn_blocking(move || native_read::read_interleaved(&cwd, &path, offset, limit, ranges.as_deref())).await {
+        Ok(Ok(content)) => ToolOutcome { content,details:None,is_error:false },
+        Ok(Err(error)) => ToolOutcome::error(error),
+        Err(error) => ToolOutcome::error(format!("交错读取未完成：{error}")),
+    }
+}
+
 fn parse_ctf_read_ranges(args: &Value) -> Result<Option<Vec<(usize, usize)>>, String> {
     let Some(raw) = args.get("ranges") else {
         return Ok(None);

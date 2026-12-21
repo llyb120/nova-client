@@ -1314,7 +1314,7 @@ fn validate_mcp_value_type(schema: &Value, val: &Value, path: &str) -> std::resu
     Ok(())
 }
 
-fn validate_mcp_tool_args(schema: &Value, args: &Value) -> std::result::Result<(), String> {
+pub(super) fn validate_mcp_tool_args(schema: &Value, args: &Value) -> std::result::Result<(), String> {
     if !schema.is_object() {
         return Ok(());
     }

@@ -293,9 +293,9 @@ fn effort_switch(current: &str, next: &str) -> Option<(String, String)> {
 }
 
 /// 用请求入账的同一笔收据更新费用与 token（包括传输重试和中断），不等整轮收尾。
-pub(super) fn request_usage_sink(emit: &Emit, total: &Arc<Mutex<Value>>) -> Box<dyn Fn(crate::usage::UsageBucket) + Send + Sync> {
+pub(super) fn request_usage_sink(emit: &Emit, total: &Arc<Mutex<Value>>) -> Arc<dyn Fn(crate::usage::UsageBucket) + Send + Sync> {
     let (emit, total) = (emit.clone(), total.clone());
-    Box::new(move |request| {
+    Arc::new(move |request| {
         let mut total = total.lock().unwrap();
         merge_usage(&mut total, &json!({
             "input": request.input, "output": request.output, "cacheRead": request.cache_read,
@@ -482,6 +482,12 @@ fn turn_event_sink_with_permissions<'a>(
                 let _ = reply.send("reject".into());
             }
         }
+        TurnEvent::PermissionResolved { id } => {
+            if let Some(map) = &pending_permissions {
+                map.lock().unwrap().remove(&id);
+                emit(&json!({ "type": "permission_resolved", "id": id }));
+            }
+        }
     }
 }
 
@@ -531,6 +537,7 @@ async fn handle_prompt(
         Some(managed.as_ref().and_then(|v| v["lightweight"].as_str()).ok_or("中转站尚未指定可用模型")?)
     } else { request.get("model").and_then(Value::as_str) };
     let bot_work = request["botWork"] == true;
+    let bot_brain = request["botBrain"] == true;
     if bot_work && (selection.is_none_or(str::is_empty) || selection != request["model"].as_str()) {
         return Err("Bot 请求的工作模型已不可用，未切换模型".into());
     }
@@ -605,7 +612,7 @@ async fn handle_prompt(
     // 未设 cwd 的 stdio 服务固定在会话初始目录，不随 change_working_directory 漂移。
     mcp_config.pin_cwd(&cwd_path);
     let scheduler = settings.lyra_scheduler.unwrap_or_default();
-    let ctf = scheduler == crate::settings::LyraScheduler::Ctf;
+    let ctf = !bot_brain && scheduler == crate::settings::LyraScheduler::Ctf;
     let mut mcp = crate::lyra::mcp::McpSession::new(
         mcp_config.clone(),
         cwd_path.clone(),
@@ -631,7 +638,17 @@ async fn handle_prompt(
         .filter(|&n| n > 0)
         .map(|n| n as usize);
 
-    let (mut system_prompt, dynamic_prompt, tools, acp) = {
+    let (mut system_prompt, dynamic_prompt, tools, acp) = if bot_brain {
+        let mut system = crate::bot_probe::PROMPT.to_owned();
+        if !agent_instructions.trim().is_empty() {
+            system.push_str("\n\n该会话的用户指示：\n");
+            system.push_str(&agent_instructions);
+        }
+        let tools = crate::bot_probe::definitions().map(|(name, description, parameters)| {
+            crate::lyra::tools::Tool { name, description: description.into(), parameters }
+        }).collect();
+        (system, String::new(), tools, false)
+    } else {
         let prompt_options = SystemPromptOptions {
             cwd: cwd_path.display().to_string(),
             read_only,
@@ -841,11 +858,13 @@ async fn handle_prompt(
         scenes: None,
         // 高级开关：循环内推理预算（默认关）；关闭时始终使用用户选的档位。
         bot_work,
+        bot_probe: bot_brain.then_some(crate::bot_probe::Turn::Ready),
         governor: (settings.effort_governor_enabled && !bot_work).then(crate::lyra::turn::EffortGovernor::default),
         max_tool_rounds,
         stuck_loop_guard: desktop,
         confirm_policy,
         ctf_enabled: ctf,
+        interleaved_tools_enabled: settings.interleaved_tools_enabled && !bot_brain && !bot_work,
     };
     if let Some(routing) = routing { routing.install(&mut session); }
     session.cache_key = session.context.memory_prompt_cache_key(&session.system_prompt, &tool_definitions);
@@ -934,7 +953,7 @@ async fn handle_prompt(
         );
         loop {
             let outcome = run_turn(&mut session, input.take(), &mut on_event).await;
-            if outcome.cancelled
+            if session.bot_probe == Some(crate::bot_probe::Turn::Handoff) || outcome.cancelled
                 || outcome.error.is_some()
                 || outcome.pending_confirmation.is_some()
                 || cancelled.load(Ordering::SeqCst)
@@ -1012,6 +1031,11 @@ async fn handle_prompt(
         "usage": if total_usage.as_object().map(|o| o.is_empty()).unwrap_or(true) { Value::Null } else { total_usage },
         "cancelled": outcome.cancelled,
     });
+    match session.bot_probe {
+        Some(crate::bot_probe::Turn::Handoff) => { done_payload["botHandoff"] = json!(true); }
+        Some(crate::bot_probe::Turn::Answered) => { done_payload["botQuickAnswer"] = json!(true); }
+        _ => (),
+    }
     if let Some(action) = outcome.pending_confirmation {
         done_payload["pendingConfirmation"] = serde_json::to_value(action).unwrap_or(Value::Null);
     }

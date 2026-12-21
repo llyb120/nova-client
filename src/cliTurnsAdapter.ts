@@ -28,6 +28,7 @@ function guessImageMime(path: string): string {
       return "image/png";
     case "jpg":
     case "jpeg":
+    case "jfif":
       return "image/jpeg";
     case "gif":
       return "image/gif";

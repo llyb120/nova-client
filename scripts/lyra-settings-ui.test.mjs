@@ -225,3 +225,138 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     await Promise.all([`${name}.html`, `${name}.tsx`].map(path => rm(path, { force: true })));
   }
 });
+
+test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens on a narrow viewport", async (t) => {
+  let chromium;
+  try {
+    await access("node_modules/vite/bin/vite.js");
+    ({ chromium } = await import("playwright-core"));
+  } catch {
+    t.skip("vite / playwright-core not installed");
+    return;
+  }
+  let executablePath;
+  for (const path of [process.env.TEST_BROWSER, "/usr/bin/chromium", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Google/Chrome/Application/chrome.exe"].filter(Boolean)) {
+    try { await access(path); executablePath = path; break; } catch {}
+  }
+  if (!executablePath) {
+    t.skip("Set TEST_BROWSER to a Chromium executable");
+    return;
+  }
+  const name = `lyra-interleaved-settings-${process.pid}`;
+  let server, browser;
+  try {
+    await writeFile(`${name}.html`, `<meta name="viewport" content="width=device-width"><div id="root"></div><script type="module" src="/${name}.tsx"></script>`);
+    await writeFile(`${name}.tsx`, `
+      import { render } from "@solidjs/web";
+      import { createSignal, Show } from "solid-js";
+      import { api } from "./src/ipc";
+      import { setState } from "./src/store";
+      import { SettingsModal } from "./src/components/SettingsModal";
+      import { PermissionCard } from "./src/components/PermissionCard";
+      import "./src/app.css";
+      // Use the actual form and save path; stub the settings backend at IPC.
+      const saved = () => JSON.parse(localStorage.getItem("fixture-config") ?? JSON.stringify({
+        sceneModels: { lightweight: [{agentKind:"lyra",model:"test/light"}],
+          coding: [{agentKind:"lyra",model:"test/code"}],
+          computer: [{agentKind:"lyra",model:"test/compute"}] },
+        lyraScheduler: "ctf", effortGovernorEnabled: true,
+      }));
+      api.setSettings = async next => { localStorage.setItem("fixture-config", JSON.stringify(next)); };
+      api.getAutomationMcpStatus = async () => null;
+      setState(s => { s.settings = saved(); });
+      const actions = [
+        {optionId:"once", name:"允许一次", kind:"allow_once"},
+        {optionId:"session", name:"本会话信任", kind:"allow_always"},
+        {optionId:"reject", name:"拒绝", kind:"reject_once"},
+      ];
+      api.respondPermission = async (requestKey, optionId) => {
+        localStorage.setItem("fixture-permission", JSON.stringify({requestKey, optionId}));
+      };
+      const requested = {
+        threadId:"fixture-thread", requestKey:"marker", options:actions,
+        toolCall:{kind:"other", rawInput:{
+          interleavedOneShot:true, tool:"write",
+          arguments:{path:"sample.txt", content:"x".repeat(400)+"<img src=x>END"+String.fromCodePoint(0x202e)},
+        }},
+      };
+      const ordinary = {
+        threadId:"fixture-thread", requestKey:"ordinary", options:actions,
+        toolCall:{kind:"other", title:"现有工具", rawInput:{path:"sample.txt"}},
+      };
+      render(() => {
+        const [open, setOpen] = createSignal(false);
+        return <>
+          <button onClick={() => setOpen(true)}>打开设置</button>
+          <PermissionCard req={requested} /><PermissionCard req={ordinary} />
+          <Show when={open()}><SettingsModal onClose={() => setOpen(false)} /></Show>
+        </>;
+      }, document.getElementById("root")!);
+    `);
+    const port = 18500 + process.pid % 1000;
+    server = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {stdio: ["ignore", "pipe", "pipe"]});
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(Error("Vite startup timed out")), 20000);
+      const ready = data => {
+        if (!String(data).includes(`127.0.0.1:${port}`)) return;
+        clearTimeout(timeout); resolve();
+      };
+      server.stdout.on("data", ready);
+      server.stderr.on("data", ready);
+      server.on("exit", code => { clearTimeout(timeout); reject(Error(`Vite exited (${code})`)); });
+    });
+    browser = await chromium.launch({ executablePath, headless: true, args: ["--no-sandbox"] });
+    const page = await browser.newPage({ viewport: { width: 1120, height: 760 } });
+    page.setDefaultTimeout(15000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const openAdvanced = async () => {
+      await page.getByRole("button", {name: "打开设置"}).click();
+      await page.getByRole("button", {name: "高级选项", exact: true}).click();
+    };
+    const toggle = page.getByRole("checkbox", {name: "交错推理（实验）", exact: true});
+    const open = page.getByRole("button", {name: "打开设置"});
+    const config = () => page.evaluate(() => JSON.parse(localStorage.getItem("fixture-config")));
+    await page.goto(`http://127.0.0.1:${port}/${name}.html`, {waitUntil: "domcontentloaded"});
+    const marker = page.locator(".perm-card").filter({hasText:"交错推理工具（仅本次）"});
+    const ordinary = page.locator(".perm-card").filter({hasText:"现有工具"});
+    const rendered = await marker.locator("pre").textContent();
+    assert.ok(rendered.includes("<img src=x>END"));
+    assert.ok(rendered.includes('\\u202e'));
+    assert.equal(await marker.locator("img").count(), 0);
+    assert.deepEqual(await marker.getByRole("button").allTextContents(), ["允许一次", "拒绝"]);
+    assert.deepEqual(await ordinary.getByRole("button").allTextContents(), ["允许一次", "本会话信任", "拒绝"]);
+    await marker.getByRole("button", {name:"允许一次"}).click();
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fixture-permission"))), {
+      requestKey:"marker", optionId:"once",
+    });
+    await openAdvanced();
+    assert.equal(await toggle.isChecked(), false);
+    await toggle.check();
+    await page.getByRole("button", {name: "取消", exact: true}).click();
+    await openAdvanced();
+    assert.equal(await toggle.isChecked(), false, "cancel did not change the setting");
+    await toggle.check();
+    await page.getByRole("button", {name: "保存", exact: true}).click();
+    await toggle.waitFor({state:"detached"});
+    assert.equal((await config()).interleavedToolsEnabled, true);
+    assert.equal((await config()).lyraScheduler, "ctf");
+    assert.equal((await config()).effortGovernorEnabled, true);
+    await page.setViewportSize({width:390,height:844});
+    await page.reload({waitUntil:"domcontentloaded"});
+    await open.waitFor();
+    await openAdvanced();
+    assert.equal(await toggle.isChecked(), true);
+    const width = await page.locator(".settings-modal").evaluate(el => el.getBoundingClientRect().right);
+    assert.ok(width <= 391, "modal remains within a 390px viewport");
+    await toggle.uncheck();
+    await page.getByRole("button", {name: "保存", exact: true}).click();
+    await toggle.waitFor({state:"detached"});
+    assert.equal((await config()).interleavedToolsEnabled, false);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    server?.kill();
+    await Promise.all([rm(`${name}.html`, {force:true}), rm(`${name}.tsx`, {force:true})]);
+  }
+});

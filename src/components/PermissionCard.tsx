@@ -26,8 +26,26 @@ function buttonClass(kind: string): string {
   return "perm-btn";
 }
 
+// Reveal invisible direction/format controls in approval text. Solid treats this as
+// text, never HTML; JSON escaping also preserves the exact string boundaries.
+function approvalJson(value: unknown): string {
+  return JSON.stringify(value, null, 2)?.replace(/[\p{Cf}\u2028\u2029]/gu, (ch) => {
+    const cp = ch.codePointAt(0)!;
+    if (cp <= 0xffff) return "\\u" + cp.toString(16).padStart(4, "0");
+    const n = cp - 0x10000;
+    return "\\u" + (0xd800 + (n >> 10)).toString(16) + "\\u" + (0xdc00 + (n & 0x3ff)).toString(16);
+  }) ?? "";
+}
+
 export function PermissionCard(props: { req: PermissionRequest }) {
-  const preview = () => inputPreview(props.req.toolCall?.rawInput);
+  const metadata = () => props.req.toolCall?.rawInput as Record<string, unknown> | undefined;
+  const oneShot = () => metadata()?.interleavedOneShot === true;
+  const preview = () => oneShot()
+    ? approvalJson({ tool: metadata()?.tool, arguments: metadata()?.arguments })
+    : inputPreview(props.req.toolCall?.rawInput);
+  const options = () => oneShot()
+    ? props.req.options.filter(opt => opt.optionId === "once" || opt.optionId === "reject")
+    : props.req.options;
   const agent = () => agentLabel(props.req.agentKind ?? "lyra");
   const [answers, setAnswers] = createSignal<string[][]>(
     props.req.questions?.map(() => []) ?? [],
@@ -73,7 +91,7 @@ export function PermissionCard(props: { req: PermissionRequest }) {
         <span class="perm-icon">{toolIcon(props.req.toolCall?.kind ?? "other")}</span>
         <span class="perm-title">
           {agent()} {props.req.questions ? "需要确认" : "请求权限"}：
-          {props.req.toolCall?.title ?? "执行工具"}
+          {oneShot() ? "交错推理工具（仅本次）" : (props.req.toolCall?.title ?? "执行工具")}
         </span>
       </div>
       <Show
@@ -84,7 +102,7 @@ export function PermissionCard(props: { req: PermissionRequest }) {
               <pre class="perm-preview">{preview()}</pre>
             </Show>
             <div class="perm-actions">
-              <For each={props.req.options}>
+              <For each={options()}>
                 {(opt) => (
                   <button
                     class={buttonClass(opt.kind)}

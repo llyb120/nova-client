@@ -719,11 +719,13 @@ fn child_session(
         scenes: None,
         // 分身继承父会话的开关，计数各自独立。
         bot_work: false,
+        bot_probe: None,
         governor: parent.governor.is_some().then(crate::lyra::turn::EffortGovernor::default),
         max_tool_rounds: parent.max_tool_rounds,
         stuck_loop_guard: parent.stuck_loop_guard,
         confirm_policy: parent.confirm_policy.clone(),
         ctf_enabled: parent.ctf_enabled,
+        interleaved_tools_enabled: false,
     })
 }
 

@@ -3,7 +3,10 @@ export const STREAM_PREBUFFER_MS = 100;
 const TARGET_DRAIN_MS = 220;
 const MIN_CHARS_PER_MS = 0.06;
 const MAX_CHARS_PER_MS = 0.8;
-const JUMP_AT = 3000;
+// Limits apply to an uninterrupted burst, not the lifetime of the message.
+export function shouldSyncStream(backlog: number, burstMs: number): boolean {
+  return backlog > 3000 || (backlog > 0 && burstMs >= 650);
+}
 
 export interface StreamRevealStep {
   text: string;
@@ -20,7 +23,7 @@ export function advanceStreamText(
   elapsedMs: number,
   remainder = 0,
 ): StreamRevealStep {
-  if (!target.startsWith(current) || target.length - current.length > JUMP_AT) {
+  if (!target.startsWith(current) || shouldSyncStream(target.length - current.length, 0)) {
     return { text: target, remainder: 0 };
   }
   const backlog = target.length - current.length;

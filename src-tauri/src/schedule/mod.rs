@@ -16,6 +16,15 @@ use tauri::AppHandle;
 
 pub const EV_SCHEDULE_CHANGED: &str = "schedule:changed";
 pub const EV_SCHEDULE_RUN_UPDATED: &str = "schedule:run_updated";
+pub const EV_BOT_ROUTINE_REPORT: &str = "bot:routine-report";
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ScheduleNotifyPolicy {
+    #[default]
+    Always,
+    OnlyOnIssue,
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -209,6 +218,12 @@ pub struct ScheduleTaskInput {
     pub misfire_policy: Option<MisfirePolicy>,
     #[serde(default)]
     pub concurrency_policy: ConcurrencyPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub notify_policy: ScheduleNotifyPolicy,
+    #[serde(default)]
+    pub draft_only: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -228,6 +243,12 @@ pub struct ScheduledTask {
     pub misfire_policy: MisfirePolicy,
     #[serde(default)]
     pub concurrency_policy: ConcurrencyPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub notify_policy: ScheduleNotifyPolicy,
+    #[serde(default)]
+    pub draft_only: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub next_run_at: Option<i64>,
