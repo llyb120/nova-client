@@ -178,6 +178,13 @@ try {
           push({ type: "assistant", text: "2 + 2 = 4。" });
           push({ type: "turn", stopReason: "end_turn" });
           t.running = false;
+        } else if (userMsg === "？？不是告诉你了吗") {
+          // Pure thinking turn (0 tools) lasting longer than foregroundMs must NEVER hand off to a background work session!
+          setTimeout(() => {
+            push({ type: "assistant", text: "抱歉刚才没接上，我马上接着看 lyra 的实现。" });
+            push({ type: "turn", stopReason: "end_turn" });
+            t.running = false;
+          }, 520);
         } else if (userMsg === "直接修改这个小文件") {
           // Mutating edit tool taking longer than slowToolMs must NEVER be cancelled/replayed in a new background worker!
           push({ type: "tool", toolCallId: "edit-1", kind: "edit", title: "Lyra / edit", status: "running", content: [], locations: [] });
@@ -229,7 +236,11 @@ try {
     }
     const afterComplete = structuredClone(rt.bots().find(b => b.id === id));
 
-    // 5. Mutating edit tool exceeding slowToolMs must finish in-place without cancel/replay!
+    // 5. Pure thinking turn (0 tools, > foregroundMs) must stay in Bot chat and NEVER spawn a background work session!
+    await rt.send(id, "？？不是告诉你了吗");
+    const afterPureThink = structuredClone(rt.bots().find(b => b.id === id));
+
+    // 6. Mutating edit tool exceeding slowToolMs must finish in-place without cancel/replay!
     await rt.send(id, "直接修改这个小文件");
     const afterMutating = structuredClone(rt.bots().find(b => b.id === id));
 
@@ -238,6 +249,7 @@ try {
       afterHandoff,
       afterConcurrent,
       afterComplete,
+      afterPureThink,
       afterMutating,
       rollbacks,
       workerCreates,
@@ -266,6 +278,7 @@ try {
   assert.equal(result.workerPrompts[0].uiItems.length, 1, "background work session has zero prior Bot chat history");
   assert.equal(result.workerPrompts[0].uiItems[0].text, "扫描整个D盘占用空间", "background work session shows raw user input only");
   assert.match(result.workerPrompts[0].hiddenContext || "", /Lyra \/ ls/, "completed read-only clue passed via hiddenContext");
+  assert.match(result.workerPrompts[0].hiddenContext || "", /重新列出d盘目录/, "recent Bot conversation context passed via hiddenContext");
   // Silent UX: no transition notice bubble and zero tool calls exposed in Bot live status
   assert.equal(result.afterHandoff.lines.length, result.afterFast.lines.length + 1);
   assert.equal(result.afterHandoff.lines.at(-1).role, "user");
@@ -290,7 +303,11 @@ try {
   assert.doesNotMatch(doneLine.text, /· 完成|验证：未报告/);
   assert.ok(result.afterComplete.memory.some(m => m.key === "常用磁盘" && m.scope === "" && !m.value.includes("`")), "background completion triggers sanitized global memory extraction");
 
-  // 5. Mutating edit tool was NOT cancelled or handed off (no double-execution of side effects)
+  // 5. Pure thinking turn (> foregroundMs, 0 tools) stayed in Bot chat and did NOT spawn a work session
+  assert.equal(result.workerCreates.length, 1, "pure thinking turn must never spawn a background work session");
+  assert.match(result.afterPureThink.lines.at(-1).text, /抱歉刚才没接上/);
+
+  // 6. Mutating edit tool was NOT cancelled or handed off (no double-execution of side effects)
   assert.equal(result.workerCreates.length, 1, "mutating tool must not spawn duplicate background handoff");
   assert.equal(result.afterMutating.lines.at(-1).text, "已修改完成。");
 

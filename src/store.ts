@@ -2382,9 +2382,11 @@ export async function createThread(
         s.running[t.id] = false;
       });
       setPaneThreads(s => { s[t.id] = buildPaneViewFromThread(t, false); });
-      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
-        activateColumnFocus: false,
-      });
+      if (!background) {
+        createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+          activateColumnFocus: false,
+        });
+      }
     });
   }
   reportActivity(true);

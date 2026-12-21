@@ -54,6 +54,23 @@ test("continuation follows human topic, not model-supplied IDs, latest receipt, 
   const continued = run("lyra", [], { action: "continue", context: ["看看lyra怎么实现的", "重新查看实现细节"] }, lyraTasks, lyraRef);
   assert.equal(continued.action, "continue");
   assert.equal(continued.threadId, "t-lyra");
+  // Follow-up via human topic (without explicit reply ref, e.g. "继续" or "再查下") also tolerates benign model paraphrases!
+  const followViaTopic = run(
+    "继续",
+    [line("user", "lyra", { replyTo: lyraRef, topicTask: "t-lyra" })],
+    { action: "continue", context: ["继续排查 lyra 实现细节"] },
+    lyraTasks,
+  );
+  assert.equal(followViaTopic.action, "continue");
+  assert.equal(followViaTopic.threadId, "t-lyra");
+  const recheckViaTopic = run(
+    "再查下",
+    [line("user", "看看lyra怎么实现的", { topicTask: "t-lyra" })],
+    { action: "continue", context: ["重新查看 lyra 源码"] },
+    lyraTasks,
+  );
+  assert.equal(recheckViaTopic.action, "continue");
+  assert.equal(recheckViaTopic.threadId, "t-lyra");
   const leakedOnContinue = run(
     "lyra",
     [line("user", "secret-project-note", { preference: true })],

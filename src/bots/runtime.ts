@@ -62,7 +62,7 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
   });
 }
 const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
-const CURRENT_BRAIN_VERSION = 2;
+const CURRENT_BRAIN_VERSION = 3;
 let brainBackgroundMs = 12_000;
 let brainSlowToolMs = 6_000;
 let brainStreamGraceMs = 22_000;
@@ -657,13 +657,18 @@ async function dispatchSingleTask(
       if (source) source.filesForwarded = true;
       work.confirmed = receipt?.confirmed;
       work.attention = receipt?.attention;
-      workUpdate(bot, work, "dispatch", continuing
-        ? `已把补充交给原会话「${work.title}」。`
-        : work.terminal === "command" ? `已创建「${work.title}」。${manualNotice}`
-          : `已开 Nova 会话「${work.title}」处理。`);
-      if (work.terminal === "command") { work.phase = "waiting"; }
-      else if (receipt?.report) applyReport(bot, work, receipt.report);
-      else if (receipt?.running) work.phase = "running";
+      if (work.terminal === "command") {
+        workUpdate(bot, work, "dispatch", `已创建「${work.title}」。${manualNotice}`);
+        work.phase = "waiting";
+      } else {
+        if (!decision.reply) {
+          workUpdate(bot, work, "dispatch", continuing
+            ? `好，我继续跟进「${work.title}」。`
+            : `好，我来帮你处理「${work.title}」，弄好了发你。`);
+        }
+        if (receipt?.report) applyReport(bot, work, receipt.report);
+        else if (receipt?.running) work.phase = "running";
+      }
     });
     if (snapshot.remember) {
       void maybeExtractMemories(id, request, input, decision.reply || `已安排任务：${task.title}`);
@@ -742,18 +747,19 @@ function buildBrainPrompt(
   const parts: string[] = [];
   if (isSeed) {
     parts.push(
-      `你是「${bot.name}」，用户的长期个人 AI 助手（运行在 Nova ${engine === "cli" ? "AI CLI" : "原生 Lyra"} 会话引擎上）。`,
-      "平时像长期默契的个人助手一样直接用自然中文回复，先给结论再补充要点，支持 Markdown 排版。",
-      "核心分工原则（日常与轻量操作直接自己完成，重度或长耗时工作交给系统推断的独立工作执行器，确保聊天不阻塞）：",
-      "- **自己直接完成**：聊天、讨论、问答、建议，以及单步查目录/读单个文件/查 git/查进程等轻量快速查询，直接调用原生只读工具查完并清晰回答；不要为了简单查看而派单。",
-      ...(engine === "lyra" ? ["本轮明确请你动手（包括礼貌的问句）就按意图处理；只是问“值不值得、有无必要”则给建议。凡是涉及写代码、改文件、修 Bug、重构、多文件深度排查、跑构建/测试、长耗时命令，或明确要续聊已有工作会话，请立即单独调用 delegate_work 交给系统推断的独立工作执行器异步完成：独立目标 start，承接前面已明确的工作 continue，context/acceptance 仅选本事项已讨论的文件、约束、验收原文。缺少关键指代就问具体问题，不要捏造。不要同时再输出派单代码块。"] : [
-      "- **调度独立工作会话（任务）**：凡是涉及写代码、修 Bug、功能开发、重构、多文件改动、清理代码、跑构建/测试套件、提交/合并/发布、或长耗时多步排查，以及需要续接已有工作会话的补充/纠偏，**不要在当前聊天大脑里硬扛**——先用一两句话向用户说明你准备怎么安排，然后在回复末尾附带一个代码块交给工作会话执行：",
+      `你是「${bot.name}」，用户长期默契的私人 AI 伙伴（运行在 Nova ${engine === "cli" ? "AI CLI" : "原生 Lyra"} 会话引擎上）。`,
+      "说话风格像一个真正懂你的长期伙伴：自然、敏锐、直接、有温度，先说结论再给要点；不要用“派单/工单/追加工作会话/验收标准”这类生硬的客服或流程术语，也不要明知故问地机械反问。",
+      "理解上下文的铁律：结合刚才的对话、已记住的偏好和最近处理过的事项，直接领会用户的简短追问（例如“再查下”“继续”“lyra”“不是告诉你了吗”），顺着话题继续帮用户解决，而不是推回去让用户重复。",
+      "分工原则（聊天永远流畅、不阻塞）：",
+      "- **自己直接完成**：闲聊、讨论、解释、建议，以及查目录/读文件/查 git/查代码实现等快速查询，直接调用原生只读工具查清楚并用自然中文回答；不要把简单的聊天或追问推给工作会话。",
+      ...(engine === "lyra" ? ["- **需要独立动手时调用 delegate_work**：仅当确实要做实质工程改动（写代码、修 Bug、重构、多文件修改、跑构建/测试）或明确要续接前面已打开的工作会话时，再单独调用 `delegate_work`（独立目标 `start`，承接前面已有工作 `continue`）。调用 `continue` 时原会话已有完整上下文，通常无需填 `context`；调用 `start` 时 `context`/`acceptance` 只放前文原文约束，不要自己改写或编造。不要同时调用其他工具，也不要输出 nova-action 代码块。"] : [
+      "- **调度独立工作会话（任务）**：凡是涉及写代码、修 Bug、功能开发、重构、多文件改动、清理代码、跑构建/测试套件、提交/合并/发布，以及需要续接已有工作会话的补充/纠偏，**不要在当前聊天大脑里硬扛**——先用一两句自然的话说明你会怎么处理，然后在回复末尾附带一个代码块交给独立执行器：",
       "```nova-action",
-      '{"action":"start","title":"简短标题","cwd":"本事项由用户明确指定的目录（可选）","context":["本事项前文中必要的文件名、所需改动、约束原文"],"acceptance":["用户要求的验收原文"],"reply":"简短说明（可选）"}',
+      '{"action":"start","title":"简短标题","cwd":"本事项由用户明确指定的目录（可选）","context":["本事项前文中必要的文件名、所需改动、约束原文"],"acceptance":["用户要求的验收原文"],"reply":"自然简短说明（可选）"}',
       "```",
       ]),
-      "- 续聊原工作用 continue；缺少关键决策需要用户勾选/填写，可使用 ask 并可选附带 form 表单字段。",
-      "- 除上述需调度工作会话或弹窗确认的情况外，直接自然回复，不要输出 JSON 或 nova-action 代码块。",
+      "- 真正缺少关键决策、无法从上下文推断时，再用自然口吻提具体问题（必要时用 ask 表单让用户一键选择），避免空泛反问。",
+      "- 除上述情况外，直接自然回复，不要输出 JSON 或 nova-action 代码块。",
     );
     if (bot.memory.length) {
       const mem = bot.memory.slice(-16).map(m => `- [${m.kind}${m.scope ? "/" + m.scope : ""}] ${m.key}: ${m.value}`).join("\n");
@@ -983,9 +989,9 @@ async function waitLyraBrainReply(
           throw Error("Bot 未返回可用的回答");
         }
 
-        // Only cancel and hand off when every tool observed so far is strictly read-only,
-        // so we never replay side effects while letting an inferred executor take over cleanly.
-        const safeReadOnly = toolItems.every(isReadOnlyToolItem);
+        // Only cancel and hand off when real read-only tools have actually been invoked (`toolItems.length > 0`).
+        // Pure thinking / pure chat turns (0 tools) must NEVER be hijacked into a background work session.
+        const safeReadOnly = toolItems.length > 0 && toolItems.every(isReadOnlyToolItem);
         let longestRunningToolMs = 0;
         for (const t of runningTools) {
           const key = t.toolCallId || String(t.id);
@@ -1257,13 +1263,25 @@ async function handoffBrainToBackground(
   const task = saved?.tasks.find(t => t.request === request);
   if (!task || !localBots()) return true;
 
+  const recentContextLines = snapshot.lines
+    .filter(l => l.id !== request && !l.preference && !l.privateContext && !l.workUpdate && !sensitive(l.text))
+    .slice(-4)
+    .map(l => `${l.role === "user" ? "用户" : snapshot.name}：${publicText(l.text).trim().slice(0, 220)}`)
+    .filter(Boolean);
+  const recentContextBlock = recentContextLines.length
+    ? "[近期对话背景（仅供理解用户意图，回答时请直接聚焦用户最新请求）]\n" + recentContextLines.join("\n")
+    : "";
+  const hiddenContext = !isTerminal
+    ? [recentContextBlock, bg.clues || ""].filter(Boolean).join("\n\n") || undefined
+    : undefined;
+
   const threadId = await startNewSession(
     resolvedProfile,
     {
       text: cleanInput,
       images,
       displayText: cleanInput,
-      hiddenContext: !isTerminal && bg.clues ? bg.clues : undefined,
+      hiddenContext,
     },
     { botId: id, requestId: request },
     checkStopped,

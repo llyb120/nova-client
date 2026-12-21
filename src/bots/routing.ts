@@ -4,7 +4,7 @@ import { publicText } from "./privacy.ts";
 export type RouteChoice = Extract<ReplyTarget, { kind: "task" | "session" }>;
 
 const normalize = (text: string) => text.normalize("NFKC").trim().toLocaleLowerCase();
-const follow = /(?:继续|续聊|续做|补充|补上|补个|补一下|追加|更正|纠正|改为|改成|接着|顺便|再把|同一个)|\b(?:continue|follow up|add to (?:that|the same))\b/i;
+const follow = /(?:继续|续聊|续做|补充|补上|补个|补一下|追加|更正|纠正|改为|改成|接着|顺便|再把|同一个|再查|再看|重查|重新查|再试|重试|再跑|重新跑)|\b(?:continue|follow up|add to (?:that|the same)|recheck|retry)\b/i;
 const contextual = /(?:刚才|刚刚|前面|刚说的|上一个|那项|那个|这项|这条|这个|上次)|\b(?:previous|that one|same session)\b/i;
 const answer = /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/;
 const citedName = /(?:在|向|给|到)\s*[「“《"]([^」”》"]{1,100})[」”》"]\s*(?:这个|那个|这条|那条)?\s*(?:会话|任务|工作)|(?:会话|任务|工作)\s*[「“《"]([^」”》"]{1,100})[」”》"]/;

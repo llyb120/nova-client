@@ -74,8 +74,8 @@ export function resolveHandoff(raw: NativeHandoff, bot: Bot, request: string, in
     }
     return list;
   };
-  const explicitContinue = result.action === "continue" && !!ref && ref.kind !== "message";
-  const context = quotes(p.context, 6, explicitContinue), acceptance = quotes(p.acceptance, 3, explicitContinue);
+  const allowLenientContinue = result.action === "continue" && p.action === "continue";
+  const context = quotes(p.context, 6, allowLenientContinue), acceptance = quotes(p.acceptance, 3, allowLenientContinue);
   if (!context || !acceptance || context.join("\n").length > 1200 || acceptance.join("\n").length > 400) return ask();
   if (result.action === "start" && typeof p.title === "string" && p.title.trim() && p.title.length <= 56 &&
       texts.some(s => s.includes(p.title as string))) result.title = p.title.trim();
