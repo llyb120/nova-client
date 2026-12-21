@@ -88,6 +88,13 @@
   color: var(--danger, #d96550);
   white-space: pre-wrap;
 }
+.vega-assist {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
 
 .vega-filters { grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); }
 .vega-task-list {

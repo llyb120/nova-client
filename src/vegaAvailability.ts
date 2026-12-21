@@ -7,7 +7,7 @@ import { isStarlinkActive } from "./starlink/bridge";
 export const localDesktop = () => isTauriRuntime() && !isStarlinkActive();
 export type VegaRoute = { server: string; endpoint: string; scope: string; target: string; targetType: string; legacy: boolean };
 export type VegaTarget = { key: string; route: VegaRoute; name: string; type: string; canVerify: boolean; repo?: string; reasonCode?: string; executorName?: string };
-export type VegaTask = { key: string; route: VegaRoute; taskId: string; title: string; status: string; targetName: string; source: string; canTake: boolean; canPreview?: boolean; reasonCode?: string; repo?: string; sha?: string; ref?: string; summary?: string };
+export type VegaTask = { key: string; route: VegaRoute; taskId: string; title: string; status: string; targetName: string; source: string; canTake: boolean; canPreview?: boolean; reasonCode?: string; repo?: string; branch?: string; sha?: string; ref?: string; summary?: string };
 type Catalog = { available: boolean; status: "empty" | "loading" | "stale" | "ready" | "partial"; targets: VegaTarget[]; tasks: VegaTask[] };
 const initial: Catalog = {available:false, status:"loading", targets:[], tasks:[]};
 const [catalog, setCatalog] = createSignal(initial);

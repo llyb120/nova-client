@@ -17,7 +17,7 @@ try {
     import {trackVegaAvailability} from "./src/vegaAvailability";
     render(()=>{trackVegaAvailability();return localDesktop() ? <><HomeView/><Composer vegaSource="src"/></> : <VegaHandoff project="/demo"/>},document.querySelector("#root"));
   `);
-  server=await createServer({server:{port:0,host:"127.0.0.1"},optimizeDeps:{entries:[name+".html"]}});
+  server=await createServer({server:{port:0,strictPort:false,host:"127.0.0.1"},optimizeDeps:{entries:[name+".html"]}});
   await server.listen();
   browser=await chromium.launch({executablePath:process.env.TEST_BROWSER||undefined});
   const page=await browser.newPage({viewport:{width:1180,height:860}});
@@ -25,16 +25,20 @@ try {
   page.on("pageerror",e=>console.error(e));
   await page.addInitScript(()=>{
     localStorage.setItem("fd:theme","fate-saber");
-    window.calls=[];window.confirmations=[];window.configured=true;window.accept=false;window.failedDraft=true;
+    window.calls=[];window.confirmations=[];window.configured=true;window.accept=false;
     const route=(server,target,targetType="employee")=>({server,target,targetType,scope:"scope_"+server,endpoint:"endpoint_"+server,legacy:false});
-    const mk=(key,title,targetName,status,canPreview=true)=>({
-      key,taskId:key,title,targetName,status,canPreview,canTake:false,source:"employee",route:route("export1","bot-one"),repo:"https://git.example/team/example.git",ref:"refs/heads/main",
+    const mk=(key,title,targetName,status,extra={})=>({
+      key,taskId:key,title,targetName,status,canPreview:true,canTake:true,source:"employee",route:route("export1","bot-one"),...extra,
     });
-    const rows=[mk("bad","损坏工作区","主 Bot","waiting"),mk("pickup","实机收尾","主 Bot","waiting"),mk("done","已交付测试报告","历史 Bot","done",false)];
+    const rows=[
+      mk("bad","暂不可读任务","主 Bot","waiting"),
+      mk("pickup","实机收尾","主 Bot","waiting",{repo:"https://git.example/team/example.git",branch:"feat/login"}),
+      mk("plain","竞品调研摘要","通用 Bot","done"),
+    ];
     const targets=[
       {key:"first",name:"重名",type:"employee",canVerify:true,route:route("export1","bot-one")},
       {key:"other",name:"重名",type:"employee",canVerify:true,route:route("export2","bot-two")},
-      {key:"group",name:"验证室",type:"group",canVerify:true,route:route("export2","team-group","group")},
+      {key:"group",name:"协作群",type:"group",canVerify:true,route:route("export2","team-group","group")},
     ];
     const callbacks=[];
     window.__TAURI_INTERNALS__={
@@ -56,15 +60,15 @@ try {
             return window.configured?{available:true,status:"ready",targets,tasks:rows}:{available:false,status:"empty",targets:[],tasks:[]};
           case "catalog_search":
             await new Promise(r=>setTimeout(r,40));
-            return {tasks:[mk("history","上月归档任务","历史 Bot","done",false)],partial:false};
+            return {tasks:[mk("history","上月归档任务","历史 Bot","done")],partial:false};
           case "poll":return null;
-          case "options":return {model:"provider/small",links:[{source:"src",id:"persist",state:"reported",result:"部分交付 · Android 未验证"}]};
+          case "options":return {model:"provider/small",git:{repo:"https://git.example/team/example.git",branch:"feat/login"},links:[{source:"src",id:"persist",state:"reported",result:"部分完成 · Android 未验证"}]};
           case "preview":
-            if(args.input.taskId==="bad"){await new Promise(r=>setTimeout(r,280));throw new Error("ENOENT: /private/vega/.git");}
-            return {matchedLocal:"/private/nova",receipt:{taskId:"pickup",repo:"https://git.example/team/example.git",ref:"refs/heads/main",sha:"c".repeat(40),files:["sample.txt"],bytes:10,digest:"d",evidence:[],remaining:["登录"],unverified:["GUI"]}};
+            if(args.input.taskId==="bad"){await new Promise(r=>setTimeout(r,200));throw new Error("暂时不可读");}
+            if(args.input.taskId==="plain") return {matchedLocal:"/tmp/nova-fixture",receipt:{taskId:"plain",title:"竞品调研摘要",status:"done",conclusion:"竞品摘要已整理"}};
+            return {matchedLocal:"/private/nova",receipt:{taskId:"pickup",title:"实机收尾",status:"waiting",repo:"https://git.example/team/example.git",branch:"feat/login",conclusion:"单测完成",remaining:["登录"],unverified:["GUI"]}};
           case "draft":
-            if(window.failedDraft){window.failedDraft=false;throw "ENOENT: /private/vega/.git";}
-            return {checks:["npm test"],stage:"stage1",criteria:"两个条件",executor:"worker-first",executorName:"独立验收 Bot",before:{repo:"https://git.example/team/example.git",head:"c".repeat(40),files:[{path:"sample.txt",allowed:true,diff:"delta"},{path:".env",allowed:false}]}};
+            return {stage:"stage1",model:"provider/small",criteria:"整理后的交接清单"};
           case "log":return "vega.json";
           case "verify":
           case "take":throw new Error("test stop · "+args.op);
@@ -73,10 +77,10 @@ try {
       }
     };
   });
-  await page.goto(server.resolvedUrls.local[0]+name+".html");
+  await page.goto(server.resolvedUrls.local[0]+name+".html",{timeout:30000});
   const dialog=page.getByRole("dialog");
   const receive=page.getByRole("button",{name:"从 Vega 接回",exact:true});
-  const send=page.getByRole("button",{name:"交给 Vega 验证",exact:true});
+  const send=page.getByRole("button",{name:"交给 Vega",exact:true});
   const click=(name)=>dialog.getByRole("button",{name,exact:true}).click();
   await receive.waitFor();
   await send.waitFor();
@@ -93,59 +97,60 @@ try {
     await page.keyboard.press("Enter");
     await dialog.waitFor();
     assert.equal(await dialog.getByRole("searchbox").evaluate(el=>el===document.activeElement),true);
-    assert.equal(await dialog.getByText("MCP 连接",{exact:true}).count(),0);
-    assert.equal(await dialog.getByRole("button",{name:/已交付测试报告/}).count(),1);
+    assert.equal(await dialog.getByRole("button",{name:/竞品调研摘要/}).count(),1);
     await page.keyboard.press("Escape");
     await dialog.waitFor({state:"detached"});
   }
   await receive.click();
   const search=dialog.getByRole("searchbox");
-  await search.fill("已交付");
+  await search.fill("竞品");
   assert.equal(await dialog.getByRole("button",{name:/实机收尾/}).count(),0);
   await search.fill("上月");
   await search.press("Enter");
   await dialog.getByRole("button",{name:/上月归档任务/}).waitFor();
   await search.clear();
-  await dialog.getByRole("button",{name:/损坏工作区/}).click();
+  // Stale preview error is ignored after switching to another task.
+  await dialog.getByRole("button",{name:/暂不可读任务/}).click();
   await page.waitForFunction(()=>window.calls.some(c=>c.op==="preview" && c.input.taskId==="bad"));
-  await dialog.getByRole("button",{name:/实机收尾/}).click();
-  await dialog.getByText(/验证证据与交接产物/).waitFor();
-  await page.waitForTimeout(330);
+  await dialog.getByRole("button",{name:/竞品调研摘要/}).click();
+  await dialog.getByText(/竞品摘要已整理/).waitFor();
+  await page.waitForTimeout(260);
   assert.equal(await dialog.getByRole("alert").count(),0);
-  assert.equal(await dialog.getByText("/private/nova").count(),0);
-  assert.equal(await dialog.getByRole("button",{name:"确认接回"}).isDisabled(),true);
-  await dialog.getByRole("radio",{name:"新建独立 worktree"}).check();
+  // Non-Git task is directly takeable without worktree radios.
+  assert.equal(await dialog.getByRole("radio").count(),0);
+  assert.equal(await dialog.getByRole("button",{name:"确认接回"}).isDisabled(),false);
+  await dialog.getByRole("button",{name:/实机收尾/}).click();
+  await dialog.getByText(/分支：feat\/login/).waitFor();
   await page.evaluate(()=>window.accept=true);
   await click("确认接回");
   await dialog.getByText(/test stop · take/).waitFor();
-  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.op==="take").input.worktree),true);
+  assert.equal(await page.evaluate(()=>window.calls.find(c=>c.op==="take").input.cwd),"/private/nova");
   await click("取消");
+
   await send.click();
-  await dialog.getByText(/provider\/small/).waitFor();
+  await dialog.getByText(/用轻量模型整理/).waitFor();
   assert.match(await dialog.locator('select').innerText(),/重名 · Bot · export1[\s\S]*重名 · Bot · export2/);
   await dialog.locator('select').selectOption("group");
-  await dialog.getByRole("textbox",{name:/任务目标/}).fill("验收条件");
-  await click("新建 Stage 并整理清单");
-  await dialog.getByRole("alert").getByText(/未找到可用 Git 仓库/).waitFor();
-  assert.equal(await dialog.getByText("处理中…").count(),0);
-  assert.equal(await dialog.getByText("/private/vega/.git").count(),0);
-  await click("新建 Stage 并整理清单");
-  await dialog.getByText(/独立验收 Bot/).waitFor();
-  assert.equal(await dialog.getByRole("checkbox").last().isDisabled(),true);
-  await dialog.getByRole("checkbox").first().check();
-  await dialog.getByRole("textbox",{name:"提交说明"}).fill("fix selected");
+  assert.equal(await dialog.getByRole("textbox",{name:/仓库/}).inputValue(),"https://git.example/team/example.git");
+  assert.equal(await dialog.getByRole("textbox",{name:/分支/}).inputValue(),"feat/login");
+  await dialog.getByRole("textbox",{name:/任务说明/}).fill("请核对登录超时逻辑");
+  await dialog.getByRole("button",{name:/用轻量模型整理/}).click();
+  await page.waitForFunction(()=>window.calls.some(c=>c.op==="draft"));
+  assert.equal(await dialog.getByRole("textbox",{name:/任务说明/}).inputValue(),"整理后的交接清单");
   await page.evaluate(()=>window.accept=false);
-  await click("确认提交、推送并送验");
+  await click("发送给 Vega");
   assert.equal(await page.evaluate(()=>window.calls.some(c=>c.op==="verify")),false);
   await page.evaluate(()=>window.accept=true);
-  await click("确认提交、推送并送验");
+  await click("发送给 Vega");
   await dialog.getByText(/test stop · verify/).waitFor();
   const wire=await page.evaluate(()=>({sent:window.calls.find(c=>c.op==="verify").input,confirm:JSON.stringify(window.confirmations)}));
   assert.equal(wire.sent.server,"export2");
   assert.equal(wire.sent.target,"team-group");
-  assert.equal(wire.sent.targetType,"group");
-  assert.match(wire.confirm,/验证室/);
-  assert.match(wire.confirm,/独立验收 Bot/);
+  assert.equal(wire.sent.repo,"https://git.example/team/example.git");
+  assert.equal(wire.sent.branch,"feat/login");
+  assert.equal(wire.sent.stage,"stage1");
+  assert.match(wire.confirm,/协作群/);
+  assert.match(wire.confirm,/feat\/login/);
   await page.evaluate(()=>{window.configured=false;window.configSaved();});
   await receive.waitFor({state:"detached"});
   assert.equal(await dialog.count(),0);
@@ -156,7 +161,7 @@ try {
   await page.waitForLoadState("networkidle");
   assert.equal(await receive.count(),0);
   assert.deepEqual(await page.evaluate(()=>window.calls),[]);
-  console.log("Vega real Home/Composer: theme widths, keyboard/search, cached catalog, exact group, errors, config invalidation and Web exclusion passed");
+  console.log("Vega real Home/Composer: text handoff, optional repo/branch, non-git take, search, config invalidation and Web exclusion passed");
 } finally {
   await browser?.close();
   await server?.close();
