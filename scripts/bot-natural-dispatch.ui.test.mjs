@@ -421,13 +421,19 @@ try {
     const {terminalApi,getTerminalGroup}=await import("/src/terminalSessions.ts");
     const {terminalDraftKey,takeSessionDraft}=await import("/src/promptDraft.ts");
     const threadId=crypto.randomUUID(),turns=[],sent=[];
-    let phase="working";
+    let phase="working",model="";
+    const switches=[];
     const api=window.__TAURI_INTERNALS__,base=api.invoke;
     const bot=()=>rt.bots().find(b=>b.id===id);
     terminalApi.create=async()=>({cliKind:"antigravity"});
     api.invoke=async(cmd,args={})=>{
       if(args.threadId===threadId) {
-        if(cmd==="bot_work_status")return {cursor:0,target:{agentKind:"lyra",model:""},terminal:"antigravity"};
+        if(cmd==="bot_work_status")return {cursor:0,target:{agentKind:"lyra",model},terminal:"antigravity"};
+        if(cmd==="switch_agy_terminal_model"){
+          switches.push({threadId,session:args.sessionId,model:args.model,phase});
+          model=args.model;
+          return model.includes("helium")?"Gemini 4 Helium (High)":"Gemini 4 Neon (High)";
+        }
         if(cmd==="get_agy_terminal_turns")return turns;
         if(cmd==="get_terminal_cli_state")return {phase};
       }
@@ -456,7 +462,7 @@ try {
     tab.setStatus("running");
     const before=window.calls.length;
     await rt.send(id,"只看前两个项目");
-    dispose();
+    window.terminalCase={id,threadId,turns,sent,dispose,switches,session:tab.id,setPhase:p=>phase=p};
     return {threadId,sent,interrupted,task:bot().tasks.at(-1),calls:window.calls.slice(before),last:bot().lines.at(-1)};
   },git.id);
   assert.equal(cli.interrupted,"interrupted");
@@ -467,6 +473,53 @@ try {
   assert.match(cli.sent[0].text,/只看前两个项目/);
   assert.match(cli.last.text,/只统计前两项.*已追加到原工作会话/);
   assert.deepEqual(cli.calls.filter(c=>c.botLink || c.cmd==="cancel_turn"),[]);
+  const agySwitch=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const {setState}=await import("/src/store.ts");
+    const {setTerminalCliPhase}=await import("/src/terminalCliState.ts");
+    const {clearTerminalPromptDispatched,terminalQueuedPrompts}=await import("/src/terminalPromptQueue.ts");
+    const {id,threadId,turns,sent,dispose,switches,session,setPhase}=window.terminalCase;
+    const bot=()=>rt.bots().find(b=>b.id===id),task=()=>bot().tasks.find(t=>t.id===threadId);
+    const phase=p=>{setPhase(p);setTerminalCliPhase(threadId,p);};
+    const wait=async f=>{for(let i=0;i<150&&!f();i++)await new Promise(r=>setTimeout(r,50));};
+    const models=["gemini-4-helium-high","gemini-4-neon-high"].map(value=>({value,name:value}));
+    setState(s=>{s.modelOptions.antigravity={configOptions:[{id:"model",options:models}]};});
+    const before=window.calls.length;
+    turns.push({prompt:sent[0].text,response:"结果：已统计前两个项目。"});
+    clearTerminalPromptDispatched(threadId);
+    phase("idle");
+    await wait(()=>task().phase==="done");
+    await rt.send(id,"切到 Helium",undefined,crypto.randomUUID(),[],{kind:"task",id:threadId,title:task().title});
+    const first={message:bot().lines.at(-1).text,sent:sent.length};
+    phase("working");
+    await rt.send(id,"用 Neon 继续分析这两个项目");
+    const busy={queued:terminalQueuedPrompts().map(i=>i.agyModel),sent:sent.length,switches:switches.length,message:bot().lines.at(-1).text};
+    phase("idle");
+    await wait(()=>sent.length>1);
+    if(sent[1]){
+      turns.push({prompt:sent[1].text,response:"结果：已完成两个项目的分析。",model:"Gemini 4 Neon (High)"});
+      clearTerminalPromptDispatched(threadId);
+      await wait(()=>task().phase==="done");
+    }
+    dispose();
+    return {session,first,busy,sent,switches,task:task(),calls:window.calls.slice(before).filter(c=>c.botLink||["claim_bot_input","cancel_turn"].includes(c.cmd))};
+  });
+  assert.match(agySwitch.first.message,/已切换到 Gemini 4 Helium/);
+  assert.equal(agySwitch.first.sent,1);
+  assert.deepEqual(agySwitch.busy.queued,["gemini-4-neon-high"],JSON.stringify(agySwitch.busy));
+  assert.equal(agySwitch.busy.sent,1);
+  assert.equal(agySwitch.busy.switches,1);
+  assert.deepEqual(agySwitch.switches,["gemini-4-helium-high","gemini-4-neon-high"].map(model=>({
+    threadId:cli.threadId,session:agySwitch.session,model,phase:"idle",
+  })));
+  assert.equal(agySwitch.sent.length,2);
+  assert.equal(agySwitch.sent[1].threadId,cli.threadId);
+  assert.equal(agySwitch.sent[1].steer,false);
+  assert.match(agySwitch.sent[1].text,/继续分析这两个项目/);
+  assert.deepEqual(agySwitch.calls.map(c=>[c.cmd,c.threadId]),[["claim_bot_input",cli.threadId]]);
+  assert.equal(agySwitch.task.phase,"done",JSON.stringify(agySwitch.task));
+  assert.equal(agySwitch.task.target.model,"gemini-4-neon-high");
+  console.log("PASS Bot switches Antigravity in place on idle and queues a new model for a busy follow-up");
   // CLI state and transcript are separate IPC snapshots. Simulate a five-minute
   // job finishing between reads, alongside an old unconfirmed receipt.
   const lag=await page.evaluate(async()=>{

@@ -10,7 +10,7 @@ const bundled = await build({
       export * from './src/terminalPromptQueue';
       export * from './src/promptDraft';
       export { state, setState } from './src/store';
-      export { pasteCalls, setNextPasteResult } from './src/ipc';
+      export { api, pasteCalls, setNextPasteResult } from './src/ipc';
       export { getTerminalGroup, sentInputs, setFakeTabCli, setFakeTabMirror, setSendInputResult, reclaimGuards } from './src/terminalSessions';
       export { briefState, setNextBrief } from './src/orchestrator';
       export { flush } from 'solid-js';
@@ -51,7 +51,7 @@ const bundled = await build({
           contents: {
             "./store": `
               import { createStore } from 'solid-js';
-              export const [state, setState] = createStore({ running: {} });
+              export const [state, setState] = createStore({ running: {}, threads: [] });
             `,
             "./ipc": `
               export const pendingCalls = [];
@@ -185,6 +185,53 @@ const bundled = await build({
 const mod = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString("base64")}`
 );
+
+test("a model-bound continuation waits for idle and confirmation, survives failure and respects stop", async () => {
+  const tid = "agy-switch", model = "gemini-4-neon-high", log = [];
+  const tick = async () => { mod.flush(); await new Promise(setImmediate); mod.flush(); };
+  const unregister = mod.registerTerminalQueueDispatcher(tid, async (item,steer) => {
+    log.push([item.text,item.images[0].name,steer,mod.switchingAgyModel(tid)]);
+    return true;
+  });
+  let gate = Promise.withResolvers();
+  mod.api.switchAgyTerminalModel = async (...args) => { log.push(args); return gate.promise; };
+  mod.setFakeTabCli("antigravity",true);
+  try {
+    mod.setState(s=>{s.running[tid]=true;});
+    mod.enqueueTerminalPrompt(tid,"continue",[{name:"shot.png"}],"test-switch",model);
+    await tick();
+    const item = mod.terminalQueuedPrompts()[0];
+    assert.equal(await mod.dispatchTerminalQueuedPrompt(item,true),false);
+    assert.deepEqual(log,[]);
+    mod.setState(s=>{s.running[tid]=false;});
+    await tick();
+    assert.deepEqual(log,[[tid,"tab-1",model]]);
+    assert.equal(mod.switchingAgyModel(tid),true);
+    gate.reject(Error("no acknowledgement"));
+    await tick();
+    assert.ok(mod.terminalQueueFailedIds().has(item.id));
+    assert.equal(log.length,1);
+    gate = Promise.withResolvers();
+    const retry = mod.dispatchTerminalQueuedPrompt(item);
+    mod.holdTerminalPromptQueue(tid);
+    await tick();
+    gate.resolve("Gemini 4 Neon (High)");
+    assert.equal(await retry,false);
+    await tick();
+    assert.equal(log.length,2);
+    mod.releaseTerminalPromptQueue(tid);
+    await tick();
+    assert.deepEqual(log.at(-1),["continue","shot.png",false,false]);
+    assert.equal(mod.terminalQueuedPrompts().length,0);
+  } finally {
+    unregister();
+    mod.clearTerminalPromptQueue(tid);
+    mod.clearTerminalPromptDispatched(tid);
+    mod.setFakeTabCli(null,true);
+    delete mod.api.switchAgyTerminalModel;
+    await tick();
+  }
+});
 
 test("terminal prompt queue supports FIFO auto-dispatch, steer (Alt+M), hold, withdraw, and failure retry", async () => {
   const tid = "term-thread-1";

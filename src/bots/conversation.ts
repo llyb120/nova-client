@@ -1,4 +1,5 @@
 import { newBrowserUuid as uuid } from "../browserUuid.ts";
+import { matchesAgyModel } from "../agyModel.ts";
 import type { SessionProfile } from "../newSession";
 import type { TerminalMenuMode, ModelTarget, Item } from "../types";
 import { capture, expire, recall, takeChanges, upsertMatterNote, type MatterNote, type MemoryBook } from "./memory.ts";
@@ -967,7 +968,9 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     finish(bot, task, "failed", "执行器确认的推理档与请求不符，请核对工作会话。未自动重试。");
     return;
   }
-  if (task.terminal && task.target.model && task.confirmed && task.confirmed !== task.target.model && report.reason === "end_turn") {
+  if (task.terminal && task.target.model && task.confirmed && task.confirmed !== task.target.model &&
+      !(task.terminal === "antigravity" && matchesAgyModel(task.target.model, task.confirmed)) &&
+      report.reason === "end_turn") {
     finish(bot, task, "failed", "终端回报的模型名与请求不一致，请打开工作会话核对型号或别名。未自动重试。");
     return;
   }

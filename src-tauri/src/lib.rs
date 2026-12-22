@@ -6122,6 +6122,7 @@ pub fn run() {
             workspace_terminal::terminal_create,
             workspace_terminal::terminal_write,
             workspace_terminal::terminal_write_prompt,
+            workspace_terminal::switch_agy_terminal_model,
             workspace_terminal::terminal_resize,
             workspace_terminal::terminal_ack,
             workspace_terminal::terminal_attach,

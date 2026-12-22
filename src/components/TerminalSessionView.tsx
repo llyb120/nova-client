@@ -31,6 +31,7 @@ import {
 import { hasTerminalDraft } from "../promptDraft";
 import { resolveUserScrollStick } from "../scrollStick";
 import {
+  ensureModelOptions,
   modelChoices,
   parseStageInput,
   refreshAntigravityQuota,
@@ -54,6 +55,8 @@ import {
   releaseTerminalPromptQueue,
   removeTerminalQueuedPrompt,
   setTerminalQueueViewBusy,
+  switchAgyModel,
+  switchingAgyModel,
   terminalQueueDispatchingIds,
   terminalQueueFailedIds,
   terminalQueueHeldThreadIds,
@@ -77,8 +80,10 @@ import {
 import { isFateTheme, isSteinsTheme } from "../themes";
 import type { AgyAskBlock, AgySwarmState, AgyTurn, PromptImage } from "../types";
 import { terminalCliLabel } from "../utils";
+import { matchesAgyModel } from "../agyModel";
 import { setWorkspaceLayout, workspaceLayout } from "../workspaceLayout";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
+import { SearchSelect } from "./SearchSelect";
 import { CodexQuotaBadge } from "./CodexQuotaBadge";
 import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
 import { SessionDelegateBar } from "./SessionDelegateBar";
@@ -906,6 +911,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   });
 
   const terminalReady = () => activeTerminalTab()?.status() === "running";
+  const composerReady = () => terminalReady() && !switchingAgyModel(props.threadId);
 
   createEffect(
     () =>
@@ -1186,7 +1192,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     attachments?: TerminalSendAttachments,
   ): Promise<boolean> => {
     const tab = activeTerminalTab();
-    if (!tab) return false;
+    if (!tab || switchingAgyModel(props.threadId)) return false;
     tab.allowInitialAutoSend = false;
     const tid = props.threadId;
     if (isManagedCliMode() && !await waitForAgyStartupReady(tid, tab)) return false;
@@ -1769,6 +1775,24 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   const composerWaitingAsk = createMemo(
     () => !!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error",
   );
+  const modelLocked = () => !terminalReady() || isAgyStarting() || isComposerRunning()
+    || composerWaitingAsk() || agyPhase() === "reviewing" || !!currentQueuedPrompts().length
+    || switchingAgyModel(props.threadId);
+  const activeModelId = () => {
+    const label = agyLiveModelLabel();
+    if (!label) return agyModel() || "default";
+    return modelChoices("antigravity").find(m => m.name === label || matchesAgyModel(m.value, label))?.value || label;
+  };
+  const pickAgyModel = async (model: string) => {
+    const thread = props.threadId;
+    if (modelLocked() || !model) return;
+    try {
+      const label = await switchAgyModel(thread, model);
+      if (!disposedView && props.threadId === thread) setAgyLiveModelLabel(label);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
   const composerSupportsSteer = createMemo(
     () =>
       isActuallyRunning() &&
@@ -2001,6 +2025,25 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                       <SessionDelegateBar threadId={props.threadId} />
                     </Show>
                     <Show when={isAgySession()}>
+                      <Show when={isAgyMode()}>
+                        <div class="terminal-agy-model-picker">
+                          <SearchSelect
+                            prefix={switchingAgyModel(props.threadId) ? "切换中" : "模型"}
+                            title={modelLocked() ? "请等待当前轮次结束后切换模型" : "切换当前反重力 CLI 会话的模型"}
+                            value={activeModelId()}
+                            fallbackLabel={agyLiveModelLabel() || agyModelLabel() || "CLI 默认"}
+                            options={modelChoices("antigravity").filter(m => !!m.value).map(m => ({
+                              value: m.value, label: m.name || m.value, title: m.value,
+                            }))}
+                            onOpen={() => void ensureModelOptions("antigravity")}
+                            onChange={model => void pickAgyModel(model)}
+                            disabled={modelLocked()}
+                            searchable
+                            wide
+                            portal
+                          />
+                        </div>
+                      </Show>
                       <TerminalAgyHandoffPicker
                         threadId={props.threadId}
                         currentAccountId={agyAccountId()}
@@ -2052,7 +2095,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                 autoFocus={composerAutoFocus()}
                 autoSendState={autoSendState()}
                 starting={isAgyStarting()}
-                terminalReady={terminalReady()}
+                terminalReady={composerReady()}
                 waitingAsk={composerWaitingAsk()}
                 running={isComposerRunning()}
                 supportsSteer={composerSupportsSteer()}

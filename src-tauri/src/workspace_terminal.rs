@@ -1,4 +1,5 @@
 //! Main-webview-only interactive PTYs, retained while the workspace is hidden.
+mod agy_model;
 pub(crate) mod codex;
 pub(crate) mod devin;
 use crate::antigravity::accounts::{terminal_account_home, terminal_cli_dir};
@@ -7847,6 +7848,16 @@ async fn create_terminal_pty(
     if remote_resume && is_direct_agy && resume_id.is_none() {
         return Err("原反重力会话存档不可用，请在目标电脑检查账号和记录".into());
     }
+    if is_direct_agy && allow_resume == Some(true) && has_saved_agy_id && resume_id.is_none() {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if thread_id
+            .as_deref()
+            .and_then(|id| store.get(id))
+            .is_some_and(|t| t.bot_work.is_some())
+        {
+            return Err("原反重力会话存档不可用，未为 Bot 创建空白会话".into());
+        }
+    }
     if advisor && is_direct_agy && has_saved_agy_id && resume_id.is_none() {
         return Err("无法恢复反重力 CLI 历史，请检查账号及会话记录，或重置指挥会话绑定".into());
     }
@@ -8729,6 +8740,26 @@ async fn write_prompt_to_session_inner(
     }
 
     let _tx_guard = session.prompt_tx.lock().await;
+    write_prompt_locked(
+        session.clone(),
+        normalized,
+        submit,
+        use_bracketed_paste,
+        allow_editor_fast_path,
+        coordinator_busy_check,
+    )
+    .await
+}
+
+// The caller holds prompt_tx until the entire operation is acknowledged.
+async fn write_prompt_locked(
+    session: Arc<Session>,
+    normalized: String,
+    submit: TerminalPromptSubmitMode,
+    use_bracketed_paste: bool,
+    allow_editor_fast_path: bool,
+    coordinator_busy_check: Option<Box<dyn Fn() -> Option<bool> + Send>>,
+) -> Result<(), String> {
     if session.is_closed() {
         return Err("终端已关闭".into());
     }
@@ -8866,6 +8897,90 @@ async fn write_prompt_to_session_inner(
             .map_err(|e| e.to_string())??;
     }
     Ok(())
+}
+
+/// A model change is a CLI control command, never a user turn. The same PTY,
+/// account and conversation remain bound, including across a later --resume.
+#[tauri::command]
+pub async fn switch_agy_terminal_model(
+    app: AppHandle,
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    state: State<'_, AppState>,
+    thread_id: String,
+    session_id: String,
+    model: String,
+) -> Result<String, String> {
+    require_main(&webview)?;
+    let command = agy_model::command(&model).ok_or("反重力 CLI 模型标识无效")?;
+    let _creation = manager.lock_thread_create(&thread_id).await;
+    let session = manager.get(&session_id)?;
+    if !session.is_antigravity() || session.thread_id.as_deref() != Some(thread_id.as_str()) {
+        return Err("当前终端不是该会话的反重力 CLI".into());
+    }
+    let _tx = session
+        .prompt_tx
+        .try_lock()
+        .map_err(|_| "终端正在发送消息，请稍后切换")?;
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let thread = store.get(&thread_id).ok_or("终端会话不存在")?;
+        if !thread
+            .terminal_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.mode == crate::settings::TerminalMenuMode::Antigravity)
+        {
+            return Err("仅支持直接启动的反重力 CLI 会话".into());
+        }
+    }
+    let confirmed = || -> Result<Option<String>, String> {
+        if session.is_closed() {
+            return Err("原终端已关闭，未继续发送".into());
+        }
+        let states = manager.agy_states.lock().map_err(|e| e.to_string())?;
+        let live = states.get(&session_id).ok_or("请等待反重力 CLI 就绪")?;
+        if live.thread_id != thread_id || live.phase != AgyAgentPhase::Idle || live.coordinator_busy
+        {
+            return Err("请等待当前轮次结束后切换模型".into());
+        }
+        Ok(live
+            .model_label
+            .as_ref()
+            .filter(|name| agy_model::matches(&model, name))
+            .cloned())
+    };
+    let mut label = confirmed()?;
+    if label.is_none() {
+        write_prompt_locked(
+            session.clone(),
+            command,
+            TerminalPromptSubmitMode::Enter,
+            false,
+            false,
+            None,
+        )
+        .await?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            label = confirmed()?;
+            if label.is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("反重力 CLI 尚未确认目标模型，请检查终端小窗".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    {
+        let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        let thread = store.get_mut(&thread_id).ok_or("终端会话不存在")?;
+        let config = thread.terminal_config.as_mut().ok_or("终端配置不存在")?;
+        config.model = model;
+        store.save_thread(&thread_id);
+    }
+    let _ = app.emit(crate::acp::EV_THREADS, serde_json::json!({}));
+    label.ok_or_else(|| "反重力 CLI 未确认模型".into())
 }
 
 #[tauri::command]
