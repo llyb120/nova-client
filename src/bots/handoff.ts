@@ -90,6 +90,7 @@ export function resolveHandoff(
       : [];
   const allMatters = workMatters(bot.tasks);
   const explicitWaitFor: string[] = [];
+  let missingPrerequisite = false;
   for (const rawId of rawWaitIds.slice(0, 6)) {
     const direct = bot.tasks.find(t => t.id === rawId && t.id !== request);
     // The first task and its matter normally share an ID. The ID exposed
@@ -97,7 +98,8 @@ export function resolveHandoff(
     const byMatter = allMatters.find(m => m.id === rawId)?.tasks.filter(t => t.id !== request).at(-1);
     const resolvedTask = byMatter ?? direct;
     if (!resolvedTask) {
-      return { action: "chat", title: "", reply: "没有找到要等待的前置任务，能说明一下要等哪一项吗？" };
+      missingPrerequisite = true;
+      break;
     }
     if (!explicitWaitFor.includes(resolvedTask.id)) explicitWaitFor.push(resolvedTask.id);
   }
@@ -158,6 +160,11 @@ export function resolveHandoff(
   const result = resolveBotDecision({ action, title: input.slice(0, 56) }, "", input, undefined, ref, effectiveRoute, true,
     { independent, readOnly: asksForEvidence || p.delivery === "answer" });
   if (result.action === "chat") return result;
+  // Only real work needs a prerequisite. Don't ask the user to resolve
+  // task metadata from a mistaken handoff on a conversational question.
+  if (missingPrerequisite) {
+    return { action: "chat", title: "", reply: "没有找到要等待的前置任务，能说明一下要等哪一项吗？" };
+  }
   if (!explicitRefId && !standalone.test(input) && rawMatterId) {
     if (!candidateMatter) return unresolved();
     if (sameWork && !userMatched) return unresolved();
@@ -361,6 +368,41 @@ export function resolveHandoff(
     // For modern Dot packets, an unrecognized cwd simply falls back to inferWorkCwd instead of rejecting the task.
   }
   return result;
+}
+
+// A blocked tool call has no usable answer. Only pass the actual question
+// and public context to the text-only retry. The proposed task, executor,
+// prerequisites and dispatch acknowledgement must never become evidence.
+export async function answerDiscussion(
+  bot: Bot, request: string, input: string, topic: string | undefined,
+  answer: (context: string) => Promise<string>,
+): Promise<string | undefined> {
+  if (input.length > 4800 || sensitive(input)) return;
+  const task = bot.tasks.find(t => t.id === topic);
+  const receipt = task && task.lastReceipt?.phase === task.phase ? task.lastReceipt : undefined;
+  const line = bot.lines.find(l => l.id === request);
+  const quote = line?.replyTo?.kind === "message" ? line.replyTo : undefined;
+  const index = quote ? bot.lines.findIndex(l => l.id === quote.id) : -1;
+  const quoted = bot.lines[index];
+  const owner = quoted?.role === "assistant" ? bot.lines[index - 1] : quoted;
+  const context = sources(bot, request, topic).slice(0, 4).reverse()
+    .map(s => ({ role:s.role, text:s.text.slice(0, 300) }));
+  const focus = task ? {
+    title: publicText(task.title).slice(0, 100), phase:task.phase,
+    detail: publicText(task.question || receipt?.result || task.attention || "").slice(0, 500),
+    verification: publicText(receipt?.verification || "").slice(0, 180),
+  } : undefined;
+  try {
+    const raw = await answer(JSON.stringify({
+      input, context, focus,
+      quote: quoted && owner && !owner.preference && !owner.privateContext && !quoted.privateContext
+        && !quoted.preference ? publicText(quoted.text).slice(0, 500) : undefined,
+      ...(line?.attachmentCount ? { attachmentCount:line.attachmentCount, readable:false } : {}),
+    }));
+    const text = raw.trim();
+    if (!text || sensitive(text) || /nova-action|delegate_work|^\s*(?:\{|\x60{3}json)|^(?:这次|本次)?没有派发工作[。！! ]*$/i.test(text)) return;
+    return publicText(text).slice(0, 1600) || undefined;
+  } catch { return; }
 }
 
 // Reconsider only a proposed new session when a human topic already exists

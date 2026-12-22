@@ -203,6 +203,53 @@ try {
   assert.equal(recovery.tasks.length,3);
   assert.equal(new Set(recovery.tasks.map(t=>t.matter.id)).size,2);
 
+  // A long thread reflows while the async selection replaces its DOM nodes.
+  await page.setViewportSize({ width: 1500, height: 840 });
+  const anchorId = await page.evaluate(async ({id,worker}) => {
+    const rt = await import("/src/bots/runtime.ts");
+    const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === id));
+    const expected = body.revision++;
+    if (body.selected === worker) throw Error('expected an older task');
+    const append = Array.from({length: 36}, (_,i) => ({
+      id: crypto.randomUUID(), role: "assistant", at: Date.now() + i,
+      text: "第 " + i + " 轮。" + "这是会随会话列宽变化而自动换行的测试内容，滚动到之前的消息后再查看工作会话。".repeat(3),
+      ...(i === 24 ? {task:worker} : {}),
+    }));
+    await window.nativeBotStore({ kind:"commit", id, body, expected, changes:[], append, wake:false });
+    rt.select(id);
+    return append[24].id;
+  }, {id,worker:first.id});
+  const openLink = history.locator(`[data-line-id="${anchorId}"] .bot-link`);
+  await openLink.waitFor();
+  const getPos = () => openLink.evaluate(b=>{
+    const h=b.closest(".bot-history");
+    return {offset:b.getBoundingClientRect().top-h.getBoundingClientRect().top, width:h.clientWidth, height:h.clientHeight, top:h.scrollTop, gap:h.scrollHeight-h.scrollTop-h.clientHeight};
+  });
+  await openLink.evaluate(b=>b.scrollIntoView({block:"center"}));
+  await page.waitForFunction(()=>document.querySelector(".bot-scroll-bottom"));
+  const before = await getPos();
+  const layoutSettled = () => page.evaluate(() => new Promise(done =>
+    requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  await openLink.click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, first.id);
+  await layoutSettled();
+  const after = await getPos();
+  assert.ok(before.gap > 120 && after.width < before.width && Math.abs(after.offset - before.offset) < 3,
+    "reading position changed when opening work " + JSON.stringify({before,after}));
+  await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
+  await layoutSettled();
+  const back = await getPos();
+  assert.ok(back.width === before.width && Math.abs(back.offset - before.offset) < 3,
+    "reading position changed when returning " + JSON.stringify({before,back}));
+  await page.getByRole("button", {name:"回到底部"}).click();
+  await tracker.locator(".bot-track-row").first().click();
+  await tracker.getByRole("button", {name:"打开最新工作会话"}).click();
+  await page.waitForFunction(async () => !!(await import("/src/store.ts")).state.currentId);
+  await layoutSettled();
+  assert.ok(Math.abs((await getPos()).gap) < 2, "following the latest message should survive opening a tab");
+  await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
+  console.log("PASS work tab opens on the clicked line, round trips and preserves bottom following");
+
   // Direct Bot switching: clicking/selecting a different Bot replaces the open pane instead of multi-opening.
   const switchCheck = await page.evaluate(async (firstId) => {
     const rt = await import("/src/bots/runtime.ts");

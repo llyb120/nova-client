@@ -224,15 +224,11 @@ pub async fn personal_bot_summarize(
     input: String,
     model: Option<String>,
 ) -> Result<String, String> {
-    let target = match lightweight(&state) {
-        Ok((_, target)) => target,
-        Err(err) => {
-            if let Some(fallback) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                resolve(&state, fallback)?
-            } else {
-                return Err(err);
-            }
-        }
+    // A conversational retry must stay with the Bot's chosen provider.
+    // Background helpers without an explicit model use the lightweight scene.
+    let target = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(selection) => resolve(&state, selection)?,
+        None => lightweight(&state)?.1,
     };
     let msgs = vec![json!({
         "role": "user",

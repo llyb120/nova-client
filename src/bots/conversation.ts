@@ -6,6 +6,7 @@ export type { MatterNote } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
 import type { NativeHandoff } from "./handoff.ts";
 import { isDirectStop } from "./stopIntent.ts";
+import { forbidsDelegation } from "./quickTurn.ts";
 import { replyText, workReply, workSummary } from "./workReply.ts";
 export { workSummary } from "./workReply.ts";
 import { followUpOnly, isProgressQuestion, type RouteChoice, type RoutingContext } from "./routing.ts";
@@ -72,6 +73,8 @@ export type ChatLine = {
   askPurpose?: "executor";
   historyMatches?: { id: string; title: string; snippet: string }[];
   chatModel?: string;
+  /** A host answer the native conversation did not see. */
+  answeredLocally?: boolean;
   configureWork?: boolean;
   retryRequest?: string;
   filesForwarded?: boolean;
@@ -543,7 +546,7 @@ export function appendInput(
 }
 
 export type Decision =
-  | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string }
+  | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string; needsAnswer?: true }
   | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice; waitFor?: string[] }
   | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string; waitFor?: string[] };
 
@@ -621,10 +624,11 @@ export const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|�
 const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
 const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析)|(?:先别|别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动手|执行|实施|运行|派发|操作|重跑)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
 const noChanges = /(?:先别|别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:动|实现|修改|改|写)|(?:先|只(?:想|要|是)?)看看/;
-const pureQuestionPrefix = /^(?:为啥|为何|为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
+const pureQuestionPrefix = /^(?:请问\s*)?(?:为啥|为何|为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
 const reactionOnly = /^(?:算了|先停(?:一下|下)?|先别做了?|不用了|取消|停止|不对|你说呢|我没让你(?:做|改|执行).*)[，,。！!？?\s]*$/i;
 const directRequest = /^(?:请|帮我|麻烦|直接|实际|去|重新|再查|再跑|再试|只查|只改)/;
-const discussionOnly = (input: string, readOnly: boolean) => {
+export const discussionOnly = (input: string, readOnly: boolean) => {
+  if (forbidsDelegation(input) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) return true;
   if (isDirectStop(input) || /^(?:请|你)?(?:不要|别|不用)(?:停(?:止|下)?|取消)(?:任务|工作)?[了吧。！!\s]*$/.test(input) || isProgressQuestion(input) || reactionOnly.test(input) || explicitRefusal.test(input)) return true;
   const clauses = input.split(/[，,。；;！!？?\n]+/).map(s => s.trim()).filter(Boolean);
   // A prohibition by itself authorizes nothing, including a read-only probe.
@@ -637,7 +641,10 @@ const discussionOnly = (input: string, readOnly: boolean) => {
   // A separate explicit instruction can require new evidence. For single
   // questions keep the backstop against dispatching casual discussion.
   if (clauses.slice(1).some(c => directRequest.test(c) && !/^(?:请问|请解释|帮我解释)/.test(c))) return false;
-  if (pureQuestionPrefix.test(input) && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
+  const asksWhy = /(?:这是为什么|怎么回事|什么原因|是为啥)[呢吗？?。 ]*$/.test(input)
+    && !/^(?:(?:请|麻烦|帮我|给我|你|再|去)\s*)*(?:查|排查|调查|看|检查|分析|验证|复现|确认|找|修)/.test(input);
+  if ((pureQuestionPrefix.test(input) || asksWhy)
+      && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
   if (readOnly && /^(?:请|帮我)?(?:对比|比较|compare\b)/i.test(input) && !/[?？]$/.test(input)) return false;
   const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
     !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
@@ -738,8 +745,18 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
     return chat("请打开原工作会话停止任务；我不会替你中止运行。");
   }
   if (action === "chat" || action === "ask") return chat(reply || (form ? "请补充以下信息：" : "请说明想讨论或交付的内容。"), form);
-  if (route?.statusOnly || discussionOnly(input, !!native?.readOnly) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) {
-    return chat(reply || "这次没有派发工作。");
+  if (route?.statusOnly || discussionOnly(input, !!native?.readOnly)) {
+    if (reply && !native) return chat(reply);
+    // A delegation acknowledgement is a promise to act, never an answer.
+    // Ask the conversational model for prose without authorizing any work.
+    if (reactionOnly.test(input)) return chat(/^(?:不对|你说呢)/.test(input)
+      ? "我可能漏掉了你的重点。具体是哪一点？" : "好的，我先不继续操作。");
+    const fallback = forbidsDelegation(input) ? "我没另开会话。你想让我根据哪段现有信息来判断？"
+      : route?.statusOnly ? "你想看哪件事的进展？"
+      : /为什么|为啥|为何|什么原因|怎么回事|\bwhy\b/i.test(input)
+        ? "目前还不能确定原因。这个现象每次操作都会出现，还是偶尔才出现？"
+        : "我还没得到可靠的答复。你最想确认的是哪一点？";
+    return { action: "chat", title: "", needsAnswer: true, reply: fallback };
   }
   if (action !== "start" && action !== "continue") {
     return chat(reply || "没有派发工作。可以让我把这项工作交给一个 Nova 会话，或明确指定要追加的会话。");

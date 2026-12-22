@@ -37,7 +37,12 @@ try {
     const api=window.__TAURI_INTERNALS__, base=api.invoke;
     const brains=new Map();
     window.intentPrompts=[];
+    window.answerRetries=[];
     api.invoke=async(cmd,a={})=>{
+      if(cmd==="personal_bot_summarize" && a.input?.includes("滚动条")){
+        window.answerRetries.push(structuredClone(a));
+        return "打开会话后聊天区变窄，长消息会重新换行，滚动条长度也会变化。原来看的消息也跳走了吗？";
+      }
       if(cmd==="create_thread" && a.botBrain){
         const t={...await base(cmd,a),id:crypto.randomUUID(),botBrain:true,items:[]};
         brains.set(t.id,t);return structuredClone(t);
@@ -69,6 +74,10 @@ try {
           call("bot_dispatch",{action:"start",title:"前两个项目的缓存",step_title:"只统计前两项",delivery:"answer"});
         } else if(input==="持续运行登录检查") {
           call("bot_dispatch",{action:"start",title:"登录检查",step_title:"检查登录状态"});
+        } else if(input.includes("滚动条")) {
+          // Even a plausible, well-formed but wrong handoff is not an answer.
+          call("bot_dispatch",{action:"continue",matter_id:window.loginCheck,
+            prompt:"替换滚动组件",reply:"我去重写组件。",delivery:"report"});
         } else if(input==="持续运行索引检查") {
           call("bot_dispatch",{action:"start",title:"索引检查",step_title:"检查索引"});
         } else if(input==="用 Lyra 写一份说明") {
@@ -214,6 +223,26 @@ try {
   assert.equal(intent.explanation,"这是模式介绍。");
   for(const part of ["导出本周数据","CSV","UTF-8"]) assert.ok(intent.work.includes(part),part);
   assert.doesNotMatch(intent.work,/登录检查|使用说明/);
+  const why = "为何点击打开工作会话，bot的滚动条也会改变";
+  await sendDesktop(why,"打开会话后聊天区变窄，长消息会重新换行，滚动条长度也会变化。原来看的消息也跳走了吗？");
+  const discussion = await page.evaluate(async id => {
+    const current=(await import("/src/bots/runtime.ts")).bots().find(b=>b.id===id);
+    const login=current.tasks.find(t=>t.id===window.loginCheck);
+    return { retries:window.answerRetries, first:window.intentPrompts.at(-1).text,
+      question:current.lines.at(-2), phase:login.phase, request:login.request,
+      latest:current.tasks.at(-1).id };
+  }, id);
+  assert.match(discussion.first,/本轮答疑/);
+  assert.equal(discussion.question.text,why);
+  assert.equal(discussion.question.topicTask,undefined);
+  assert.equal(discussion.retries.length,1);
+  assert.match(discussion.retries[0].systemPrompt,/并排显示/);
+  assert.equal(JSON.parse(discussion.retries[0].input).input,why);
+  assert.doesNotMatch(discussion.retries[0].input,/重写组件|替换滚动组件|登录检查|导出本周数据/);
+  assert.equal(discussion.phase,"running");
+  assert.equal(discussion.request,intent.tasks[0].request);
+  assert.equal(discussion.latest,intent.tasks.at(-1).id);
+  console.log("PASS diagnostic question answered after mistaken handoff without opening or steering work");
   const resumed=await page.evaluate(async id=>{
     const rt=await import("/src/bots/runtime.ts");
     const state=()=>rt.bots().find(b=>b.id===id);
@@ -237,6 +266,10 @@ try {
   assert.deepEqual(resumed.task.dependsOn,[resumed.prerequisite]);
   assert.equal(resumed.projected,undefined);
   assert.equal(resumed.pending,undefined);
+  const nextPrompt = await page.evaluate(() => window.intentPrompts.find(p =>
+    p.input === "等登录检查完成后只查日志，不要改代码")?.text);
+  assert.match(nextPrompt,/原来看的消息也跳走了吗/);
+  assert.doesNotMatch(nextPrompt,/我去重写组件/);
   const stop=await page.evaluate(async id=>{
     const rt=await import("/src/bots/runtime.ts");
     const state=()=>rt.bots().find(b=>b.id===id);

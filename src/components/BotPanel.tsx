@@ -1389,6 +1389,44 @@ function Conversation(props: {
   let historyInner!: HTMLDivElement;
   let stick = !scrollPositions.has(id);
   let lastScrollTop = 0;
+  // Opening a work tab can shrink the chat from full stage to a narrow
+  // column. Anchor a message (or the actual link inside a long message)
+  // rather than a pixel count in the old layout. Selection can rebuild
+  // the rows while the tab opens, so never hold a DOM node across the await.
+  let reading: { line: string; offset: number; width: number; link?: string } | undefined;
+  const rememberReading = (link?: HTMLElement) => {
+    reading = undefined;
+    if (stick || !history.clientHeight) return;
+    const top = history.getBoundingClientRect().top;
+    let row = link?.closest<HTMLElement>("[data-line-id]");
+    if (!row) {
+      // History may contain many prepended pages. Locate the first visible
+      // row without scanning the entire transcript on each scroll event.
+      const children = historyInner.children;
+      let lo = 0, hi = children.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (children[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
+        else hi = mid;
+      }
+      row = children[lo] as HTMLElement | undefined;
+    }
+    const line = row?.dataset.lineId;
+    if (line && row) reading = {
+      line, width: history.clientWidth, offset: (link ?? row).getBoundingClientRect().top - top,
+      link: link?.dataset.openThread,
+    };
+  };
+  const restoreReading = () => {
+    if (!reading || !history.clientHeight) return;
+    const row = historyInner.querySelector<HTMLElement>(`[data-line-id="${CSS.escape(reading.line)}"]`);
+    if (!row) return rememberReading();
+    const target = reading.link ? row.querySelector(`[data-open-thread="${CSS.escape(reading.link)}"]`) ?? row : row;
+    const delta = target.getBoundingClientRect().top - history.getBoundingClientRect().top - reading.offset;
+    if (Math.abs(delta) > 0.5) history.scrollTop += delta;
+    lastScrollTop = history.scrollTop;
+    reading.width = history.clientWidth;
+  };
   const scrollToBottom = (force = false) => {
     if (!history?.isConnected || pageBusy()) return;
     if (!force && !stick) return;
@@ -1396,6 +1434,7 @@ function Conversation(props: {
     lastScrollTop = history.scrollTop;
     if (force) {
       stick = true;
+      reading = undefined;
       setScrolledUp(false);
     }
   };
@@ -1404,11 +1443,14 @@ function Conversation(props: {
     if (saved !== undefined && !stick) {
       history.scrollTop = saved;
       lastScrollTop = history.scrollTop;
+      rememberReading();
     } else {
       scrollToBottom(true);
     }
     const ro = new ResizeObserver(() => {
-      if (stick && !pageBusy()) scrollToBottom();
+      if (pageBusy()) return;
+      if (stick) scrollToBottom();
+      else restoreReading();
     });
     if (historyInner) ro.observe(historyInner);
     ro.observe(history);
@@ -1452,7 +1494,10 @@ function Conversation(props: {
         if (history.isConnected && top !== undefined && after !== undefined) history.scrollTop += after - top;
         resolve();
       }));
-    } finally { setPageBusy(false); }
+    } finally {
+      setPageBusy(false);
+      if (history.isConnected) rememberReading();
+    }
   };
   const requests = () => state.permissions.filter(p =>
     props.bot.tasks.some(t => t.id === p.threadId && active(t))
@@ -1475,6 +1520,10 @@ function Conversation(props: {
     <div class="bot-history" role="log" ref={history} onScroll={() => {
       if (!history.clientHeight || pageBusy()) return;
       const top = history.scrollTop;
+      // A restoration is not a gesture to resume following or load a page.
+      // Browsers can clamp scrollTop before ResizeObserver runs when
+      // widening the chat. Keep the old anchor through that scroll event.
+      if (top === lastScrollTop || (!stick && reading && reading.width !== history.clientWidth)) return;
       const gap = history.scrollHeight - top - history.clientHeight;
       if (gap < 48) {
         stick = true;
@@ -1486,6 +1535,7 @@ function Conversation(props: {
         setScrolledUp(true);
       }
       lastScrollTop = top;
+      rememberReading();
       if (!stick && !fromId() && rows().length) setFromId(rows()[0].id);
       if (top < 12 && !stick && moreLines()) void older().catch(notifyError);
     }}>
@@ -1604,7 +1654,10 @@ function Conversation(props: {
                       );
                     }}</Show>
                     <For each={l.historyMatches}>{match =>
-                      <button type="button" class="bot-history-hit" onClick={() => void activateTab(match.id, { exactThread: true }).catch(notifyError)}>
+                      <button type="button" class="bot-history-hit" data-open-thread={match.id} onClick={e => {
+                        rememberReading(e.currentTarget);
+                        void activateTab(match.id, { exactThread: true }).catch(notifyError);
+                      }}>
                         <strong>{match.title} ↗</strong>
                         <Show when={match.snippet}><small>{match.snippet}</small></Show>
                       </button>
@@ -1668,7 +1721,10 @@ function Conversation(props: {
                       >取消等待</button>
                     </Show>
                     <Show when={task().linked}>
-                      <button type="button" class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
+                      <button type="button" class="bot-link" data-open-thread={task().id} onClick={e => {
+                        rememberReading(e.currentTarget);
+                        void choose(task()).catch(notifyError);
+                      }}>打开工作会话 ↗</button>
                     </Show>
                   </div>
                 }</Show>
