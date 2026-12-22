@@ -129,6 +129,7 @@
   --bot-action: var(--jeanne-action);
   --bot-action-ink: white;
   --bot-trim: var(--jeanne-edge);
+  --bot-detail: color-mix(in srgb, var(--fate-gold) 62%, var(--text));
 }
 :root[data-theme^="fate-jeanne"] .bot-composer { background: var(--jeanne-panel); }
 :root[data-theme="fate-kiritsugu"] .bot-panel {

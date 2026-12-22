@@ -702,7 +702,10 @@ try {
       tableRight: tableWrap?.getBoundingClientRect().right ?? 0,
       tableScrollWidth: tableWrap?.scrollWidth ?? 0,
       tableClientWidth: tableWrap?.clientWidth ?? 0,
-      actionsLeft: actions?.getBoundingClientRect().left ?? 0,
+      bubbleBottom: bubble?.getBoundingClientRect().bottom ?? 0,
+      actionsTop: actions?.getBoundingClientRect().top ?? 0,
+      actionsRight: actions?.getBoundingClientRect().right ?? 0,
+      historyRight: hist?.getBoundingClientRect().right ?? 0,
       rowHeight: firstBodyRow?.getBoundingClientRect().height ?? 0,
       fileBtnWidth: fileBtn?.getBoundingClientRect().width ?? 0,
       fileBtnHeight: fileBtn?.getBoundingClientRect().height ?? 0,
@@ -724,8 +727,8 @@ try {
     `wide table inside narrow bubble should scroll horizontally inside itself: ${JSON.stringify(layoutCheck)}`,
   );
   assert.ok(
-    layoutCheck.actionsLeft >= layoutCheck.bubbleRight - 1,
-    `assistant bubble must not overlap action buttons: ${JSON.stringify(layoutCheck)}`,
+    layoutCheck.actionsTop >= layoutCheck.bubbleBottom - 1 && layoutCheck.actionsRight <= layoutCheck.historyRight + 1,
+    `narrow pane actions must fit below the assistant bubble: ${JSON.stringify(layoutCheck)}`,
   );
   assert.ok(
     layoutCheck.rowHeight > 20 && layoutCheck.rowHeight < 70,
