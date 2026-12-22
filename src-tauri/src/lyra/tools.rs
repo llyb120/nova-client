@@ -205,7 +205,7 @@ pub(crate) async fn read_interleaved_workspace(cwd: &Path, args: &Value, ctf_ena
     }
 }
 
-fn parse_ctf_read_ranges(args: &Value) -> Result<Option<Vec<(usize, usize)>>, String> {
+pub(super) fn parse_ctf_read_ranges(args: &Value) -> Result<Option<Vec<(usize, usize)>>, String> {
     let Some(raw) = args.get("ranges") else {
         return Ok(None);
     };
@@ -1058,6 +1058,10 @@ fn captured_bash_output(output: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
 
 /// 前台等待多久后把命令交给后台（等价 Codex 的 yield_time_ms）。
 const BASH_YIELD_SECS: u64 = 10;
+tokio::task_local! {
+    /// Set only for an independent command in an eligible experimental turn.
+    pub(super) static EARLY_BASH_YIELD: ();
+}
 /// 过了 timeout 之后后台记录再留一会儿，供最后一次 poll 取回输出。
 const BASH_JOB_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -1457,7 +1461,8 @@ async fn bash_or_background(
 ) -> Result<BashDone, String> {
     let mut run = spawn_bash(root, shell, command, timeout_secs, session, detach)?;
     let hard = std::time::Duration::from_secs(run.timeout_secs);
-    let yield_at = hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS));
+    let yield_secs = if !detach && EARLY_BASH_YIELD.try_with(|_| ()).is_ok() { 2 } else { BASH_YIELD_SECS };
+    let yield_at = hard.min(std::time::Duration::from_secs(yield_secs));
     let wait = run.wait_until(yield_at, hard, cancelled, progress).await;
     match wait {
         Wait::Yielded => {
@@ -1465,7 +1470,7 @@ async fn bash_or_background(
             let (_, tail) = run.progress_tail();
             let id = detach_bash(run, cancelled.cloned(), !detach);
             let mut text = format!(
-                "命令超过 {BASH_YIELD_SECS}s 仍未结束，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
+                "命令超过 {yield_secs}s 仍未结束，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
                 if detach {
                     "这是 detach 的长驻任务，本轮不会等它，也不会自动交付结果。"
                 } else {
@@ -1611,6 +1616,23 @@ pub fn pending_bash_all(session: &str) -> Vec<u64> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+/// Non-consuming status for the sampling loop. A job stays in the registry
+/// until normal delivery, even if a user instruction wins the race.
+pub(super) fn ready_bash(session: &str) -> Option<bool> {
+    let mut jobs = bash_jobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut ready = None;
+    for run in jobs.values_mut().filter(|run| run.session == session && run.waitable) {
+        if run.flags.expired.load(Ordering::SeqCst) || run.flags.cancelled.load(Ordering::SeqCst) {
+            return Some(true);
+        }
+        if let Ok(Some(status)) = run.child.try_wait() {
+            if !status.success() { return Some(true); }
+            ready = Some(false);
+        }
+    }
+    ready
 }
 
 /// 本会话最早一个「该等」的后台任务。

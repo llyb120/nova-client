@@ -477,6 +477,7 @@ mod tests {
             cost_usd: None,
             unpriced_tokens: None,
             unknown_requests: None,
+            interleaved: None,
             request_accounted: false,
             stop_reason: "end_turn".into(),
         }
@@ -541,6 +542,7 @@ mod tests {
             cost_usd: None,
             unpriced_tokens: None,
             unknown_requests: None,
+            interleaved: None,
             request_accounted: false,
             stop_reason: "end_turn".into(),
         };

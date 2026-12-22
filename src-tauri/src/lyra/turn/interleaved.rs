@@ -1,8 +1,10 @@
 //! Opt-in framed tool requests on a single streaming Completions chain. A frame
 //! is a request, not a grant. Only the ordinary turn scheduler invokes tools.
 use super::*;
+use super::{background::Jobs, overlap::Meter};
 use crate::lyra::provider::StreamResult;
 use serde::Deserialize;
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, Notify};
 
 const MAX_FRAME: usize = 8192;
@@ -22,6 +24,7 @@ pub(super) fn supported(s: &Session) -> bool {
 }
 
 pub(super) struct Turn {
+    pub(super) meter: Meter,
     token: String,
     seq: Arc<Mutex<usize>>,
     // Prevent transport retries / a native echo of a consumed marked action
@@ -32,6 +35,7 @@ pub(super) struct Turn {
 impl Turn {
     pub(super) fn new() -> Self {
         Self {
+            meter: Meter::default(),
             token: uuid::Uuid::new_v4().to_string(),
             seq: Default::default(),
             applied: Default::default(),
@@ -53,14 +57,23 @@ impl Turn {
     pub(super) fn remaining(&self) -> bool {
         *self.seq.lock().unwrap() < MAX_TURN
     }
-    pub(super) fn start(&mut self, s: &Session, messages: &[Value], effort: Option<&str>, ui: Tx) {
+    pub(super) fn start(
+        &mut self,
+        s: &Session,
+        messages: &[Value],
+        effort: Option<&str>,
+        ui: Tx,
+        search_pending: bool,
+    ) {
         self.active = Some(Active::start(
             s,
             messages,
             effort,
             self.token.clone(),
             self.seq.clone(),
+            self.meter.clone(),
             ui,
+            search_pending,
         ));
     }
 }
@@ -335,6 +348,11 @@ struct Inbox {
     count: usize,
     marked: bool,
     guarded_seen: bool,
+    ordinary: bool,
+    finished: bool,
+    ascii: u64,
+    other: u64,
+    first: bool,
     eager: SpeculativePool,
 }
 pub(super) struct Active {
@@ -342,6 +360,7 @@ pub(super) struct Active {
     signal: Arc<Notify>,
     task: tokio::task::JoinHandle<Result<StreamResult, String>>,
     joined: bool,
+    meter: Meter,
     ui: Tx,
 }
 impl Drop for Active {
@@ -354,13 +373,15 @@ impl Drop for Active {
             }
         }
         self.task.abort();
+        self.meter.sampling(false);
     }
 }
 
 pub(super) enum Next {
     Superseded,
+    Refresh,
     Marked(StreamResult, SpeculativePool),
-    Native(Result<StreamResult, String>),
+    Native(Result<StreamResult, String>, SpeculativePool),
     Blocked(String),
 }
 
@@ -371,7 +392,9 @@ impl Active {
         effort: Option<&str>,
         token: String,
         seq: Arc<Mutex<usize>>,
+        meter: Meter,
         ui: Tx,
+        search_pending: bool,
     ) -> Self {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let shared = inbox.clone();
@@ -390,12 +413,13 @@ impl Active {
         let effort = effort.map(str::to_owned);
         let messages = messages.to_vec();
         let tx = ui.clone();
-        let meter = crate::usage::REQUEST_SETTLED.try_with(Arc::clone).ok();
-        let diagnostics = crate::session_diagnostics::SESSION
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
+        let mut start_native = early::starter(s, http.clone(), true, Some(meter.clone()));
+        let can_predict = tools.iter().any(|t| t.name == "read");
+        let mut paths = predict::Paths::default();
+        let stats = meter.clone();
         let run = async move {
+            let started = Instant::now();
+            stats.sampling(true);
             let prefix = format!("@nova/{token}:");
             let mut lines = Lines::default();
             let mut ordinary = false;
@@ -404,8 +428,31 @@ impl Active {
                 if guard.sealed || cancelled.load(Ordering::SeqCst) {
                     return;
                 }
+                if !guard.first
+                    && matches!(
+                        &event,
+                        StreamEvent::ThinkingDelta(_)
+                            | StreamEvent::TextDelta(_)
+                            | StreamEvent::ToolCallStart
+                    )
+                {
+                    stats.latency(started.elapsed());
+                    guard.first = true;
+                }
                 match event {
                     StreamEvent::ThinkingDelta(delta) if !ordinary => {
+                        if can_predict && !guard.marked {
+                            paths.observe(&delta, &cwd, &stats);
+                        }
+                        let (a, b) = delta.chars().fold((0u64, 0u64), |(a, b), ch| {
+                            if ch.is_ascii() {
+                                (a + 1, b)
+                            } else {
+                                (a, b + 1)
+                            }
+                        });
+                        guard.ascii += a;
+                        guard.other += b;
                         let visible=lines.push(&delta,&prefix,|frame| {
                             if ordinary || guard.count>=MAX_BATCH || !valid(&frame,&tools) {return;}
                             let mut last=seq.lock().unwrap();
@@ -420,7 +467,9 @@ impl Active {
                                     let (root,args)=(cwd.clone(),frame.arguments.clone());
                                     let cancel=Arc::new(AtomicBool::new(false));
                                     let stop=cancel.clone();
+                                    let m=stats.clone();
                                     let handle=tokio::spawn(async move {
+                                        let _work=m.work();
                                         let at=std::time::Instant::now();
                                         let outcome=if stop.load(Ordering::SeqCst){text_outcome(CANCELLED_TEXT,true)}
                                             else{crate::lyra::tools::read_interleaved_workspace(&root,&args,ctf).await};
@@ -440,7 +489,7 @@ impl Active {
                                 Some((permission_id,rx))
                             };
                             guard.pending.push(Ticket{call:json!({"type":"toolCall","id":id,"name":frame.name,"arguments":frame.arguments}),grant});
-                            guard.marked=true; guard.count+=1;
+                            guard.marked=true; guard.count+=1; stats.framed();
                             // Tool scopes may change under host and shell actions; accept no
                             // more frames after a scope-changing barrier in this generation.
                             if tool_barrier(&frame.name) { ordinary=true; }
@@ -459,13 +508,26 @@ impl Active {
                         }
                         if !delta.is_empty() {
                             ordinary = true;
+                            guard.ordinary = true;
                         }
                         if !guard.marked {
                             let _ = tx.send(TurnEvent::TextDelta(delta));
                         }
                     }
-                    StreamEvent::ToolCallStart | StreamEvent::ToolCallDone { .. } => {
+                    StreamEvent::ToolCallStart => {
                         ordinary = true;
+                        guard.ordinary = true;
+                    }
+                    StreamEvent::ToolCallDone {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        ordinary = true;
+                        guard.ordinary = true;
+                        if !guard.marked && (!search_pending || name == "read") {
+                            start_native(id, name, arguments, &mut guard.eager, &mut paths);
+                        }
                     }
                     _ => {}
                 }
@@ -485,7 +547,9 @@ impl Active {
             )
             .await;
             drop(consume);
-            let state = shared.lock().unwrap();
+            let mut state = shared.lock().unwrap();
+            state.finished = true;
+            stats.sampling(false);
             if !state.marked && !state.sealed {
                 let tail = lines.finish_visible();
                 if !tail.is_empty() {
@@ -494,21 +558,13 @@ impl Active {
             }
             result
         };
-        let task = tokio::spawn(crate::session_diagnostics::SESSION.scope(
-            diagnostics,
-            async move {
-                if let Some(meter) = meter {
-                    crate::usage::REQUEST_SETTLED.scope(meter, run).await
-                } else {
-                    run.await
-                }
-            },
-        ));
+        let task = overlap::spawn_metered(run);
         Self {
             inbox,
             signal,
             task,
             joined: false,
+            meter,
             ui,
         }
     }
@@ -534,19 +590,20 @@ impl Active {
         }
     }
 
-    pub(super) async fn next(
-        &mut self,
-        cancel: &Arc<AtomicBool>,
-        steer: &Arc<Mutex<VecDeque<Value>>>,
-    ) -> Next {
-        async fn superseded(steer: &Mutex<VecDeque<Value>>) {
-            loop {
-                if !steer.lock().unwrap().is_empty() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
+    pub(super) async fn next(&mut self, s: &Session, jobs: &Jobs) -> Next {
+        let cancel = &s.cancelled;
+        let steer = &s.steer;
+        let commands = crate::lyra::tools::pending_bash_all(&s.session_id).len();
+        let pending = commands
+            + usize::from(jobs.pending())
+            + usize::from(
+                s.agents
+                    .as_ref()
+                    .is_some_and(|a| a.has_pending() || a.has_ready()),
+            );
+        let mut background = (pending > 0).then(|| self.meter.work());
+        let mut ready_since = None;
+        let mut monitor = pending > 0;
         let mut finished = None;
         let tickets = loop {
             let tickets = {
@@ -568,13 +625,41 @@ impl Active {
                 break tickets;
             }
             if let Some(end) = finished.take() {
-                return Next::Native(end);
+                let mut state = self.inbox.lock().unwrap();
+                return Next::Native(end, std::mem::take(&mut state.eager));
             }
             tokio::select! {
                 biased;
                 _=crate::lyra::provider::wait_cancelled(cancel)=>return Next::Blocked(CANCELLED_TEXT.into()),
-                _=superseded(steer)=>return Next::Superseded,
+                _=steered(steer)=>return Next::Superseded,
                 _=self.signal.notified()=>{},
+                _=tokio::time::sleep(Duration::from_millis(60)), if monitor=>{
+                    let bash=crate::lyra::tools::ready_bash(&s.session_id);
+                    let search=jobs.ready();
+                    let agents=s.agents.as_ref().is_some_and(|a| a.has_ready());
+                    if bash.is_none() && !search && !agents { continue; }
+                    if !jobs.pending() || search {
+                        if (commands==0 || bash.is_some()) && !s.agents.as_ref().is_some_and(|a|a.has_pending()) {
+                            background.take();
+                        }
+                    }
+                    // Give nearby completions a short coalescing window. Reading
+                    // the admission gate and sealing it share the stream mutex:
+                    // a native tool, answer, or permission can never be cut in half.
+                    let urgent=search || bash==Some(true);
+                    let window=if urgent {60} else {180};
+                    if ready_since.get_or_insert_with(Instant::now).elapsed()<Duration::from_millis(window) {continue;}
+                    let mut state=self.inbox.lock().unwrap();
+                    let tokens=state.ascii.div_ceil(4)+state.other;
+                    if state.marked || state.ordinary || state.finished || state.sealed
+                        || !self.meter.may_resume(tokens,urgent,pending) {
+                        monitor=false;
+                    } else {
+                        state.sealed=true;
+                        self.meter.interrupted(tokens);
+                        return Next::Refresh;
+                    }
+                },
                 result=&mut self.task=>{self.joined=true; finished=Some(result.unwrap_or_else(|_|Err("交错工具请求已中断".into())));}
             }
         };
@@ -589,7 +674,7 @@ impl Active {
                 } else {
                     tokio::select! {
                         _=crate::lyra::provider::wait_cancelled(cancel)=>false,
-                        _=superseded(steer)=>false,
+                        _=steered(steer)=>false,
                         approval=tokio::time::timeout(PERMISSION_WAIT,rx)=>matches!(approval, Ok(Ok(v)) if v=="once"),
                     }
                 };
@@ -621,5 +706,14 @@ impl Active {
             },
             prefetched,
         )
+    }
+}
+
+pub(super) async fn steered(steer: &Mutex<VecDeque<Value>>) {
+    loop {
+        if !steer.lock().unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
     }
 }

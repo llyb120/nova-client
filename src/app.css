@@ -7079,6 +7079,40 @@ button {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.interleaved-badge {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--accent-dim);
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+.interleaved-report {
+  margin: auto;
+  width: min(340px, calc(100vw - 32px));
+  padding: 18px;
+  border: 1px solid var(--border-light);
+  border-radius: 14px;
+  background: var(--bg-float);
+  color: var(--text);
+  font: 13px/1.5 var(--sans, sans-serif);
+  white-space: normal;
+}
+.interleaved-report::backdrop { background: rgb(0 0 0 / 25%); }
+.interleaved-report header { display: flex; align-items: center; gap: 10px; }
+.interleaved-report header strong { font-size: 15px; }
+.interleaved-report header button { margin-left: auto; font-size: 20px; color: inherit; cursor: pointer; }
+.interleaved-report dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  margin: 14px 0;
+  padding: 14px 0;
+  border-block: 1px solid var(--border);
+}
+.interleaved-report dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.interleaved-report p, .interleaved-report header span { margin: 0; color: var(--text-muted); font-size: 12px; }
 .composer-run-stats::-webkit-scrollbar {
   display: none;
 }
