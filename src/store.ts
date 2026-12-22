@@ -329,6 +329,9 @@ function applyThemeLocal(theme: ThemePref) {
   const previous = state.theme;
   if (previous !== theme) {
     localStorage.setItem(`${THEME_KEY}:${seriesForTheme(previous).id}`, previous);
+    if (previous === "fate-jeanne" || previous === "fate-jeanne-alter") {
+      localStorage.setItem(`${THEME_KEY}:jeanne`, previous);
+    }
     if (theme === "steins-gate" && (previous === "steins-alpha" || previous === "steins-beta")) {
       localStorage.setItem(`${THEME_KEY}:steins-origin`, previous);
     }
@@ -347,6 +350,11 @@ export function toggleSteinsGate() {
   } else if (state.theme === "steins-alpha" || state.theme === "steins-beta") {
     setTheme("steins-gate");
   }
+}
+
+/** 从其他角色回到双贞德时沿用上次的明暗选择。 */
+export function selectJeanneDuel() {
+  setTheme(localStorage.getItem(`${THEME_KEY}:jeanne`) === "fate-jeanne-alter" ? "fate-jeanne-alter" : "fate-jeanne");
 }
 
 export function selectThemeSeries(series: ThemeSeries) {

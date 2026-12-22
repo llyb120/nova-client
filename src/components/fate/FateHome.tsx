@@ -5,6 +5,7 @@ import { isMobileViewport } from "../../responsive";
 import { lazyTheme, themeModule } from "../../themeAssets";
 import { createEffect, createMemo, createSignal, For, Loading, Show, onSettled } from "solid-js";
 import { state } from "../../store";
+import { JEANNE_DUEL_LABEL } from "../../themes";
 import { HomeThemePicker } from "../ThemePicker";
 import { fateScene, type FateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
@@ -155,16 +156,17 @@ export default function FateHome(props: { hasRecent: boolean }) {
           <span class="kiri-brand">Fate<i>/</i>Zero</span>
         </Show>
         <Show when={isJeanne(entry()) || (isMobileViewport() && entry().key !== "kiritsugu")} fallback={<HomeThemePicker />}>
-          <JeanneMenu label={isMobileViewport() && isJeanne(entry()) ? entry().name : entry().role} onOpen={() => setRecent(false)} />
+          <JeanneMenu label={isJeanne(entry()) ? JEANNE_DUEL_LABEL : entry().role} onOpen={() => setRecent(false)} />
         </Show>
         <button
           type="button"
           class="fate-motion"
+          aria-label={labels[mode()]}
           aria-pressed={mode() === "on" ? "true" : "false"}
           onClick={nextMode}
           title={mode() === "on" ? "关闭特效" : "开启特效"}
         >
-          ✧ {labels[mode()]}
+          <span>✧ <span>{labels[mode()]}</span></span>
         </button>
         <Show when={props.hasRecent}>
           <button type="button" class="fate-history" aria-label="最近会话" aria-expanded={recent() ? "true" : "false"} onClick={() => setRecent((v) => !v)}>

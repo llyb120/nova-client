@@ -9,11 +9,11 @@ import { listen } from "@tauri-apps/api/event";
 import { createSignal, flush } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type LiveStatus, type View } from "./exchange";
-import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, readyToWrite, remoteLive, remoteSession, visibleRemote, waiting } from "./viewer";
+import { ask, detail, drafts, entries, loaded, pauseViewer, refresh, refreshDirectory, readyToWrite, remoteLive, remoteSession, visibleRemote, waiting } from "./viewer";
 import { expire, ingestExtractedMemories, isProjectRule, operationPreference, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { applyProjectCorrection, projectCorrection, reviewable, reviewScope, terminalFollowups, type ReviewEvidence } from "./projectReview";
 import { api } from "../ipc";
-import { isStarlinkActive } from "../starlink/bridge";
+import { isStarlinkActive, starlinkStatus } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
 import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, registerPendingBotRestore, showToast, state, setState, respondPermission } from "../store";
 import { resolveSimpleModeTarget } from "../simpleMode";
@@ -44,6 +44,7 @@ import {
 } from "./conversation";
 
 export const OPEN_BOT_IDS_STORAGE_KEY = "nova.bot.openIds";
+export const LAST_USED_BOT_ID_STORAGE_KEY = "nova.bot.lastUsedId";
 
 function normalizeOpenBotIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -78,6 +79,34 @@ function writePersistedOpenBotIds(ids: readonly string[]) {
   }
 }
 
+function lastUsedBotStorageKey(): string | null {
+  if (localBots()) return LAST_USED_BOT_ID_STORAGE_KEY;
+  const status = starlinkStatus();
+  const target = status.active ? status.targetId?.trim() : "";
+  return target ? `${LAST_USED_BOT_ID_STORAGE_KEY}:${target}` : null;
+}
+
+function readPersistedLastUsedBotId(storageKey = lastUsedBotStorageKey()): string {
+  if (!storageKey || typeof localStorage === "undefined") return "";
+  try {
+    const raw = localStorage.getItem(storageKey);
+    return typeof raw === "string" ? raw.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function writePersistedLastUsedBotId(id: string, storageKey = lastUsedBotStorageKey()) {
+  if (!storageKey || typeof localStorage === "undefined") return;
+  try {
+    const trimmed = id.trim();
+    if (trimmed) localStorage.setItem(storageKey, trimmed);
+    else localStorage.removeItem(storageKey);
+  } catch {
+    // storage is optional
+  }
+}
+
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
 export const [localDirectoryReady, setLocalDirectoryReady] = createSignal(false);
 export const [bots, setBots] = createSignal<Bot[]>([]);
@@ -92,6 +121,50 @@ export function setOpenBotIds(next: string[] | ((prev: string[]) => string[])) {
 }
 export const [creatingPane, setCreatingPane] = createSignal(false);
 export const [botId, setBotId] = createSignal("");
+export const [lastUsedBotId, setLastUsedBotId] = createSignal(readPersistedLastUsedBotId());
+export function rememberLastUsedBot(id: string) {
+  const trimmed = id.trim();
+  if (!trimmed) return;
+  setLastUsedBotId(trimmed);
+  writePersistedLastUsedBotId(trimmed);
+}
+export function focusBot(id: string) {
+  const trimmed = id.trim();
+  if (!trimmed) return;
+  setBotId(trimmed);
+  rememberLastUsedBot(trimmed);
+}
+export function rehydrateLastUsedBotId(): string {
+  const saved = readPersistedLastUsedBotId();
+  setLastUsedBotId(saved);
+  return saved;
+}
+export function reconcileLastUsedBotWithDirectory() {
+  const ready = localBots() ? localDirectoryReady() : loaded();
+  if (!ready) return;
+  const list = directory();
+  const current = lastUsedBotId();
+  if (!current || list.some(item => item.id === current)) return;
+  const fallback = currentOpenBotIds.find(id => list.some(item => item.id === id)) ?? "";
+  setLastUsedBotId(fallback);
+  writePersistedLastUsedBotId(fallback);
+  if (botId() === current) setBotId(fallback || list[0]?.id || "");
+}
+export function lastUsedBot() {
+  const list = directory();
+  if (!list.length) return undefined;
+  const preferred = lastUsedBotId();
+  if (preferred) {
+    const hit = list.find(item => item.id === preferred);
+    if (hit) return hit;
+  }
+  const activeId = botId();
+  if (activeId) {
+    const hit = list.find(item => item.id === activeId);
+    if (hit) return hit;
+  }
+  return list[0];
+}
 const [collapsedSignal, setCollapsedSignal] = createSignal(false);
 export const collapsed = collapsedSignal;
 function setCollapsedInternal(next: boolean) {
@@ -102,6 +175,10 @@ export function setCollapsed(next: boolean | ((prev: boolean) => boolean)) {
   const prev = currentCollapsed;
   const resolved = typeof next === "function" ? next(prev) : next;
   setCollapsedInternal(resolved);
+  if (!resolved) {
+    const activeId = botId() || currentOpenBotIds[currentOpenBotIds.length - 1] || "";
+    if (activeId) rememberLastUsedBot(activeId);
+  }
   if (localBots() && resolved !== prev) {
     panelMutationSeq++;
     writePersistedOpenBotIds(resolved ? [] : currentOpenBotIds);
@@ -174,14 +251,17 @@ export function setPanel(open: boolean, options?: { persist?: boolean }) {
   }
   setCollapsedInternal(false);
   if (currentOpenBotIds.length > 0) {
+    const activeId = botId() || currentOpenBotIds[currentOpenBotIds.length - 1] || "";
+    if (activeId) rememberLastUsedBot(activeId);
     if (persist) writePersistedOpenBotIds(currentOpenBotIds);
     return;
   }
   if (creatingPane()) return;
-  const first = botId() || directory()[0]?.id || "";
+  const first = lastUsedBot()?.id || (!localBots() && !loaded() ? lastUsedBotId() : "") || botId() || directory()[0]?.id || "";
   if (first) {
     if(localBots()) void storage.read(first).catch(notifyError);
     setBotId(first);
+    rememberLastUsedBot(first);
     setOpenBotIds([first]);
     if (persist) writePersistedOpenBotIds([first]);
   } else {
@@ -250,7 +330,7 @@ export async function loadLocalHistory(id:string) {
 function visibleIndex() { return hostIndex().map(({id,name})=>({id,name})); }
 
 export function select(id: string) {
-  const resolved = id || directory()[0]?.id || "";
+  const resolved = id || lastUsedBot()?.id || (!localBots() && !loaded() ? lastUsedBotId() : "") || directory()[0]?.id || "";
   const switching = panel() && resolved !== botId();
   const local = localBots();
   if (local) panelMutationSeq++;
@@ -263,6 +343,7 @@ export function select(id: string) {
     if (local) writePersistedOpenBotIds([]);
     return;
   }
+  rememberLastUsedBot(resolved);
   for (const oldId of currentOpenBotIds) {
     if (oldId !== resolved) trimHistory(oldId);
   }
@@ -294,7 +375,13 @@ export function closeBotPane(id: string) {
   const local = localBots();
   if (local) panelMutationSeq++;
   const remaining = currentOpenBotIds.filter(item => item !== id);
-  if (botId() === id) setBotId(remaining.at(-1) ?? directory()[0]?.id ?? "");
+  if (remaining.length > 0) {
+    const nextActive = remaining[remaining.length - 1];
+    if (botId() === id) setBotId(nextActive);
+    rememberLastUsedBot(nextActive);
+  } else if (botId() === id && !directory().some(item => item.id === id) && (local ? localDirectoryReady() : loaded())) {
+    setBotId(directory()[0]?.id ?? "");
+  }
   setOpenBotIds(remaining);
   if (local) writePersistedOpenBotIds(currentCollapsed ? [] : remaining);
 }
@@ -415,7 +502,12 @@ async function removeLocal(id: string, revision?: number) {
   }
   for (const [name, request] of creating) if (request === id) creating.delete(name);
   closeBotPane(id);
-  if (botId() === id) setBotId(directory()[0]?.id ?? "");
+  const fallback = currentOpenBotIds.at(-1) ?? directory().find(b => b.id !== id)?.id ?? "";
+  if (botId() === id) setBotId(fallback);
+  if (lastUsedBotId() === id) {
+    setLastUsedBotId(fallback);
+    writePersistedLastUsedBotId(fallback);
+  }
 }
 
 export function sessionProfile(bot: BotSettings): SessionProfile {
@@ -2606,6 +2698,7 @@ export async function sync(id = botId()) {
   if (next === undefined || !current()) return false;
   clearRestoredApprovals(waiting());
   if (next !== id) setBotId(next);
+  if (next) rememberLastUsedBot(next);
   const open = openBotIds();
   // Reassigning a fresh array at every poll used to restart the panel's
   // watcher and clear the detail it had just received.
@@ -2645,6 +2738,12 @@ export async function removeBot(id: string, revision: number) {
   if (localBots()) return removeLocal(id, revision);
   await remote({kind: "remove", id, revision});
   drafts.delete(id);
+  const fallback = directory().find(b => b.id !== id)?.id ?? "";
+  if (botId() === id) setBotId(fallback);
+  if (lastUsedBotId() === id) {
+    setLastUsedBotId(fallback);
+    writePersistedLastUsedBotId(fallback);
+  }
 }
 
 export async function change(id: string, action: Change) {
@@ -2661,6 +2760,7 @@ export function send(
   replyTo?: ReplyTarget,
   onAccepted?: () => void,
 ) {
+  if (id) rememberLastUsedBot(id);
   if (localBots()) {
     if (!onAccepted) return sendLocal(id, text, override, request, images, undefined, undefined, replyTo);
     return new Promise<boolean>((resolve, reject) => {
@@ -2977,22 +3077,32 @@ export function watchBots() {
       if(disposed || !localBots()) { settleRestore(); return; }
       setHostIndex(index);
       setLocalDirectoryReady(true);
+      const savedLast = readPersistedLastUsedBotId();
+      const known = new Set(index.map(row => row.id));
+      const validLast = savedLast && known.has(savedLast) ? savedLast : "";
       if (panelMutationSeq === startSeq) {
         const savedIds = updateBotIds ?? readPersistedOpenBotIds();
-        const known = new Set(index.map(row => row.id));
         const validIds = savedIds.filter(id => known.has(id));
         if (validIds.length > 0) {
-          setBotId(validIds[validIds.length - 1]);
+          const activeOpen = validLast && validIds.includes(validLast) ? validLast : validIds[validIds.length - 1];
+          setBotId(activeOpen);
+          setLastUsedBotId(activeOpen);
+          if (activeOpen !== savedLast) writePersistedLastUsedBotId(activeOpen);
           setCollapsedInternal(false);
           setCreatingPane(false);
           setOpenBotIds(validIds);
+        } else {
+          setLastUsedBotId(validLast);
+          if (validLast) setBotId(validLast);
+          if (savedLast && !validLast) writePersistedLastUsedBotId("");
         }
         if (updateBotIds !== null || validIds.length !== savedIds.length) {
           writePersistedOpenBotIds(validIds);
         }
       } else if ((currentOpenBotIds.length > 0 || creatingPane()) && !botId()) {
-        const first = index[0]?.id ?? "";
+        const first = validLast || index[0]?.id || "";
         setBotId(first);
+        if (first) rememberLastUsedBot(first);
         if (first && !currentOpenBotIds.length) {
           setOpenBotIds([first]);
           writePersistedOpenBotIds([first]);

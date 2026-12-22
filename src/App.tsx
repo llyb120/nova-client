@@ -19,13 +19,14 @@ import { SessionSearchModal } from "./components/SessionSearchModal";
 import { PaneColumnsHost } from "./components/PaneColumnsHost";
 import { GlobalRightDock, rightDockDocked } from "./components/GlobalRightDock";
 import { HomeView } from "./components/HomeView";
-import { BotPanel } from "./components/BotPanel";
+import { BotPanel, MobileBotSwitch } from "./components/BotPanel";
 import {
   available as botsAvailable,
   botId,
   collapsed as botCollapsed,
   panel as botPanelOpen,
   select as openBot,
+  setCollapsed as setBotCollapsed,
   setPanel as setBotPanel,
 } from "./bots/runtime";
 import "./promptQueue";
@@ -75,10 +76,10 @@ import {
   toggleAllSessionsModal,
 } from "./sessionTabsStore";
 import { WebDialogHost } from "./components/WebDialogHost";
-import { IconChevron, IconChevronLeft, IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
+import { IconChevron, IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
 import { StageRail } from "./components/StageRail";
 import { mobileTabMenu, setMobileTabMenu, isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
-import { canGoBack, mobileDismiss, mountMobileBack } from "./starlink/mobileHistory";
+import { mobileDismiss, mountMobileBack } from "./starlink/mobileHistory";
 import { pendingWebDialog, resolveWebDialog } from "./starlink/webFiles";
 import { isWebStarlinkMode, openFreshStarlinkPage, starlinkPageVersion, starlinkVersionMismatch } from "./starlink/env";
 import { setWorkspaceLayout, syncWorkspaceOpen } from "./workspaceLayout";
@@ -259,9 +260,7 @@ function MobileBar() {
     : "正在重连…";
   return (
     <header class="mobile-bar">
-      <Show when={canGoBack()}>
-        <button type="button" aria-label="返回上一页" onClick={() => history.back()}><IconChevronLeft size={19} /></button>
-      </Show>
+      <MobileBotSwitch />
       <button type="button" aria-label="打开导航" aria-expanded={mobileNavOpen() ? "true" : "false"}
         onClick={() => setMobileNavOpen(true)}><IconMenu size={19} /></button>
       <button type="button" class="mobile-current" aria-label={showOpenTabs() ? "已打开标签" : "全部会话"}
@@ -277,11 +276,17 @@ function MobileBar() {
       </Show>
       <button type="button" aria-label="搜索会话" onClick={() => openAllSessionsModal("all")}><IconSearch size={18} /></button>
       <Show when={canOpenWorkspace()}>
-        <button type="button" aria-label="打开工作区" onClick={() => setWorkspaceLayout({ open: true })}>
+        <button type="button" aria-label="打开工作区" onClick={() => {
+          if (botPanelOpen() && !botCollapsed()) setBotCollapsed(true);
+          setWorkspaceLayout({ open: true });
+        }}>
           <IconPanelRight size={18} />
         </button>
       </Show>
-      <button type="button" aria-label="新建会话" onClick={() => openNewSessionInColumn(focusedColumnId())}><IconPlus size={21} /></button>
+      <button type="button" aria-label="新建会话" onClick={() => {
+        setBotPanel(false);
+        openNewSessionInColumn(focusedColumnId());
+      }}><IconPlus size={21} /></button>
     </header>
   );
 }
@@ -522,6 +527,7 @@ export default function App() {
         <Portal>
           <SessionSearchModal
             onOpen={async (id) => {
+              if (isMobileViewport()) setBotPanel(false);
               await activateTab(id, { exactThread: true, userSelection: true });
             }}
             onClose={closeAllSessionsModal}

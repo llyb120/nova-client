@@ -14,6 +14,30 @@ const rand = (i: number) => {
 };
 const box = (w: number) => [0, 0, w, 0, w, H, 0, H];
 
+// [elapsed ms, storyboard position]. Equal positions pin the entire drawing,
+// including the camera and debris. Each release starts on the very next pose.
+const beats = [
+  [0, 0], [340, 170], [580, 370], [720, 385], [1110, 550], // eyes open
+  [1430, 815], [1690, 850], [1920, 1080], [2510, 1320],   // both lines of the invocation
+  [2770, 1530], [3010, 1690], [3100, 1890], [3130, 1910], [3250, 1910], // plant the standard
+  [3550, 2030], [3800, 2220], [4100, 2470],               // chase the weapon
+  [4220, 2630], [4400, 2630], [4760, 2800], [5010, 3070], // first collision
+  [5390, 3130], [5650, 3340], [6000, 3410], [6300, 3600], // resist, then give way
+  [6430, 3755], [6650, 3755], [6900, 4010],               // break the panel
+  [7330, 4240], [8200, 5000],                             // wide shot and return
+] as const;
+const [duration, finalPose] = beats[beats.length - 1];
+
+function poseAt(elapsed: number) {
+  for (let i = 1; i < beats.length; i++) {
+    const [end, to] = beats[i];
+    if (elapsed > end) continue;
+    const [start, from] = beats[i - 1];
+    return from + (to - from) * range(elapsed, start, end);
+  }
+  return finalPose;
+}
+
 export function playManga(stage: HTMLElement, canvas: HTMLCanvasElement, sheet: HTMLImageElement,
   dark: boolean, title: string, stop: () => void) {
   const ctx = canvas.getContext("2d", { alpha: false });
@@ -25,12 +49,12 @@ export function playManga(stage: HTMLElement, canvas: HTMLCanvasElement, sheet: 
   // Use the same clock for camera, page artwork and the fade to the actual UI.
   // Never queue missed frames on a busy WebView.
   const clock = stage.animate([
-    { opacity: 1, offset: .918 }, { opacity: 0 },
-  ], { duration: 5000, fill: "forwards" });
+    { opacity: 1, offset: 1 - 540 / duration }, { opacity: 0 },
+  ], { duration, fill: "forwards" });
   clock.onfinish = stop;
   let task = 0, last = -1;
   const tick = () => {
-    const time = Number(clock.currentTime);
+    const time = poseAt(Number(clock.currentTime));
     if (time !== last && canvas.width && canvas.height) {
       last = time;
       draw(time);
@@ -119,6 +143,27 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     g.fillStyle = grad;
     g.fillRect(x - radius, y - radius, radius * 2, radius * 2);
     fill([x - radius * 1.7, y + 8, x, y - 2, x + radius * 1.3, y - 6, x, y + 3], paper);
+  }
+  // Short, high-contrast strokes radiate from the point of contact. Their
+  // tips fly out after the hold while the core dies away.
+  function strike(x: number, y: number, size: number, release: number) {
+    if (release >= 1) return;
+    g.save();
+    g.translate(x, y);
+    g.globalAlpha = 1 - release;
+    size *= min(1, w / 820);
+    for (let i = 0; i < 20; i++) {
+      const a = (i + rand(i) * .7) * PI / 10;
+      const line = size * (.32 + rand(i + 5) ** 3 + .56 * release);
+      const start = size * (.07 + .6 * release);
+      const b = 1 + rand(i + 20) * 6;
+      g.save();
+      g.rotate(a);
+      fill([start,0, start+18,-b, line,0, start+12,b], i%4 === 0 ? ink : i%3 ? paper : accent);
+      g.restore();
+    }
+    spark(0, 0, 210);
+    g.restore();
   }
   // Hand-inked tapering lines. Keep the centre readable even at full impact.
   function speed(x: number, y: number, power: number) {
@@ -217,7 +262,7 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
       panel(10, [0,left, w,right, w,H, 0,H], 1.12 + .2 * r(930, 1460),
         dark ? .535 : .61, dark ? .32 : .479, .5, .53, 15);
     }
-    const size = min(74, w * .078);
+    const size = min(dark ? 68 : 74, w * .078);
     shout(call, w * (.17 - (1-cut) * .4), H * .28 - scroll, size, -.1);
     if (raise > 0) shout(answer, w * (.836 + (1-raise) * .45), H * .675 - scroll, size * 1.1, .095);
   }
@@ -262,11 +307,12 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     const sx = startX + (x - startX) * drop, sy = startY + (b - startY) * drop;
     if (drop > 0) {
       fill([startX-5,startY, sx,sy, startX+6,startY], accent);
-      spark(sx, sy, 62 + 65 * drop + (time >= 1890 ? 170 * hit : 0));
+      spark(sx, sy, 62 + 65 * drop + (time >= 1890 ? 100 * hit : 0));
     }
     if (time >= 1890) {
+      strike(x, b, 300, out(1910, 2100));
       shards(x, b, out(1890, 2300));
-      if (time < 1960) {
+      if (time < 1910) {
         fill([0,b+125, x-60,b, x-310,0, x,b-98, w,0, x+115,b, w,b+20, x,b+22], paper);
       }
       thud();
@@ -293,8 +339,12 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
   // the defender's panel into the margin. The colour splash is behind the cut.
   function collide() {
     const hold = out(2530, 2640);
-    const pressure = r(2730, 3690), recoil = out(2860, 3070);
-    const crack = rush(3490, 3840);
+    // The defender wins back some ground before the last shove. Avenger
+    // lunges on contact, Ruler builds pressure behind the shield.
+    const drive = dark ? .72 * out(2700, 2930) : .56 * r(2700, 3070);
+    const pressure = drive - (dark ? .47 : .31) * out(3130, 3340) + .75 * rush(3410, 3610);
+    const recoil = out(2860, 3070);
+    const crack = rush(3540, 3900);
     // On narrow pages the impact travels down the page. Keep the defender
     // and their reaction in two wide panels instead of a thin vertical sliver.
     const seam = (portrait ? H : w) * (.03 + .29 * hold + .22 * pressure + .57 * crack);
@@ -319,7 +369,8 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     }
     if (portrait) tear.push(w,0);
     else tear.push(0,H);
-    panel(8, tear, (portrait ? 1.36 : 1.42) - .36 * pressure, dark ? .506 : .72, .47, .57, .5, 14);
+    panel(8, tear, (portrait ? 1.36 : 1.42) - .36 * pressure,
+      dark ? .498 : .76, dark ? .407 : .5, portrait ? .5 : .86, portrait ? .88 : .5, 14);
     const x = tear[26], y = tear[27];
     g.beginPath();
     g.moveTo(tear[2], tear[3]);
@@ -327,14 +378,17 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     g.strokeStyle = accent;
     g.lineWidth = 1 + 4 * pressure;
     g.stroke();
-    spark(x, y, 24 + 190 * (1-out(2620, 2930)) + 125 * crack);
-    speed(x, y, .74 * (1-out(2610, 2860)) + .75 * crack);
+    const counter = out(3130, 3200) * (1 - r(3200, 3400));
+    spark(x, y, 24 + 110 * (1-out(2620, 2930)) + 104 * counter + 125 * crack);
+    if (time >= 2620) strike(x, y, 280, out(2630, 2870));
+    speed(x, y, .74 * (1-out(2610, 2860)) + .44 * counter + .75 * crack);
     shards(x, y, r(2530, 3610) ** .62, .53);
   }
 
   function breakThrough() {
     const burst = out(3740, 4160), pull = out(3990, 4970);
-    const center = w * (dark ? .63 : .71);
+    const center = w * (portrait ? .5 : .675);
+    const originY = H * (portrait ? .67 : .5);
     const focus = dark ? .752 : .825;
     if (burst < 1) {
       // A radial tear, with irregular slivers of the broken panel left between rays.
@@ -342,7 +396,7 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
       for (let i = 0; i < 80; i++) {
         const a = PI * i / 40;
         const radius = burst * (i % 2 ? .16 + rand(i)*.67 : 1.6) + burst ** 6;
-        p.push(center + w * radius * cos(a), H * (.46 + radius * sin(a)));
+        p.push(center + w * radius * cos(a), originY + H * radius * sin(a));
       }
       g.save();
       path(p);
@@ -352,20 +406,32 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     // cut of the phone home screen as the real workspace fades back in.
     const cut = portrait ? out(3970, 4710) * H * .66 : 0;
     const field = cut ? [0,cut, w,cut*.94, w,H, 0,H] : box(w);
-    const front = panel(9, field, 1.28 - .28 * pull, focus - (portrait ? .22 * pull : 0),
+    panel(9, field, 1.28 - .28 * pull, focus - (portrait ? .22 * pull : 0),
       dark ? .24 : .49, center/w, .5);
     if (cut) {
       panel(dark ? 2 : 3, [0,0, w,0, w,cut*.94, 0,cut],
         1.22 - .22 * pull, dark ? .59 : .52, .23, .5, .24, 12);
     }
     if (burst < 1) g.restore();
-    shards(center, H*.46, out(3650, 4700), .44);
-    speed(center, H*.46, .88 * (1-pull));
-    spark(front.x, front.y, 152 * (1 - out(3780, 4170)));
+    shards(center, originY, out(3650, 4700), .44);
+    speed(center, originY, .88 * (1-pull));
+    strike(center, originY, 370, out(3755, 4010));
   }
 
-  return (milliseconds: number) => {
-    time = milliseconds;
+  // A single directional kick and a smaller return. Mirror the horizontal
+  // motion with the page, or follow the downward seam on a phone.
+  function impact(at: number, length: number, zoom: number, vertical: boolean) {
+    if (time < at || time >= at + length) return;
+    const p = r(at, at + length);
+    const push = zoom * (1 - p) ** 2;
+    const kick = push * .36 * max(-1, 1 - 4 * p);
+    g.translate(w * (vertical ? .5 : .5 + kick), H * (vertical ? .5 + kick : .5));
+    g.scale(1 + push, 1 + push);
+    g.translate(-w * .5, -H * .5);
+  }
+
+  return (position: number) => {
+    time = position;
     const scale = g.canvas.height / H;
     w = g.canvas.width / scale;
     portrait = w < H && isMobileViewport();
@@ -373,14 +439,9 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     g.lineJoin = "bevel";
     g.fillStyle = ink;
     g.fillRect(0, 0, w, H);
-    // A short, damped kick at the three contact points. No idle camera shake.
-    const impulse = (at: number) => time < at ? 0 : (1 - r(at, at+205)) ** 2;
-    const kick = max(impulse(1890), impulse(2530), impulse(3720));
-    if (kick) {
-      g.translate(w*.5 + sin(time*.104)*w*.016*kick, H*.5 + cos(time*.12)*17*kick);
-      g.scale(1 + .073*kick, 1 + .073*kick);
-      g.translate(-w*.5, -H*.5);
-    }
+    impact(1890, 145, .058, true);
+    impact(2620, 230, .083, portrait);
+    impact(3740, 360, .108, portrait);
     if (time < 815) stare();
     if (time >= 550 && time < 1680) invoke();
     if (time >= 1430 && time < 2220) plant();

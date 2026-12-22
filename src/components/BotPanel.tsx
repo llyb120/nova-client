@@ -10,18 +10,21 @@ import { resolveUserScrollStick } from "../scrollStick";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
-  available, botId, bots, cancelQueuedTask, change, closeBotPane, collapsed, createBot, creatingPane, directory, getBotLive, getBotView,
-  localBots, localDirectoryReady, storedUserLine, localUnread, loadLocalHistory, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
-  clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select, send, setBotId, setCollapsed,
-  setCreatingPane, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
+  available, botId, bots, cancelQueuedTask, change, closeBotPane, collapsed, createBot, creatingPane, directory,
+  focusBot, getBotLive, getBotView, lastUsedBot, lastUsedBotId, localBots, localDirectoryReady, storedUserLine,
+  localUnread, loadLocalHistory, notifyError, openBotIds, openCreateBotPane, panel, reconcileLastUsedBotWithDirectory,
+  rehydrateLastUsedBotId, removeBot, clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select,
+  send, setBotId, setCollapsed, setCreatingPane, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
+import { MobileChatSheet } from "./MobileChatSheet";
 import { PermissionCard } from "./PermissionCard";
 import {
   ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost,
   pairedBotTarget, readyToWrite, refreshDirectory, retainedTarget, retainTarget, suspendViewer,
   remoteIndexSession, remoteSession, unreadLines, waiting,
 } from "../bots/viewer";
-import { mobileNavOpen } from "../responsive";
+import { isMobileViewport, mobileNavOpen } from "../responsive";
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import {
   active, latestMatterTask, matterActivityTime, missingRecord, phases, queued, sensitive, taskActivityTime, taskMatter, unfinished, workMatters, workStatusLabel,
@@ -30,7 +33,7 @@ import {
 import { formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket } from "../bots/matterTime";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import {
-  IconAlertCircle, IconChat, IconCheck, IconChevronLeft, IconClock, IconFolder, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
+  IconAlertCircle, IconChat, IconCheck, IconChevron, IconChevronLeft, IconClock, IconFolder, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
 } from "./icons";
 import "./BotPanel.css";
 import "./BotThemes.css";
@@ -55,6 +58,184 @@ function botNeedsAttention(id: string) {
 function botHasRunning(id: string) {
   const b = getBotView(id);
   return !!b?.pending || !!b?.inbox?.length || !!b?.tasks.some(unfinished);
+}
+
+export function MobileBotSwitch() {
+  const [switcherOpen, setSwitcherOpen] = createSignal(false);
+  const current = createMemo(() => available() ? lastUsedBot() : undefined);
+  const inBotPanel = () => available() && panel() && !collapsed();
+  createEffect(
+    () => [isMobileViewport(), available() || outdatedHost()] as const,
+    ([mobile, enabled]) => {
+      if (!mobile || !enabled) setSwitcherOpen(false);
+    },
+  );
+  const hasAttention = () => {
+    if (!available()) return false;
+    const target = current();
+    if (target) return botNeedsAttention(target.id);
+    return localBots()
+      ? bots().some(b => botNeedsAttention(b.id))
+      : (waiting().length > 0 || (!!detail() && botNeedsAttention(detail()!.id)));
+  };
+  const hasRunning = () => {
+    if (!available()) return false;
+    const target = current();
+    return target ? !botNeedsAttention(target.id) && botHasRunning(target.id) : false;
+  };
+  const activeSelectedId = () => (!creatingPane() && openBotIds()[0]) || "";
+  const buttonLabel = () => {
+    if (!available()) return "打开个人 Bot";
+    const target = current();
+    if (inBotPanel()) return target ? `切换 Bot（当前 ${target.name}）` : "切换 Bot";
+    return target ? `进入 Bot ${target.name}` : "打开个人 Bot";
+  };
+  const handleClick = () => {
+    if (!available()) {
+      if (outdatedHost()) notifyError("请升级目标机 Nova，再从版本提示另开网页创建 Bot。");
+      return;
+    }
+    if (inBotPanel()) {
+      if (remoteIndexSession()) void refreshDirectory();
+      setSwitcherOpen(true);
+      return;
+    }
+    const target = current();
+    if (remoteIndexSession()) void refreshDirectory();
+    if (target) {
+      select(target.id);
+    } else if (collapsed() && openBotIds().length) {
+      setCollapsed(false);
+    } else {
+      select(lastUsedBotId() || botId() || "");
+    }
+  };
+
+  return (
+    <Show when={available() || outdatedHost()}>
+      <button
+        type="button"
+        class={["mobile-bot-btn", { "is-active": inBotPanel() }]}
+        aria-label={buttonLabel()}
+        aria-haspopup={inBotPanel() ? "dialog" : undefined}
+        aria-expanded={inBotPanel() ? (switcherOpen() ? "true" : "false") : undefined}
+        title={buttonLabel()}
+        onClick={handleClick}
+      >
+        <span class={["mobile-bot-avatar", { "is-empty": !current() }]} aria-hidden="true">
+          <Show when={current()} fallback={<IconChat size={14} />}>
+            {target => <>{Array.from(target().name)[0] || "B"}</>}
+          </Show>
+          <Show when={hasAttention()}>
+            <span class="mobile-bot-dot is-attention" aria-hidden="true" />
+          </Show>
+          <Show when={!hasAttention() && hasRunning()}>
+            <span class="mobile-bot-dot is-running" aria-hidden="true" />
+          </Show>
+        </span>
+        <span class="mobile-bot-name">{current()?.name || "Bot"}</span>
+        <Show when={inBotPanel()}>
+          <span class="mobile-bot-chevron" aria-hidden="true"><IconChevron size={12} open /></span>
+        </Show>
+      </button>
+
+      <Show when={switcherOpen()}>
+        <MobileChatSheet title="切换 Bot" onClose={() => setSwitcherOpen(false)}>
+          <div class="mobile-bot-sheet" role="group" aria-label="Bot 切换列表">
+            <For each={directory()} fallback={
+              <p class="mobile-tab-note">当前还没有已创建的个人 Bot。</p>
+            }>{item => {
+              const isCurrent = () => activeSelectedId() === item.id;
+              const needsAttention = () => botNeedsAttention(item.id);
+              const running = () => !needsAttention() && botHasRunning(item.id);
+              return (
+                <button
+                  type="button"
+                  class={["mobile-bot-option", { active: isCurrent() }]}
+                  aria-current={isCurrent() ? "true" : undefined}
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    select(item.id);
+                  }}
+                >
+                  <span class="mobile-bot-avatar" aria-hidden="true">
+                    {Array.from(item.name)[0] || "B"}
+                    <Show when={needsAttention()}>
+                      <span class="mobile-bot-dot is-attention" aria-hidden="true" />
+                    </Show>
+                    <Show when={running()}>
+                      <span class="mobile-bot-dot is-running" aria-hidden="true" />
+                    </Show>
+                  </span>
+                  <span class="mobile-bot-option-body">
+                    <strong>{item.name}</strong>
+                    <small>
+                      {needsAttention()
+                        ? "需要关注"
+                        : running()
+                          ? "运行中"
+                          : isCurrent()
+                            ? "当前使用"
+                            : "点击进入会话"}
+                    </small>
+                  </span>
+                  <Show when={isCurrent()}>
+                    <IconCheck size={16} />
+                  </Show>
+                </button>
+              );
+            }}</For>
+
+            <div class="mobile-bot-sheet-actions">
+              <button
+                type="button"
+                class="mobile-bot-option is-action"
+                onClick={() => {
+                  setSwitcherOpen(false);
+                  openCreateBotPane();
+                }}
+              >
+                <span class="mobile-bot-avatar is-empty" aria-hidden="true"><IconPlus size={15} /></span>
+                <span class="mobile-bot-option-body">
+                  <strong>创建个人 Bot</strong>
+                  <small>新建一个独立记忆与任务链的个人 Bot</small>
+                </span>
+              </button>
+              <Show when={indexNotice()}>
+                <button
+                  type="button"
+                  class="mobile-bot-option is-action"
+                  onClick={() => void refreshDirectory()}
+                >
+                  <span class="mobile-bot-avatar is-empty" aria-hidden="true">↻</span>
+                  <span class="mobile-bot-option-body">
+                    <strong>重新读取 Bot 列表</strong>
+                    <small>{indexNotice()}</small>
+                  </span>
+                </button>
+              </Show>
+              <Show when={inBotPanel()}>
+                <button
+                  type="button"
+                  class="mobile-bot-option is-action"
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    setPanel(false);
+                  }}
+                >
+                  <span class="mobile-bot-avatar is-empty" aria-hidden="true"><IconChevronLeft size={15} /></span>
+                  <span class="mobile-bot-option-body">
+                    <strong>返回会话视图</strong>
+                    <small>收起 Bot 面板回到当前页面</small>
+                  </span>
+                </button>
+              </Show>
+            </div>
+          </div>
+        </MobileChatSheet>
+      </Show>
+    </Show>
+  );
 }
 
 export function BotRail() {
@@ -640,7 +821,7 @@ async function openBotTask(bot: View, task: Task, targetScope: string | undefine
   if (!state.threads.some(t => t.id === task.id)) throw Error("工作会话不存在或已被清理");
   if (session !== remoteSession() || !available()) return;
   await activateTab(task.id, { exactThread: true });
-  if (matchMedia("(max-width: 720px)").matches) setCollapsed(true);
+  if (matchMedia("(max-width: 720px)").matches || isMobileViewport()) setCollapsed(true);
 }
 
 function pendingMessages(bot: View) {
@@ -1859,7 +2040,11 @@ function Conversation(props: {
                     <For each={l.historyMatches}>{match =>
                       <button type="button" class="bot-history-hit" data-open-thread={match.id} onClick={e => {
                         rememberReading(e.currentTarget);
-                        void activateTab(match.id, { exactThread: true }).catch(notifyError);
+                        void activateTab(match.id, { exactThread: true })
+                          .then(() => {
+                            if (matchMedia("(max-width: 720px)").matches || isMobileViewport()) setCollapsed(true);
+                          })
+                          .catch(notifyError);
                       }}>
                         <strong>{match.title} ↗</strong>
                         <Show when={match.snippet}><small>{match.snippet}</small></Show>
@@ -2150,6 +2335,8 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   });
 
   const sidebarOpen = () => narrow() ? mobileDrawerOpen() : desktopSidebarOpen();
+  useMobileDismiss(() => narrow() && mobileDrawerOpen(), () => setMobileDrawerOpen(false), "content");
+  useMobileDismiss(() => narrow() && mobileDrawerOpen() && !!selectedMatterId(), () => setSelectedMatterId(""), "content");
   const toggleSidebar = () => {
     if (narrow()) setMobileDrawerOpen(v => !v);
     else setDesktopSidebarOpen(v => !v);
@@ -2281,7 +2468,7 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
       }}
       aria-label={bot() ? `${bot()!.name} Bot 分屏` : "个人 Bot 聊天"}
       data-bot-pane={props.id}
-      onPointerDown={() => setBotId(props.id)}
+      onPointerDown={() => focusBot(props.id)}
     >
       <Show when={bot()?.id} keyed fallback={
         <>
@@ -2364,16 +2551,28 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
 export function BotPanel(props: { fullStage?: boolean }) {
   const owner = createMemo(localBots);
   const sessionId = createMemo(remoteSession);
-  createEffect(owner, local => local ? watchBots() : undefined);
+  useMobileDismiss(() => available() && panel() && !collapsed(), () => setPanel(false), "content");
+  createEffect(owner, local => {
+    rehydrateLastUsedBotId();
+    return local ? watchBots() : undefined;
+  });
   const leaveTarget = () => {
     retainTarget(undefined); setPanel(false, { persist: false }); setBotId(""); clearViewer(true);
     clearRestoredApprovals(); scrollPositions.clear();
+    rehydrateLastUsedBotId();
   };
   createEffect(() => [pairedBotTarget(), sessionId(), outdatedHost()] as const, ([target, session, outdated]) => {
     const old = retainedTarget();
     if (old && (old !== target || outdated)) leaveTarget();
-    if (session) retainTarget(target);
+    if (session) {
+      retainTarget(target);
+      rehydrateLastUsedBotId();
+    }
   });
+  createEffect(
+    () => [localBots() ? localDirectoryReady() : loaded(), directory()] as const,
+    () => reconcileLastUsedBotWithDirectory(),
+  );
   createEffect(sessionId, session => session ? () => { suspendViewer(); clearRestoredApprovals(); } : undefined);
   let wake: number | undefined;
   const resume = () => {

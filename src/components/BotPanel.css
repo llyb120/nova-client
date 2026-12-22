@@ -2846,6 +2846,11 @@
   max-width: none;
   z-index: 50;
 }
+:root[data-mobile] .bot-panels-host.bot-collapsed,
+:root[data-mobile] .bot-panel.bot-collapsed {
+  visibility: hidden;
+  pointer-events: none;
+}
 :root[data-mobile] .bot-panel {
   width: 100% !important;
   min-width: 100%;
@@ -2860,8 +2865,12 @@
 }
 :root[data-mobile] .bot-split-resizer,
 :root[data-mobile] .bot-sidebar-resizer { display: none; }
-:root[data-mobile] .bot-header-identity { display: none; }
-:root[data-mobile] .bot-mobile-switcher { display: flex; }
+:root[data-mobile] .bot-mobile-switcher { display: none; }
+:root[data-mobile] .bot-header-identity { display: flex; }
+:root[data-mobile] .bot-panel:not(.bot-panel-create) .bot-header-identity > :is(.bot-avatar, .bot-header-name) {
+  display: none;
+}
+:root[data-mobile] .bot-back { display: inline-flex; align-items: center; }
 :root[data-mobile] .bot-panel .bot-mobile-mem-btn { display: inline-flex; align-items: center; }
 :root[data-mobile] .bot-panel .bot-matters-trigger.is-open-desktop { display: inline-flex; }
 :root[data-mobile] .bot-tracker {
