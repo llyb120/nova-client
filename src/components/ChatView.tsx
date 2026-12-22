@@ -367,13 +367,19 @@ export function ChatView(props: ChatViewProps = {}) {
   onCleanup(stopUsageRoll);
 
   // 流式内容变化后请求一次绘制前钉底；自由浏览时 pinBottom 会直接退出。
+  // 仅在同一会话内发生实际增量/权限卡变化时触发，切换会话的首次定位由 HtmlTranscript 独占完成。
   createEffect(() => {
+    const id = threadId();
     const items = view.items();
     const len = items.length;
     const last = items[len - 1];
-    if (last && "text" in last) void (last as { text: string }).text.length;
-    void permissions().length;
-  }, scheduleBottomPin);
+    const lastTextLen = last && "text" in last ? (last as { text: string }).text.length : 0;
+    return [id, len, last?.id ?? -1, lastTextLen, permissions().length] as const;
+  }, (next, prev) => {
+    if (!prev || prev[0] !== next[0] || prev[1] === 0) return;
+    if (next[1] === prev[1] && next[2] === prev[2] && next[3] === prev[3] && next[4] === prev[4]) return;
+    scheduleBottomPin();
+  });
 
   onSettled(() => {
     const scrollUpKeys = new Set(["ArrowUp", "PageUp", "Home"]);
@@ -396,12 +402,13 @@ export function ChatView(props: ChatViewProps = {}) {
   });
 
   // 保留手机上正在回看的轮次；读到末尾的会话仍随新消息吸底。
+  // 初始定位由 HtmlTranscript 随 threadId 切换一次性完成，此处仅同步吸底标记，避免重复写 scrollTop。
   createEffect(threadId, (id, prevId) => {
     if (id !== prevId) {
       pageGeneration++; revealGeneration++;
       setPager({id,busy:false,error:""});
       if (untrack(isMobileViewport) && mobilePositions.has(id)) cancelBottomFollow();
-      else enableBottomFollow();
+      else setStickToBottom(true);
       setActiveTimeIndex(latestTimeIndex());
     }
   });
@@ -747,7 +754,7 @@ export function ChatView(props: ChatViewProps = {}) {
             <Show keyed when={!isSubagent() && threadId()}>{(id) => <LayoutBack threadId={id} />}</Show>
             <HtmlTranscript
               positions={isMobileViewport() ? mobilePositions : undefined}
-              ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}
+              ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); }}
               threadId={threadId() || null}
               groups={groups()}
               loadItems={(ids) => ensureHistoryItems(ids, threadId() || undefined)}

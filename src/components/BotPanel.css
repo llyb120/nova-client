@@ -1446,6 +1446,7 @@
   overflow-x: hidden;
   overflow-y: auto;
   overflow-anchor: none;
+  overscroll-behavior: contain;
   will-change: scroll-position;
   padding: 16px 18px 10px;
   user-select: text;

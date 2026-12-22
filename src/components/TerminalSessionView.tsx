@@ -1642,18 +1642,24 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       : [];
   });
 
-  // 轮次、进度或回复变化时保持吸底跟随（与普通聊天页一致）。
+  // 轮次、进度或回复实际变化时保持吸底跟随（仅同一会话内内容变化触发，切换会话或阶段转 idle 不重复强写 scrollTop）。
   createEffect(() => {
+    const tid = props.threadId;
     const groups = cliGroups();
     const last = groups[groups.length - 1];
-    void last?.body.length;
-    void agyPhase();
-  }, scheduleBottomPin);
+    const lastBody = last?.body[last.body.length - 1];
+    const lastTextLen = lastBody && "text" in lastBody ? (lastBody as { text: string }).text.length : 0;
+    return [tid, groups.length, last?.body.length ?? 0, last?.turn?.id ?? -1, lastTextLen] as const;
+  }, (next, prev) => {
+    if (!prev || prev[0] !== next[0] || prev[1] === 0) return;
+    if (next[1] === prev[1] && next[2] === prev[2] && next[3] === prev[3] && next[4] === prev[4]) return;
+    scheduleBottomPin();
+  });
 
   createEffect(
     () => props.threadId,
     () => {
-      enableBottomFollow();
+      setStickToBottom(true);
     },
   );
 
@@ -1832,7 +1838,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
               </Show>
               <div ref={chatBodyRef} class="chat-body">
                 <HtmlTranscript
-                  ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}
+                  ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); }}
                   threadId={props.threadId}
                   groups={cliGroups()}
                   permissions={[]}

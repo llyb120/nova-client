@@ -4,6 +4,7 @@ import { newBrowserUuid as uuid } from "../browserUuid";
 import { Markdown } from "./Markdown";
 import type { SessionInput, SessionProfile } from "../newSession";
 import { activateTab } from "../sessionTabsStore";
+import { resolveUserScrollStick } from "../scrollStick";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
@@ -1446,6 +1447,12 @@ function Conversation(props: {
   let historyInner!: HTMLDivElement;
   let stick = !scrollPositions.has(id);
   let lastScrollTop = 0;
+  let lastScrollHeight = 0;
+  let lastClientHeight = 0;
+  let expectedScrollTop: number | undefined;
+  let bottomTop = -1;
+  let bottomScrollHeight = -1;
+  let bottomClientHeight = -1;
   // Opening a work tab can shrink the chat from full stage to a narrow
   // column. Anchor a message (or the actual link inside a long message)
   // rather than a pixel count in the old layout. Selection can rebuild
@@ -1476,42 +1483,104 @@ function Conversation(props: {
   };
   const restoreReading = () => {
     if (!reading || !history.clientHeight) return;
+    // Compositor wheel scrolling can advance scrollTop before onScroll runs.
+    // When width did not reflow, never pull an active user scroll back to the old anchor.
+    if (history.clientWidth === reading.width && Math.abs(history.scrollTop - lastScrollTop) > 0.5) {
+      lastScrollTop = history.scrollTop;
+      lastScrollHeight = history.scrollHeight;
+      lastClientHeight = history.clientHeight;
+      rememberReading();
+      return;
+    }
     const row = historyInner.querySelector<HTMLElement>(`[data-line-id="${CSS.escape(reading.line)}"]`);
     if (!row) return rememberReading();
     const target = reading.link ? row.querySelector(`[data-open-thread="${CSS.escape(reading.link)}"]`) ?? row : row;
     const delta = target.getBoundingClientRect().top - history.getBoundingClientRect().top - reading.offset;
-    if (Math.abs(delta) > 0.5) history.scrollTop += delta;
+    if (Math.abs(delta) > 0.5) {
+      history.scrollTop += delta;
+      expectedScrollTop = history.scrollTop;
+    }
     lastScrollTop = history.scrollTop;
+    lastScrollHeight = history.scrollHeight;
+    lastClientHeight = history.clientHeight;
     reading.width = history.clientWidth;
   };
   const scrollToBottom = (force = false) => {
     if (!history?.isConnected || pageBusy()) return;
     if (!force && !stick) return;
-    history.scrollTop = history.scrollHeight;
-    lastScrollTop = history.scrollTop;
+    const sh = history.scrollHeight;
+    const ch = history.clientHeight;
+    const max = Math.max(0, sh - ch);
     if (force) {
       stick = true;
       reading = undefined;
       setScrolledUp(false);
     }
+    if (max <= 0) {
+      bottomTop = 0;
+      bottomScrollHeight = sh;
+      bottomClientHeight = ch;
+      if (history.scrollTop !== lastScrollTop) expectedScrollTop = lastScrollTop = history.scrollTop;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
+      return;
+    }
+    if (bottomTop >= 0 && Math.abs(history.scrollTop - bottomTop) <= 0.01 && sh === bottomScrollHeight && ch === bottomClientHeight) {
+      if (history.scrollTop !== lastScrollTop) expectedScrollTop = lastScrollTop = history.scrollTop;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
+      return;
+    }
+    if (!force && max - history.scrollTop <= 2) {
+      if (history.scrollTop !== lastScrollTop) expectedScrollTop = lastScrollTop = history.scrollTop;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
+      return;
+    }
+    const before = history.scrollTop;
+    if (before < sh) history.scrollTop = sh;
+    const after = history.scrollTop;
+    bottomTop = after;
+    bottomScrollHeight = sh;
+    bottomClientHeight = ch;
+    lastScrollHeight = sh;
+    lastClientHeight = ch;
+    if (after !== before || after !== lastScrollTop) expectedScrollTop = lastScrollTop = after;
   };
   onSettled(() => {
     const saved = scrollPositions.get(id);
     if (saved !== undefined && !stick) {
       history.scrollTop = saved;
-      lastScrollTop = history.scrollTop;
+      expectedScrollTop = lastScrollTop = history.scrollTop;
+      lastScrollHeight = history.scrollHeight;
+      lastClientHeight = history.clientHeight;
       rememberReading();
     } else {
       scrollToBottom(true);
     }
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) stick = false;
+    };
+    history.addEventListener("wheel", onWheel, { passive: true });
     const ro = new ResizeObserver(() => {
       if (pageBusy()) return;
-      if (stick) scrollToBottom();
-      else restoreReading();
+      const sh = history.scrollHeight;
+      const ch = history.clientHeight;
+      if (stick) {
+        if (sh !== lastScrollHeight || ch !== lastClientHeight) {
+          bottomTop = -1;
+          scrollToBottom(true);
+        }
+      } else {
+        restoreReading();
+      }
     });
     if (historyInner) ro.observe(historyInner);
     ro.observe(history);
-    return () => ro.disconnect();
+    return () => {
+      history.removeEventListener("wheel", onWheel);
+      ro.disconnect();
+    };
   });
   onCleanup(() => { if (stick) scrollPositions.delete(id); else scrollPositions.set(id, history.scrollTop); });
   const pageSize = 24;
@@ -1526,7 +1595,8 @@ function Conversation(props: {
   const moreLines = () => !!(startAt() || (desktop ? localUnread(id) : unreadLines()));
   createEffect(
     () => [props.bot.lines.length, props.bot.lines.at(-1)?.id, props.bot.pending, props.bot.inbox?.length, live()?.preview?.length, live()?.phase, live()?.tools?.length] as const,
-    () => {
+    (_next, prev) => {
+      if (prev === undefined) return;
       if (stick) requestAnimationFrame(() => scrollToBottom());
     },
   );
@@ -1548,7 +1618,12 @@ function Conversation(props: {
       if (next) setFromId(next);
       await new Promise<void>(resolve => requestAnimationFrame(() => {
         const after = anchor()?.getBoundingClientRect().top;
-        if (history.isConnected && top !== undefined && after !== undefined) history.scrollTop += after - top;
+        if (history.isConnected && top !== undefined && after !== undefined) {
+          history.scrollTop += after - top;
+          expectedScrollTop = lastScrollTop = history.scrollTop;
+          lastScrollHeight = history.scrollHeight;
+          lastClientHeight = history.clientHeight;
+        }
         resolve();
       }));
     } finally {
@@ -1577,21 +1652,35 @@ function Conversation(props: {
     <div class="bot-history" role="log" ref={history} onScroll={() => {
       if (!history.clientHeight || pageBusy()) return;
       const top = history.scrollTop;
+      const sh = history.scrollHeight;
+      const ch = history.clientHeight;
+      const max = Math.max(0, sh - ch);
       // A restoration is not a gesture to resume following or load a page.
       // Browsers can clamp scrollTop before ResizeObserver runs when
       // widening the chat. Keep the old anchor through that scroll event.
-      if (top === lastScrollTop || (!stick && reading && reading.width !== history.clientWidth)) return;
-      const gap = history.scrollHeight - top - history.clientHeight;
-      if (gap < 48) {
-        stick = true;
+      if (!stick && reading && reading.width !== history.clientWidth) return;
+      const unchanged = Math.abs(top - lastScrollTop) <= 0.01;
+      const clamped =
+        (expectedScrollTop !== undefined && top < expectedScrollTop && max - top <= 2)
+        || (stick && (sh < lastScrollHeight || ch > lastClientHeight) && top < lastScrollTop && max - top <= 2);
+      const user = !unchanged && !clamped && (expectedScrollTop === undefined || Math.abs(top - expectedScrollTop) > 1);
+      expectedScrollTop = undefined;
+      if (!user) {
+        lastScrollTop = top;
+        lastScrollHeight = sh;
+        lastClientHeight = ch;
+        return;
+      }
+      const gap = max - top;
+      stick = resolveUserScrollStick(lastScrollTop, top, max);
+      if (stick || gap < 48) {
         setScrolledUp(false);
-      } else if (top < lastScrollTop - 2) {
-        stick = false;
-        setScrolledUp(true);
-      } else if (gap >= 120) {
+      } else if (top < lastScrollTop - 0.5 || gap >= 120) {
         setScrolledUp(true);
       }
       lastScrollTop = top;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
       rememberReading();
       if (!stick && !fromId() && rows().length) setFromId(rows()[0].id);
       if (top < 12 && !stick && moreLines()) void older().catch(notifyError);

@@ -2132,16 +2132,21 @@ createRoot(() => {
     () => {
       const ready = threadsLoaded() || state.threads.length > 0;
       const inSplitWorkbench = state.view === "home" && Boolean(state.currentId);
+      const focusedId = focusedColumnId();
+      const cols = paneColumns();
       const ids = inSplitWorkbench
-        ? paneColumns()
+        ? cols
             .map((c) => c.activeThreadId)
             .filter((id): id is string => !!id && !isPendingThreadId(id))
         : [];
-      return { ready, ids };
+      const focusedThreadId = inSplitWorkbench
+        ? (cols.find((c) => c.id === focusedId)?.activeThreadId ?? null)
+        : null;
+      return { ready, ids, focusedThreadId };
     },
-    ({ ready, ids }) => {
+    ({ ready, ids, focusedThreadId }) => {
       if (!ready) return;
-      syncVisiblePaneThreads(ids);
+      syncVisiblePaneThreads(ids, focusedThreadId);
     },
   );
 

@@ -578,6 +578,42 @@ test("中转模型预加载等待连接及成员状态提交，覆盖事件与�
   });
 });
 
+test("焦点列切入新会话时 syncVisiblePaneThreads 不将其误作后台分屏重复拉取", () => {
+  const syncFn = store.slice(
+    store.indexOf("export function syncVisiblePaneThreads("),
+    store.indexOf("export function reportActivity("),
+  ).replace("export function ", "function ");
+  const hydrated = [];
+  let reported = 0;
+  const visiblePaneThreadIds = new Set(["old"]);
+  const syncVisiblePaneThreads = new Function(
+    "state", "visiblePaneThreadIds", "isPendingThreadId", "flushPendingPaneDeltas",
+    "savePaneThreadSnapshot", "threadSnapshots", "staleThreadSnapshots", "paneLoadRequests",
+    "setPaneThreads", "setPaneExpanded", "reportActivity", "hydrateBackgroundPaneThread",
+    `${js(syncFn)}; return syncVisiblePaneThreads;`,
+  )(
+    { currentId: "old", running: {} },
+    visiblePaneThreadIds,
+    (id) => !id || id.startsWith("__pending__"),
+    () => {},
+    () => {},
+    new Map(),
+    new Set(),
+    new Map(),
+    () => {},
+    () => {},
+    () => { reported++; },
+    (id) => { hydrated.push(id); },
+  );
+  // Single-pane focused switch: activateTab sets focusedThreadId="next" before openThread updates currentId.
+  syncVisiblePaneThreads(["next"], "next");
+  assert.deepEqual(hydrated, [], "focused tab must not trigger background hydration");
+  assert.equal(reported, 0, "mid-switch focused change defers reportActivity to openThread");
+  // Multi-pane with a second background column: only the non-focused pane hydrates.
+  syncVisiblePaneThreads(["next", "bg-col"], "next");
+  assert.deepEqual(hydrated, ["bg-col"]);
+});
+
 test("会话列表的任务链索引只构建一次，重复查询不扫描历史，成环也能结束", () => {
   const tabs = readFileSync(new URL("../src/sessionTabsStore.ts", import.meta.url), "utf8");
   const graph = tabs.slice(tabs.indexOf("export function isVisibleSessionThread("),

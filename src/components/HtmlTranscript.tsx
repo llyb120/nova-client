@@ -76,6 +76,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   let observer: ResizeObserver | undefined;
   let width = 0;
   let viewHeight = 0;
+  let viewFloatHeight = 0;
   let windowStart = 0, windowEnd = 0;
   let pinsChanged = true;
   let keepBottom = true;
@@ -117,21 +118,32 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     lastClientHeight = ch;
   }
 
+  const isAtCachedBottom = (top: number, sh: number, ch: number) =>
+    bottomTop >= 0 && Math.abs(top - bottomTop) <= 0.01 && sh === bottomScrollHeight && ch === bottomClientHeight;
+
   function pinToBottom(force = false) {
     const sh = host.scrollHeight;
     const ch = host.clientHeight;
     const max = Math.max(0, sh - ch);
-    if (host.scrollTop === bottomTop && sh === bottomScrollHeight && ch === bottomClientHeight) {
+    if (max <= 0) {
+      bottomTop = 0;
+      bottomScrollHeight = sh;
+      bottomClientHeight = ch;
+      if (host.scrollTop !== lastTop) expectedTop = lastTop = host.scrollTop;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
+      return;
+    }
+    if (isAtCachedBottom(host.scrollTop, sh, ch)) {
       if (host.scrollTop !== lastTop) expectedTop = lastTop = host.scrollTop;
       lastScrollHeight = sh;
       lastClientHeight = ch;
       return;
     }
     // At non-integer DPI (e.g. Windows 125%/150%/175%) with a fractional viewport height,
-    // integer `scrollHeight - clientHeight` can sit ~0.6–1px above the browser's true
-    // physical-pixel bottom. Clamping to integer `max` pulls scrollTop back up when already
-    // at the bottom, causing every subsequent downward wheel notch to twitch in a loop.
-    if (!force && max - host.scrollTop <= 1) {
+    // integer `scrollHeight - clientHeight` can differ from the browser's true physical-pixel
+    // bottom by up to ~1.5px. Do not force a scrollTop write when already within bottom tolerance.
+    if (!force && max - host.scrollTop <= 2) {
       if (host.scrollTop !== lastTop) expectedTop = lastTop = host.scrollTop;
       lastScrollHeight = sh;
       lastClientHeight = ch;
@@ -513,7 +525,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         if (!disposed) updateWindow(host.scrollTop);
       });
     }
-    if ((keepBottom && max - top > 1) || unmeasured.size || measurements.size || match) schedule();
+    if (unmeasured.size || measurements.size || match) schedule();
   }
 
   function browseDetail(event: MouseEvent) {
@@ -539,6 +551,21 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   };
 
   const groupId = (group?: Group) => group?.user?.id ?? group?.body[0]?.id ?? group?.turn?.id;
+  const sameGroupContent = (a: Group, b: Group): boolean => {
+    if (a.user?.id !== b.user?.id || a.user?.text !== b.user?.text
+      || (a.user?.images?.length ?? 0) !== (b.user?.images?.length ?? 0)) return false;
+    if (a.turn?.id !== b.turn?.id || a.turn?.actualModel !== b.turn?.actualModel
+      || a.turn?.stopReason !== b.turn?.stopReason) return false;
+    if (a.body.length !== b.body.length) return false;
+    for (let i = 0; i < a.body.length; i++) {
+      const x = a.body[i], y = b.body[i];
+      if (x === y) continue;
+      if (x.id !== y.id || x.type !== y.type || !!x.deferred !== !!y.deferred) return false;
+      if ("text" in x && "text" in y && x.text !== y.text) return false;
+      if (x.type === "tool" && y.type === "tool" && (x.status !== y.status || x.title !== y.title)) return false;
+    }
+    return true;
+  };
   const rememberPosition = () => {
     const positions = props.positions;
     if (!positions || !threadId || !previous.length || props.preview) return;
@@ -601,9 +628,9 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       for (let i = 0; i < groups.length && !prepended; i++) {
         const old = previous[i], next = groups[i];
         // Keep a growing turn's measured height; replacing history/preview invalidates only changed rows.
-        if (old && old !== next && (old.user?.id !== next.user?.id || old.turn || next.turn)) {
+        if (old && old !== next && !sameGroupContent(old, next) && (old.user?.id !== next.user?.id || old.turn || next.turn)) {
           if (rows.has(i)) unmeasured.add(i);
-          else heights.set(i, 240);
+          else heights.invalidate(i);
         }
       }
       bottomDirty = true;
@@ -646,10 +673,13 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           if (height > 0 && height !== heights.get(index)) measurements.set(index, height);
           unmeasured.delete(index);
         } else if (entry.target === host) {
-          bottomTop = -1;
           const next = host.clientHeight;
+          const nextFloat = entry.contentRect.height;
           viewportChanged = next !== viewHeight;
+          const floatChanged = Math.abs(nextFloat - viewFloatHeight) > 0.01;
           viewHeight = next;
+          viewFloatHeight = nextFloat;
+          if (viewportChanged || floatChanged) bottomTop = -1;
           if (viewportChanged) bottomDirty = true;
           const gutter = `${host.offsetWidth - host.clientWidth}px`;
           if (host.style.getPropertyValue("--transcript-gutter") !== gutter) host.style.setProperty("--transcript-gutter", gutter);
@@ -685,6 +715,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     host.style.setProperty("--transcript-gutter", `${host.offsetWidth - host.clientWidth}px`);
     width = space.clientWidth;
     viewHeight = host.clientHeight;
+    viewFloatHeight = host.getBoundingClientRect().height;
     lastScrollHeight = host.scrollHeight;
     lastClientHeight = host.clientHeight;
     observer.observe(host);
@@ -727,9 +758,14 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const markdownAnchor = (event: Event) => {
       const delta = (event as CustomEvent<{ delta: number }>).detail?.delta;
       event.preventDefault();
-      if (Number.isFinite(delta) && !keepBottom && jump === null && !match?.pending) {
-        setTop(host.scrollTop + delta);
-        readingAnchor = detailAnchor = null;
+      if (jump === null && !match?.pending) {
+        if (keepBottom) {
+          bottomDirty = true;
+          pinToBottom(true);
+        } else if (Number.isFinite(delta)) {
+          setTop(host.scrollTop + delta);
+          readingAnchor = detailAnchor = null;
+        }
       }
       schedule();
     };
@@ -744,7 +780,18 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     host.addEventListener("click", browseDetail, true);
     host.addEventListener("markdown-anchor", markdownAnchor);
     props.ref?.({
-      scrollToBottom() { keepBottom = true; bottomDirty = true; jump = null; detailAnchor = readingAnchor = null; releaseSearch(); pinToBottom(true); updateWindow(host.scrollTop); schedule(); },
+      scrollToBottom() {
+        const alreadyPinned = keepBottom && jump === null && !detailAnchor && !readingAnchor && !searchPinned;
+        keepBottom = true;
+        jump = null;
+        detailAnchor = readingAnchor = null;
+        releaseSearch();
+        if (alreadyPinned && isAtCachedBottom(host.scrollTop, host.scrollHeight, host.clientHeight)) return;
+        bottomDirty = true;
+        pinToBottom(true);
+        updateWindow(host.scrollTop);
+        if (unmeasured.size || measurements.size || match) schedule();
+      },
       scrollToGroup,
       revealMatch,
       scrollBy(delta) {

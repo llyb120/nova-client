@@ -250,6 +250,34 @@ try {
   await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
   console.log("PASS work tab opens on the clicked line, round trips and preserves bottom following");
 
+  // Small upward scroll (<48px from bottom) must immediately detach bottom-stick so async inner growth
+  // does not yank the user back to bottom; downward wheel back to bottom smoothly re-engages without jitter.
+  await layoutSettled();
+  const botBox = await history.boundingBox();
+  await page.mouse.move(botBox.x + botBox.width / 2, botBox.y + botBox.height / 2);
+  await page.mouse.wheel(0, -24);
+  await layoutSettled();
+  const afterSmallUp = await history.evaluate(h => ({ top: h.scrollTop, gap: h.scrollHeight - h.scrollTop - h.clientHeight }));
+  assert.ok(afterSmallUp.gap >= 15 && afterSmallUp.gap < 48, `Expected small upward gap < 48px, got ${JSON.stringify(afterSmallUp)}`);
+  await history.evaluate(h => {
+    const spacer = document.createElement("div");
+    spacer.id = "bot-scroll-growth-probe";
+    spacer.style.height = "20px";
+    h.querySelector(".bot-history-inner").appendChild(spacer);
+  });
+  await layoutSettled();
+  const afterInnerGrowth = await history.evaluate(h => {
+    const top = h.scrollTop;
+    h.querySelector("#bot-scroll-growth-probe")?.remove();
+    return top;
+  });
+  assert.ok(Math.abs(afterInnerGrowth - afterSmallUp.top) <= 1,
+    `Small upward scroll in Bot chat was yanked back to bottom on resize: ${afterSmallUp.top} -> ${afterInnerGrowth}`);
+  await page.mouse.wheel(0, 120);
+  await layoutSettled();
+  assert.ok(Math.abs((await getPos()).gap) < 2, "scrolling back down to bottom should land cleanly at bottom");
+  console.log("PASS Bot chat small upward scroll detaches bottom-stick and downward wheel lands cleanly");
+
   // Direct Bot switching: clicking/selecting a different Bot replaces the open pane instead of multi-opening.
   const switchCheck = await page.evaluate(async (firstId) => {
     const rt = await import("/src/bots/runtime.ts");

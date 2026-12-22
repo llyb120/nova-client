@@ -64,6 +64,7 @@ setState(s => {
 });
 
 const [mode, setMode] = createSignal('chat');
+const [threadId, setThreadId] = createSignal('t1');
 const [groups, setGroups] = createSignal(mkGroups(20));
 const [running, setRunning] = createSignal(false);
 const [stick, setStick] = createSignal(true);
@@ -77,6 +78,15 @@ window.__jitter = {
   setShowPanel,
   resetUserScrollCount() { userScrollEvents = 0; },
   userScrollCount() { return userScrollEvents; },
+  switchThread(nextId, count = 24) {
+    setRunning(false);
+    setStick(true);
+    setThreadId(nextId);
+    setGroups(mkGroups(count));
+  },
+  reconcileCloneGroups() {
+    setGroups(prev => structuredClone(prev));
+  },
   startLongMarkdownStream() {
     const base = Array.from({ length: 120 }, (_, i) => '## Section ' + i + '\\n\\n' + ('Detailed content line 中文测试. '.repeat(12)) + '\\n\\n').join('');
     const gs = mkGroups(5);
@@ -141,7 +151,7 @@ render(() => {
           <div class="chat-body">
             <HtmlTranscript
               ref={h => { handle = h; }}
-              threadId="t1"
+              threadId={threadId()}
               groups={groups()}
               permissions={[]}
               running={running()}
@@ -457,8 +467,50 @@ try {
     await cdp.detach();
   }
 
+  // 8. Switching into a session and wheeling down (including after equivalent group replacement)
+  //    must preserve offscreen estimated heights without scrollHeight collapse or backward scrollTop jumps.
+  await page.evaluate(() => window.__jitter.switchThread('t2', 26));
+  await settle();
+  const afterSwitch = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterSwitch.isAtBottom, true, 'Switched session must land at bottom');
+  // Equivalent replacement of group objects (e.g. snapshot refresh) must not reset unmounted rows to 240px.
+  await page.evaluate(() => {
+    const host = document.querySelector('.html-transcript');
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    window.__switchEvents = [];
+    Object.defineProperty(host, 'scrollTop', {
+      get() { return desc.get.call(this); },
+      set(v) {
+        const before = desc.get.call(this);
+        desc.set.call(this, v);
+        window.__switchEvents.push({ type: 'set', before, req: v, after: desc.get.call(this), sh: host.scrollHeight });
+      },
+      configurable: true,
+    });
+    host.addEventListener('scroll', () => {
+      window.__switchEvents.push({ type: 'scroll', top: desc.get.call(host), sh: host.scrollHeight });
+    }, { passive: true });
+    window.__jitter.reconcileCloneGroups();
+  });
+  await settle();
+  const afterReconcile = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterReconcile.sh, afterSwitch.sh, `Equivalent group replacement changed scrollHeight: ${afterSwitch.sh} -> ${afterReconcile.sh}`);
+  await page.evaluate(() => { window.__switchEvents.length = 0; });
+  await page.mouse.move(560, 320);
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(35);
+  }
+  const wheelAfterSwitch = await page.evaluate(() => ({
+    events: window.__switchEvents.slice(),
+    stats: window.__jitter.stats(),
+  }));
+  const pullBacks = wheelAfterSwitch.events.filter(e => e.type === 'set');
+  assert.equal(pullBacks.length, 0, `Downward wheel after session switch triggered scrollTop writes: ${JSON.stringify(pullBacks)}`);
+  assert.ok(wheelAfterSwitch.stats.top >= afterReconcile.top - 0.01, `Downward wheel after session switch moved backward: ${afterReconcile.top} -> ${wheelAfterSwitch.stats.top}`);
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability)');
 } finally {
   await browser.close();
   server.close();
