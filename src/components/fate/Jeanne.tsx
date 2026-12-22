@@ -2,6 +2,7 @@ import { createEffect, onSettled } from "solid-js";
 import { setTheme, state } from "../../store";
 import { IconMoon, IconSun } from "../icons";
 import { HomeThemePicker } from "../ThemePicker";
+import { playManga } from "./jeanneManga";
 import "./jeanne.css";
 
 export function JeanneMenu() {
@@ -56,57 +57,11 @@ export function JeanneSwitch() {
   );
 }
 
-// Both pages share one 2 × 4 atlas per outcome. The browser moves the
-// panels on one clock, with no per-frame JS.
 const ruler = new URL("../../assets/fate/jeanne/ruler.webp", import.meta.url).href;
 const avenger = new URL("../../assets/fate/jeanne/avenger.webp", import.meta.url).href;
 
-function playSpread(stage: HTMLElement, finish: () => void) {
-  const move = (selector: string, start: number, duration: number, frames: Keyframe[], easing = "ease-out") =>
-    stage.querySelector(selector)!.animate(frames, { delay: start, duration, easing, fill: "both" });
-  const enter = (selector: string, start: number, duration: number, x: number, y: number) =>
-    move(selector, start, duration, [
-      { transform: `translate(${x}%, ${y}%)`, opacity: 0 },
-      { opacity: 1, offset: .52 },
-      { transform: "translate(0, 0)", opacity: 1 },
-    ], "cubic-bezier(.2,.68,.24,1)");
-  const push = (selector: string, start: number, duration: number, from: number, to: number) =>
-    move(selector, start, duration, [{ scale: from }, { scale: to }]);
-  const appear = [{ opacity: 0 }, { opacity: 1 }];
-
-  // Portrait, gaze and the raised standard accumulate on the first page.
-  move(".jeanne-paper", 0, 540, appear);
-  enter(".jeanne-oath", 0, 390, -45, 0);
-  enter(".jeanne-gaze", 160, 350, 58, 0);
-  move(".jeanne-iris", 490, 135, appear);
-  push(".jeanne-gaze .jeanne-ink", 170, 1530, 1.01, 1.17);
-  enter(".jeanne-raise", 440, 360, 12, 65);
-  enter(".jeanne-invocation", 600, 320, 0, 14);
-
-  // Impact opens the second spread. Its bottom panel breaks out to full
-  // bleed, leaving the losing character in a final sliver of the page.
-  enter(".jeanne-strike", 1490, 305, -12, -70);
-  enter(".jeanne-guard", 1640, 315, 55, 0);
-  move(".jeanne-verse", 1650, 360, [{ opacity: 1 }, { opacity: 0 }]);
-  enter(".jeanne-clash", 1800, 320, 0, 38);
-  push(".jeanne-strike .jeanne-ink", 1490, 1100, 1.19, 1.01);
-  move(".jeanne-clash", 2450, 500, [
-    { clipPath: "polygon(0 61%,100% 43%,100% 100%,0 100%)" },
-    { clipPath: "polygon(0 0,100% 0,100% 100%,0 100%)" },
-  ], "cubic-bezier(.65,0,.16,1)");
-  move(".jeanne-clash .jeanne-ink", 2450, 500, [
-    { transform: "translateY(27%) scale(1.1)" }, { transform: "translateY(0) scale(1)" },
-  ], "cubic-bezier(.65,0,.16,1)");
-  push(".jeanne-clash", 2950, 1260, 1, 1.09);
-  enter(".jeanne-recoil", 3000, 290, 70, 0);
-  move(".jeanne-recoil", 3740, 370, [{ translate: "0 0" }, { translate: "105% 0" }], "ease-in");
-  stage.animate([{ opacity: 1 }, { opacity: 0 }], {
-    delay: 3840, duration: 430, fill: "forwards",
-  }).onfinish = finish;
-}
-
 export function JeanneBattle(props: { enabled: boolean; art: string; title: string }) {
-  let stage!: HTMLButtonElement, spread!: HTMLSpanElement, sheet!: HTMLImageElement;
+  let stage!: HTMLButtonElement, page!: HTMLCanvasElement, sheet!: HTMLImageElement;
   let previous: string | undefined;
   let skip: (() => void) | undefined;
   createEffect(
@@ -117,7 +72,7 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
       if (!enabled || !from || from === art || document.hidden) return;
       const owner = new AbortController();
       const { signal } = owner;
-      let timeout: number;
+      let timeout: number, dispose: (() => void) | undefined;
       const stop = () => {
         if (signal.aborted) return;
         owner.abort();
@@ -125,8 +80,7 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
         skip = undefined;
         stage.hidden = true;
         stage.style.backgroundImage = "";
-        spread.style.removeProperty("--jeanne-sheet");
-        for (const animation of stage.getAnimations({ subtree: true })) animation.cancel();
+        dispose?.();
         sheet.removeAttribute("src");
       };
       skip = stop;
@@ -135,15 +89,14 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
       // Never hold up the new workspace for a slow or unavailable relay.
       stage.style.backgroundImage = "url(" + from + ")";
       stage.hidden = false;
-      spread.hidden = true;
+      page.hidden = true;
       timeout = window.setTimeout(stop, 1500);
       sheet.src = theme === "fate-jeanne" ? ruler : avenger;
       sheet.decode().then(() => {
         if (signal.aborted) return;
         clearTimeout(timeout);
-        spread.style.setProperty("--jeanne-sheet", "url(" + sheet.src + ")");
-        spread.hidden = false;
-        playSpread(stage, stop);
+        page.hidden = false;
+        dispose = playManga(stage, page, sheet, theme === "fate-jeanne-alter", props.title, stop);
       }).catch(stop);
       return stop;
     },
@@ -151,23 +104,7 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
   return (
     <button type="button" ref={stage} hidden class="jeanne-battle" aria-label="跳过宝具动画" onClick={() => skip?.()}>
       <img ref={sheet} alt="" hidden />
-      <span ref={spread} hidden class="jeanne-spread" aria-hidden="true">
-        <span class="jeanne-paper" />
-        <span class="jeanne-pages">
-          <span class="jeanne-verse">
-            <span class="jeanne-panel jeanne-oath"><span class="jeanne-ink" /></span>
-            <span class="jeanne-panel jeanne-gaze">
-              <span class="jeanne-ink"><span class="jeanne-iris" /></span>
-            </span>
-            <span class="jeanne-panel jeanne-raise"><span class="jeanne-ink" /></span>
-            <span class="jeanne-invocation"><span>{props.title}</span></span>
-          </span>
-          <span class="jeanne-panel jeanne-strike"><span class="jeanne-ink" /></span>
-          <span class="jeanne-panel jeanne-guard"><span class="jeanne-ink" /></span>
-          <span class="jeanne-panel jeanne-clash"><span class="jeanne-ink" /></span>
-          <span class="jeanne-panel jeanne-recoil"><span class="jeanne-ink" /></span>
-        </span>
-      </span>
+      <canvas ref={page} hidden class="jeanne-page" aria-hidden="true" />
     </button>
   );
 }

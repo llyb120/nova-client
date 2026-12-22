@@ -330,16 +330,36 @@ try {
     const duel = page.locator('.jeanne-battle');
     const sun = page.getByRole('button',{name:'贞德 · 亮色',exact:true});
     const moon = page.getByRole('button',{name:'黑贞德 · 暗色',exact:true});
-    const checkSpread = async (atlas, title) => {
-      await page.locator(`.jeanne-battle:has(img[src$="${atlas}"]) .jeanne-spread`).waitFor();
-      assert.equal(await duel.locator('.jeanne-invocation').textContent(),title);
-      assert.equal(await duel.locator('.jeanne-panel').count(),7);
-      const continuous = await duel.evaluate(el => {
-        const effects = el.getAnimations({subtree:true}).map(a=>a.effect);
-        return effects.some(e=>e.target?.matches('.jeanne-clash')) &&
-          effects.every(e=>!e.getTiming().easing.includes('steps('));
+    const checkSpread = async atlas => {
+      const canvas = page.locator(`.jeanne-battle:has(img[src$="${atlas}"]) .jeanne-page`);
+      await canvas.waitFor();
+      // Seek the live clock. Both the invocation and the losing side's
+      // reaction must have distinct, full-colour drawings before the fade.
+      const [call, recoil] = await canvas.evaluate(async el => {
+        const [clock] = el.parentElement.getAnimations();
+        const sample = document.createElement('canvas');
+        sample.width = 32;
+        sample.height = 20;
+        const ctx = sample.getContext('2d');
+        const frames = [];
+        clock.pause();
+        for (const t of [1170, 3300]) {
+          clock.currentTime = t;
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          ctx.drawImage(el, 0, 0, 32, 20);
+          const data = ctx.getImageData(0, 0, 32, 20).data;
+          const colors = [];
+          for (let i=0; i<data.length; i+=4) {
+            const [r,g,b] = data.subarray(i,i+3);
+            if (Math.max(r,g,b)-Math.min(r,g,b) > 26) colors.push(r,g,b);
+          }
+          frames.push(colors);
+        }
+        clock.play();
+        return frames;
       });
-      assert.ok(continuous);
+      assert.ok(call.length > 300 && recoil.length > 300);
+      assert.notDeepEqual(call, recoil);
     };
     const checkPhase = async (id, mode) => {
       await theme(id);
@@ -355,7 +375,7 @@ try {
     await shot('jeanne-light');
     await moon.click();
     await checkPhase('fate-jeanne-alter','dark');
-    await checkSpread('avenger.webp','咆哮吧，吾之愤怒');
+    await checkSpread('avenger.webp');
     assert.ok(!fateArt.has('ruler.webp'));
     await page.keyboard.press('Escape');
     await duel.waitFor({state:'hidden'});
@@ -372,10 +392,11 @@ try {
     await moon.click();
     await duel.click();
     await sun.click();
-    await checkSpread('ruler.webp','吾主在此');
+    await checkSpread('ruler.webp');
     await duel.waitFor({state:'hidden'});
     assert.equal(await duel.locator('img').getAttribute('src'),null);
     assert.equal(await duel.evaluate(el=>el.getAnimations({subtree:true}).length),0);
+    assert.equal(await duel.locator('canvas').evaluate(el=>el.width),0);
     await page.evaluate(()=>window.test.setHome(false));
     await page.getByText('Ruler  ⁄  贞德').waitFor();
     await checkContrast(['.fate-banner strong','.ht-user-bubble','.ht-assistant','.chat-foot .composer-input']);
