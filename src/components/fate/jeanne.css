@@ -73,6 +73,7 @@
   box-shadow: var(--shadow-md);
 }
 .jeanne-menu .home-theme-picker button { justify-content: center; padding: 9px; }
+.jeanne-menu [data-choice="fate-jeanne"] { grid-column: 1 / -1; }
 .jeanne-switch { height: 38px; padding: 3px; gap: 2px; }
 .jeanne-switch button {
   height: 30px;
@@ -189,10 +190,30 @@
   .jeanne-switch button { width: 34px; }
   .fate-home[data-scene^="jeanne"] .fate-controls > button { padding-inline: 6px; }
 }
+@container painting (width < 420px) {
+  :root .fate-home[data-scene^="jeanne"] .jeanne-menu summary { letter-spacing: 0; gap: 4px; padding-inline: 6px; }
+  .fate-home[data-scene^="jeanne"] .jeanne-menu summary svg:first-child { display: none; }
+}
+@container painting (width < 375px) {
+  .fate-home[data-scene^="jeanne"] .fate-motion > span { position: relative; font-size: 20px; }
+  .fate-home[data-scene^="jeanne"] .fate-motion span span { display: none; }
+  .fate-home[data-scene^="jeanne"] .fate-motion[aria-pressed="false"] > span::after {
+    content: "";
+    position: absolute;
+    inset: 50% -2px auto;
+    height: 1.5px;
+    background: currentColor;
+    transform: rotate(-45deg);
+  }
+}
 @container painting (width < 350px) {
-  .jeanne-menu summary { font-size: 0; padding: 0 6px; gap: 2px; }
+  :root .fate-home[data-scene^="jeanne"] .jeanne-menu summary { font-size: 11px; gap: 2px; padding-inline: 4px; }
   .jeanne-switch button { width: 28px; }
   .fate-home[data-scene^="jeanne"] .fate-controls > button { padding-inline: 3px; }
+}
+@container painting (width < 300px) {
+  .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-controls { gap: 2px; inset-inline: 2px; }
+  .fate-home[data-scene^="jeanne"] .jeanne-menu summary svg { display: none; }
 }
 @container fate (width < 350px) {
   :root[data-theme^="fate-jeanne"] .home-center { --fate-input-min: 60px; }

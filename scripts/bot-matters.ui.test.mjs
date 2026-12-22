@@ -972,7 +972,7 @@ try {
     await page.waitForFunction(() => window.__botRt.localDirectoryReady());
   };
 
-  // 2) Closing Bot persists closed state and stays closed across reload.
+  // 2) Closing Bot persists closed state and stays closed across reload, while keeping lastUsedBotId intact.
   await page.evaluate(async id => {
     const rt = await import("/src/bots/runtime.ts");
     const store = await import("/src/store.ts");
@@ -980,31 +980,45 @@ try {
     await store.applyStagedUpdate(rt.openBotIdsForUpdate());
   }, secondId);
   assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).OPEN_BOT_IDS_STORAGE_KEY)), "[]");
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).LAST_USED_BOT_ID_STORAGE_KEY)), secondId);
   assert.deepEqual(await page.evaluate(() => window.calls.findLast(c => c.cmd === "apply_staged_update")?.openBotIds), []);
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitDirectoryReady();
   assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
+  assert.equal(await page.evaluate(() => window.__botRt.lastUsedBotId()), secondId);
+  assert.equal(await page.evaluate(() => window.__botRt.lastUsedBot()?.id), secondId);
   assert.equal(await page.locator(".bot-panel").count(), 0);
+
+  // Sending a message to another Bot updates lastUsedBotId immediately and persists across reload.
+  await page.evaluate(async firstBotId => {
+    await window.__botRt.send(firstBotId, "你好");
+  }, id);
+  assert.equal(await page.evaluate(() => window.__botRt.lastUsedBotId()), id);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY)), id);
 
   // 3) First install / no persisted record stays closed without forcing open or creating a key.
   await page.evaluate(() => {
     localStorage.removeItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY);
+    localStorage.removeItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY);
   });
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitDirectoryReady();
   assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
   assert.equal(await page.locator(".bot-panel").count(), 0);
   assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), null);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY)), null);
 
   // 4) Deleted / stale Bot ID in storage is pruned cleanly on startup.
   await page.evaluate(() => {
     localStorage.setItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY, JSON.stringify(["deleted-bot-id"]));
+    localStorage.setItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY, "deleted-bot-id");
   });
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitDirectoryReady();
   assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
   assert.equal(await page.locator(".bot-panel").count(), 0);
   assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), "[]");
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY)), null);
 
   // 5) Update-restart marker restores open Bot even if WebView2 localStorage missed the flush.
   await page.evaluate(id => {

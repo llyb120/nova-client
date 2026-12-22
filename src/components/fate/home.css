@@ -646,13 +646,9 @@
   }
 }
 
-/* Leave the two banner choices visible even in a narrow split pane. */
+/* Keep the combined duel label legible in a split pane. */
 @container painting (max-width: 1010px) {
   .fate-controls .home-theme-picker button { padding-inline: 7px; }
-}
-@container painting (max-width: 830px) {
-  .fate-home .fate-controls > .home-theme-picker button[data-choice^="fate-jeanne"] span { display: none; }
-  .fate-home .fate-controls > .home-theme-picker button[data-choice^="fate-jeanne"] svg { display: block; }
 }
 @container painting (max-width: 770px) {
   .fate-controls { right: 6px; flex-wrap: wrap; }
@@ -661,15 +657,20 @@
 @container painting (max-width: 490px) {
   .fate-controls .home-theme-picker { max-width: 100%; flex-wrap: nowrap; overflow-x: auto; }
   .fate-controls .home-theme-picker button { padding-inline: 3px; flex: none; }
+  .fate-controls > .home-theme-picker [data-choice="fate-gilgamesh"] span { display: none; }
 }
 
-@container painting (max-width: 335px) {
-  .fate-home .fate-controls > .home-theme-picker button:is([data-choice="fate-gilgamesh"], [data-choice="fate-kiritsugu"], [data-choice="fate-lancer"]) span {
+@container painting (max-width: 366px) {
+  .fate-home .fate-controls > .home-theme-picker button:is([data-choice="fate-kiritsugu"], [data-choice="fate-lancer"]) span {
     display: none;
   }
   .fate-home .fate-controls > .home-theme-picker button:is([data-choice="fate-kiritsugu"], [data-choice="fate-lancer"]) svg {
     display: block;
   }
+}
+@container painting (max-width: 305px) {
+  .fate-home .fate-controls > .home-theme-picker { gap: 0; padding: 1px; }
+  .fate-home .fate-controls > .home-theme-picker button { padding-inline: 1px; }
 }
 
 /* The cover, film and composer share one measure. Leave room for the
@@ -803,6 +804,9 @@
     font-size: 13px;
   }
 }
+@container painting (710px <= width < 800px) {
+  .fate-home[data-scene="kiritsugu"] .home-theme-picker button { font-size: 12px; padding-inline: 4px; }
+}
 @container painting (width < 710px) {
   .fate-home[data-scene="kiritsugu"]:not(.fate-gallery) .fate-controls {
     height: 84px;
@@ -848,7 +852,7 @@
 
 @container painting (width < 325px) {
   .fate-home[data-scene="kiritsugu"] .fate-controls .home-theme-picker button {
-    padding-inline: 2px;
+    padding-inline: 1px;
     font-size: 11px;
     gap: 1px;
   }

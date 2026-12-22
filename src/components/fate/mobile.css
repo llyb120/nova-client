@@ -66,14 +66,13 @@
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-@container painting (width < 365px) {
+@container painting (width < 420px) {
   :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-controls {
     inset-inline: 5px;
     gap: 3px;
   }
   :root[data-mobile] .fate-home[data-scene^="jeanne"] .fate-controls > button { padding-inline: 5px; }
-  :root[data-mobile] .jeanne-menu summary { padding-inline: 6px; gap: 4px; }
-  :root[data-mobile] .jeanne-menu summary svg:first-child { display: none; }
+  :root[data-mobile] .jeanne-switch button { width: 40px; }
 }
 
 /* On a phone, keep the entire battlefield in view and pair it with a close-up
