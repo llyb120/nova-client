@@ -220,3 +220,13 @@ export function isFileDropBlocked() {
 export function workspaceFileDropTarget(position: { x: number; y: number }): Element | null {
   return document.elementFromPoint(position.x / window.devicePixelRatio, position.y / window.devicePixelRatio)?.closest('.workspace-panel') ?? null;
 }
+
+/** Tauri 拖放坐标命中可见 Bot 聊天区（含输入区，排除右侧事项栏），避免与主分屏输入框重复接收。 */
+export function botFileDropTarget(position: { x: number; y: number }): Element | null {
+  const hit = document.elementFromPoint(position.x / window.devicePixelRatio, position.y / window.devicePixelRatio);
+  const chatCol = hit?.closest('.bot-chat-column') ?? null;
+  if (!chatCol) return null;
+  const panel = chatCol.closest('.bot-panel');
+  if (!panel || panel.classList.contains('bot-collapsed')) return null;
+  return chatCol;
+}

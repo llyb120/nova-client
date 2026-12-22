@@ -132,11 +132,15 @@ function AppToastChip(props: { toast: ToastPayload }) {
     if (!el) return;
     el.style.visibility = "hidden";
     requestAnimationFrame(() => {
+      const activeBotComposer =
+        document.activeElement?.closest(".bot-panel:not(.bot-collapsed)")?.querySelector(".bot-composer");
       const composer =
+        activeBotComposer ??
         document.querySelector(".pane-column.is-focused .home-composer") ??
         document.querySelector(".pane-column.is-focused .composer") ??
         document.querySelector(".home-composer") ??
-        document.querySelector(".composer");
+        document.querySelector(".composer") ??
+        document.querySelector(".bot-panel.bot-focused:not(.bot-collapsed) .bot-composer");
       if (!el) return;
       if (composer) {
         const rect = composer.getBoundingClientRect();

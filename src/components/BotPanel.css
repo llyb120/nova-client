@@ -2182,6 +2182,7 @@
 }
 
 .bot-panel .bot-composer {
+  position: relative;
   border: 1px solid color-mix(in srgb, var(--border-light) 95%, transparent);
   border-radius: 26px;
   padding: 6px 8px 6px 10px;
@@ -2193,6 +2194,26 @@
 .bot-panel .bot-composer:focus-within {
   border-color: color-mix(in srgb, var(--accent) 55%, var(--border-light));
   box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 12%, transparent), 0 2px 12px rgb(0 0 0 / 5%);
+}
+
+.bot-panel .bot-composer.is-dragging {
+  border-color: var(--accent);
+  border-style: dashed;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent), 0 2px 12px rgb(0 0 0 / 6%);
+}
+
+.bot-panel .bot-drop-hint {
+  position: absolute;
+  inset: 3px;
+  display: grid;
+  place-items: center;
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--bg-panel) 88%, transparent);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 550;
+  pointer-events: none;
+  z-index: 4;
 }
 
 .bot-panel .bot-composer :is(textarea, select) {

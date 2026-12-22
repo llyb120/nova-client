@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
-import { enabledAgentKinds, ensureModelOptions, modelChoices, refreshThreads, state } from "../store";
+import { enabledAgentKinds, ensureModelOptions, modelChoices, refreshThreads, showToast, state } from "../store";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { Markdown } from "./Markdown";
 import type { SessionInput, SessionProfile } from "../newSession";
@@ -1217,12 +1217,19 @@ function Conversation(props: {
   }
   const [draft, setDraft] = createSignal((desktop ? localStorage.getItem(draftKey) : drafts.get(id)?.text) ?? "");
   const [override, setOverride] = createSignal<SessionProfile>();
-  const attach = createImageAttachments();
+  const [submitting, setSubmitting] = createSignal(false);
+  let composerWrapRef: HTMLDivElement | undefined;
+  const attach = createImageAttachments({
+    enableFileDrop: true,
+    inlineFileDrop: true,
+    nativeClipboardFallback: true,
+    dropTarget: () => composerWrapRef?.closest(".bot-chat-column") ?? composerWrapRef,
+    busyMessage: () => submitting() ? "正在发送消息，请稍后再添加附件" : null,
+  });
   const attachments = attach.images, setAttachments = attach.set;
   const [replyMenu, setReplyMenu] = createSignal("");
   const [sent, setSent] = createSignal<{ key: string; text: string; files: SessionInput["images"]; model?: SessionProfile; target?: ReplyTarget }[]>([]);
   const [replyTo, setReplyTo] = createSignal<ReplyTarget | undefined>(undefined);
-  const [submitting, setSubmitting] = createSignal(false);
   const [stopping, setStopping] = createSignal(false);
   const [sendError, setSendError] = createSignal("");
   const [copiedId, setCopiedId] = createSignal("");
@@ -1279,6 +1286,10 @@ function Conversation(props: {
     const session = remoteSession();
     if (!desktop && (targetScope !== pairedBotTarget() || !readyToWrite(id))) return;
     const input = draft(), model = override(), key = requestId, target = replyTo(), files = attachments();
+    if (attach.reading()) {
+      showToast("附件读取中，请稍候再发送");
+      return;
+    }
     if (submitting() || (!input.trim() && !files.length)) return;
     setSubmitting(true);
     setSendError("");
@@ -1729,11 +1740,20 @@ function Conversation(props: {
       </div>
     </Show>
 
-    <div class="bot-composer-wrap">
+    <div class="bot-composer-wrap" ref={composerWrapRef}>
       <Show when={scrolledUp()}>
         <button type="button" class="bot-scroll-bottom" onClick={() => scrollToBottom(true)} aria-label="回到底部">↓ 回到最新</button>
       </Show>
-      <div class="bot-composer">
+      <div
+        class={["bot-composer", { "is-dragging": attach.dragging() }]}
+        onDragEnter={attach.onDragEnter}
+        onDragOver={attach.onDragOver}
+        onDragLeave={attach.onDragLeave}
+        onDrop={attach.onDrop}
+      >
+        <Show when={attach.dragging()}>
+          <div class="bot-drop-hint" aria-hidden="true">放开以添加附件</div>
+        </Show>
         <Show when={sendError()}><small class="bot-model bot-send-error" role="alert">{sendError()}</small></Show>
         <Show when={replyTo()}>{target =>
           <div class="bot-reply-banner">
@@ -1784,7 +1804,7 @@ function Conversation(props: {
             class="bot-primary bot-send-btn"
             aria-label="发送给 Bot"
             title="发送"
-            disabled={(!desktop && !readyToWrite(id)) || (!draft().trim() && !attachments().length) || submitting()}
+            disabled={(!desktop && !readyToWrite(id)) || (!draft().trim() && !attachments().length) || submitting() || attach.reading()}
             onClick={() => void submit()}
           ><IconSend size={16} /></button>
         </div>

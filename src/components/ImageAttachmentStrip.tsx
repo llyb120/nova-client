@@ -4,13 +4,13 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { blobToNormalizedAttachment, guessMimeTypeFromName } from "../attachmentNormalize";
 import { api, fileUriPath } from "../ipc";
-import { clipboardFiles, MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
+import { extractTransferFiles, hasDataTransferFiles, MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
 import { isVirtualFilePath } from "../starlink/webFiles";
 import { showToast } from "../store";
 import type { PromptImage } from "../types";
-import { isFileDropBlocked, workspaceFileDropTarget } from "../utils";
+import { botFileDropTarget, isFileDropBlocked, workspaceFileDropTarget } from "../utils";
 import { IconFile, IconX } from "./icons";
 
 export function fileToAttachment(f: File): Promise<PromptImage> {
@@ -67,50 +67,224 @@ export function takeWarmImage(src: string): HTMLImageElement | undefined {
   return el;
 }
 
-/** 附件状态：粘贴/选择文件走 base64，拖入文件走 Tauri file path。 */
+/** 附件状态：粘贴/选择文件/HTML5 拖入走 base64，Tauri 原生拖入按配置走路径或内嵌读取。 */
 export function createImageAttachments(
   options: {
     enableFileDrop?: boolean;
     /** 最前层（如弹窗）独占拖放：忽略全局 fileDropBlocked，由自己接管文件拖入。 */
     dropIgnoresBlock?: boolean;
+    /** 仅当 Tauri 原生拖放坐标落在该容器内时接收（用于 Bot 分屏等局部落区）。 */
+    dropTarget?: () => Element | null | undefined;
+    /** 拖入本地路径时强制经 readLocalAttachment 读为内嵌 base64（复用校验并兼容远控/预览）。 */
+    inlineFileDrop?: boolean;
+    /** 最大附件数量上限（可选；未设置时沿用无数量上限行为）。 */
+    maxCount?: number;
+    /** 当前处于发送/上传中等状态时返回提示文案，阻止新增并明确提示，不静默失败。 */
+    busyMessage?: () => string | null | undefined;
+    /** WebView2 下 JS clipboardData 无文件且无纯文本时，兜底读取原生剪贴板文件路径/位图截图。 */
+    nativeClipboardFallback?: boolean;
   } = {},
 ) {
   const [images, setImages] = createSignal<PromptImage[]>([]);
+  const [nativeDragging, setNativeDragging] = createSignal(false);
+  const [htmlDragging, setHtmlDragging] = createSignal(false);
+  const [reading, setReading] = createSignal(false);
+  let disposed = false;
+  let pendingReads = 0;
+  let dragDepth = 0;
+  onCleanup(() => {
+    disposed = true;
+  });
+
+  const dragging = () => nativeDragging() || htmlDragging();
   const add = (next: PromptImage[]) => {
     prewarmAttachmentImages(next);
     setImages((prev) => [...prev, ...next]);
   };
-  const [dragging, setDragging] = createSignal(false);
 
-  // 剪贴板里的文件都作为附件：图片随消息内嵌，其它文件由后端落成本机临时文件交给模型。
-  const onPaste = (e: ClipboardEvent) => {
-    const { files, oversized } = clipboardFiles(e.clipboardData?.items ?? []);
-    if (files.length === 0 && oversized === 0) return;
-    e.preventDefault();
-    if (oversized > 0) showToast(`附件过大：单个文件不能超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`);
-    if (files.length > 0) void Promise.all(files.map(fileToAttachment)).then(add);
+  const checkBusy = () => {
+    const busy = options.busyMessage?.();
+    if (!busy) return false;
+    showToast(busy);
+    return true;
   };
 
-  const addPaths = async (paths: string[]) => {
+  const applyCountLimit = <T,>(items: T[]) => {
+    if (typeof options.maxCount !== "number" || options.maxCount < 0) {
+      return { accepted: items, overLimit: 0, atCap: false };
+    }
+    const remaining = Math.max(0, options.maxCount - images().length - pendingReads);
+    if (remaining === 0) {
+      return { accepted: [] as T[], overLimit: items.length, atCap: true };
+    }
+    if (items.length > remaining) {
+      return { accepted: items.slice(0, remaining), overLimit: items.length - remaining, atCap: false };
+    }
+    return { accepted: items, overLimit: 0, atCap: false };
+  };
+
+  const addFiles = async (
+    files: File[],
+    rejected: { oversized?: number; directories?: number } = {},
+  ) => {
+    const oversized = rejected.oversized ?? 0;
+    const directories = rejected.directories ?? 0;
+    if (files.length === 0 && oversized === 0 && directories === 0) return;
+    if (checkBusy()) return;
+
+    const notices: string[] = [];
+    if (oversized > 0) {
+      notices.push(`附件过大：单个文件不能超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`);
+    }
+    if (directories > 0) {
+      notices.push("只能选择文件作为附件");
+    }
+
+    const { accepted, overLimit, atCap } = applyCountLimit(files);
+    if (atCap && files.length > 0 && typeof options.maxCount === "number") {
+      notices.unshift(`附件数量已达上限（最多 ${options.maxCount} 个）`);
+      showToast(notices.join("；"));
+      return;
+    }
+    if (overLimit > 0 && typeof options.maxCount === "number") {
+      notices.push(`最多添加 ${options.maxCount} 个附件，已忽略超出部分`);
+    }
+
+    if (accepted.length > 0) {
+      pendingReads += accepted.length;
+      setReading(true);
+      try {
+        const added: PromptImage[] = [];
+        const failed: string[] = [];
+        for (const file of accepted) {
+          try {
+            added.push(await fileToAttachment(file));
+          } catch (error) {
+            const label = file.name || (file.type.startsWith("image/") ? "粘贴的图片" : "粘贴的文件");
+            failed.push(`${label}（${error instanceof Error ? error.message : String(error)}）`);
+          }
+        }
+        if (disposed) return;
+        if (added.length > 0) add(added);
+        if (failed.length > 0) notices.push(`部分附件读取失败：${failed.join("；")}`);
+      } finally {
+        pendingReads = Math.max(0, pendingReads - accepted.length);
+        if (!disposed && pendingReads === 0) setReading(false);
+      }
+    }
+
+    if (!disposed && notices.length > 0) showToast(notices.join("；"));
+  };
+
+  const readPathsInline = async (paths: string[]) => {
     if (paths.length === 0) return;
-    // Starlink（网页/桌面远控）或浏览器虚拟句柄必须在本机读取为 base64 data，
-    // 否则目标机无法访问发起端路径，会导致预览裂图或退化成纯文本路径附件。
-    const mustInline = !isTauriRuntime() || isStarlinkActive() || paths.some(isVirtualFilePath);
-    if (mustInline) {
+    if (checkBusy()) return;
+
+    const { accepted, overLimit, atCap } = applyCountLimit(paths);
+    if (atCap && typeof options.maxCount === "number") {
+      showToast(`附件数量已达上限（最多 ${options.maxCount} 个）`);
+      return;
+    }
+
+    const notices: string[] = [];
+    if (overLimit > 0 && typeof options.maxCount === "number") {
+      notices.push(`最多添加 ${options.maxCount} 个附件，已忽略超出部分`);
+    }
+
+    pendingReads += accepted.length;
+    setReading(true);
+    try {
       const added: PromptImage[] = [];
       const failed: string[] = [];
-      for (const path of paths) {
+      for (const path of accepted) {
         try {
           added.push(await api.readLocalAttachment(path));
         } catch (error) {
           failed.push(`${fileName(path)}（${error instanceof Error ? error.message : String(error)}）`);
         }
       }
+      if (disposed) return;
       if (added.length > 0) add(added);
-      if (failed.length > 0) showToast(`部分附件读取失败：${failed.join("；")}`);
+      if (failed.length > 0) notices.push(`部分附件读取失败：${failed.join("；")}`);
+    } finally {
+      pendingReads = Math.max(0, pendingReads - accepted.length);
+      if (!disposed && pendingReads === 0) setReading(false);
+    }
+
+    if (!disposed && notices.length > 0) showToast(notices.join("；"));
+  };
+
+  const addClipboardImage = (img: PromptImage) => {
+    if (checkBusy()) return;
+    if (typeof img.size === "number" && img.size > MAX_ATTACHMENT_BYTES) {
+      showToast(`附件过大：单个文件不能超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`);
       return;
     }
-    const next = paths.map((path) => {
+    const { accepted, atCap } = applyCountLimit([img]);
+    if (atCap && typeof options.maxCount === "number") {
+      showToast(`附件数量已达上限（最多 ${options.maxCount} 个）`);
+      return;
+    }
+    if (accepted.length > 0) add(accepted);
+  };
+
+  // 剪贴板里的文件都作为附件：图片随消息内嵌，其它文件由后端落成本机临时文件交给模型。
+  const onPaste = (e: ClipboardEvent) => {
+    const { files, oversized, directories } = extractTransferFiles(e.clipboardData);
+    if (files.length > 0 || oversized > 0 || directories > 0) {
+      e.preventDefault();
+      void addFiles(files, { oversized, directories });
+      return;
+    }
+    if (!options.nativeClipboardFallback) return;
+
+    let plainText = "";
+    try {
+      plainText = e.clipboardData?.getData("text/plain") ?? "";
+    } catch {
+      plainText = "";
+    }
+    if (plainText) return;
+
+    void (async () => {
+      try {
+        const paths = await api.clipboardFilePaths();
+        if (disposed) return;
+        if (Array.isArray(paths) && paths.length > 0) {
+          await addPaths(paths);
+          return;
+        }
+      } catch {
+        // 忽略原生剪贴板路径探测异常，继续尝试位图截图
+      }
+      try {
+        const img = await api.clipboardImage();
+        if (disposed) return;
+        if (img && typeof img === "object" && (img.data || img.uri)) {
+          addClipboardImage(img);
+        }
+      } catch {
+        // 忽略原生剪贴板图片探测异常
+      }
+    })();
+  };
+
+  const addPaths = async (paths: string[]) => {
+    if (paths.length === 0) return;
+    // Starlink（网页/桌面远控）、浏览器虚拟句柄或 Bot 内嵌模式必须在本机读取为 base64 data，
+    // 否则目标机无法访问发起端路径，会导致预览裂图或退化成纯文本路径附件。
+    const mustInline = options.inlineFileDrop || !isTauriRuntime() || isStarlinkActive() || paths.some(isVirtualFilePath);
+    if (mustInline) {
+      await readPathsInline(paths);
+      return;
+    }
+    if (checkBusy()) return;
+    const { accepted, overLimit, atCap } = applyCountLimit(paths);
+    if (atCap && typeof options.maxCount === "number") {
+      showToast(`附件数量已达上限（最多 ${options.maxCount} 个）`);
+      return;
+    }
+    const next = accepted.map((path) => {
       const name = fileName(path);
       return {
         name,
@@ -119,44 +293,113 @@ export function createImageAttachments(
       };
     });
     if (next.length > 0) add(next);
+    if (overLimit > 0 && typeof options.maxCount === "number") {
+      showToast(`最多添加 ${options.maxCount} 个附件，已忽略超出部分`);
+    }
+  };
+
+  const resetHtmlDrag = () => {
+    dragDepth = 0;
+    setHtmlDragging(false);
+  };
+
+  const onDragEnter = (e: DragEvent) => {
+    if (!options.enableFileDrop) return;
+    if (isFileDropBlocked() && !options.dropIgnoresBlock) return;
+    if (!hasDataTransferFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    setHtmlDragging(true);
+  };
+
+  const onDragOver = (e: DragEvent) => {
+    if (!options.enableFileDrop) return;
+    if (isFileDropBlocked() && !options.dropIgnoresBlock) return;
+    if (!hasDataTransferFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    if (!htmlDragging()) setHtmlDragging(true);
+  };
+
+  const onDragLeave = (e: DragEvent) => {
+    if (!htmlDragging() && dragDepth === 0) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    const current = e.currentTarget as HTMLElement | null;
+    const related = e.relatedTarget as Node | null;
+    if (dragDepth === 0 || (current && related && !current.contains(related))) {
+      resetHtmlDrag();
+    }
+  };
+
+  const onDrop = (e: DragEvent) => {
+    const blocked = isFileDropBlocked() && !options.dropIgnoresBlock;
+    const hasFiles = hasDataTransferFiles(e.dataTransfer);
+    resetHtmlDrag();
+    if (!options.enableFileDrop || blocked || !hasFiles) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { files, oversized, directories } = extractTransferFiles(e.dataTransfer);
+    void addFiles(files, { oversized, directories });
   };
 
   onSettled(() => {
     if (!options.enableFileDrop) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    window.addEventListener("dragend", resetHtmlDrag);
     try {
       void getCurrentWebview()
         .onDragDropEvent((event) => {
-          if (!options.dropIgnoresBlock && event.payload.type !== "leave" && workspaceFileDropTarget(event.payload.position)) {
-            setDragging(false);
+          const payload = event.payload;
+          if (payload.type === "leave") {
+            setNativeDragging(false);
             return;
           }
           if (isFileDropBlocked() && !options.dropIgnoresBlock) {
-            if (event.payload.type === "drop" || event.payload.type === "leave") {
-              setDragging(false);
-            }
+            setNativeDragging(false);
             return;
           }
-          if (event.payload.type === "enter" || event.payload.type === "over") {
-            setDragging(true);
-          } else if (event.payload.type === "drop") {
-            setDragging(false);
-            void addPaths(event.payload.paths);
+          if (options.dropTarget) {
+            const target = options.dropTarget();
+            const hit = target
+              ? document.elementFromPoint(
+                  payload.position.x / window.devicePixelRatio,
+                  payload.position.y / window.devicePixelRatio,
+                )
+              : null;
+            const matched = Boolean(
+              target && hit && target.contains(hit) && !hit.closest(".bot-panel.bot-collapsed"),
+            );
+            if (!matched) {
+              setNativeDragging(false);
+              return;
+            }
+          } else if (!options.dropIgnoresBlock) {
+            if (workspaceFileDropTarget(payload.position) || botFileDropTarget(payload.position)) {
+              setNativeDragging(false);
+              return;
+            }
+          }
+          if (payload.type === "enter" || payload.type === "over") {
+            setNativeDragging(true);
+          } else if (payload.type === "drop") {
+            setNativeDragging(false);
+            void addPaths(payload.paths);
           } else {
-            setDragging(false);
+            setNativeDragging(false);
           }
         })
         .then((fn) => {
           if (cancelled) fn();
           else unlisten = fn;
         })
-        .catch(() => setDragging(false));
+        .catch(() => setNativeDragging(false));
     } catch {
-      setDragging(false);
+      setNativeDragging(false);
     }
     return () => {
       cancelled = true;
+      window.removeEventListener("dragend", resetHtmlDrag);
       unlisten?.();
     };
   });
@@ -172,25 +415,32 @@ export function createImageAttachments(
 
   /** 通过系统文件对话框选择本地文件，读取为内嵌附件（不限图片类型）。 */
   const pickFiles = async () => {
+    if (checkBusy()) return;
     const picked = await openDialog({ multiple: true, title: "选择要附加的文件" });
     const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter(
       (item): item is string => typeof item === "string" && item.length > 0,
     );
-    if (paths.length === 0) return;
-    const added: PromptImage[] = [];
-    const failed: string[] = [];
-    for (const path of paths) {
-      try {
-        added.push(await api.readLocalAttachment(path));
-      } catch (error) {
-        failed.push(`${fileName(path)}（${error instanceof Error ? error.message : String(error)}）`);
-      }
-    }
-    if (added.length > 0) add(added);
-    if (failed.length > 0) showToast(`部分附件读取失败：${failed.join("；")}`);
+    if (disposed || paths.length === 0) return;
+    await readPathsInline(paths);
   };
 
-  return { images, dragging, onPaste, remove, clear, set, pickFiles, addPaths, add };
+  return {
+    images,
+    dragging,
+    reading,
+    onPaste,
+    onDragEnter,
+    onDragOver,
+    onDragLeave,
+    onDrop,
+    remove,
+    clear,
+    set,
+    pickFiles,
+    addPaths,
+    addFiles,
+    add,
+  };
 }
 
 export function ImageAttachmentStrip(props: {
