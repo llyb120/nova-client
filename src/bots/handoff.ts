@@ -1,5 +1,5 @@
-import type { Bot, Decision, ReplyTarget } from "./conversation.ts";
-import { isStoppedMatter, resolveBotDecision, publicText, sensitive, standalone, workMatters, workWords } from "./conversation.ts";
+import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
+import { active, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
 import { referencedId, type RoutingContext } from "./routing.ts";
 
 const retryStoppedIntent = /(?:重试|再试|重跑|重新跑|恢复|重启|继续刚才|接着刚才|\b(?:retry|resume|restart)\b)/i;
@@ -70,12 +70,33 @@ export function resolveHandoff(
     || typeof p.step_title === "string"
     || typeof p.prompt === "string"
     || typeof p.reply === "string"
-    || typeof p.executor_hint === "string";
+    || typeof p.executor_hint === "string"
+    || Array.isArray(p.wait_for)
+    || typeof p.wait_for === "string";
+
+  const rawWaitIds = Array.isArray(p.wait_for)
+    ? p.wait_for.filter((x): x is string => typeof x === "string" && !!x.trim()).map(x => x.trim())
+    : typeof p.wait_for === "string" && p.wait_for.trim()
+      ? [p.wait_for.trim()]
+      : [];
+  const allMatters = workMatters(bot.tasks);
+  const explicitWaitFor: string[] = [];
+  for (const rawId of rawWaitIds.slice(0, 6)) {
+    const direct = bot.tasks.find(t => t.id === rawId && t.id !== request);
+    const byMatter = !direct
+      ? allMatters.find(m => m.id === rawId)?.tasks.filter(t => t.id !== request).at(-1)
+      : undefined;
+    const resolvedTask = direct ?? byMatter;
+    if (!resolvedTask) {
+      return { action: "chat", title: "", reply: "没有找到要等待的前置任务，能说明一下要等哪一项吗？" };
+    }
+    if (!explicitWaitFor.includes(resolvedTask.id)) explicitWaitFor.push(resolvedTask.id);
+  }
 
   // Check if the model explicitly linked this dispatch to an existing matter in this Bot.
   const rawMatterId = typeof p.matter_id === "string" ? p.matter_id.trim() : "";
   const candidateMatter = rawMatterId && !standalone.test(input)
-    ? workMatters(bot.tasks).find(m => m.id === rawMatterId || m.tasks.some(t => t.id === rawMatterId))
+    ? allMatters.find(m => m.id === rawMatterId || m.tasks.some(t => t.id === rawMatterId))
     : undefined;
   const explicitRefId = referencedId(ref);
   const candidateStopped = !!candidateMatter && isStoppedMatter(candidateMatter.tasks);
@@ -88,11 +109,33 @@ export function resolveHandoff(
   const rejectedStoppedContinue = candidateStopped && !explicitlyTargetsStopped;
   const matchedMatter = candidateMatter && !rejectedStoppedContinue ? candidateMatter : undefined;
 
+  // When the brain explicitly starts a new matter that waits on another task (wait_for without matter_id),
+  // naming that prerequisite in the user's message should not force merging into the prerequisite's matter.
+  const waitMatterIds = new Set(explicitWaitFor.map(id => {
+    const t = bot.tasks.find(x => x.id === id);
+    return t ? taskMatter(t).id : id;
+  }));
+  const routeForDecision: RoutingContext = p.action === "start" && !rawMatterId && !explicitRefId && explicitWaitFor.length > 0
+    ? (() => {
+        const isWaitChoice = (id: string) => {
+          const t = bot.tasks.find(x => x.id === id);
+          return explicitWaitFor.includes(id) || (!!t && waitMatterIds.has(taskMatter(t).id));
+        };
+        const remainingMatches = route.matches.filter(m => !isWaitChoice(m.id));
+        const targetIsWait = !!route.target && isWaitChoice(route.target.id);
+        return {
+          ...route,
+          matches: remainingMatches,
+          target: targetIsWait && !route.follows ? undefined : route.target,
+        };
+      })()
+    : route;
+
   // If the user didn't explicitly pick a different reference and the model named a valid matter,
   // route cleanly into that matter's latest task (a brand-new session will still be spawned!).
   const effectiveRoute: RoutingContext = matchedMatter && !explicitRefId
     ? {
-        ...route,
+        ...routeForDecision,
         target: {
           kind: "task",
           id: matchedMatter.tasks.at(-1)!.id,
@@ -100,9 +143,9 @@ export function resolveHandoff(
           phase: matchedMatter.tasks.at(-1)!.phase,
         },
       }
-    : route;
+    : routeForDecision;
   const noActiveContinueTarget = hasDotFields && !matchedMatter && !explicitRefId
-    && !route.target && !route.previous && !route.matches.length && !route.named && !route.follows && !route.choices.length;
+    && !effectiveRoute.target && !effectiveRoute.previous && !effectiveRoute.matches.length && !effectiveRoute.named && !effectiveRoute.follows && !effectiveRoute.choices.length;
   const action = rejectedStoppedContinue || (p.action === "continue" && noActiveContinueTarget)
     ? "start"
     : matchedMatter && !standalone.test(input) && !explicitRefId ? "continue" : p.action;
@@ -112,6 +155,64 @@ export function resolveHandoff(
 
   if (result.action === "continue" && matchedMatter && !explicitRefId) {
     result.matterId = matchedMatter.id;
+  }
+
+  // Attach explicit wait_for prerequisites, or infer them safely when the user explicitly
+  // asked to wait for an unfinished task to complete before starting this step.
+  if (explicitWaitFor.length) {
+    result.waitFor = explicitWaitFor;
+  } else if (hasWaitForCompletionIntent(input)) {
+    const isUnfinished = (t: Task) => t.id !== request && (active(t) || queued(t) || (t.phase === "waiting" && !t.answeredBy));
+    const pendingMatters = allMatters
+      .map(matter => ({ matter, latestPending: [...matter.tasks].reverse().find(isUnfinished) }))
+      .filter((item): item is { matter: (typeof allMatters)[number]; latestPending: Task } => !!item.latestPending);
+    const findPendingForTaskId = (taskId?: string): Task | undefined => {
+      if (!taskId) return undefined;
+      const direct = bot.tasks.find(t => t.id === taskId);
+      if (!direct) return undefined;
+      if (isUnfinished(direct)) return direct;
+      const mId = taskMatter(direct).id;
+      return pendingMatters.find(x => x.matter.id === mId)?.latestPending;
+    };
+    const matchedPending = route.matches
+      .map(m => findPendingForTaskId(m.id))
+      .filter((t): t is Task => !!t);
+    const uniqueIds = (list: Task[]) => [...new Set(list.map(t => t.id))];
+    if (result.action === "continue") {
+      const targetPending = findPendingForTaskId(result.threadId)
+        ?? (result.matterId ? pendingMatters.find(x => x.matter.id === result.matterId)?.latestPending : undefined);
+      if (targetPending) {
+        result.waitFor = [targetPending.id];
+      } else if (matchedPending.length) {
+        result.waitFor = uniqueIds(matchedPending);
+      } else if (pendingMatters.length === 1) {
+        result.waitFor = [pendingMatters[0].latestPending.id];
+      }
+    } else {
+      const refPending = findPendingForTaskId(explicitRefId);
+      const prevPending = findPendingForTaskId(route.previous?.id);
+      if (matchedPending.length) {
+        result.waitFor = uniqueIds(matchedPending);
+      } else if (refPending) {
+        result.waitFor = [refPending.id];
+      } else if (prevPending) {
+        result.waitFor = [prevPending.id];
+      } else if (pendingMatters.length === 1) {
+        result.waitFor = [pendingMatters[0].latestPending.id];
+      } else if (pendingMatters.length > 1) {
+        return {
+          action: "chat",
+          title: "",
+          reply: "当前有多项正在进行的任务，你想等哪一项完成后再开始？",
+          choices: pendingMatters.slice(0, 6).map(({ matter, latestPending }) => ({
+            kind: "task" as const,
+            id: latestPending.id,
+            title: publicText(matter.title).slice(0, 100),
+            phase: latestPending.phase,
+          })),
+        };
+      }
+    }
   }
 
   const scope = sources(bot, request, result.action === "continue" ? result.threadId : undefined);
@@ -238,7 +339,7 @@ export async function checkNewGoal(
       bot.brain?.mode === "lyra") return proposed;
   const previous = route.previous;
   if (!previous && workWords.test(input)) return proposed;
-  const task = previous && bot.tasks.find(t => t.id === previous.id && (t.linked || t.phase === "starting"));
+  const task = previous && bot.tasks.find(t => t.id === previous.id && (t.linked || t.phase === "starting" || t.phase === "queued"));
   const context = sources(bot, request, task?.id).slice(0, 4).reverse()
     .map(s => ({role:s.role, text:s.text.slice(0, 360)}));
   const focus = task && {

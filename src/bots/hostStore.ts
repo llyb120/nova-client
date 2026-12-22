@@ -56,7 +56,7 @@ export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: str
         if (lines[i]?.id !== old.id) throw Error(stale);
         return JSON.stringify(lines[i]) === old.text ? [] : [{ seq: total - originals.length + i, row: lines[i] }];
       });
-      const wake = !!bot.pending || !!bot.inbox?.length || bot.tasks.some(t => !t.answeredBy && ["starting", "running", "cancelling", "waiting"].includes(t.phase));
+      const wake = !!bot.pending || !!bot.inbox?.length || bot.tasks.some(t => !t.answeredBy && ["queued", "starting", "running", "cancelling", "waiting"].includes(t.phase));
       const count = await call<number>({ kind: "commit", id, expected, body, wake, changes, append: lines.slice(originals.length) });
       put({bot, total: count});
       return bot;

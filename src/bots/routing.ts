@@ -52,7 +52,7 @@ export function buildRouting(
   namedMatches: RouteChoice[] = [],
 ) {
   // A matter is one routing choice, regardless of how many sessions ran.
-  const steps = bot.tasks.filter(t => t.linked || t.phase === "starting");
+  const steps = bot.tasks.filter(t => t.linked || t.phase === "starting" || t.phase === "queued");
   const key = (t: Task) => t.matter?.id ?? t.chain?.id ?? t.id;
   const latest = new Map<string, RouteChoice>();
   for (const t of steps) {

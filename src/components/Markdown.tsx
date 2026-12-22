@@ -154,6 +154,12 @@ function withCopyButtons(html: string): string {
     .replace(/<\/pre>/g, "</pre></div>");
 }
 
+function withTableWrappers(html: string): string {
+  return html
+    .replace(/<table>/g, '<div class="md-table-wrap"><table>')
+    .replace(/<\/table>/g, "</table></div>");
+}
+
 function fileReference(pathWithLine: string): HTMLButtonElement {
   const lineMatch = pathWithLine.match(/:(\d+)$/);
   const path = lineMatch ? pathWithLine.slice(0, -lineMatch[0].length) : pathWithLine;
@@ -207,9 +213,10 @@ function withFileReferences(html: string): string {
   return template.innerHTML;
 }
 
-function renderMarkdown(src: string, markFiles: boolean, chunk?: MarkdownChunk): string {
+function renderMarkdown(src: string, markFiles: boolean, chunk?: MarkdownChunk, wrapTables = false): string {
   if (!src) return "";
-  const html = DOMPurify.sanitize(withCopyButtons(chunk ? marked.parser(chunk.tokens) : marked.parse(src, { async: false }) as string));
+  const parsed = withCopyButtons(chunk ? marked.parser(chunk.tokens) : marked.parse(src, { async: false }) as string);
+  const html = DOMPurify.sanitize(wrapTables ? withTableWrappers(parsed) : parsed);
   // 大多数回答没有文件路径，先用源文本做廉价预检，避免无意义地构建 template 并遍历整棵 DOM。
   return markFiles && FILE_REFERENCE_CANDIDATE_RE.test(src) ? withFileReferences(html) : html;
 }
@@ -220,16 +227,16 @@ const MARKDOWN_CACHE_LIMIT = 8 * 1024 * 1024;
 const markdownCache = new Map<string, { html: string; size: number }>();
 let markdownCacheSize = 0;
 
-function cachedRenderMarkdown(src: string, markFiles: boolean): string {
+function cachedRenderMarkdown(src: string, markFiles: boolean, wrapTables = false): string {
   if (!src) return "";
-  const key = `${markFiles ? "1" : "0"}:${src}`;
+  const key = `${markFiles ? "1" : "0"}:${wrapTables ? "1" : "0"}:${src}`;
   const cached = markdownCache.get(key);
   if (cached) {
     markdownCache.delete(key);
     markdownCache.set(key, cached);
     return cached.html;
   }
-  const html = renderMarkdown(src, markFiles);
+  const html = renderMarkdown(src, markFiles, undefined, wrapTables);
   const size = (key.length + html.length) * 2;
   // 单条超大消息不应挤掉整个历史缓存。
   if (size > MARKDOWN_CACHE_LIMIT / 2) return html;
@@ -246,7 +253,7 @@ function cachedRenderMarkdown(src: string, markFiles: boolean): string {
   return html;
 }
 
-export function Markdown(props: { text: string; markFiles?: boolean; live?: boolean; virtual?: boolean }) {
+export function Markdown(props: { text: string; markFiles?: boolean; live?: boolean; virtual?: boolean; wrapTables?: boolean }) {
   const fileMenu = createFileContextMenu();
   // 组件挂载时的内容属于已有快照（包括切换到仍在运行的会话），直接显示；
   // 只有同一实例后续收到的追加 delta 才进入预缓冲动画。
@@ -313,14 +320,14 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
   //（tail effect 只订阅 shown，shown 追平时 tail 未必重跑），必须立即
   // 用完整文本走非流式路径补齐尾部。shown 同步与补尾必须原子完成，
   // 否则中间帧会读到未追平的 shown 切片。
-  createEffect(() => [props.text, props.live, windowed(), props.markFiles] as const, ([target, live, virtual, markFiles]) => {
+  createEffect(() => [props.text, props.live, windowed(), props.markFiles, props.wrapTables] as const, ([target, live, virtual, markFiles, wrapTables]) => {
     if (live || virtual) return;
     const cur = untrack(shown);
     if (!target.startsWith(cur) || target !== cur) {
       stopTick();
       if (target !== cur) setShown(target);
       const tail = target.slice(stableSrc.length);
-      setTailHtml(cachedRenderMarkdown(tail, !!markFiles));
+      setTailHtml(cachedRenderMarkdown(tail, !!markFiles, !!wrapTables));
     }
   });
 
@@ -331,7 +338,7 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
   let stableRef: HTMLDivElement | undefined;
   const [tailHtml, setTailHtml] = createSignal("");
 
-  createEffect(() => [windowed(), shown(), props.live, props.markFiles] as const, ([virtual, full, live, markFiles]) => {
+  createEffect(() => [windowed(), shown(), props.live, props.markFiles, props.wrapTables] as const, ([virtual, full, live, markFiles, wrapTables]) => {
     if (virtual) { stableSrc = ""; return; }
     if (!full.startsWith(stableSrc)) {
       // 非纯追加更新（编辑消息 / 漫游重同步 / 组件被复用切换内容）：重置增量状态全量重渲
@@ -344,14 +351,14 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
       const chunk = tail.slice(0, cut);
       stableSrc += chunk;
       // 稳定前缀只处理一次，可以在固化时完成较重的文件引用标记。
-      stableRef.insertAdjacentHTML("beforeend", cachedRenderMarkdown(chunk, !!markFiles));
+      stableRef.insertAdjacentHTML("beforeend", cachedRenderMarkdown(chunk, !!markFiles, !!wrapTables));
       tail = tail.slice(cut);
     }
     // 流式尾部每 33ms 更新：此时跳过 template/TreeWalker 扫描，结束后 effect 会自动补齐。
     setTailHtml(
       live
-        ? renderMarkdown(tail, false)
-        : cachedRenderMarkdown(tail, !!markFiles),
+        ? renderMarkdown(tail, false, undefined, !!wrapTables)
+        : cachedRenderMarkdown(tail, !!markFiles, !!wrapTables),
     );
   });
 
@@ -414,7 +421,7 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
           <div class="md-seg" innerHTML={tailHtml()} />
         </>}>
           <LongMarkdown text={shown()} live={props.live} markFiles={props.markFiles} marked={marked}
-            render={(chunk, markFiles) => renderMarkdown(chunk.source, markFiles, chunk)} />
+            render={(chunk, markFiles) => renderMarkdown(chunk.source, markFiles, chunk, !!props.wrapTables)} />
         </Show>
       </div>
       <fileMenu.Menu />

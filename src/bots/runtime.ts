@@ -29,8 +29,10 @@ import type { Item, PromptImage, PermissionRequest, ThreadMeta } from "../types"
 import { projectTerminal } from "./terminalStatus";
 import { buildRouting, pendingRouteChoice, referencedId, routePacket, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
-  active, appendInput, applyReport, brainDecision, buildMattersDigest, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
-  sensitive, stopped, stripLiveActionFence, workInput, workMatters, workUpdate, retireLegacyCoordination, taskMatter,
+  active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, evaluateDependencies,
+  hasWaitForCompletionIntent, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
+  queued, sensitive, stopped, stripLiveActionFence, unfinished, workInput, workMatters, workUpdate,
+  retireLegacyCoordination, taskMatter,
   type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
@@ -66,7 +68,7 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
   });
 }
 const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
-const CURRENT_BRAIN_VERSION = 8;
+const CURRENT_BRAIN_VERSION = 9;
 // Only an explicit, grounded request can create work. Slow tools, streaming,
 // permission prompts and temporary IPC gaps all belong to the current turn.
 type HistoryHit = { id: string; title: string; snippet: string };
@@ -133,7 +135,7 @@ const storage = hostStore(async <T,>(op:Record<string,unknown>) => {
     : bot.lines.length > 32 ? {...bot,lines:bot.lines.slice(-32)} : bot;
   setCounts(prev=>({...prev,[bot.id]:total}));
   setBots(prev=>prev.some(b=>b.id===bot.id)?prev.map(b=>b.id===bot.id?view:b):[...prev,view]);
-  const summary={id:bot.id,name:bot.name,wake:!!bot.pending || !!bot.inbox?.length || bot.tasks.some(watched)};
+  const summary={id:bot.id,name:bot.name,wake:!!bot.pending || !!bot.inbox?.length || bot.tasks.some(t => watched(t) || queued(t))};
   setHostIndex(prev=>prev.some(b=>b.id===bot.id)?prev.map(b=>b.id===bot.id?summary:b):[...prev,summary]);
 }, id=>{
   setHostIndex(prev=>prev.filter(b=>b.id!==id)); setBots(prev=>prev.filter(b=>b.id!==id));
@@ -306,11 +308,14 @@ async function saveLocal(settings: Changes, id: string, revision: number) {
 async function removeLocal(id: string, revision?: number) {
   if (!await edit(id, bot => {
     if (revision !== undefined) checkRevision(bot, revision);
-    if (bot.pending || bot.inbox?.length || bot.tasks.some(active)) throw Error("请先停止进行中的工作");
+    if (bot.pending || bot.inbox?.length || bot.tasks.some(unfinished)) throw Error("请先停止或取消进行中/等待中的工作");
   }, undefined, true)) throw Error(stale);
   localStorage.removeItem("nova.bot.draft." + id);
   localStorage.removeItem("nova.bot.request." + id);
   recent.delete(id);
+  for (const [taskId] of queuedImages) {
+    if (!bots().some(b => b.id !== id && b.tasks.some(t => t.id === taskId))) queuedImages.delete(taskId);
+  }
   for (const [name, request] of creating) if (request === id) creating.delete(name);
   closeBotPane(id);
   if (botId() === id) setBotId(directory()[0]?.id ?? "");
@@ -539,6 +544,8 @@ function acknowledge(bot: Bot, task: Task, customReply?: string) {
 // Only conversational decisions share a model turn. Each work session owns
 // its own launch, so a slow terminal or worktree never holds the Bot lock.
 const launches = new Map<string, Promise<boolean>>();
+const launchingQueued = new Set<string>();
+const queuedImages = new Map<string, PromptImage[]>();
 const busy = new Set<string>();
 const payloads = new Map<string, { override?: SessionProfile; images: PromptImage[] }>();
 const recent = new Map<string, { input: string; at: number }>();
@@ -613,6 +620,284 @@ async function stopSupersededTask(task: Task) {
   } catch { /* best-effort stop for superseded work session */ }
 }
 
+async function launchWorkSession(params: {
+  botId: string;
+  request: string;
+  input: string;
+  workText: string;
+  useDisplayText: boolean;
+  profile: SessionProfile;
+  images: PromptImage[];
+  allowSubagents: boolean;
+  remember: boolean;
+  background: boolean;
+  reply?: string;
+  checkStopped: () => void;
+  release?: () => void;
+}): Promise<boolean> {
+  const {
+    botId: id, request, input, workText, useDisplayText, profile, images,
+    allowSubagents, remember, background, reply, checkStopped, release,
+  } = params;
+  const launch = async () => {
+    try {
+      checkStopped();
+      const threadId = await startNewSession(
+        profile,
+        { text: workText, images, ...(useDisplayText ? { displayText: input } : {}) },
+        { botId: id, requestId: request, ...(allowSubagents ? { allowSubagents: true } : {}) },
+        checkStopped,
+        { background: true },
+      );
+      if (threadId !== request) throw Error("会话登记未确认，请查看工作区");
+
+      const currentTask = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
+      const receipt = localBots() && currentTask ? await firstStatus(id, currentTask) : null;
+      let taskTitle = currentTask?.title ?? input.slice(0, 56);
+      await edit(id, bot => {
+        const work = bot.tasks.find(t => t.request === request);
+        if (!work || work.phase !== "starting") return false;
+        taskTitle = work.title;
+        work.linked = true;
+        const source = images.length && bot.lines.find(l => l.role === "user" && l.id === request);
+        if (source) source.filesForwarded = true;
+        work.confirmed = receipt?.confirmed;
+        work.attention = receipt?.attention;
+        if (work.terminal === "command") {
+          workUpdate(bot, work, "dispatch", `已创建「${work.stepTitle || work.title}」。${manualNotice}`);
+          work.phase = "waiting";
+        } else {
+          if (!receipt?.report) acknowledge(bot, work, reply);
+          if (receipt?.report) applyReport(bot, work, receipt.report);
+          else if (receipt?.running) work.phase = "running";
+        }
+      });
+      if (receipt?.report) void advanceQueuedTasks(id);
+      if (remember && (!background || receipt?.report?.answer)) {
+        void maybeExtractMemories(id, request, input, receipt?.report?.answer || reply || `已安排任务：${taskTitle}`);
+      }
+      return true;
+    } catch (error) {
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      const message = publicText(rawMsg).slice(0, 180);
+      const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
+      const observed = work && localBots() ? await firstStatus(id, work) : undefined;
+      await edit(id, bot => {
+        const t = bot.tasks.find(x => x.request === request);
+        if (!t || t.phase !== "starting") return false;
+        if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
+        if (observed?.report) applyReport(bot, t, observed.report);
+        else if (observed?.running) {
+          t.phase = "running";
+          acknowledge(bot, t, reply);
+        }
+        else finish(bot, t, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
+      });
+      void advanceQueuedTasks(id);
+      return true;
+    }
+  };
+  // Creation can wait for a worktree or terminal. Let the user know why the
+  // session isn't linked yet without claiming it was successfully created.
+  const slow = window.setTimeout(() => {
+    void edit(id, bot => {
+      const work = bot.tasks.find(t => t.request === request);
+      if (!work || work.linked || work.phase !== "starting") return false;
+      workUpdate(bot, work, "dispatch", `已收到「${work.title}」，正在创建工作会话。`);
+    }).catch(notifyError);
+  }, 1500);
+  const completion = launch().finally(() => window.clearTimeout(slow));
+  launches.set(request, completion);
+  release?.();
+  try { return await completion; }
+  finally { if (launches.get(request) === completion) launches.delete(request); }
+}
+
+async function launchQueuedTask(id: string, taskId: string, resolvedDeps: Task[], generation: number) {
+  const checkLive = () => {
+    if (!localBots() || generation !== hostGeneration) throw Error(stale);
+  };
+  checkLive();
+  const snapshot = bots().find(b => b.id === id);
+  const task = snapshot?.tasks.find(t => t.id === taskId && t.phase === "queued");
+  if (!snapshot || !task) return;
+  const spec = task.queuedSpec;
+  if (!spec) {
+    queuedImages.delete(taskId);
+    await edit(id, bot => {
+      const t = bot.tasks.find(x => x.id === taskId && x.phase === "queued");
+      if (!t) return false;
+      finish(bot, t, "interrupted", "等待步骤的派发信息缺失，未自动启动。");
+    });
+    return;
+  }
+  if (spec.hasImages && !queuedImages.has(taskId)) {
+    await edit(id, bot => {
+      const t = bot.tasks.find(x => x.id === taskId && x.phase === "queued");
+      if (!t) return false;
+      delete t.queuedSpec;
+      finish(bot, t, "interrupted", "前置任务已完成，但原等待步骤带有附件，重载后无法自动发送。请重新附上附件后再发。");
+    });
+    return;
+  }
+  const images = queuedImages.get(taskId) ?? [];
+  let profile = spec.profile;
+  if (profile?.terminalMenuId) {
+    const rev = await menuRevision(profile.terminalMenuId).catch(() => profile?.menuRevision);
+    checkLive();
+    if (rev !== undefined) profile = { ...profile, menuRevision: rev };
+  } else if (!profile) {
+    const res = await bounded(
+      resolveStartProfile(snapshot, undefined, spec.input, spec.cwd, checkLive,
+        spec.parentId ? snapshot.tasks.find(t => t.id === spec.parentId) : undefined,
+        { executorHint: spec.executorHint }),
+      8000,
+      "读取工作配置超时，请重试。",
+    ).catch(() => ({} as StartProfileResolution));
+    checkLive();
+    profile = res.profile;
+  }
+  if (!profile || !hasWorkTarget({ profile })) {
+    queuedImages.delete(taskId);
+    await edit(id, bot => {
+      const t = bot.tasks.find(x => x.id === taskId && x.phase === "queued");
+      if (!t) return false;
+      delete t.queuedSpec;
+      finish(bot, t, "failed", "前置任务已完成，但当前没有可用的工作模型或 AI CLI，未自动启动。");
+    });
+    return;
+  }
+
+  const latestSnapshot = bots().find(b => b.id === id) ?? snapshot;
+  const parent = spec.parentId ? latestSnapshot.tasks.find(t => t.id === spec.parentId) : undefined;
+  const source = spec.sourceId
+    ? continuableSessions().find(t => t.id === spec.sourceId && (parent || !t.personalWork))
+    : undefined;
+  const freshDeps = evaluateDependencies(latestSnapshot, task.dependsOn ?? []);
+  if (freshDeps.status !== "ready") return;
+
+  const depContext = buildDependencyContext(latestSnapshot, freshDeps.resolvedDeps);
+  const matContext = await matterContext(latestSnapshot, parent, source);
+  checkLive();
+  const combinedContext = [depContext, matContext].filter(Boolean).join("\n\n");
+  const preset = terminalMenu(profile.terminalMenuId);
+  const background = spec.background === true;
+  const workText = workInput(spec.input, spec.brief, spec.acceptance, background, combinedContext);
+  const useDisplayText = !preset && !profile.roam;
+  const doneNames = freshDeps.resolvedDeps.map(d => excerpt(d.stepTitle || d.title, 40)).join("、");
+
+  const claimed = await edit(id, bot => {
+    checkLive();
+    const work = bot.tasks.find(x => x.id === taskId && x.phase === "queued");
+    if (!work) return false;
+    if (evaluateDependencies(bot, work.dependsOn ?? []).status !== "ready") return false;
+    const now = Date.now();
+    work.phase = "starting";
+    work.started = now;
+    delete work.attention;
+    delete work.queuedSpec;
+    work.dispatchedText = useDisplayText ? spec.input : workText;
+    work.updates = [...(work.updates ?? []).slice(-31), {
+      at: now,
+      stage: "starting",
+      text: `前置「${doneNames}」已完成，自动开始「${work.stepTitle || work.title}」`,
+    }];
+    bot.selected = work.id;
+  });
+  if (!claimed) return;
+  queuedImages.delete(taskId);
+  const stepLabel = task.stepTitle || task.title;
+  await launchWorkSession({
+    botId: id,
+    request: taskId,
+    input: spec.input,
+    workText,
+    useDisplayText,
+    profile,
+    images,
+    allowSubagents: !!latestSnapshot.allowSubagents,
+    remember: !!latestSnapshot.remember,
+    background,
+    reply: `前置「${doneNames}」已完成，已自动开始「${stepLabel}」。`,
+    checkStopped: checkLive,
+  });
+}
+
+async function advanceQueuedTasks(id: string) {
+  if (!localBots()) return;
+  const generation = hostGeneration;
+  for (let round = 0; round < 12; round++) {
+    if (!localBots() || generation !== hostGeneration) return;
+    const bot = bots().find(b => b.id === id);
+    if (!bot) return;
+    const queuedList = bot.tasks.filter(t => t.phase === "queued" && !launchingQueued.has(t.id));
+    if (!queuedList.length) return;
+    let progressed = false;
+    for (const task of queuedList) {
+      if (!localBots() || generation !== hostGeneration) return;
+      const currentBot = bots().find(b => b.id === id);
+      const liveTask = currentBot?.tasks.find(t => t.id === task.id && t.phase === "queued");
+      if (!currentBot || !liveTask || launchingQueued.has(liveTask.id)) continue;
+      const depState = evaluateDependencies(currentBot, liveTask.dependsOn ?? []);
+      if (depState.status === "waiting") {
+        const nextTitles = depState.pending.map(d => excerpt(d.stepTitle || d.title, 60));
+        const sameTitles = (liveTask.waitForTitles?.length ?? 0) === nextTitles.length
+          && nextTitles.every((t, i) => liveTask.waitForTitles?.[i] === t);
+        if (!sameTitles) {
+          await edit(id, b => {
+            const t = b.tasks.find(x => x.id === liveTask.id && x.phase === "queued");
+            if (!t) return false;
+            t.waitForTitles = nextTitles;
+          }).catch(() => {});
+        }
+        continue;
+      }
+      if (depState.status === "blocked") {
+        queuedImages.delete(liveTask.id);
+        await edit(id, b => {
+          const t = b.tasks.find(x => x.id === liveTask.id && x.phase === "queued");
+          if (!t) return false;
+          delete t.queuedSpec;
+          finish(b, t, "cancelled", depState.reason);
+        }).catch(notifyError);
+        progressed = true;
+        continue;
+      }
+      launchingQueued.add(liveTask.id);
+      progressed = true;
+      void launchQueuedTask(id, liveTask.id, depState.resolvedDeps, generation)
+        .catch(notifyError)
+        .finally(() => {
+          launchingQueued.delete(liveTask.id);
+          if (localBots() && generation === hostGeneration) {
+            void advanceQueuedTasks(id);
+          }
+        });
+    }
+    if (!progressed) break;
+  }
+}
+
+async function cancelQueuedLocal(id: string, taskId: string, revision?: number) {
+  if (!localBots()) return false;
+  queuedImages.delete(taskId);
+  const updated = await edit(id, bot => {
+    if (revision !== undefined) checkRevision(bot, revision);
+    const task = bot.tasks.find(t => t.id === taskId);
+    if (!task) throw Error(stale);
+    if (task.phase !== "queued") throw Error("请打开原工作会话停止工作。");
+    delete task.queuedSpec;
+    finish(bot, task, "cancelled", "已取消等待，未启动工作会话。");
+  });
+  if (updated) void advanceQueuedTasks(id);
+  return !!updated;
+}
+
+export async function cancelQueuedTask(id: string, taskId: string) {
+  if (localBots()) return cancelQueuedLocal(id, taskId);
+  await remote<boolean>({ kind: "cancel", id, revision: revisionOf(id), task: taskId });
+}
+
 async function dispatchSingleTask(
   id: string,
   request: string,
@@ -678,13 +963,33 @@ async function dispatchSingleTask(
   const profile = resolution.profile;
   const preset = terminalMenu(profile?.terminalMenuId);
   const background = decision.background === true;
-  const workText = workInput(input, decision.brief, decision.acceptance, background, context);
   // Never recursively store the whole previous prompt in the next step.
   const sourceNotes = [decision.brief && excerpt(decision.brief, 1200),
     decision.acceptance && "验收标准：" + excerpt(decision.acceptance, 400)].filter(Boolean).join("\n");
   const useDisplayText = !preset && !profile?.roam;
-  const shouldStopPrior = decision.action === "continue" && !!parent && !KEEP_PRIOR_RUNNING_RE.test(input);
+
+  const waitForIds = decision.waitFor?.filter(depId => depId !== request) ?? [];
+  const latestBot = bots().find(b => b.id === id) ?? snapshot;
+  const depState = waitForIds.length ? evaluateDependencies(latestBot, waitForIds) : undefined;
+  if (depState?.status === "blocked") {
+    await edit(id, bot => {
+      checkStopped();
+      if (bot.pending !== request) return false;
+      delete bot.pending;
+      line(bot, "assistant", depState.reason);
+      bot.lines[bot.lines.length - 1].chatModel = model;
+      bot.context.push({ role: "assistant", content: depState.reason });
+    });
+    return true;
+  }
+
+  const shouldQueue = depState?.status === "waiting";
+  const depContext = depState?.status === "ready" ? buildDependencyContext(latestBot, depState.resolvedDeps) : "";
+  const combinedContext = [depContext, context].filter(Boolean).join("\n\n");
+  const workText = workInput(input, decision.brief, decision.acceptance, background, combinedContext);
+  const shouldStopPrior = !shouldQueue && !waitForIds.length && decision.action === "continue" && !!parent && !KEEP_PRIOR_RUNNING_RE.test(input);
   const supersededTasks: Task[] = [];
+  let queuedCreated = false;
   const saved = await edit(id, bot => {
     checkStopped();
     if (bot.pending !== request) return false;
@@ -700,11 +1005,87 @@ async function dispatchSingleTask(
     const title = decision.title || input.slice(0, 56);
     const stepTitle = decision.stepTitle || (parent ? input.slice(0, 56) : title);
     const matter = parent ? taskMatter(parent) : source ? { id: source.id, title: excerpt(source.title, 100) } : { id: request, title };
+
+    // Re-evaluate dependencies atomically against the committed Bot state.
+    const committedDepState = waitForIds.length ? evaluateDependencies(bot, waitForIds) : undefined;
+    if (committedDepState?.status === "blocked") {
+      line(bot, "assistant", committedDepState.reason);
+      bot.lines[bot.lines.length - 1].chatModel = model;
+      bot.context.push({ role: "assistant", content: committedDepState.reason });
+      return;
+    }
+    const queueNow = committedDepState?.status === "waiting";
+    if (queueNow) {
+      const waitTitles = committedDepState.pending.map(d => excerpt(d.stepTitle || d.title, 60));
+      const task: Task = {
+        id: request,
+        title,
+        stepTitle,
+        request,
+        started,
+        phase: "queued",
+        linked: false,
+        after: 0,
+        matter,
+        target: {
+          agentKind: profile.agentKind,
+          model: preset ? (preset.model?.trim() || profile.model || "") : profile.model,
+          reasoningEffort: preset ? undefined : profile.reasoningEffort || undefined,
+        },
+        terminal: preset ? preset.mode ?? "command" : undefined,
+        menuId: preset?.id,
+        sessionName: preset?.name,
+        ...(preset?.mode === "antigravity"
+          ? { agyAccountId: preset.agyAccountId?.trim() || profile.agyAccountId?.trim() || undefined }
+          : {}),
+        project: profile.cwd,
+        dependsOn: waitForIds,
+        waitForTitles: waitTitles,
+        updates: [{
+          at: started,
+          stage: "queued",
+          text: `等待「${waitTitles.join("、")}」完成后自动开始「${stepTitle || title}」`,
+        }],
+        ...(sourceNotes ? { sourceNotes } : {}),
+        ...(background ? { background: true } : {}),
+        queuedSpec: {
+          input,
+          model,
+          action: decision.action,
+          ...(decision.brief ? { brief: decision.brief } : {}),
+          ...(decision.acceptance ? { acceptance: decision.acceptance } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(decision.executorHint ? { executorHint: decision.executorHint } : {}),
+          ...(decision.reply ? { reply: decision.reply } : {}),
+          ...(background ? { background: true } : {}),
+          profile,
+          ...(parent ? { parentId: parent.id } : {}),
+          ...(source ? { sourceId: source.id } : {}),
+          ...(images.length ? { hasImages: true } : {}),
+        },
+      };
+      bot.tasks.push(task);
+      bot.selected = task.id;
+      const entry = bot.lines.find(item => item.id === request && item.role === "user");
+      if (entry) entry.topicTask = task.id;
+      const custom = decision.reply && !sensitive(decision.reply) ? publicText(decision.reply).trim().slice(0, 500) : "";
+      workUpdate(
+        bot,
+        task,
+        "queued",
+        custom || `好的，已安排等待步骤「${stepTitle || title}」，将在「${waitTitles.join("、")}」完成后自动开始。`,
+      );
+      bot.context.push({ role: "assistant", content: JSON.stringify({ action: decision.action, matterId: task.matter?.id, title, stepTitle, waitFor: waitForIds }) });
+      queuedCreated = true;
+      return;
+    }
+
     if (shouldStopPrior) {
       for (const prior of bot.tasks) {
         if (prior.id !== request && taskMatter(prior).id === matter.id && active(prior)) {
           prior.phase = "cancelled";
           prior.completedAt = started;
+          prior.supersededBy = request;
           prior.updates = [...(prior.updates ?? []).slice(-31), { at: started, stage: "cancelled", text: "已因后续补充/切换执行器自动停止" }];
           supersededTasks.push({ ...prior });
         }
@@ -713,6 +1094,7 @@ async function dispatchSingleTask(
     const task: Task = {
       id: request, title, stepTitle, request, started, phase: "starting", linked: false, after: 0,
       matter,
+      ...(waitForIds.length ? { dependsOn: waitForIds } : {}),
       target: {
         agentKind: profile.agentKind, model: preset ? (preset.model?.trim() || profile.model || "") : profile.model,
         reasoningEffort: preset ? undefined : profile.reasoningEffort || undefined,
@@ -742,73 +1124,30 @@ async function dispatchSingleTask(
   }
   const task = saved?.tasks.find(t => t.request === request);
   if (!task || !profile) return true;
-  const launch = async () => {
-    try {
-      checkStopped();
-      const threadId = await startNewSession(
-        profile,
-        { text: workText, images, ...(useDisplayText ? { displayText: input } : {}) },
-        { botId: id, requestId: request, ...(snapshot.allowSubagents ? { allowSubagents: true } : {}) },
-        checkStopped,
-        { background: true },
-      );
-      if (threadId !== task.id) throw Error("会话登记未确认，请查看工作区");
-
-      const receipt = localBots() ? await firstStatus(id, task) : null;
-      await edit(id, bot => {
-        const work = bot.tasks.find(t => t.request === request);
-        if (!work || work.phase !== "starting") return false;
-        work.linked = true;
-        const source = images.length && bot.lines.find(l => l.role === "user" && l.id === request);
-        if (source) source.filesForwarded = true;
-        work.confirmed = receipt?.confirmed;
-        work.attention = receipt?.attention;
-        if (work.terminal === "command") {
-          workUpdate(bot, work, "dispatch", `已创建「${work.stepTitle || work.title}」。${manualNotice}`);
-          work.phase = "waiting";
-        } else {
-          if (!receipt?.report) acknowledge(bot, work, decision.reply);
-          if (receipt?.report) applyReport(bot, work, receipt.report);
-          else if (receipt?.running) work.phase = "running";
-        }
-      });
-      if (snapshot.remember && (!background || receipt?.report?.answer)) {
-        void maybeExtractMemories(id, request, input, receipt?.report?.answer || decision.reply || `已安排任务：${task.title}`);
-      }
-      return true;
-    } catch (error) {
-      const rawMsg = error instanceof Error ? error.message : String(error);
-      const message = publicText(rawMsg).slice(0, 180);
-      const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
-      const observed = work && localBots() ? await firstStatus(id, work) : undefined;
-      await edit(id, bot => {
-        const t = bot.tasks.find(x => x.request === request);
-        if (!t || t.phase !== "starting") return false;
-        if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
-        if (observed?.report) applyReport(bot, t, observed.report);
-        else if (observed?.running) {
-          t.phase = "running";
-          acknowledge(bot, t, decision.reply);
-        }
-        else finish(bot, t, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
-      });
-      return true;
-    }
-  };
-  // Creation can wait for a worktree or terminal. Let the user know why the
-  // session isn't linked yet without claiming it was successfully created.
-  const slow = window.setTimeout(() => {
-    void edit(id, bot => {
-      const work = bot.tasks.find(t => t.request === request);
-      if (!work || work.linked || work.phase !== "starting") return false;
-      workUpdate(bot, work, "dispatch", `已收到「${work.title}」，正在创建工作会话。`);
-    }).catch(notifyError);
-  }, 1500);
-  const completion = launch().finally(() => window.clearTimeout(slow));
-  launches.set(task.id, completion);
-  release();
-  try { return await completion; }
-  finally { if (launches.get(task.id) === completion) launches.delete(task.id); }
+  if (queuedCreated) {
+    if (images.length) queuedImages.set(request, images);
+    release();
+    void advanceQueuedTasks(id);
+    return true;
+  }
+  const readyReply = depState?.status === "ready" && !decision.reply
+    ? `前置「${depState.resolvedDeps.map(d => excerpt(d.stepTitle || d.title, 40)).join("、")}」已完成，已开始「${task.stepTitle || task.title}」。`
+    : decision.reply;
+  return await launchWorkSession({
+    botId: id,
+    request,
+    input,
+    workText,
+    useDisplayText,
+    profile,
+    images,
+    allowSubagents: !!snapshot.allowSubagents,
+    remember: !!snapshot.remember,
+    background,
+    reply: readyReply,
+    checkStopped,
+    release,
+  });
 }
 
 type TurnBriefing = {
@@ -862,6 +1201,7 @@ function buildBrainPrompt(
       "你的权限只有：对话沟通、查询当前事项进展、查询历史会话（query_history / read_session）、必要时向用户提问（ask_user）、以及把明确的实际工作派单到新开的独立工作会话（delegate_work）。",
       "先准确捕捉用户当下的真实意图：若表述含糊、省略主语或只是反问/吐槽（如「你说呢」「重新看」「不对」），绝不要猜测旧话题直接派单，应先简短确认或调用 ask_user 给出清晰选项。明确要查代码、看文件、排查原因、改代码、修 Bug、跑命令/测试、调研或产出文件时，再单独调用 delegate_work 派单（只读调研直接回传答案用 delivery=\"answer\"，其余改动与交付用 delivery=\"report\"）。",
       "务必做好任务链归类与停止任务隔离：仅当本次需求明确属于【当前事项列表】中某个活跃/已完成事项的同一具体目标时，才设 action=\"continue\" 并填入对应 matter_id 与简洁的 step_title；新发现的独立 Bug、不同目标或上一项已被用户停止/取消时，一律设 action=\"start\" 新建独立事项。已被用户停止/取消/中断的任务视为已作废，除非用户明确点名恢复，否则不要再主动提起、列出或续办。",
+      "支持等待步骤（非常重要）：当用户要求「等某任务/前置步骤完成后再做另一件事」（例如「等 A 完成了做 B」「等它跑完再修」「等前面那个查完后整理」）时，绝不要只口头答应，也不要中止前置任务；必须调用 delegate_work 并在 wait_for 数组中填入前置事项的 matterId（或 latestTaskId，来自【当前事项列表】）。系统会自动将其登记为等待步骤，并在前置成功完成后自动启动新会话且带入前置结果；若属于同一事项后续则用 action=\"continue\" + matter_id，若为独立后续目标则用 action=\"start\"。",
       "查询进展只依据【当前事项列表】、回执和 read_session 的真实内容，绝不编造。同时给出自然简短的 reply 回执。",
     );
     // Seed only conversational turns. Keep the user's own recent turns even if
@@ -1506,7 +1846,7 @@ async function sendLocal(
     if (namedChoice) extraPacket = { unresolvedRequest:namedChoice.text, candidateSessions:routePacket(route) };
     const progressId = reference ? referencedId(reference) : route.target?.id;
     const progress = !resume && !images.length && route.statusOnly && progressId
-      ? snapshot.tasks.find(t => t.id === progressId && (t.linked || t.phase === "starting")) : undefined;
+      ? snapshot.tasks.find(t => t.id === progressId && (t.linked || t.phase === "starting" || t.phase === "queued")) : undefined;
     const hasAgyPresets = (state.settings?.terminalMenuItems ?? []).some(m => m.mode === "antigravity");
     if (!resume && !override && localBots() && state.antigravityAccounts === null && (hasAgyPresets || /反重力|antigravity|agy/i.test(input))) {
       await bounded(refreshAntigravityAccounts(), 1500, "").catch(() => {});
@@ -1523,7 +1863,7 @@ async function sendLocal(
     const explicitFollowTarget = (route.follows ? (route.target || reference) : undefined)
       ?? (reference?.kind === "task" ? reference : undefined)
       ?? activePrevFollowTarget;
-    const explicitFollowUp = !!requested && explicitSwitchLead && !!explicitFollowTarget;
+    const explicitFollowUp = !!requested && explicitSwitchLead && !!explicitFollowTarget && !hasWaitForCompletionIntent(input);
     const clarificationTask = quoted?.askForm && (quoted.task || quoted.topicTask)
       ? snapshot.tasks.find(t => t.id === (quoted.task || quoted.topicTask)) : undefined;
     const clarificationExecutorReply = !resume && !override && !!clarification && !forbidsDelegation(input) && !!(reqResolution.executor || reqResolution.ambiguity);
@@ -1537,7 +1877,7 @@ async function sendLocal(
       checkTurn();
       const current = bots().find(b => b.id === id);
       const work = current?.tasks.find(t => t.id === progress.id) ?? progress;
-      if (work.after !== progress.after || (work.phase !== progress.phase && !active(work))) {
+      if (work.after !== progress.after || (work.phase !== progress.phase && !active(work) && !queued(work))) {
         await edit(id, b => {
           if (b.pending !== request) return false;
           delete b.pending;
@@ -1546,10 +1886,22 @@ async function sendLocal(
         });
         return true;
       }
-      const detail = work.lastReceipt?.phase === work.phase ? work.lastReceipt.result : work.question || work.attention;
+      const detail = work.phase === "queued"
+        ? (work.waitForTitles?.length ? `正在等待「${work.waitForTitles.join("、")}」完成后自动开始` : "正在等待前置任务完成后自动开始")
+        : work.lastReceipt?.phase === work.phase ? work.lastReceipt.result : work.question || work.attention;
       decision = { action:"chat", title:"", reply:`「${publicText(work.title)}」${phases[work.phase]}${detail ? "。"+publicText(detail) : "。"}` };
     } else if (clarificationExecutorReply && original) {
       // User answered an executor/account clarification card -> dispatch immediately with their choice!
+      const waitIds = hasWaitForCompletionIntent(original.text)
+        ? (() => {
+            const isPending = (t: Task) => active(t) || queued(t) || (t.phase === "waiting" && !t.answeredBy);
+            if (clarificationTask && isPending(clarificationTask)) return [clarificationTask.id];
+            const pending = workMatters(snapshot.tasks)
+              .map(m => [...m.tasks].reverse().find(isPending))
+              .filter((t): t is Task => !!t);
+            return pending.length === 1 ? [pending[0].id] : undefined;
+          })()
+        : undefined;
       if (clarificationTask) {
         decision = {
           action: "continue",
@@ -1559,6 +1911,7 @@ async function sendLocal(
           stepTitle: excerpt(original.text, 56),
           brief: excerpt(original.text, 1200),
           executorHint: input,
+          ...(waitIds?.length ? { waitFor: waitIds } : {}),
         };
       } else {
         decision = {
@@ -1566,6 +1919,7 @@ async function sendLocal(
           title: excerpt(original.text, 56),
           brief: excerpt(original.text, 1200),
           executorHint: input,
+          ...(waitIds?.length ? { waitFor: waitIds } : {}),
         };
       }
     } else if (explicitFollowUp && explicitFollowTarget) {
@@ -1582,6 +1936,9 @@ async function sendLocal(
         title: routeTarget.title,
         threadId: routeTarget.id,
         resolved: routeTarget,
+        ...(hasWaitForCompletionIntent(choice.text) && routeTarget.kind === "task"
+          ? { waitFor: [routeTarget.id] }
+          : {}),
       };
     } else {
       checkTurn();
@@ -1620,7 +1977,7 @@ async function sendLocal(
     if (decision.action !== "chat") setBotBrainLive(id, { phase: "正在核对工作会话…" });
     // Skip redundant second-LLM check when the brain already emitted structured Dot dispatch metadata
     // (stepTitle / reply / explicit title) — the brain already saw the full live matters digest.
-    const hasStructuredDispatch = decision.action === "start" && !!(decision.stepTitle || decision.reply || (decision.title && decision.title !== input.slice(0, 56)));
+    const hasStructuredDispatch = decision.action === "start" && !!(decision.stepTitle || decision.reply || decision.waitFor?.length || (decision.title && decision.title !== input.slice(0, 56)));
     if (decision.action === "start" && !hasStructuredDispatch && !images.length && !reference?.id && !override) {
       decision = await checkNewGoal(decision, snapshot, request, input, route, async context => {
         // This is a tool-free fallback. A slow reviewer must not hold the
@@ -1679,7 +2036,7 @@ async function sendLocal(
             ? workMatters(bot.tasks).find(m => m.id === reply.matterId || m.tasks.some(t => t.id === reply.matterId))?.tasks.at(-1)?.id
             : undefined;
           const topic = askMatterTask ?? (reference ? referencedId(reference) : route.target?.id);
-          if (topic && bot.tasks.some(task => task.id === topic && (task.linked || task.phase === "starting"))) {
+          if (topic && bot.tasks.some(task => task.id === topic && (task.linked || task.phase === "starting" || task.phase === "queued"))) {
             entry.topicTask = topic;
             lastLine.topicTask = topic;
           }
@@ -1800,7 +2157,7 @@ async function serve(a: Action) {
     case "tasks": return earlier(b, a.kind, a.before);
     case "memory": return memoryPage(b, a.search, a.offset);
     case "remove": return removeLocal(a.id, a.revision);
-    case "cancel": throw Error("请打开原工作会话停止工作。");
+    case "cancel": return cancelQueuedLocal(a.id, a.task, a.revision);
 
     case "send": {
       if (typeof a.request !== "string" || !requestPattern.test(a.request) ||
@@ -2013,6 +2370,7 @@ async function reconcile(id: string, snapshot: Task) {
   if (completedBg) {
     void maybeExtractMemories(id, snapshot.request, completedBg.userText, completedBg.answer);
   }
+  void advanceQueuedTasks(id);
 }
 
 // Resume observation only. Never resubmit the user's prompt to the model.
@@ -2066,6 +2424,9 @@ export function watchBots() {
         checking.add(task.id);
         void reconcile(bot.id, task).catch(e => console.warn("Bot 工作核对失败", e))
           .finally(() => checking.delete(task.id));
+      }
+      if (bot.tasks.some(queued)) {
+        void advanceQueuedTasks(bot.id).catch(e => console.warn("Bot 等待步骤推进失败", e));
       }
     }
     if (!disposed) timer = window.setTimeout(poll, 1200);
@@ -2129,5 +2490,5 @@ export function watchBots() {
       if (disposed) { off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); return; }
       void poll();
   }).catch(notifyError);
-  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); activeTurnCancels.clear(); runningIdlePolls.clear(); setBrainLive({}); off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); payloads.clear(); };
+  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); activeTurnCancels.clear(); runningIdlePolls.clear(); launchingQueued.clear(); queuedImages.clear(); setBrainLive({}); off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); payloads.clear(); };
 }

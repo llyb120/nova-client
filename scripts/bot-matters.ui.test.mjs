@@ -328,7 +328,297 @@ try {
   assert.match(manualStopCheck.firstBrainPrompt, /【任务状态变更（重要）】[\s\S]*错误打开的任务/, "existing brain receives one-time notice that the task was stopped");
   assert.doesNotMatch(manualStopCheck.secondBrainPrompt, /错误打开的任务/, "subsequent turns must completely forget the manually stopped wrong task");
 
+  // Wait-step support: "先做A -> 等A完成了做B -> 等B完成了做C", plus failure cascade & UI cancel-wait.
+  await page.setViewportSize({ width: 1400, height: 860 });
+  const waitFlow = await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts");
+    const api = window.__TAURI_INTERNALS__, base = api.invoke;
+    const brains = new Map();
+    const heldWork = new Map();
+    const dispatchedPrompts = new Map();
+    const completeWork = (threadId, answer) => {
+      const entry = heldWork.get(threadId);
+      if (!entry) return;
+      entry.running = false;
+      entry.report = { id: 2, reason: "end_turn", answer };
+    };
+    const thirdId = crypto.randomUUID();
+    await rt.createBot("等待测试机", thirdId);
+    const initRev = rt.bots().find(b => b.id === thirdId).revision;
+    await rt.saveBot({
+      name: "等待测试机",
+      remember: false,
+      profile: { cwd: "/synthetic", freshScratch: false, roam: null, quote: "", agentKind: "lyra", model: "test/worker", mode: "build", reasoningEffort: "" },
+    }, thirdId, initRev);
+    api.invoke = async (cmd, a = {}) => {
+      if (cmd === "create_thread" && a.botBrain) {
+        const t = await base(cmd, a);
+        brains.set(t.id, t);
+        return structuredClone(t);
+      }
+      if (cmd === "get_thread" && brains.has(a.threadId)) return structuredClone(brains.get(a.threadId));
+      if (cmd === "create_thread" && a.botLink) {
+        heldWork.set(a.botLink.requestId, { running: true, report: null });
+        return base(cmd, a);
+      }
+      if (cmd === "send_prompt" && brains.has(a.threadId)) {
+        const t = brains.get(a.threadId);
+        const input = a.text.split("【用户消息】\n").at(-1);
+        const push = item => t.items.push({ id: t.items.length + 1, ...item });
+        push({ type: "user", text: a.text });
+        const botNow = rt.bots().find(b => b.id === thirdId);
+        const lastTask = botNow?.tasks.at(-1);
+        if (input === "帮我先做步骤A") {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "start", title: "联调步骤A", step_title: "执行步骤A", executor_hint: "test/worker", reply: "已开始步骤A。" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else if (input === "等A完成了做B") {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: {
+            action: "continue",
+            matter_id: lastTask?.matter?.id || lastTask?.id,
+            step_title: "执行步骤B",
+            wait_for: [lastTask?.matter?.id || lastTask?.id],
+            executor_hint: "test/worker",
+            prompt: "基于步骤A的结果执行步骤B",
+            reply: "好的，等步骤A完成后自动做步骤B。",
+          } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else if (input === "等B完成了做C") {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: {
+            action: "continue",
+            matter_id: lastTask?.matter?.id || lastTask?.id,
+            step_title: "执行步骤C",
+            wait_for: [lastTask?.id],
+            executor_hint: "test/worker",
+            prompt: "基于步骤B的结果执行步骤C",
+            reply: "好的，等步骤B完成后自动做步骤C。",
+          } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else if (input === "启动任务D") {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "start", title: "任务D", step_title: "任务D", executor_hint: "test/worker" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else if (input === "等任务D完成了做E") {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: {
+            action: "start",
+            title: "任务E",
+            step_title: "任务E",
+            wait_for: [lastTask?.id],
+            executor_hint: "test/worker",
+            prompt: "执行任务E",
+          } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else {
+          push({ type: "assistant", text: "收到。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        }
+        return;
+      }
+      if (cmd === "send_prompt" && heldWork.has(a.threadId)) {
+        dispatchedPrompts.set(a.threadId, a.text);
+        return base(cmd, a);
+      }
+      if (cmd === "bot_work_status" && heldWork.has(a.threadId)) {
+        const st = heldWork.get(a.threadId);
+        return { running: st.running, cursor: st.report ? 2 : 0, target: { agentKind: "lyra", model: "test/worker" }, confirmed: "test/worker", report: st.report };
+      }
+      return base(cmd, a);
+    };
+    const waitUntil = async (fn, label = "", timeout = 5000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeout) {
+        if (fn()) return;
+        await new Promise(r => setTimeout(r, 40));
+      }
+      const snap = rt.bots().find(b => b.id === thirdId);
+      throw new Error(`waitUntil timeout (${label}): ` + JSON.stringify({
+        pending: snap?.pending,
+        tasks: snap?.tasks.map(t => ({ id: t.id, title: t.title, phase: t.phase, dependsOn: t.dependsOn })),
+        lastLines: snap?.lines.slice(-4).map(l => ({ role: l.role, text: l.text })),
+      }));
+    };
+    try {
+      rt.select(thirdId);
+      const reqA = crypto.randomUUID();
+      await rt.send(thirdId, "帮我先做步骤A", undefined, reqA);
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqA)?.phase === "running", "A running");
+
+      const reqB = crypto.randomUUID();
+      await rt.send(thirdId, "等A完成了做B", undefined, reqB);
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqB)?.phase === "queued");
+
+      const reqC = crypto.randomUUID();
+      await rt.send(thirdId, "等B完成了做C", undefined, reqC);
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqC)?.phase === "queued");
+
+      const beforeFinishA = {
+        aPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqA)?.phase,
+        bPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqB)?.phase,
+        cPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqC)?.phase,
+        bPromptExists: dispatchedPrompts.has(reqB),
+        cPromptExists: dispatchedPrompts.has(reqC),
+      };
+
+      // Finish A -> B wakes up automatically with A's output, while C stays queued waiting on B!
+      completeWork(reqA, "结果：A已完成并产出关键指标42\n验证：已核实");
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqB)?.phase === "running");
+      const whileBRunning = {
+        aPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqA)?.phase,
+        bPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqB)?.phase,
+        cPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqC)?.phase,
+        bPrompt: dispatchedPrompts.get(reqB) || "",
+      };
+
+      // Finish B -> C wakes up automatically with B's output!
+      completeWork(reqB, "结果：B已处理指标42\n验证：已核实");
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqC)?.phase === "running");
+      const whileCRunning = {
+        bPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqB)?.phase,
+        cPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqC)?.phase,
+        cPrompt: dispatchedPrompts.get(reqC) || "",
+      };
+      completeWork(reqC, "结果：C已完成\n验证：已核实");
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqC)?.phase === "done");
+
+      // Failure/cancel guard: if D fails, waiting task E is automatically cancelled and never launches!
+      const reqD = crypto.randomUUID();
+      await rt.send(thirdId, "启动任务D", undefined, reqD);
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqD)?.phase === "running");
+      const reqE = crypto.randomUUID();
+      await rt.send(thirdId, "等任务D完成了做E", undefined, reqE);
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqE)?.phase === "queued");
+      const dEntry = heldWork.get(reqD);
+      dEntry.running = false;
+      dEntry.report = { id: 2, reason: "cancelled", answer: "" };
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqE)?.phase === "cancelled");
+      const blockedE = {
+        dPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqD)?.phase,
+        ePhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqE)?.phase,
+        eLaunched: dispatchedPrompts.has(reqE),
+      };
+
+      // User can also click "取消等待" directly without stopping prerequisite.
+      const reqG = crypto.randomUUID();
+      await rt.send(thirdId, "启动任务D", undefined, reqG);
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqG)?.phase === "running");
+      const reqH = crypto.randomUUID();
+      await rt.send(thirdId, "等任务D完成了做E", undefined, reqH);
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqH)?.phase === "queued");
+      await rt.cancelQueuedTask(thirdId, reqH);
+      const afterManualCancelWait = {
+        gPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqG)?.phase,
+        hPhase: rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqH)?.phase,
+        hLaunched: dispatchedPrompts.has(reqH),
+      };
+      completeWork(reqG, "结果：G已完成\n验证：已核实");
+      await waitUntil(() => rt.bots().find(b => b.id === thirdId)?.tasks.find(t => t.id === reqG)?.phase === "done");
+
+      return { thirdId, beforeFinishA, whileBRunning, whileCRunning, blockedE, afterManualCancelWait };
+    } finally {
+      api.invoke = base;
+    }
+  });
+
+  assert.equal(waitFlow.beforeFinishA.aPhase, "running", "A must keep running when B waits on A");
+  assert.equal(waitFlow.beforeFinishA.bPhase, "queued", "B must wait in queued phase");
+  assert.equal(waitFlow.beforeFinishA.cPhase, "queued", "C must wait in queued phase");
+  assert.equal(waitFlow.beforeFinishA.bPromptExists, false, "B must not launch before A finishes");
+  assert.equal(waitFlow.beforeFinishA.cPromptExists, false, "C must not launch before B finishes");
+  assert.equal(waitFlow.whileBRunning.aPhase, "done");
+  assert.equal(waitFlow.whileBRunning.bPhase, "running");
+  assert.equal(waitFlow.whileBRunning.cPhase, "queued", "C stays queued while B is still running");
+  assert.match(waitFlow.whileBRunning.bPrompt, /关键指标42/, "B receives A's completed output");
+  assert.equal(waitFlow.whileCRunning.bPhase, "done");
+  assert.equal(waitFlow.whileCRunning.cPhase, "running");
+  assert.match(waitFlow.whileCRunning.cPrompt, /处理指标42/, "C receives B's completed output");
+  assert.equal(waitFlow.blockedE.dPhase, "cancelled");
+  assert.equal(waitFlow.blockedE.ePhase, "cancelled", "cancelled prerequisite must cancel waiting step");
+  assert.equal(waitFlow.blockedE.eLaunched, false, "waiting step must never launch when prerequisite fails/cancels");
+  assert.equal(waitFlow.afterManualCancelWait.gPhase, "running", "cancelling queued wait must not stop running prerequisite");
+  assert.equal(waitFlow.afterManualCancelWait.hPhase, "cancelled");
+  assert.equal(waitFlow.afterManualCancelWait.hLaunched, false);
+
+  // Layout regression test: wide Markdown tables with Windows file:/// links inside narrow split Bot pane
+  // (matching ~700px total panel width -> ~360px chat column) must stay strictly inside the bubble without
+  // horizontal chat overflow or 1-char vertical column collapse.
+  await page.setViewportSize({ width: 760, height: 820 });
+  const layoutCheck = await page.evaluate(async (secondId) => {
+    const rt = await import("/src/bots/runtime.ts");
+    rt.select(secondId);
+    await new Promise(r => setTimeout(r, 80));
+    const current = structuredClone(rt.bots().find(x => x.id === secondId));
+    const { lines: _ignored, ...body } = current;
+    const expected = current.revision;
+    body.revision = expected + 1;
+    const msgId = crypto.randomUUID();
+    const md = [
+      "以下为本机 nova 与 vega 相关目录统计：",
+      "",
+      "| 目录路径 | 项目类型 | 文件数 | 说明与状态 |",
+      "| --- | --- | --- | --- |",
+      "| [D:\\code\\nova-client-jev-ab-92a5740](file:///D:/code/nova-client-jev-ab-92a5740) | nova | 1248 | 这是用于联调验证和排查样式问题的工作目录副本 |",
+      "| [D:\\code\\nova-client-lyra-removal-review](file:///D:/code/nova-client-lyra-removal-review) | nova | 986 | 长期保留用于对比历史提交与重构差异 |",
+    ].join("\n");
+    await window.nativeBotStore({
+      kind: "commit",
+      id: secondId,
+      expected,
+      body,
+      changes: [],
+      append: [{ id: msgId, role: "assistant", text: md, at: Date.now() }],
+      wake: false,
+    });
+    rt.select(secondId);
+    await new Promise(r => setTimeout(r, 200));
+    const hist = document.querySelector(".bot-history");
+    const row = document.querySelector(`[data-line-id="${msgId}"]`);
+    const bubble = row?.querySelector(".bot-assistant");
+    const actions = row?.querySelector(".bot-msg-actions");
+    const tableWrap = bubble?.querySelector(".md-table-wrap");
+    const table = bubble?.querySelector("table");
+    const firstBodyRow = table?.querySelector("tbody tr");
+    const fileBtn = table?.querySelector("button.md-file-ref");
+    return {
+      histScrollWidth: hist?.scrollWidth ?? 0,
+      histClientWidth: hist?.clientWidth ?? 0,
+      bubbleRight: bubble?.getBoundingClientRect().right ?? 0,
+      tableRight: tableWrap?.getBoundingClientRect().right ?? 0,
+      tableScrollWidth: tableWrap?.scrollWidth ?? 0,
+      tableClientWidth: tableWrap?.clientWidth ?? 0,
+      actionsLeft: actions?.getBoundingClientRect().left ?? 0,
+      rowHeight: firstBodyRow?.getBoundingClientRect().height ?? 0,
+      fileBtnWidth: fileBtn?.getBoundingClientRect().width ?? 0,
+      fileBtnHeight: fileBtn?.getBoundingClientRect().height ?? 0,
+    };
+  }, switchCheck.secondId);
+  assert.ok(
+    layoutCheck.histScrollWidth <= layoutCheck.histClientWidth + 1,
+    `bot-history must never overflow horizontally: ${JSON.stringify(layoutCheck)}`,
+  );
+  assert.ok(
+    layoutCheck.tableRight <= layoutCheck.bubbleRight + 1,
+    `markdown table must stay inside assistant bubble: ${JSON.stringify(layoutCheck)}`,
+  );
+  assert.ok(
+    layoutCheck.tableScrollWidth > layoutCheck.tableClientWidth,
+    `wide table inside narrow bubble should scroll horizontally inside itself: ${JSON.stringify(layoutCheck)}`,
+  );
+  assert.ok(
+    layoutCheck.actionsLeft >= layoutCheck.bubbleRight - 1,
+    `assistant bubble must not overlap action buttons: ${JSON.stringify(layoutCheck)}`,
+  );
+  assert.ok(
+    layoutCheck.rowHeight > 20 && layoutCheck.rowHeight < 70,
+    `table row must remain compact (2 lines max, no vertical tower): ${JSON.stringify(layoutCheck)}`,
+  );
+  assert.ok(
+    layoutCheck.fileBtnWidth > 0 && layoutCheck.fileBtnWidth <= 190 && layoutCheck.fileBtnHeight < 36,
+    `md-file-ref inside table cell must render as compact bounded chip: ${JSON.stringify(layoutCheck)}`,
+  );
+  if (process.env.BOT_LAYOUT_SCREENSHOT) {
+    await page.locator(".bot-panel").screenshot({ path: process.env.BOT_LAYOUT_SCREENSHOT });
+  }
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
   console.log("PASS manual stop updates Bot matter immediately and stops listing cancelled task on subsequent turns");
+  console.log("PASS wait-step chaining (A -> B -> C), failure blocking, cancel-wait, and markdown table layout");
 } finally {store.close();await browser?.close();await server.close();}

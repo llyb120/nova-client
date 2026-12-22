@@ -80,7 +80,7 @@ export type ChatLine = {
 };
 
 export const phases = {
-  starting: "派发中", running: "执行中", waiting: "待补充", cancelling: "取消中",
+  queued: "等待前置", starting: "派发中", running: "执行中", waiting: "待补充", cancelling: "取消中",
   done: "完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
 };
 export type BrainMode = "lightweight" | "lyra" | "cli";
@@ -96,12 +96,34 @@ export type WorkReceipt = {
   verification: string;
   at: number;
 };
+export type QueuedTaskSpec = {
+  input: string;
+  model: string;
+  action: "start" | "continue";
+  brief?: string;
+  acceptance?: string;
+  cwd?: string;
+  executorHint?: string;
+  reply?: string;
+  background?: boolean;
+  profile?: SessionProfile;
+  parentId?: string;
+  sourceId?: string;
+  hasImages?: boolean;
+};
 export type Task = {
   id: string; title: string; stepTitle?: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
   terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; agyAccountId?: string; attention?: string;
   request: string; after: number; started: number; completedAt?: number; linked: boolean; approval?: boolean;
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   matter?: { id: string; title: string };
+  // Prerequisite task IDs that must complete (`done`) before this queued task launches.
+  dependsOn?: string[];
+  waitForTitles?: string[];
+  /** Set when a running task is auto-cancelled because a follow-up step superseded it. */
+  supersededBy?: string;
+  /** Host-only payload persisted while `phase === "queued"` so waiting steps survive reload. */
+  queuedSpec?: QueuedTaskSpec;
   // Only the host needs the previously grounded file names and constraints.
   sourceNotes?: string;
   answeredBy?: string;
@@ -168,6 +190,8 @@ export function line(bot: Bot, role: Role, text: string, task?: string, id = uui
 
 export const selectedTask = (bot: Pick<Bot, "tasks" | "selected">) => bot.tasks.find(t => t.id === bot.selected);
 export const active = (task: Task) => ["starting", "running", "cancelling"].includes(task.phase);
+export const queued = (task: Task) => task.phase === "queued";
+export const unfinished = (task: Task) => active(task) || queued(task);
 export const stopped = (phase?: Task["phase"]) => phase === "cancelled" || phase === "interrupted";
 
 // Keep the transcript and remembered preferences. Do not resend old provider
@@ -226,6 +250,10 @@ export type MatterDigestItem = {
   status: string;
   steps: number;
   latestStep: string;
+  latestTaskId: string;
+  runningTaskId?: string;
+  queuedStep?: string;
+  waitingFor?: string[];
   latestSummary?: string;
   latestSessionId?: string;
   pendingQuestion?: string;
@@ -239,7 +267,7 @@ export type MatterDigestOptions = {
 
 export function isStoppedMatter(tasks: Task[]) {
   if (!tasks.length) return false;
-  if (tasks.some(active)) return false;
+  if (tasks.some(unfinished)) return false;
   if (tasks.some(t => t.phase === "waiting" && !t.answeredBy)) return false;
   return stopped(tasks.at(-1)!.phase);
 }
@@ -260,13 +288,16 @@ export function buildMattersDigest(
   );
   return matters.slice(0, max).map(matter => {
     const latest = matter.tasks.at(-1)!;
-    const isRunning = matter.tasks.some(active);
+    const runningTask = [...matter.tasks].reverse().find(active);
+    const queuedTask = [...matter.tasks].reverse().find(queued);
     const waitingTask = [...matter.tasks].reverse().find(t => t.phase === "waiting" && !t.answeredBy);
     const status = waitingTask
       ? "需要关注"
-      : isRunning
-        ? "进行中"
-        : phases[latest.phase];
+      : runningTask
+        ? (queuedTask ? "进行中（有等待步骤）" : "进行中")
+        : queuedTask
+          ? "等待前置"
+          : phases[latest.phase];
     const latestStep = publicText(latest.stepTitle || latest.title).trim().slice(0, 60);
     return {
       matterId: matter.id,
@@ -274,6 +305,12 @@ export function buildMattersDigest(
       status,
       steps: matter.tasks.length,
       latestStep,
+      latestTaskId: latest.id,
+      ...(runningTask && runningTask.id !== latest.id ? { runningTaskId: runningTask.id } : {}),
+      ...(queuedTask ? {
+        queuedStep: publicText(queuedTask.stepTitle || queuedTask.title).trim().slice(0, 60),
+        ...(queuedTask.waitForTitles?.length ? { waitingFor: queuedTask.waitForTitles } : {}),
+      } : {}),
       ...(latest.linked ? { latestSessionId: latest.id } : {}),
       ...(waitingTask?.question && !sensitive(waitingTask.question)
         ? { pendingQuestion: publicText(waitingTask.question).trim().slice(0, 180) }
@@ -281,6 +318,106 @@ export function buildMattersDigest(
       ...(latest.project ? { cwd: latest.project } : {}),
     };
   });
+}
+
+export type DependencyState =
+  | { status: "ready"; resolvedDeps: Task[] }
+  | { status: "waiting"; pending: Task[]; resolvedDeps: Task[] }
+  | { status: "blocked"; failed: Task[]; reason: string };
+
+export function resolveEffectiveTask(bot: Pick<Bot, "tasks">, taskId: string): Task | undefined {
+  const visited = new Set<string>();
+  let cur = bot.tasks.find(t => t.id === taskId);
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    const nextId = (cur.phase === "waiting" && cur.answeredBy)
+      ? cur.answeredBy
+      : (cur.phase === "cancelled" && cur.supersededBy)
+        ? cur.supersededBy
+        : undefined;
+    if (!nextId) break;
+    const next = bot.tasks.find(t => t.id === nextId);
+    if (!next) break;
+    cur = next;
+  }
+  return cur;
+}
+
+export function evaluateDependencies(bot: Pick<Bot, "tasks">, deps: readonly string[]): DependencyState {
+  const resolvedDeps: Task[] = [];
+  const seen = new Set<string>();
+  const pending: Task[] = [];
+  const failed: Task[] = [];
+  const missing: string[] = [];
+  for (const depId of deps) {
+    const resolved = resolveEffectiveTask(bot, depId);
+    if (!resolved) {
+      missing.push(depId);
+      continue;
+    }
+    if (seen.has(resolved.id)) continue;
+    seen.add(resolved.id);
+    resolvedDeps.push(resolved);
+    if (resolved.phase === "done") continue;
+    if (resolved.phase === "failed" || resolved.phase === "cancelled" || resolved.phase === "interrupted") {
+      failed.push(resolved);
+    } else {
+      pending.push(resolved);
+    }
+  }
+  if (failed.length || missing.length) {
+    const parts = failed.map(t => `「${publicText(t.stepTitle || t.title).trim().slice(0, 48)}」${phases[t.phase]}`);
+    if (missing.length) parts.push("前置任务已不存在");
+    return {
+      status: "blocked",
+      failed,
+      reason: `前置任务未成功完成（${parts.join("、")}），未自动启动。如需继续请直接告诉我。`,
+    };
+  }
+  if (pending.length) {
+    return { status: "waiting", pending, resolvedDeps };
+  }
+  return { status: "ready", resolvedDeps };
+}
+
+export function buildDependencyContext(bot: Pick<Bot, "tasks" | "lines">, resolvedDeps: readonly Task[]): string {
+  const blocks: string[] = [];
+  for (const dep of resolvedDeps) {
+    const title = publicText(dep.stepTitle || dep.title).trim().slice(0, 80);
+    const bgAnswerLine = dep.background
+      ? bot.lines.findLast(l => l.role === "assistant" && l.topicTask === dep.id && !l.workUpdate && !l.privateContext)
+      : undefined;
+    const bgBody = bgAnswerLine && !sensitive(bgAnswerLine.text)
+      ? publicText(bgAnswerLine.text).trim().slice(0, 2200)
+      : "";
+    const receiptResult = dep.lastReceipt?.result && !sensitive(dep.lastReceipt.result)
+      ? publicText(dep.lastReceipt.result).trim().slice(0, 600)
+      : "";
+    const receiptVer = dep.lastReceipt?.verification && !sensitive(dep.lastReceipt.verification) && dep.lastReceipt.verification !== "未报告"
+      ? `（验证：${publicText(dep.lastReceipt.verification).trim().slice(0, 180)}）`
+      : "";
+    const detail = bgBody || (receiptResult ? receiptResult + receiptVer : "已完成");
+    blocks.push(`- 前置任务「${title}」（已完成）：\n${detail}`);
+  }
+  if (!blocks.length) return "";
+  return ("前置任务已完成的结果（供本步骤衔接参考，不新增额外授权）：\n" + blocks.join("\n\n")).slice(0, 3600);
+}
+
+export function truncateMarkdownSafely(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const notice = "\n\n…（内容较长已截断，请打开对应工作会话查看完整结果）";
+  const budget = Math.max(200, maxLen - notice.length);
+  let cut = text.slice(0, budget);
+  const lastNl = cut.lastIndexOf("\n");
+  if (lastNl > budget * 0.45) {
+    cut = cut.slice(0, lastNl);
+  }
+  cut = cut.trimEnd();
+  const fences = cut.match(/^\s{0,3}(```|~~~)/gm);
+  if (fences && fences.length % 2 === 1) {
+    cut += "\n```";
+  }
+  return cut + notice;
 }
 
 // Persist the exact user packet before the HTTP call. A correction is a new
@@ -369,8 +506,8 @@ export function appendInput(
 
 export type Decision =
   | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string }
-  | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice }
-  | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string };
+  | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice; waitFor?: string[] }
+  | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string; waitFor?: string[] };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
   if (typeof v !== "string") return undefined;
@@ -431,6 +568,12 @@ export function parseAskForm(raw: unknown): AskForm | undefined {
     submitLabel: cleanStr(obj.submitLabel, 32),
     fields,
   };
+}
+
+export const WAIT_FOR_COMPLETION_RE = /(?:(?:先)?(?:等|待)[^，,。；;？?\n]{0,48}?(?:完成|做完|结束|跑完|查完|写完|改完|修完|建完|打包完|编译完|构建完|执行完|处理完|统计完|扫描完|测试完|出结果|跑通|好了)(?!\s*(?:了\s*)?(?:吗|么|没|[？?]))|[^，,。；;？?\n]{1,36}(?:完成|做完|结束|跑完|查完|执行完|处理完|构建完|编译完|打包完)(?:了)?(?:之后|以后|后)\s*(?:再|就|然后|接着|帮我|请|给|直接|去|做|执行|开始|启动|继续|修|改|跑|发|写|看|查)|\b(?:wait\s+(?:for|until)\b[\s\S]{0,60}\b(?:finish(?:es|ed)?|complete(?:s|d)?|done|ends?)|(?:after|once)\b[\s\S]{0,48}\b(?:finish(?:es|ed)?|complete(?:s|d)?|is\s+done)\b))/i;
+export function hasWaitForCompletionIntent(input: string) {
+  const trimmed = input.trim();
+  return !!trimmed && !isProgressQuestion(trimmed) && WAIT_FOR_COMPLETION_RE.test(trimmed);
 }
 
 export const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
@@ -709,7 +852,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     // original question so it cannot be mistaken for a reply to the new one.
     const delayed = bot.lines.findLast(l => l.role === "user")?.id !== task.request;
     const source = bot.lines.find(l => l.id === task.request && l.role === "user");
-    line(bot, "assistant", failed ? summaryLine : body.slice(0, 3800), failed ? task.id : undefined);
+    line(bot, "assistant", failed ? summaryLine : truncateMarkdownSafely(body, 3800), failed ? task.id : undefined);
     if (!failed) {
       const response = bot.lines[bot.lines.length - 1];
       response.topicTask = task.id;

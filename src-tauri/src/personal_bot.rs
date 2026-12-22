@@ -938,7 +938,7 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
                 let mut payload = json!({
                     "id": id,
                     "reason": stop_reason,
-                    "answer": answer.chars().take(4000).collect::<String>(),
+                    "answer": answer.chars().take(4400).collect::<String>(),
                 });
                 if !error.is_empty() {
                     payload["error"] = json!(error.chars().take(400).collect::<String>());

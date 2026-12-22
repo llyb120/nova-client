@@ -394,3 +394,168 @@ test("stopped/cancelled matters are excluded from active digest, implicit focus,
   );
   assert.equal(blockedAssistantQuote.action, "chat");
 });
+
+test("wait_for steps resolve explicit/inferred prerequisites, evaluate dependencies, and truncate markdown safely", async () => {
+  const {
+    buildDependencyContext,
+    buildMattersDigest,
+    evaluateDependencies,
+    hasWaitForCompletionIntent,
+    truncateMarkdownSafely,
+  } = await import("../src/bots/conversation.ts");
+
+  // 1. Natural wait-for-completion intent detection (positive & negative)
+  for (const text of [
+    "等A完成了做B",
+    "等 A 完成再做 B",
+    "等它跑完后帮我改一下",
+    "等刚才那个查完之后整理成文档",
+    "编译完成后再帮我提交",
+    "wait until A finishes then do B",
+    "once A is done, run B",
+  ]) {
+    assert.equal(hasWaitForCompletionIntent(text), true, `should detect wait intent: ${text}`);
+  }
+  for (const text of [
+    "等一下再说",
+    "等这个完成了吗？",
+    "A 完成了没？",
+    "等待超时报错怎么修",
+    "帮我做B",
+  ]) {
+    assert.equal(hasWaitForCompletionIntent(text), false, `must not false-positive: ${text}`);
+  }
+
+  // 2. Explicit wait_for on separate-matter start does not merge into prerequisite matter
+  const taskA = {
+    ...own("task-a", "统计目录"),
+    request: "task-a",
+    started: 1000,
+    phase: "running",
+    matter: { id: "matter-a", title: "统计目录" },
+  };
+  const sepWait = resolveHandoff(
+    {
+      handoff: true,
+      packet: {
+        action: "start",
+        title: "整理发布说明",
+        step_title: "整理发布说明",
+        wait_for: ["matter-a"],
+        prompt: "根据统计目录结果整理发布说明",
+        reply: "好的，等统计目录完成后自动开始整理发布说明。",
+      },
+    },
+    { tasks: [taskA], lines: [line("user", "统计目录", { id: "task-a", topicTask: "task-a" }), line("user", "等统计目录完成了做整理发布说明", { id: "req-b" })] },
+    "req-b",
+    "等统计目录完成了做整理发布说明",
+    undefined,
+    buildRouting({ tasks: [taskA], lines: [line("user", "统计目录", { id: "task-a", topicTask: "task-a" })] }, "等统计目录完成了做整理发布说明"),
+  );
+  assert.equal(sepWait.action, "start");
+  assert.deepEqual(sepWait.waitFor, ["task-a"]);
+
+  // 3. Explicit wait_for on same-matter continue keeps matterId and attaches waitFor
+  const sameWait = resolveHandoff(
+    {
+      handoff: true,
+      packet: {
+        action: "continue",
+        matter_id: "matter-a",
+        step_title: "整理 Markdown",
+        wait_for: ["matter-a"],
+        prompt: "把结果整理成 Markdown",
+      },
+    },
+    { tasks: [taskA], lines: [line("user", "统计目录", { id: "task-a", topicTask: "task-a" }), line("user", "等A完成了做B", { id: "req-b2" })] },
+    "req-b2",
+    "等A完成了做B",
+    undefined,
+    buildRouting({ tasks: [taskA], lines: [line("user", "统计目录", { id: "task-a", topicTask: "task-a" })] }, "等A完成了做B"),
+  );
+  assert.equal(sameWait.action, "continue");
+  assert.equal(sameWait.matterId, "matter-a");
+  assert.deepEqual(sameWait.waitFor, ["task-a"]);
+
+  // 4. Host-side fallback infers waitFor when Brain omits wait_for on "等A完成了做B"
+  const inferredWait = resolveHandoff(
+    { handoff: true, packet: { action: "continue", matter_id: "matter-a", step_title: "做B", prompt: "做B" } },
+    { tasks: [taskA], lines: [line("user", "先做A", { id: "task-a", topicTask: "task-a" }), line("user", "等A完成了做B", { id: "req-b3" })] },
+    "req-b3",
+    "等A完成了做B",
+    undefined,
+    buildRouting({ tasks: [taskA], lines: [line("user", "先做A", { id: "task-a", topicTask: "task-a" })] }, "等A完成了做B"),
+  );
+  assert.equal(inferredWait.action, "continue");
+  assert.deepEqual(inferredWait.waitFor, ["task-a"]);
+
+  // 5. Unknown explicit wait_for fails closed
+  const badWait = resolveHandoff(
+    { handoff: true, packet: { action: "start", title: "做B", wait_for: ["nonexistent-id"] } },
+    { tasks: [taskA], lines: [line("user", "等不存在的任务完成了做B", { id: "req-bad" })] },
+    "req-bad",
+    "等不存在的任务完成了做B",
+    undefined,
+    buildRouting({ tasks: [taskA], lines: [] }, "等不存在的任务完成了做B"),
+  );
+  assert.equal(badWait.action, "chat");
+
+  // 6. Ambiguous multiple running tasks without explicit wait_for prompts user to pick
+  const taskX = { ...own("task-x", "任务X"), request: "task-x", started: 2000, phase: "running", matter: { id: "matter-x", title: "任务X" } };
+  const ambiguousWait = resolveHandoff(
+    { handoff: true, packet: { action: "start", title: "做B", prompt: "做B" } },
+    { tasks: [taskA, taskX], lines: [line("user", "等它完成了做B", { id: "req-amb" })] },
+    "req-amb",
+    "等它完成了做B",
+    undefined,
+    buildRouting({ tasks: [taskA, taskX], lines: [] }, "等它完成了做B"),
+  );
+  assert.equal(ambiguousWait.action, "chat");
+  assert.equal(ambiguousWait.choices?.length, 2);
+
+  // 7. evaluateDependencies follows answeredBy & supersededBy and blocks on cancelled/failed
+  const depA1 = { ...own("a1", "步骤A"), phase: "cancelled", supersededBy: "a2" };
+  const depA2 = { ...own("a2", "步骤A-重试"), phase: "waiting", answeredBy: "a3" };
+  const depA3 = { ...own("a3", "步骤A-最终"), phase: "running" };
+  assert.equal(evaluateDependencies({ tasks: [depA1, depA2, depA3] }, ["a1"]).status, "waiting");
+  depA3.phase = "done";
+  depA3.lastReceipt = { taskId: "a3", title: "步骤A-最终", phase: "done", result: "共找到 12 个目录", verification: "已核对", at: 3000 };
+  const ready = evaluateDependencies({ tasks: [depA1, depA2, depA3] }, ["a1"]);
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.resolvedDeps[0].id, "a3");
+  const depCtx = buildDependencyContext({ tasks: [depA1, depA2, depA3], lines: [] }, ready.resolvedDeps);
+  assert.match(depCtx, /共找到 12 个目录/);
+
+  const stoppedDep = { ...own("s1", "已停任务"), phase: "cancelled" };
+  const blocked = evaluateDependencies({ tasks: [stoppedDep] }, ["s1"]);
+  assert.equal(blocked.status, "blocked");
+  assert.match(blocked.reason, /已取消/);
+
+  // 8. buildMattersDigest reflects queued tasks clearly
+  const queuedB = {
+    ...own("task-b", "整理发布说明"),
+    request: "task-b",
+    started: 2500,
+    phase: "queued",
+    linked: false,
+    matter: { id: "matter-a", title: "统计目录" },
+    dependsOn: ["task-a"],
+    waitForTitles: ["统计目录"],
+  };
+  const digest = buildMattersDigest({ tasks: [taskA, queuedB] });
+  assert.equal(digest[0].status, "进行中（有等待步骤）");
+  assert.equal(digest[0].latestTaskId, "task-b");
+  assert.equal(digest[0].runningTaskId, "task-a");
+  assert.deepEqual(digest[0].waitingFor, ["统计目录"]);
+
+  // 9. truncateMarkdownSafely never chops a markdown link or leaves an unclosed code fence
+  const row = "| [D:\\code\\nova-client-lyra-removal-review](file:///D:/code/nova-client-lyra-removal-review) | nova | 正常 |\n";
+  const longTable = "| 目录 | 类型 | 状态 |\n| --- | --- | --- |\n" + row.repeat(50);
+  const truncated = truncateMarkdownSafely(longTable, 500);
+  assert.ok(truncated.length <= 500);
+  assert.doesNotMatch(truncated, /file:\/\/\/D:$/);
+  assert.match(truncated, /内容较长已截断/);
+  const longCode = "```ts\n" + "const x = 1234567890;\n".repeat(40) + "```";
+  const truncCode = truncateMarkdownSafely(longCode, 300);
+  assert.equal((truncCode.match(/^```/gm) || []).length % 2, 0, "code fences must stay balanced");
+});

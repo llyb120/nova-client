@@ -69,6 +69,8 @@ struct DispatchArgs {
     cwd: Option<String>,
     #[serde(default)]
     executor_hint: Option<String>,
+    #[serde(default)]
+    wait_for: Vec<String>,
 }
 
 impl DispatchArgs {
@@ -85,6 +87,8 @@ impl DispatchArgs {
                 .all(|s| !s.trim().is_empty() && s.chars().count() <= 240)
             && self.cwd.as_ref().is_none_or(|s| s.chars().count() <= 260)
             && self.executor_hint.as_ref().is_none_or(|s| s.chars().count() <= 80)
+            && self.wait_for.len() <= 6
+            && self.wait_for.iter().all(|s| !s.trim().is_empty() && s.chars().count() <= 120)
     }
 }
 
@@ -128,7 +132,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "将明确的实际工作（查代码/查文件/排查原因/写代码/修Bug/跑测试/执行命令/调研/导出等）派单到新开的独立工作会话执行。单独调用。若用户意图含糊请先 ask_user 不要盲目派单。仅当属于【当前事项列表】中某个未作废事项的同一具体目标时才填 action=\"continue\" 和对应 matter_id；新 Bug、新需求或上一项已被用户停止/取消时一律用 action=\"start\" 新建独立事项。请给出简洁的 title、step_title、清晰的 prompt 和一句自然简短的 reply 回执。只读调查直接回传完整答案用 delivery=\"answer\"。",
+            Self::Delegate => "将明确的实际工作（查代码/查文件/排查原因/写代码/修Bug/跑测试/执行命令/调研/导出等）派单到新开的独立工作会话执行。单独调用。若用户意图含糊请先 ask_user 不要盲目派单。仅当属于【当前事项列表】中某个未作废事项的同一具体目标时才填 action=\"continue\" 和对应 matter_id；新 Bug、新需求或上一项已被用户停止/取消时一律用 action=\"start\" 新建独立事项。当用户要求「等某任务完成后再做这件事」（如「等 A 完成了做 B」）时，必须调用 delegate_work 并在 wait_for 中填入前置事项的 matterId 或 latestTaskId（系统会自动等待前置完成且不中止前置任务，绝不要只口头答应）。请给出简洁的 title、step_title、清晰的 prompt 和一句自然简短的 reply 回执。只读调查直接回传完整答案用 delivery=\"answer\"。",
         }
     }
     fn schema(self) -> Value {
@@ -149,7 +153,8 @@ impl Kind {
                     "reply":{"type":"string","maxLength":600,"description":"立刻发给用户的一句自然简短回执，说明准备怎么查或怎么改。"},
                     "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，交付改动和验证结果。仅做只读调查并把完整答案发回聊天时用 answer。"},
                     "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
-                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/预设名/账号/模型（如 Codex、反重力、119 N哥、aj、llyb119）时填写；务必保留用户指定的具体预设名或账号名，不要泛化成「反重力」。"}
+                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/预设名/账号/模型（如 Codex、反重力、119 N哥、aj、llyb119）时填写；务必保留用户指定的具体预设名或账号名，不要泛化成「反重力」。"},
+                    "wait_for":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":120},"description":"当用户要求「等某任务/前置步骤完成后再做这件事」时，填入前置事项的 matterId 或 latestTaskId（来自【当前事项列表】）。填写后系统会登记为等待步骤、不中止前置任务，并在所有前置任务成功完成后自动启动并带入前置结果。"}
                 },"required":["action"],"additionalProperties":false})
             }
             Self::GitHead => {
@@ -728,8 +733,13 @@ mod tests {
             "step_title": "定位重复复核",
             "prompt": "检查复核逻辑并修复",
             "reply": "好的，我开个新会话查一下复核逻辑。",
-            "delivery": "report"
+            "delivery": "report",
+            "wait_for": ["m-1"]
         })).is_ok());
+        assert!(validate_action("delegate_work", &json!({
+            "action": "start",
+            "wait_for": ["   "]
+        })).is_err());
         assert!(validate_action("bash", &json!({"command":"echo"})).is_err());
     }
 

@@ -7,7 +7,7 @@ import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
-  available, botId, bots, change, closeBotPane, collapsed, createBot, creatingPane, directory, getBotLive, getBotView,
+  available, botId, bots, cancelQueuedTask, change, closeBotPane, collapsed, createBot, creatingPane, directory, getBotLive, getBotView,
   localBots, localDirectoryReady, storedUserLine, localUnread, loadLocalHistory, notifyError, openBotIds, openCreateBotPane, panel, removeBot,
   clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select, send, setBotId, setCollapsed,
   setCreatingPane, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
@@ -21,7 +21,7 @@ import {
 import { mobileNavOpen } from "../responsive";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import {
-  active, phases, sensitive, taskMatter, workMatters,
+  active, phases, queued, sensitive, taskMatter, unfinished, workMatters,
   type AskForm, type BotBrainConfig, type BrainMode, type ReplyTarget, type Task,
 } from "../bots/conversation";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
@@ -49,7 +49,7 @@ function botNeedsAttention(id: string) {
 
 function botHasRunning(id: string) {
   const b = getBotView(id);
-  return !!b?.pending || !!b?.inbox?.length || !!b?.tasks.some(active);
+  return !!b?.pending || !!b?.inbox?.length || !!b?.tasks.some(unfinished);
 }
 
 export function BotRail() {
@@ -650,6 +650,10 @@ function openQuestions(bot: View) {
 }
 
 function taskSummaryText(task: Task): string {
+  if (task.phase === "queued") {
+    const deps = task.waitForTitles?.filter(Boolean);
+    return deps?.length ? `等待「${deps.join("、")}」完成后自动开始` : "等待前置步骤完成后自动开始";
+  }
   if (task.question) return plainSnippet(task.question);
   if (task.lastReceipt?.result) return plainSnippet(task.lastReceipt.result);
   if (task.attention) return plainSnippet(task.attention);
@@ -665,7 +669,7 @@ function taskSummaryText(task: Task): string {
   return phases[task.phase];
 }
 
-type MatterStatusKind = "running" | "attention" | "done" | "cancelled" | "error";
+type MatterStatusKind = "running" | "queued" | "attention" | "done" | "cancelled" | "error";
 
 function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: MatterStatusKind } {
   const hasOpenAsk = openQuestions(bot).some(q => tasks.some(t => t.id === q.topicTask));
@@ -676,6 +680,9 @@ function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: M
   }
   if (tasks.some(active)) {
     return { label: "进行中", kind: "running" };
+  }
+  if (tasks.some(queued)) {
+    return { label: "等待前置", kind: "queued" };
   }
   const latest = tasks.at(-1)!;
   if (latest.phase === "failed" || latest.phase === "interrupted") {
@@ -735,7 +742,7 @@ function DotRightSidebar(props: {
     const q = search().trim().toLowerCase();
     return matters().filter(m => {
       const st = resolveMatterStatus(props.bot, m.tasks);
-      if (filter() === "active" && st.kind !== "running") return false;
+      if (filter() === "active" && st.kind !== "running" && st.kind !== "queued") return false;
       if (filter() === "waiting" && st.kind !== "attention") return false;
       if (filter() === "done" && st.kind !== "done" && st.kind !== "cancelled" && st.kind !== "error") return false;
       if (q) {
@@ -768,6 +775,7 @@ function DotRightSidebar(props: {
     const orderedSteps = createMemo(() => matter.tasks.slice().sort((a, b) => a.started - b.started));
     const firstStep = () => orderedSteps()[0];
     const latestStep = () => orderedSteps().at(-1)!;
+    const latestLinkedStep = () => [...orderedSteps()].reverse().find(s => s.linked);
     const latestTs = () => Math.max(latestStep().completedAt ?? 0, latestStep().started);
     const latestSummary = () => taskSummaryText(latestStep());
     const matterPermissions = createMemo(() =>
@@ -806,15 +814,15 @@ function DotRightSidebar(props: {
                 phase: latestStep().phase,
               })}
             ><ReplyIcon /></button>
-            <Show when={latestStep().linked}>
+            <Show when={latestLinkedStep()}>{linked =>
               <button
                 type="button"
                 class="bot-tool-btn"
                 aria-label="打开最新工作会话"
                 title="打开最新工作会话"
-                onClick={() => openTask(latestStep())}
+                onClick={() => openTask(linked())}
               ><ExternalArrowIcon /></button>
-            </Show>
+            }</Show>
             <button
               type="button"
               class="bot-tool-btn is-pill-accent"
@@ -895,9 +903,10 @@ function DotRightSidebar(props: {
               </Show>
             </li>
 
-            {/* One crisp milestone per dispatched work session in the task chain */}
+            {/* One crisp milestone per dispatched or waiting step in the task chain */}
             <For each={visibleSteps()}>{step => {
               const isRunning = () => active(step);
+              const isQueued = () => queued(step);
               const isAttention = () =>
                 (step.phase === "waiting" && !step.answeredBy)
                 || !!step.approval
@@ -920,16 +929,20 @@ function DotRightSidebar(props: {
                 <li
                   class={{
                     "is-current": isRunning(),
-                    "is-attention": !isRunning() && isAttention(),
-                    "is-error": !isRunning() && isError(),
-                    "is-cancelled": !isRunning() && isCancelled(),
+                    "is-queued": isQueued(),
+                    "is-attention": !isRunning() && !isQueued() && isAttention(),
+                    "is-error": !isRunning() && !isQueued() && isError(),
+                    "is-cancelled": !isRunning() && !isQueued() && isCancelled(),
                   }}
                 >
                   <span class="bot-track-marker">
-                    <Show when={!isRunning() && !isError() && !isAttention() && !isCancelled()}>
+                    <Show when={isQueued()}>
+                      <IconClock size={10} />
+                    </Show>
+                    <Show when={!isRunning() && !isQueued() && !isError() && !isAttention() && !isCancelled()}>
                       <IconCheck size={10} />
                     </Show>
-                    <Show when={!isRunning() && isCancelled()}>
+                    <Show when={!isRunning() && !isQueued() && isCancelled()}>
                       <IconX size={9} />
                     </Show>
                   </span>
@@ -945,6 +958,13 @@ function DotRightSidebar(props: {
                     </time>
                     <Show when={requestedModel(step)}>
                       <span class="bot-track-model-tag">{requestedModel(step)}</span>
+                    </Show>
+                    <Show when={isQueued()}>
+                      <button
+                        type="button"
+                        class="bot-cancel-wait"
+                        onClick={() => void cancelQueuedTask(props.bot.id, step.id).catch(notifyError)}
+                      >取消等待</button>
                     </Show>
                     <Show when={step.linked}>
                       <button
@@ -1122,6 +1142,7 @@ function DotRightSidebar(props: {
                         >
                           <span class={["bot-matter-thumb", "is-" + st().kind]} aria-hidden="true">
                             <Show when={st().kind === "running"}><span class="bot-thumb-spinner" /></Show>
+                            <Show when={st().kind === "queued"}><IconClock size={15} /></Show>
                             <Show when={st().kind === "attention"}><span class="bot-thumb-alert">!</span></Show>
                             <Show when={st().kind === "done"}><IconCheck size={14} /></Show>
                             <Show when={st().kind === "cancelled"}><IconX size={13} /></Show>
@@ -1346,7 +1367,7 @@ function Conversation(props: {
     return sent().flatMap(info => {
       const turn = props.bot.lines.find(l => l.id === info.key);
       if (!turn || props.bot.pending === info.key ||
-        (!turn.filesForwarded && props.bot.tasks.some(t => t.request === info.key && t.phase === "starting"))) return [];
+        (!turn.filesForwarded && props.bot.tasks.some(t => t.request === info.key && (t.phase === "starting" || t.phase === "queued")))) return [];
       return [{ info, forwarded: !!turn.filesForwarded }];
     });
   }, settled => {
@@ -1552,7 +1573,7 @@ function Conversation(props: {
                           ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
                       </div>
                     }</Show>
-                    <div class="bot-msg-body"><Markdown text={l.text} /></div>
+                    <div class="bot-msg-body"><Markdown text={l.text} wrapTables /></div>
                     <Show when={!!l.retryRequest && props.bot.lines.find(item => item.id === l.retryRequest && item.role === "user")}>{original =>
                       <div class="bot-msg-footer">
                         <button class="bot-link" disabled={!!draft() || !!replyTo() || submitting()}
@@ -1635,6 +1656,14 @@ function Conversation(props: {
                     >
                       <span>{taskMatter(task()).title}</span>
                     </button>
+                    <Show when={queued(task())}>
+                      <span class="bot-wait-pill">等待前置</span>
+                      <button
+                        type="button"
+                        class="bot-cancel-wait"
+                        onClick={() => void cancelQueuedTask(id, task().id).catch(notifyError)}
+                      >取消等待</button>
+                    </Show>
                     <Show when={task().linked}>
                       <button type="button" class="bot-link" onClick={() => void choose(task()).catch(notifyError)}>打开工作会话 ↗</button>
                     </Show>
@@ -1652,7 +1681,7 @@ function Conversation(props: {
         <Show when={props.bot.pending}>
           <Show when={live()?.preview}>
             <article class="bot-assistant bot-live-stream" aria-live="polite">
-              <div class="bot-msg-body"><Markdown text={live()!.preview!} /></div>
+              <div class="bot-msg-body"><Markdown text={live()!.preview!} wrapTables /></div>
             </article>
           </Show>
           <div class="bot-pending-pill" aria-live="polite">
