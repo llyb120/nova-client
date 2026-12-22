@@ -387,16 +387,18 @@ export async function answerDiscussion(
   const owner = quoted?.role === "assistant" ? bot.lines[index - 1] : quoted;
   const context = sources(bot, request, topic).slice(0, 4).reverse()
     .map(s => ({ role:s.role, text:s.text.slice(0, 300) }));
+  const rawDetail = task ? (task.question || receipt?.result || task.attention || "") : "";
+  const rawVerification = receipt?.verification || "";
   const focus = task ? {
     title: publicText(task.title).slice(0, 100), phase:task.phase,
-    detail: publicText(task.question || receipt?.result || task.attention || "").slice(0, 500),
-    verification: publicText(receipt?.verification || "").slice(0, 180),
+    detail: !sensitive(rawDetail) ? publicText(rawDetail).slice(0, 500) : "",
+    verification: !sensitive(rawVerification) ? publicText(rawVerification).slice(0, 180) : "",
   } : undefined;
   try {
     const raw = await answer(JSON.stringify({
       input, context, focus,
       quote: quoted && owner && !owner.preference && !owner.privateContext && !quoted.privateContext
-        && !quoted.preference ? publicText(quoted.text).slice(0, 500) : undefined,
+        && !quoted.preference && !sensitive(quoted.text) ? publicText(quoted.text).slice(0, 500) : undefined,
       ...(line?.attachmentCount ? { attachmentCount:line.attachmentCount, readable:false } : {}),
     }));
     const text = raw.trim();

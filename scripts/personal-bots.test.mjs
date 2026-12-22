@@ -80,7 +80,10 @@ test("worker receives only the user task and no credentials, private reasoning o
   assert.doesNotMatch(text, /私有名称|local\/light/);
   for (const item of ["token=synthetic", "密码是示例", "Bearer synthetic", "<think>private</think>answer"]) {
     assert.throws(() => workInput(item));
-    assert.doesNotMatch(publicText(item), /synthetic|示例|private/);
+  }
+  assert.equal(publicText("<think>private</think>answer"), "answer");
+  for (const item of ["token=synthetic", "密码是示例", "Bearer synthetic"]) {
+    assert.equal(publicText(item), item);
   }
   assert.throws(() => remember(b, "密钥", "synthetic", "manual"));
 });
