@@ -782,12 +782,6 @@
   }
 }
 
-.bot-thumb-alert {
-  font-size: 14px;
-  font-weight: 750;
-  line-height: 1;
-}
-
 .bot-thumb-count {
   position: absolute;
   right: -3px;
@@ -1679,6 +1673,62 @@
   white-space: normal;
   overflow: hidden;
 }
+
+/* Shared status language for the receipt and its activity row. Use a
+   persistent marker and label so neither color nor motion is required. */
+.bot-panel [data-work-status="error"] { --notice-color: var(--red, #d94c4c); }
+.bot-panel [data-work-status="attention"] { --notice-color: var(--amber, #de8519); }
+.bot-panel [data-work-status="corrected"] { --notice-color: #4098cc; }
+.bot-panel [data-work-status="done"] { --notice-color: #269773; }
+.bot-panel [data-work-status="cancelled"] { --notice-color: var(--text-muted); }
+
+.bot-panel :is(.bot-assistant, .bot-matter-row):is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]) {
+  background: color-mix(in srgb, var(--notice-color) 11%, transparent);
+  box-shadow: inset 3px 0 var(--notice-color), inset 0 0 0 1px color-mix(in srgb, var(--notice-color) 25%, transparent);
+  border-radius: 10px;
+}
+.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]) {
+  padding-left: 12px;
+  margin-block: 3px;
+}
+.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]):hover {
+  background: color-mix(in srgb, var(--notice-color) 18%, transparent);
+}
+.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"])::before {
+  display: none;
+}
+.bot-panel .bot-matter-thumb:is(.is-error, .is-attention, .is-corrected) {
+  color: color-mix(in srgb, var(--notice-color) 68%, var(--text));
+  background: color-mix(in srgb, var(--notice-color) 15%, transparent);
+}
+.bot-notice-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 5px;
+  overflow-wrap: anywhere;
+}
+.bot-notice-heading strong {
+  flex: 1 1 110px;
+  min-width: 0;
+}
+.bot-notice-badge,
+.bot-panel .bot-matter-status:is(.is-error, .is-attention, .is-corrected) {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 4px;
+  color: color-mix(in srgb, var(--notice-color) 54%, var(--text));
+  background: color-mix(in srgb, var(--notice-color) 14%, transparent);
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.bot-goal-status.is-corrected { color: color-mix(in srgb, #4098cc 60%, var(--text)); }
 
 .bot-quote-ref {
   font-size: 11.5px;

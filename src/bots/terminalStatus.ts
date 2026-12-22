@@ -1,18 +1,18 @@
 import { TERMINAL_ATTACHMENT_SEPARATOR } from "../agyTerminalPrompt.ts";
-import type { AgyTurn, TerminalCliRuntimeState } from "../types";
-import type { Task, WorkStatus } from "./conversation";
+import type { AgyTurn, AgyUserPrompt, TerminalCliRuntimeState } from "../types";
+import { missingRecord, type Task, type WorkStatus } from "./conversation.ts";
 
 // Match the text actually sent to the PTY (sanitize_terminal_prompt_text),
 // including the form recorded after a native paste or a fallback file upload.
 const normalize = (s: string) => s.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").replace(/\s+/g, " ").trim();
 
-export function matchingTerminalTurn(turns: AgyTurn[], after: number, expected?: string) {
+export function matchingTerminalTurn(turns: readonly (AgyTurn | AgyUserPrompt)[], after: number, expected?: string) {
   // An ordinary CLI send can prepend the session brief and append a list
   // of file paths. Never compare against the assistant output or tool logs.
   const goal = expected && normalize(expected);
   return turns.findIndex((t, i) => {
     if (i < after || !goal) return false;
-    const text = t.prompt.replace(/\r\n?/g, "\n").trim();
+    const text = ("prompt" in t ? t.prompt : t.text).replace(/\r\n?/g, "\n").trim();
     const matches = (payload: string) => {
       const prompt = normalize(payload);
       if (prompt.endsWith(goal)) return true;
@@ -29,10 +29,10 @@ export function matchingTerminalTurn(turns: AgyTurn[], after: number, expected?:
 // Old builds stopped observing a CLI when the idle event preceded transcript
 // persistence. Only that diagnostic is eligible for a read-only repair.
 export function missingTerminalReceipt(task: Task) {
-  if (task.phase !== "interrupted" || !task.terminal || task.terminal === "command" ||
+  if ((task.phase !== "interrupted" && task.phase !== "corrected") || !task.terminal || task.terminal === "command" ||
       !task.linked || task.supersededBy || !task.dispatchedText) return false;
   const update = task.updates?.at(-1);
-  return update?.stage === "interrupted" && update.text.includes("未找到运行中的轮次或完成记录");
+  return update?.stage === "corrected" || missingRecord(update?.stage, update?.text);
 }
 
 // Turn numbers are local to this terminal. The stored cursor and matching
@@ -62,7 +62,7 @@ export function projectTerminal(
   // not a progress message, for the exact input in the persisted transcript.
   const finalReceipt = answer && /^(?:[-*#]+\s*)?(?:结果|结论|失败|待补充)(?:\*\*)?[：:]/m.test(answer);
   const archived = phase == null && !receipt.running && (tab === "exited" ||
-    (!tab && (task.phase === "syncing" || task.phase === "interrupted")));
+    (!tab && (task.phase === "syncing" || task.phase === "interrupted" || task.phase === "corrected")));
   const userCancelled = tab !== "starting" && !busy && (
     ((phase === "idle" || tab === "exited") && (task.phase === "cancelling" || !!live?.turnCancelled))
     || (manuallyCancelled && !answer && (phase === "idle" || tab === "exited" || (phase == null && tab === "running")))

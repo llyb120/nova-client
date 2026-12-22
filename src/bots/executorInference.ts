@@ -1,5 +1,5 @@
 import type { BotBrainConfig, Task } from "./conversation.ts";
-import { isOperationDefault, matchesOperation, type Memory } from "./memory.ts";
+import { isOperationDefault, isProjectRule, matchesOperation, type Memory } from "./memory.ts";
 import { narrowsScope } from "./routing.ts";
 import { publicText, sensitive } from "./privacy.ts";
 import type { SessionProfile } from "../newSession";
@@ -37,6 +37,7 @@ export type AntigravityAccountSummary = {
 export type ExecutorInferenceContext = {
   input: string;
   decisionCwd?: string;
+  continuationScope?: string;
   recentUserLines?: readonly string[];
   memory: readonly Memory[];
   sessions: readonly HistorySessionSummary[];
@@ -80,14 +81,14 @@ export type ExecutorAmbiguity = {
   options: string[];
 };
 
-function normPath(raw?: string | null): string {
+export function normPath(raw?: string | null): string {
   const s = (raw ?? "").trim().replace(/[\\/]+$/, "");
   if (!s) return "";
   const unified = s.replace(/\\/g, "/");
   return /^[a-z]:/i.test(unified) ? unified.toLowerCase() : unified;
 }
 
-function isScratchLikePath(raw?: string | null): boolean {
+export function isScratchLikePath(raw?: string | null): boolean {
   const p = normPath(raw);
   if (!p) return true;
   return /(?:^|\/)(?:\.?nova\/scratch|scratch|temp|tmp)(?:\/|$)/i.test(p);
@@ -116,6 +117,21 @@ function hasPathMention(text: string, candidate: string): boolean {
   });
 }
 
+// A durable project rule needs a stronger match than a fuzzy history hint.
+// Prefer whole paths, then complete folder names, then unique project tokens.
+export function namedProjects(input: string, candidates: readonly string[]) {
+  const text = input.replace(/\\/g, "/").toLowerCase();
+  const token = (name: string) => new RegExp("(?:^|[^a-z0-9_.-])" + escapeRegExp(name) + "(?:$|[^a-z0-9_.-])", "i").test(text);
+  const paths = candidates.filter(p => normPath(p) && token(normPath(p)));
+  // Never turn a different (or temporary) absolute path into a project
+  // alias just because its last component resembles a registered folder.
+  if (paths.length || /(?:^|[^a-z0-9_.-])(?:[a-z]:)?\/[a-z0-9_.-]/i.test(text)) return paths;
+  const names = candidates.filter(p => pathBasename(p).length > 1 && token(pathBasename(p)));
+  if (names.length) return names;
+  return candidates.filter(p => pathBasename(p).split(/[-_.\s]+/).some(t =>
+    t.length >= 3 && !/^(?:src|app|web|dev|pro|main|master|develop|repo|code|test|client|server)$/.test(t) && token(t)));
+}
+
 function extractExplicitDirPath(input: string): string | undefined {
   const win = input.match(/\b([a-zA-Z]:[\\/][^\s"'`「」“”‘’，,。；;！？?()（）]+)/);
   if (win?.[1]) {
@@ -132,7 +148,7 @@ function extractExplicitDirPath(input: string): string | undefined {
 
 function activeMemory(memory: readonly Memory[], now: number): Memory[] {
   return memory
-    .filter(m => !isOperationDefault(m) && (m.expiresAt === undefined || m.expiresAt > now))
+    .filter(m => !isOperationDefault(m) && !isProjectRule(m) && (m.expiresAt === undefined || m.expiresAt > now))
     .slice()
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
@@ -146,9 +162,16 @@ function ordinarySessions(sessions: readonly HistorySessionSummary[]): HistorySe
 
 export function inferWorkCwd(ctx: ExecutorInferenceContext): string {
   const direct = ctx.decisionCwd?.trim();
-  if (direct) return direct;
-
   const now = ctx.now ?? Date.now();
+  const rules = ctx.memory.filter(m => isProjectRule(m) && (m.expiresAt === undefined || m.expiresAt > now));
+  const named = rules.filter(m => /^[a-z0-9_-]+$/i.test(m.scope)
+    ? new RegExp('(?:^|[^a-z0-9_-])' + escapeRegExp(m.scope) + '(?:$|[^a-z0-9_-])', "i").test(ctx.input)
+    : ctx.input.toLowerCase().includes(m.scope.toLowerCase()));
+  const matches = named.length ? named : rules.filter(m => m.scope === ctx.continuationScope);
+  const paths = new Set(matches.map(m => normPath(m.value)));
+  const corrected = paths.size === 1 && ctx.projects.find(p => paths.has(normPath(p)) && !isScratchLikePath(p));
+  if (direct && !corrected) return direct;
+
   const recentSessions = ordinarySessions(ctx.sessions);
   const nonScratchSessionCwds = recentSessions
     .filter(s => !s.ephemeral && s.cwd?.trim() && !isScratchLikePath(s.cwd))
@@ -158,6 +181,17 @@ export function inferWorkCwd(ctx: ExecutorInferenceContext): string {
     .filter(s => s.cwd?.trim() && isScratchLikePath(s.cwd))
     .map(s => s.cwd!.trim());
   const candidates = [...new Set([...nonScratchSessionCwds, ...projectCwds, ...scratchSessionCwds])];
+
+  // The current user can override a learned route. A stale planner guess,
+  // a prior turn or an unrelated recent session cannot override it.
+  if (corrected) {
+    const path = extractExplicitDirPath(ctx.input);
+    if (path) return path;
+    const mentioned = namedProjects(ctx.input, candidates);
+    if (!mentioned.length) return corrected;
+    if (direct && mentioned.some(p => normPath(p) === normPath(direct))) return direct;
+    return mentioned[0];
+  }
 
   // 1. Explicit project/path mention in current input or recent user messages.
   const contextTexts = [ctx.input, ...(ctx.recentUserLines ?? []).slice(-3).reverse()].filter(Boolean);
