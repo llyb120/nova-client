@@ -196,11 +196,13 @@ export const api = {
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   downloadStagedUpdate: () =>
     invoke<{ ready: boolean; hasUpdate?: boolean; version?: string }>("download_staged_update"),
-  applyStagedUpdate: () => invoke<void>("apply_staged_update"),
+  applyStagedUpdate: (openBotIds?: string[]) =>
+    invoke<void>("apply_staged_update", openBotIds !== undefined ? { openBotIds } : undefined),
   reportActivity: (threadId: string | null, visibleThreadIds?: string[]) =>
     invoke<void>("report_activity", visibleThreadIds ? { threadId, visibleThreadIds } : { threadId }),
   showMainWindow: () => invoke<void>("show_main_window"),
   takeRestoreThread: () => invoke<string | null>("take_restore_thread"),
+  takeRestoreBots: () => invoke<string[] | null>("take_restore_bots"),
   signaturePending: () => invoke<ExclusiveChatIdentity | null>("signature_pending"),
   reconnectAntigravityAccount: (login: boolean) => invoke<ModelOptions>("reconnect_antigravity_account", { login }),
   listAntigravityAccounts: () => invoke<AntigravityAccountsSnapshot>("list_antigravity_accounts"),

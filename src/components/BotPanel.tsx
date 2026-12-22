@@ -2082,7 +2082,7 @@ export function BotPanel(props: { fullStage?: boolean }) {
   const sessionId = createMemo(remoteSession);
   createEffect(owner, local => local ? watchBots() : undefined);
   const leaveTarget = () => {
-    retainTarget(undefined); setPanel(false); setBotId(""); clearViewer(true);
+    retainTarget(undefined); setPanel(false, { persist: false }); setBotId(""); clearViewer(true);
     clearRestoredApprovals(); scrollPositions.clear();
   };
   createEffect(() => [pairedBotTarget(), sessionId(), outdatedHost()] as const, ([target, session, outdated]) => {

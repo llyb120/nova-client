@@ -668,14 +668,25 @@ impl WindowState {
 }
 
 /// 升级重启后用来恢复「重启前状态」的标记（app_data_dir/update-restore.json）。
-/// 替换 exe 前写入：前端先消费 `thread_id` 并恢复会话，页面稳定后后端再消费 `window` 显示窗口。
+/// 替换 exe 前写入：前端先消费 `thread_id` 与 `bot_ids` 恢复会话和 Bot 面板，页面稳定后后端再消费 `window` 显示窗口。
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct RestoreMarker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    bot_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     window: Option<WindowState>,
 }
+
+impl RestoreMarker {
+    fn has_pending(&self) -> bool {
+        self.thread_id.is_some() || self.bot_ids.is_some() || self.window.is_some()
+    }
+}
+
+/// 串行化 `update-restore.json` 的读写摘除，避免启动阶段并发消费多个字段时互相覆盖。
+static RESTORE_MARKER_LOCK: Mutex<()> = Mutex::new(());
 
 fn parse_ver(s: &str) -> Option<(u64, u64, u64)> {
     let mut it = s.trim().trim_start_matches('v').split('.');
@@ -974,16 +985,32 @@ fn restore_path(app: &AppHandle) -> Option<PathBuf> {
     Some(crate::nova_data_dir(app).join("update-restore.json"))
 }
 
-fn write_restore(app: &AppHandle, marker: &RestoreMarker) {
-    let Some(path) = restore_path(app) else {
-        return;
-    };
+fn normalize_restore_bot_ids(bot_ids: Option<Vec<String>>) -> Option<Vec<String>> {
+    bot_ids.map(|ids| {
+        let mut seen = std::collections::HashSet::new();
+        ids.into_iter()
+            .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+            .collect()
+    })
+}
+
+fn write_restore_at(path: &Path, marker: &RestoreMarker) {
+    let _guard = RESTORE_MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(marker) {
         let _ = std::fs::write(path, json);
     }
+}
+
+fn write_restore(app: &AppHandle, marker: &RestoreMarker) {
+    let Some(path) = restore_path(app) else {
+        return;
+    };
+    write_restore_at(&path, marker);
 }
 
 /// 抓取当前主窗口状态（替换 exe 前调用），用于重启后原样还原。
@@ -1010,32 +1037,60 @@ fn capture_window_state(app: &AppHandle) -> Option<WindowState> {
     })
 }
 
-/// 记录升级重启前的状态（当前会话 + 窗口）。thread_id 为 None 表示当时停在主页。
-pub fn write_restore_state(app: &AppHandle, thread_id: Option<&str>) {
+/// 记录升级重启前的状态（当前会话 + 已打开的本机 Bot + 窗口）。thread_id 为 None 表示当时停在主页。
+pub fn write_restore_state(
+    app: &AppHandle,
+    thread_id: Option<&str>,
+    bot_ids: Option<Vec<String>>,
+) {
     write_restore(
         app,
         &RestoreMarker {
             thread_id: thread_id.map(|s| s.to_string()),
+            bot_ids: normalize_restore_bot_ids(bot_ids),
             window: capture_window_state(app),
         },
     );
 }
 
-/// 读取并摘除「待恢复会话」字段，保留窗口状态供页面稳定后再恢复。
-/// 仅升级重启会写入该标记，普通启动读到 None。
-pub fn take_restore_thread(app: &AppHandle) -> Option<String> {
-    let path = restore_path(app)?;
-    let text = std::fs::read_to_string(&path).ok()?;
+fn take_restore_field_at<T>(
+    path: &Path,
+    take: impl FnOnce(&mut RestoreMarker) -> Option<T>,
+) -> Option<T> {
+    let _guard = RESTORE_MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let text = std::fs::read_to_string(path).ok()?;
     let mut marker: RestoreMarker = serde_json::from_str(&text).ok()?;
-    let thread_id = marker.thread_id.take();
-    if marker.window.is_some() {
+    let value = take(&mut marker);
+    if marker.has_pending() {
         if let Ok(json) = serde_json::to_string_pretty(&marker) {
-            let _ = std::fs::write(&path, json);
+            let _ = std::fs::write(path, json);
         }
     } else {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
     }
-    thread_id
+    value
+}
+
+fn take_restore_field<T>(
+    app: &AppHandle,
+    take: impl FnOnce(&mut RestoreMarker) -> Option<T>,
+) -> Option<T> {
+    let path = restore_path(app)?;
+    take_restore_field_at(&path, take)
+}
+
+/// 读取并摘除「待恢复会话」字段，保留其余状态供页面稳定后再恢复。
+/// 仅升级重启会写入该标记，普通启动读到 None。
+pub fn take_restore_thread(app: &AppHandle) -> Option<String> {
+    take_restore_field(app, |marker| marker.thread_id.take())
+}
+
+/// 读取并摘除「待恢复 Bot 面板」字段。
+/// 仅桌面端升级重启会写入该标记（`Some([])` 表示更新前已明确关闭，`Some([..])` 表示打开）；普通启动读到 None。
+pub fn take_restore_bots(app: &AppHandle) -> Option<Vec<String>> {
+    take_restore_field(app, |marker| marker.bot_ids.take())
 }
 
 /// 取主窗口（label 固定为 "main"；兜底取任意一个窗口，避免 label 变化导致取不到）。
@@ -1044,21 +1099,9 @@ fn main_window(app: &AppHandle) -> Option<tauri::Window> {
         .or_else(|| app.windows().into_values().next())
 }
 
-/// 读取窗口恢复状态并从标记里摘除（保留 thread_id 供前端后续恢复会话）。
+/// 读取窗口恢复状态并从标记里摘除（保留其余字段供前端后续恢复）。
 fn take_restore_window(app: &AppHandle) -> Option<WindowState> {
-    let path = restore_path(app)?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let mut marker: RestoreMarker = serde_json::from_str(&text).ok()?;
-    let ws = marker.window.take();
-    if marker.thread_id.is_some() {
-        // 还留着待恢复会话：改写文件、只去掉 window 字段
-        if let Ok(json) = serde_json::to_string_pretty(&marker) {
-            let _ = std::fs::write(&path, json);
-        }
-    } else {
-        let _ = std::fs::remove_file(&path);
-    }
-    ws
+    take_restore_field(app, |marker| marker.window.take())
 }
 
 /// 配置里的最小窗口尺寸，换算成当前窗口所在屏的物理像素。存档比它还小说明被写坏过，不能拿来还原。
@@ -2814,7 +2857,7 @@ fn install_headless_in_place(
 }
 
 /// 应用已暂存的更新：替换 exe 并重启。
-pub async fn apply_staged(app: AppHandle) -> Result<(), String> {
+pub async fn apply_staged(app: AppHandle, open_bot_ids: Option<Vec<String>>) -> Result<(), String> {
     let _operation = UPDATE_OPERATION_LOCK.lock().await;
     let marker = valid_staged(&app).ok_or("没有已下载好的更新")?;
     if let Some(latest) = latest_discovered_version() {
@@ -2905,12 +2948,12 @@ pub async fn apply_staged(app: AppHandle) -> Result<(), String> {
         &error_log,
     )?;
 
-    // helper 已成功启动，再记录会话和窗口状态。前置校验失败时不留下假的升级恢复标记。
+    // helper 已成功启动，再记录会话、已打开的本机 Bot 和窗口状态。前置校验失败时不留下假的升级恢复标记。
     let active = app
         .try_state::<crate::AppState>()
         .map(|state| state.active_thread.lock().unwrap().clone())
         .unwrap_or(None);
-    write_restore_state(&app, active.as_deref());
+    write_restore_state(&app, active.as_deref(), open_bot_ids);
 
     let _ = app.emit(
         EV_PROGRESS,
@@ -2947,9 +2990,12 @@ pub fn cleanup_old() {
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_name_for, github_api_latest_for, github_repo, release_from_tag, release_from_tag_with_base,
-        release_from_tag_with_base_for, release_tag_from_feed_for, release_tags_from_feed_for, release_version,
-        select_release_for_platform, should_retry_update_without_proxy, staged_is_latest_discovered,
+        asset_name_for, github_api_latest_for, github_repo, normalize_restore_bot_ids,
+        release_from_tag, release_from_tag_with_base, release_from_tag_with_base_for,
+        release_tag_from_feed_for, release_tags_from_feed_for, release_version,
+        select_release_for_platform, should_retry_update_without_proxy,
+        staged_is_latest_discovered, take_restore_field_at, write_restore_at, RestoreMarker,
+        WindowState,
     };
     use reqwest::StatusCode;
 
@@ -4378,5 +4424,77 @@ mod tests {
         let h3 = cache.get_or_compute(file.clone()).await.unwrap();
         assert_eq!(h3, nova_delta::sha256_bytes(b"hello-v2-longer"));
         assert_ne!(h3, h1);
+    }
+
+    #[test]
+    fn restore_marker_preserves_and_consumes_bot_ids_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-restore.json");
+        let marker = RestoreMarker {
+            thread_id: Some("thread-1".into()),
+            bot_ids: normalize_restore_bot_ids(Some(vec![
+                "bot-a".into(),
+                "".into(),
+                "bot-a".into(),
+                "bot-b".into(),
+            ])),
+            window: Some(WindowState {
+                x: 100,
+                y: 80,
+                width: 1280,
+                height: 800,
+                maximized: false,
+                minimized: false,
+                visible: true,
+                focused: true,
+            }),
+        };
+        write_restore_at(&path, &marker);
+
+        assert_eq!(
+            take_restore_field_at(&path, |m| m.bot_ids.take()),
+            Some(vec!["bot-a".to_string(), "bot-b".to_string()])
+        );
+        assert!(path.exists(), "file remains while thread_id and window are pending");
+        assert_eq!(take_restore_field_at(&path, |m| m.bot_ids.take()), None);
+
+        assert_eq!(
+            take_restore_field_at(&path, |m| m.thread_id.take()),
+            Some("thread-1".to_string())
+        );
+        assert!(path.exists(), "file remains while window is pending");
+
+        assert!(take_restore_field_at(&path, |m| m.window.take()).is_some());
+        assert!(!path.exists(), "file is removed once all fields are consumed");
+    }
+
+    #[test]
+    fn restore_marker_distinguishes_explicit_closed_bots_from_legacy_missing_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-restore.json");
+
+        // Explicitly closed before update -> Some(vec![]) so startup overrides stale localStorage.
+        write_restore_at(
+            &path,
+            &RestoreMarker {
+                thread_id: None,
+                bot_ids: normalize_restore_bot_ids(Some(vec![])),
+                window: None,
+            },
+        );
+        assert_eq!(
+            take_restore_field_at(&path, |m| m.bot_ids.take()),
+            Some(Vec::<String>::new())
+        );
+        assert!(!path.exists());
+
+        // Legacy update-restore.json written before bot_ids existed -> None (falls back to localStorage).
+        std::fs::write(&path, r#"{"thread_id":"legacy-thread"}"#).unwrap();
+        assert_eq!(take_restore_field_at(&path, |m| m.bot_ids.take()), None);
+        assert_eq!(
+            take_restore_field_at(&path, |m| m.thread_id.take()),
+            Some("legacy-thread".to_string())
+        );
+        assert!(!path.exists());
     }
 }

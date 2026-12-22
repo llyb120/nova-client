@@ -89,6 +89,7 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "read_local_attachment",
     "open_url",
     "take_restore_thread",
+    "take_restore_bots",
     "signature_pending",
     "meteor_set_shortcut_recording",
     // 跨机文件读写：原生文件框在 A，字节必须在 A 落盘/读取。
@@ -3258,6 +3259,8 @@ mod tests {
             "start_window_drag",
             "clipboard_image",
             "read_local_attachment",
+            "take_restore_thread",
+            "take_restore_bots",
             // 跨机文件读写：原生文件框在 A，字节必须在 A 落盘/读取。
             "starlink_read_local_file",
             "starlink_write_local_file",

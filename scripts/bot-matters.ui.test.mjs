@@ -19,6 +19,16 @@ try {
   await page.addInitScript(()=>{
     const api=window.__TAURI_INTERNALS__, base=api.invoke;
     api.invoke=async(cmd,a)=>{
+      if(cmd==="vega_action") return {available:false,status:"empty",targets:[],tasks:[]};
+      if(cmd==="take_restore_bots"){
+        const raw=sessionStorage.getItem("mock-restore-bots");
+        sessionStorage.removeItem("mock-restore-bots");
+        return raw===null ? null : JSON.parse(raw);
+      }
+      if(cmd==="apply_staged_update"){
+        window.calls.push({cmd,...structuredClone(a||{})});
+        return null;
+      }
       const result=await base(cmd,a);
       if(cmd==="get_settings") result.terminalMenuItems=[{id:"agy1",mode:"antigravity",name:"反重力 CLI",bypassPermissions:false}];
       return result;
@@ -181,8 +191,13 @@ try {
   },{id,request});
   const recovery = await page.evaluate(async id=>({
     tasks:window.reloaded.bots().find(b=>b.id===id).tasks,
+    openBotIds:[...window.reloaded.openBotIds()],
+    panel:window.reloaded.panel(),
     calls:window.calls.filter(c=>c.cmd==="send_prompt"),
   }),id);
+  assert.deepEqual(recovery.openBotIds,[id],"reload restores previously open Bot automatically");
+  assert.equal(recovery.panel,true);
+  assert.equal(await page.locator(".bot-panel").count(),1);
   assert.equal(recovery.calls.length,1,"the model prompt is never replayed");
   assert.equal(recovery.calls[0].threadId,request);
   assert.equal(recovery.tasks.length,3);
@@ -653,8 +668,91 @@ try {
     await page.locator(".bot-panel").screenshot({ path: process.env.BOT_LAYOUT_SCREENSHOT });
   }
 
+  // Bot open-state persistence across normal restart and update restart.
+  const secondId = switchCheck.secondId;
+  const openUpdatePayload = await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts");
+    const store = await import("/src/store.ts");
+    await store.applyStagedUpdate(rt.openBotIdsForUpdate());
+    return {
+      saved: localStorage.getItem(rt.OPEN_BOT_IDS_STORAGE_KEY),
+      call: window.calls.findLast(c => c.cmd === "apply_staged_update"),
+    };
+  });
+  assert.equal(openUpdatePayload.saved, JSON.stringify([secondId]));
+  assert.deepEqual(openUpdatePayload.call?.openBotIds, [secondId]);
+
+  // 1) Normal reload while open restores the open Bot.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(".bot-panel").waitFor();
+  assert.deepEqual(
+    await page.evaluate(async () => [...(await import("/src/bots/runtime.ts")).openBotIds()]),
+    [secondId],
+  );
+
+  const waitDirectoryReady = async () => {
+    await page.evaluate(async () => { window.__botRt = await import("/src/bots/runtime.ts"); });
+    await page.waitForFunction(() => window.__botRt.localDirectoryReady());
+  };
+
+  // 2) Closing Bot persists closed state and stays closed across reload.
+  await page.evaluate(async id => {
+    const rt = await import("/src/bots/runtime.ts");
+    const store = await import("/src/store.ts");
+    rt.closeBotPane(id);
+    await store.applyStagedUpdate(rt.openBotIdsForUpdate());
+  }, secondId);
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).OPEN_BOT_IDS_STORAGE_KEY)), "[]");
+  assert.deepEqual(await page.evaluate(() => window.calls.findLast(c => c.cmd === "apply_staged_update")?.openBotIds), []);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitDirectoryReady();
+  assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
+  assert.equal(await page.locator(".bot-panel").count(), 0);
+
+  // 3) First install / no persisted record stays closed without forcing open or creating a key.
+  await page.evaluate(() => {
+    localStorage.removeItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY);
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitDirectoryReady();
+  assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
+  assert.equal(await page.locator(".bot-panel").count(), 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), null);
+
+  // 4) Deleted / stale Bot ID in storage is pruned cleanly on startup.
+  await page.evaluate(() => {
+    localStorage.setItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY, JSON.stringify(["deleted-bot-id"]));
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitDirectoryReady();
+  assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
+  assert.equal(await page.locator(".bot-panel").count(), 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), "[]");
+
+  // 5) Update-restart marker restores open Bot even if WebView2 localStorage missed the flush.
+  await page.evaluate(id => {
+    localStorage.removeItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY);
+    sessionStorage.setItem("mock-restore-bots", JSON.stringify([id]));
+  }, secondId);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(".bot-panel").waitFor();
+  await waitDirectoryReady();
+  assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), [secondId]);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), JSON.stringify([secondId]));
+
+  // 6) Update-restart explicit closed marker overrides stale localStorage.
+  await page.evaluate(() => {
+    sessionStorage.setItem("mock-restore-bots", "[]");
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitDirectoryReady();
+  assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
+  assert.equal(await page.locator(".bot-panel").count(), 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), "[]");
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
   console.log("PASS manual stop updates Bot matter immediately and stops listing cancelled task on subsequent turns");
   console.log("PASS wait-step chaining (A -> B -> C), failure blocking, cancel-wait, and markdown table layout");
+  console.log("PASS bot open-state persistence and update-restart restore (open, closed, fresh, stale, marker override)");
 } finally {store.close();await browser?.close();await server.close();}

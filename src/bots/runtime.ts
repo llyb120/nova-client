@@ -11,7 +11,7 @@ import { expire, ingestExtractedMemories, prepareBook, type ExtractedMemoryCandi
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, showToast, state, setState, respondPermission } from "../store";
+import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, registerPendingBotRestore, showToast, state, setState, respondPermission } from "../store";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { menuRevision, startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import {
@@ -37,13 +37,86 @@ import {
   type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
+export const OPEN_BOT_IDS_STORAGE_KEY = "nova.bot.openIds";
+
+function normalizeOpenBotIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function readPersistedOpenBotIds(): string[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(OPEN_BOT_IDS_STORAGE_KEY);
+    if (!raw) return [];
+    return normalizeOpenBotIds(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function writePersistedOpenBotIds(ids: readonly string[]) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(OPEN_BOT_IDS_STORAGE_KEY, JSON.stringify(normalizeOpenBotIds(ids)));
+  } catch {
+    // storage is optional
+  }
+}
+
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
 export const [localDirectoryReady, setLocalDirectoryReady] = createSignal(false);
 export const [bots, setBots] = createSignal<Bot[]>([]);
-export const [openBotIds, setOpenBotIds] = createSignal<string[]>([]);
+const [openBotIdsSignal, setOpenBotIdsSignal] = createSignal<string[]>([]);
+export const openBotIds = openBotIdsSignal;
+let currentOpenBotIds: string[] = [];
+let currentCollapsed = false;
+export function setOpenBotIds(next: string[] | ((prev: string[]) => string[])) {
+  const resolved = typeof next === "function" ? next(currentOpenBotIds) : next;
+  currentOpenBotIds = resolved;
+  setOpenBotIdsSignal(resolved);
+}
 export const [creatingPane, setCreatingPane] = createSignal(false);
 export const [botId, setBotId] = createSignal("");
-export const [collapsed, setCollapsed] = createSignal(false);
+const [collapsedSignal, setCollapsedSignal] = createSignal(false);
+export const collapsed = collapsedSignal;
+function setCollapsedInternal(next: boolean) {
+  currentCollapsed = next;
+  setCollapsedSignal(next);
+}
+export function setCollapsed(next: boolean | ((prev: boolean) => boolean)) {
+  const prev = currentCollapsed;
+  const resolved = typeof next === "function" ? next(prev) : next;
+  setCollapsedInternal(resolved);
+  if (localBots() && resolved !== prev) {
+    panelMutationSeq++;
+    writePersistedOpenBotIds(resolved ? [] : currentOpenBotIds);
+  }
+}
+let panelMutationSeq = 0;
+let restoreBotsConsumed = false;
+async function consumeUpdateRestoreBotIds(): Promise<string[] | null> {
+  if (restoreBotsConsumed || !localBots()) return null;
+  restoreBotsConsumed = true;
+  try {
+    const restored = await api.takeRestoreBots();
+    return Array.isArray(restored) ? normalizeOpenBotIds(restored) : null;
+  } catch {
+    return null;
+  }
+}
+export function openBotIdsForUpdate(): string[] | undefined {
+  if (!localBots()) return undefined;
+  return currentCollapsed ? [] : normalizeOpenBotIds(currentOpenBotIds);
+}
 export const [brainLive, setBrainLive] = createSignal<Record<string, LiveStatus>>({});
 export function getBotLive(id: string): LiveStatus | undefined {
   return localBots() ? brainLive()[id] : (detail()?.id === id ? remoteLive() : undefined);
@@ -82,23 +155,32 @@ type BrainReply =
   | { question: string; options: string[]; title?: string; matterId?: string };
 const activeTurnCancels = new Map<string, () => Promise<void>>();
 export const panel = () => openBotIds().length > 0 || creatingPane();
-export function setPanel(open: boolean) {
+export function setPanel(open: boolean, options?: { persist?: boolean }) {
+  const persist = options?.persist !== false && localBots();
+  if (persist) panelMutationSeq++;
   if (!open) {
     trimHistory();
     setOpenBotIds([]);
     setCreatingPane(false);
-    setCollapsed(false);
+    setCollapsedInternal(false);
+    if (persist) writePersistedOpenBotIds([]);
     return;
   }
-  setCollapsed(false);
-  if (openBotIds().length > 0 || creatingPane()) return;
+  setCollapsedInternal(false);
+  if (currentOpenBotIds.length > 0) {
+    if (persist) writePersistedOpenBotIds(currentOpenBotIds);
+    return;
+  }
+  if (creatingPane()) return;
   const first = botId() || directory()[0]?.id || "";
   if (first) {
     if(localBots()) void storage.read(first).catch(notifyError);
     setBotId(first);
     setOpenBotIds([first]);
+    if (persist) writePersistedOpenBotIds([first]);
   } else {
     setCreatingPane(true);
+    if (persist) writePersistedOpenBotIds([]);
   }
 }
 export const available = () => localBots() || visibleRemote();
@@ -164,21 +246,25 @@ function visibleIndex() { return hostIndex().map(({id,name})=>({id,name})); }
 export function select(id: string) {
   const resolved = id || directory()[0]?.id || "";
   const switching = panel() && resolved !== botId();
+  const local = localBots();
+  if (local) panelMutationSeq++;
   setBotId(resolved);
-  setCollapsed(false);
+  setCollapsedInternal(false);
   if (!resolved) {
-    for (const oldId of openBotIds()) trimHistory(oldId);
+    for (const oldId of currentOpenBotIds) trimHistory(oldId);
     setOpenBotIds([]);
     setCreatingPane(true);
+    if (local) writePersistedOpenBotIds([]);
     return;
   }
-  for (const oldId of openBotIds()) {
+  for (const oldId of currentOpenBotIds) {
     if (oldId !== resolved) trimHistory(oldId);
   }
   setCreatingPane(false);
-  if (localBots()) {
+  if (local) {
     void storage.read(resolved).catch(notifyError);
     setOpenBotIds([resolved]);
+    writePersistedOpenBotIds([resolved]);
   } else {
     setOpenBotIds([resolved]);
     if (switching && remoteSession()) void sync(resolved);
@@ -190,7 +276,7 @@ export function toggleBotPane(id: string) {
     select("");
     return;
   }
-  if (openBotIds().includes(id) && !collapsed()) {
+  if (currentOpenBotIds.includes(id) && !currentCollapsed) {
     closeBotPane(id);
   } else {
     select(id);
@@ -199,18 +285,22 @@ export function toggleBotPane(id: string) {
 
 export function closeBotPane(id: string) {
   trimHistory(id);
-  setOpenBotIds(prev => {
-    const next = prev.filter(item => item !== id);
-    if (botId() === id) setBotId(next.at(-1) ?? directory()[0]?.id ?? "");
-    return next;
-  });
+  const local = localBots();
+  if (local) panelMutationSeq++;
+  const remaining = currentOpenBotIds.filter(item => item !== id);
+  if (botId() === id) setBotId(remaining.at(-1) ?? directory()[0]?.id ?? "");
+  setOpenBotIds(remaining);
+  if (local) writePersistedOpenBotIds(currentCollapsed ? [] : remaining);
 }
 
 export function openCreateBotPane() {
-  for (const oldId of openBotIds()) trimHistory(oldId);
+  const local = localBots();
+  if (local) panelMutationSeq++;
+  for (const oldId of currentOpenBotIds) trimHistory(oldId);
   setOpenBotIds([]);
   setCreatingPane(true);
-  setCollapsed(false);
+  setCollapsedInternal(false);
+  if (local) writePersistedOpenBotIds([]);
 }
 
 const requestPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
@@ -2477,20 +2567,56 @@ export function watchBots() {
     }
     if (!disposed) timer = window.setTimeout(poll, 1200);
   };
-  void storage.index().then(async index=>{
-      if(disposed || !localBots()) return;
+  const startSeq = panelMutationSeq;
+  let finishRestore: (() => void) | undefined;
+  const restoreReady = new Promise<void>(resolve => { finishRestore = resolve; });
+  const settleRestore = () => {
+    finishRestore?.();
+    finishRestore = undefined;
+  };
+  registerPendingBotRestore(restoreReady);
+  void Promise.all([storage.index(), consumeUpdateRestoreBotIds()]).then(async ([index, updateBotIds])=>{
+      if(disposed || !localBots()) { settleRestore(); return; }
       setHostIndex(index);
       setLocalDirectoryReady(true);
-      if (panel() && !botId()) {
+      if (panelMutationSeq === startSeq) {
+        const savedIds = updateBotIds ?? readPersistedOpenBotIds();
+        const known = new Set(index.map(row => row.id));
+        const validIds = savedIds.filter(id => known.has(id));
+        if (validIds.length > 0) {
+          setBotId(validIds[validIds.length - 1]);
+          setCollapsedInternal(false);
+          setCreatingPane(false);
+          setOpenBotIds(validIds);
+        }
+        if (updateBotIds !== null || validIds.length !== savedIds.length) {
+          writePersistedOpenBotIds(validIds);
+        }
+      } else if ((currentOpenBotIds.length > 0 || creatingPane()) && !botId()) {
         const first = index[0]?.id ?? "";
         setBotId(first);
-        if (first && !openBotIds().length) setOpenBotIds([first]);
+        if (first && !currentOpenBotIds.length) {
+          setOpenBotIds([first]);
+          writePersistedOpenBotIds([first]);
+        }
       }
       // No history in the directory query. Only rehydrate open or active work.
-      const open = new Set(openBotIds());
+      const open = new Set(currentOpenBotIds);
+      for(const row of index) {
+        if(disposed || !localBots()) { settleRestore(); return; }
+        if(!open.has(row.id)) continue;
+        const loaded = await storage.read(row.id);
+        if (!loaded && panelMutationSeq === startSeq) {
+          const next = currentOpenBotIds.filter(id => id !== row.id);
+          if (botId() === row.id) setBotId(next.at(-1) ?? index.find(r => r.id !== row.id)?.id ?? "");
+          setOpenBotIds(next);
+          writePersistedOpenBotIds(next);
+        }
+      }
+      settleRestore();
       for(const row of index) {
         if(disposed || !localBots()) return;
-        if(row.wake || open.has(row.id)) await storage.read(row.id);
+        if(row.wake && !open.has(row.id)) await storage.read(row.id);
       }
       for (const bot of bots()) {
         await edit(bot.id, b => retireLegacyCoordination(b) ? undefined : false).catch(notifyError);
@@ -2535,6 +2661,6 @@ export function watchBots() {
       }).catch(() => undefined);
       if (disposed) { off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); return; }
       void poll();
-  }).catch(notifyError);
-  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); activeTurnCancels.clear(); runningIdlePolls.clear(); launchingQueued.clear(); queuedImages.clear(); setBrainLive({}); off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); payloads.clear(); };
+  }).catch(e => { settleRestore(); notifyError(e); });
+  return () => { disposed = true; settleRestore(); registerPendingBotRestore(null); hostGeneration++; browsingHistory.clear(); activeTurnCancels.clear(); runningIdlePolls.clear(); launchingQueued.clear(); queuedImages.clear(); setBrainLive({}); off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); setCollapsedInternal(false); recent.clear(); creating.clear(); payloads.clear(); };
 }

@@ -1,4 +1,5 @@
 import { createMemo, createSignal, Show } from "solid-js";
+import { openBotIdsForUpdate } from "../bots/runtime";
 import { applyStagedUpdate, state } from "../store";
 import type { UpdateProgressPhase } from "../types";
 
@@ -163,7 +164,7 @@ export function UpdateModal(props: { show: boolean; onClose: () => void }) {
     setBusy(true);
     setError("");
     try {
-      await applyStagedUpdate();
+      await applyStagedUpdate(openBotIdsForUpdate());
       // 成功路径不会走到这里（后端直接重启进程）
     } catch (e) {
       setError(String(e));

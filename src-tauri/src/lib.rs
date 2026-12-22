@@ -2660,8 +2660,11 @@ async fn download_staged_update(app: tauri::AppHandle) -> Result<Value, String> 
 
 /// 应用已暂存的更新：替换 exe 并重启
 #[tauri::command]
-async fn apply_staged_update(app: tauri::AppHandle) -> Result<(), String> {
-    updater::apply_staged(app).await
+async fn apply_staged_update(
+    app: tauri::AppHandle,
+    open_bot_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    updater::apply_staged(app, open_bot_ids).await
 }
 
 /// 前端上报用户活动：记录最近操作时间、焦点会话与当前分屏中所有可见会话，
@@ -2852,6 +2855,13 @@ fn start_window_drag(window: tauri::WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 fn take_restore_thread(app: tauri::AppHandle) -> Option<String> {
     updater::take_restore_thread(&app)
+}
+
+/// 读取并清除「升级重启前打开的本机 Bot」标记。
+/// 普通启动返回 null；桌面端升级重启返回上次打开的 Bot ID 列表（空数组表示更新前已关闭）。
+#[tauri::command]
+fn take_restore_bots(app: tauri::AppHandle) -> Option<Vec<String>> {
+    updater::take_restore_bots(&app)
 }
 
 /// 前端启动时查询待签身份；无专属身份返回 null。每次启动（含升级重启）都签。
@@ -6054,7 +6064,7 @@ pub fn run() {
                         if idle {
                             if server::is_headless() {
                                 eprintln!("[nova-server] 空闲，正在自动更新至 {ver}");
-                                if let Err(error) = updater::apply_staged(prompt_app.clone()).await
+                                if let Err(error) = updater::apply_staged(prompt_app.clone(), None).await
                                 {
                                     eprintln!("[nova-server] 自动更新失败：{error}");
                                 }
@@ -6174,6 +6184,7 @@ pub fn run() {
             updater::get_window_layout,
             updater::set_window_layout,
             take_restore_thread,
+            take_restore_bots,
             signature_pending,
             warm_antigravity_draft,
             reconnect_antigravity_account,

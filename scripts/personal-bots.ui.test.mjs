@@ -227,6 +227,8 @@ try {
     localStorage.setItem("nova.bot.draft." + botId, "新目标持续运行");
   }, (await starts())[4]);
   await page.reload();
+  // Reopening after reload restores the previously open Bot ("竹") automatically.
+  await bot.locator(".bot-history").getByText(/重启后交付/).waitFor();
   await label("选择 松").click();
   assert.equal(await message.inputValue(), "松的草稿");
   await page.evaluate(async ({ botId, requestId }) => {
@@ -240,8 +242,7 @@ try {
   await bot.getByText("松果", { exact: true }).waitFor({ state: "hidden" });
   assert.doesNotMatch(await bot.innerText(), /重启后交付/);
   await page.reload();
-  await label("选择 松").click();
-  await message.waitFor(); // Directory clicks now hydrate just this Bot’s bounded tail.
+  await message.waitFor(); // Reload restores the previously open Bot ("松") and hydrates its bounded tail.
   const replayed = await page.evaluate(async source => {
     const { current, send } = await import("/src/bots/runtime.ts");
     await send(current().id, "叫我小松", undefined, source);
@@ -339,14 +340,14 @@ try {
   assert.equal(tail(updated).corrections.at(-1).value, "橙月体");
   assert.equal((await starts()).length, 2);
   await page.reload();
-  await label("选择 竹").click();
+  await message.waitFor();
   const reopened = await askPreference("给我复述一下周报的排版偏好？", "橙月体");
   assert.deepEqual(reopened.slice(0, updated.length), updated);
   await send("忘记 每周报告");
   const forgotten = await askPreference("周报格式还记得吗？", undefined);
   assert.equal(tail(forgotten).corrections.at(-1).value, null);
   await page.reload();
-  await label("选择 竹").click();
+  await message.waitFor();
   await askPreference("每周报告该用哪种字体？", undefined);
   await label("选择 松").click();
   const separate = await askPreference("周报用什么字体？", undefined);
@@ -392,7 +393,6 @@ try {
   assert.equal(afterSupplement.phaseB, "running");
   assert.equal((await starts()).length, 1);
   await page.reload();
-  await label("选择 松").click();
   await message.waitFor();
   assert.deepEqual(await ledger("manual", onlyNew), afterSupplement);
   assert.equal(await page.evaluate(() => window.calls.filter(c => c.cmd === "send_prompt").length), 0);

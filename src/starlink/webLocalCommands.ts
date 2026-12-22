@@ -32,6 +32,7 @@ export const WEB_LOCAL_COMMANDS = new Set([
   "read_local_attachment",
   "open_url",
   "take_restore_thread",
+  "take_restore_bots",
   "signature_pending",
   "meteor_set_shortcut_recording",
   "starlink_read_local_file",
@@ -119,6 +120,7 @@ export async function invokeWebLocalCommand<T = unknown>(
       return (webStarlinkClient.getStatus().hostVersion || "") as T;
     case "get_window_layout":
     case "take_restore_thread":
+    case "take_restore_bots":
     case "signature_pending":
       return null as T;
     case "start_window_drag":

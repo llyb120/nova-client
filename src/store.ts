@@ -415,6 +415,12 @@ export function registerCreatedThreadPaneBridge(bridge: CreatedThreadPaneBridge 
   createdThreadPaneBridge = bridge;
 }
 
+let pendingBotRestore: Promise<void> | null = null;
+
+export function registerPendingBotRestore(promise: Promise<void> | null): void {
+  pendingBotRestore = promise;
+}
+
 function threadMetaFromThread(t: Thread, running = false): ThreadMeta {
   return {
     id: t.id,
@@ -1411,8 +1417,8 @@ export async function checkAndStageUpdate(): Promise<string> {
 }
 
 /** 应用已下载好的更新（替换并重启） */
-export async function applyStagedUpdate() {
-  await api.applyStagedUpdate();
+export async function applyStagedUpdate(openBotIds?: string[]) {
+  await api.applyStagedUpdate(openBotIds);
 }
 
 let lastActivityReport = 0;
@@ -5479,37 +5485,46 @@ export async function initStore() {
 
   // 升级（手动/静默）重启后优先恢复升级前正在查看的会话；
   // 普通重启时也按浏览器标签页习惯恢复上次打开的激活标签会话（若用户关闭前停留在首页则保持首页）。
-  void (hostWindowTabs() ? Promise.resolve(null) : api.takeRestoreThread())
-    .then(async (id) => {
-      if (id && !state.currentId && state.threads.some((t) => t.id === id)) {
-        await openThread(id).catch(() => {});
-        return;
-      }
-      if (!hostWindowTabs() && !state.currentId) {
-        let savedActive = "";
-        let savedTabs: string[] = [];
-        try {
-          savedActive = localStorage.getItem("fd:activeSessionTab") ?? "";
-          const rawTabs = JSON.parse(localStorage.getItem("fd:sessionTabs") ?? "[]");
-          if (Array.isArray(rawTabs)) savedTabs = rawTabs.filter((x): x is string => typeof x === "string");
-        } catch {
-          // ignore storage errors
+  const waitForBotRestore = () =>
+    pendingBotRestore
+      ? Promise.race([
+          pendingBotRestore.catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
+        ])
+      : Promise.resolve();
+  void Promise.all([
+    (hostWindowTabs() ? Promise.resolve(null) : api.takeRestoreThread())
+      .then(async (id) => {
+        if (id && !state.currentId && state.threads.some((t) => t.id === id)) {
+          await openThread(id).catch(() => {});
+          return;
         }
-        const candidate =
-          (savedActive && state.threads.some((t) => t.id === savedActive) ? savedActive : "") ||
-          savedTabs.find((tid) => state.threads.some((t) => t.id === tid)) ||
-          "";
-        if (candidate && savedActive) {
-          await openThread(candidate).catch(() => {});
+        if (!hostWindowTabs() && !state.currentId) {
+          let savedActive = "";
+          let savedTabs: string[] = [];
+          try {
+            savedActive = localStorage.getItem("fd:activeSessionTab") ?? "";
+            const rawTabs = JSON.parse(localStorage.getItem("fd:sessionTabs") ?? "[]");
+            if (Array.isArray(rawTabs)) savedTabs = rawTabs.filter((x): x is string => typeof x === "string");
+          } catch {
+            // ignore storage errors
+          }
+          const candidate =
+            (savedActive && state.threads.some((t) => t.id === savedActive) ? savedActive : "") ||
+            savedTabs.find((tid) => state.threads.some((t) => t.id === tid)) ||
+            "";
+          if (candidate && savedActive) {
+            await openThread(candidate).catch(() => {});
+          }
         }
-      }
-    })
-    .catch(() => {})
-    .finally(() => {
-      // 目标页面已经稳定后再显示窗口，避免升级重启时先露出新会话页。
-      setRestoreSettled(true);
-      void api.showMainWindow().catch(() => {});
-    });
+      })
+      .catch(() => {}),
+    waitForBotRestore(),
+  ]).finally(() => {
+    // 目标页面已经稳定后再显示窗口，避免升级重启时先露出新会话页。
+    setRestoreSettled(true);
+    void api.showMainWindow().catch(() => {});
+  });
 
   // 监听用户交互并节流上报活动，供后端静默升级判断「一段时间没有操作」
   initActivityTracking();
