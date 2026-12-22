@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, buildDependencyContext, decide, forget, line, newBot, publicText, remember, stripLiveActionFence, workInput, retireLegacyCoordination, taskMatter, workMatters,
+  appendInput, applyReport, buildDependencyContext, decide, finish, forget, latestMatterTask, line, matterActivityTime, newBot, publicText, remember, stripLiveActionFence, taskActivityTime, workInput, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
+import {
+  formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket,
+} from "../src/bots/matterTime.ts";
 
 import { buildRouting, latestVisibleHumanTurn } from "../src/bots/routing.ts";
 
@@ -375,4 +378,67 @@ test("short distinctive keyword matches a single linked Bot task title without r
   // Generic action phrases or ambiguous tokens must not falsely pick one task
   assert.equal(buildRouting(b, "再查下").target, undefined);
   assert.equal(buildRouting(b, "继续").target, undefined);
+});
+
+test("matter activity time aggregates all task updates, notes, asks and linked threads for descending sort", () => {
+  const mk = (id, title, extra = {}) => ({ ...task(), id, request: id, title, started: 1000, ...extra });
+  const m1a = mk("m1-a", "旧并行事项", { started: 1000, updatedAt: 5000, phase: "running", linked: true });
+  const m1b = mk("m1-b", "旧并行事项", { started: 2000, completedAt: 2500, phase: "done", matter: { id: "m1-a", title: "旧并行事项" } });
+  const m2 = mk("m2", "新完成事项", { started: 3000, completedAt: 4000, phase: "done" });
+  const m3 = mk("m3", "较早等待事项", { started: 1500, phase: "waiting", updates: [{ at: 4500, stage: "waiting", text: "待补充" }] });
+
+  // m1-a is not the tail task of its matter, yet its updatedAt=5000 must bubble m1 to the top.
+  assert.equal(taskActivityTime(m1a), 5000);
+  assert.equal(taskActivityTime(m3), 4500);
+  assert.equal(latestMatterTask([m1a, m1b]).id, "m1-a");
+  assert.deepEqual(workMatters([m1a, m1b, m2, m3]).map(m => m.id), ["m1-a", "m3", "m2"]);
+
+  // A linked thread activity update on m2 moves m2 to the top without mutating Bot storage.
+  const threadUpdatedAt = new Map([["m2", 6000]]);
+  assert.equal(matterActivityTime({ id: "m2", tasks: [m2] }, { threadUpdatedAt }), 6000);
+  assert.deepEqual(workMatters([m1a, m1b, m2, m3], { threadUpdatedAt }).map(m => m.id), ["m2", "m1-a", "m3"]);
+
+  // An askForm targeting m3 updates its latest activity, whereas a plain progress-check chat line does not.
+  const plainQuery = { id: "l-chat", role: "user", text: "旧并行事项怎么样了？", at: 9000, topicTask: "m1-a" };
+  const askLine = { id: "l-ask", role: "assistant", text: "需要确认分支", at: 7000, topicTask: "m3", askForm: { fields: [{ id: "answer", label: "回答", kind: "text" }] } };
+  assert.equal(matterActivityTime({ id: "m1-a", tasks: [m1a, m1b] }, { lines: [plainQuery] }), 5000);
+  assert.equal(matterActivityTime({ id: "m3", tasks: [m3] }, { lines: [askLine] }), 7000);
+  assert.deepEqual(workMatters([m1a, m1b, m2, m3], { lines: [plainQuery, askLine], threadUpdatedAt }).map(m => m.id), ["m3", "m2", "m1-a"]);
+
+  // finish(..., "waiting", ...) sets updatedAt even though completedAt stays unset.
+  const b = newBot(settings);
+  const running = mk("run-1", "进行中任务", { started: 1000, phase: "running" });
+  b.tasks.push(running);
+  finish(b, running, "waiting", "请确认是否继续");
+  assert.equal(running.completedAt, undefined);
+  assert.ok((running.updatedAt ?? 0) > 1000);
+  assert.equal(taskActivityTime(running), running.updatedAt);
+});
+
+test("matter date bucket and time formatting cover today, midnight, yesterday, earlier and cross-year", () => {
+  const ref = new Date(2026, 11, 22, 16, 34, 0); // 2026-12-22 16:34 local
+  const todayMidnight = new Date(2026, 11, 22, 0, 5, 0).getTime();
+  const todayAfternoon = new Date(2026, 11, 22, 16, 30, 0).getTime();
+  const yesterdayEvening = new Date(2026, 11, 21, 16, 30, 0).getTime();
+  const earlierSameYear = new Date(2026, 11, 18, 9, 7, 0).getTime();
+  const previousYear = new Date(2025, 10, 3, 8, 4, 0).getTime();
+
+  assert.equal(matterDateBucket(todayMidnight, ref), "今天");
+  assert.equal(matterDateBucket(todayAfternoon, ref), "今天");
+  assert.equal(matterDateBucket(yesterdayEvening, ref), "昨天");
+  assert.equal(matterDateBucket(earlierSameYear, ref), "更早");
+  assert.equal(matterDateBucket(previousYear, ref), "更早");
+  assert.equal(matterDateBucket(0, ref), "更早");
+
+  assert.equal(formatMatterTime(todayMidnight, ref), "00:05");
+  assert.equal(formatMatterTime(todayAfternoon, ref), "16:30");
+  assert.equal(formatMatterTime(yesterdayEvening, ref), "昨天 16:30");
+  assert.equal(formatMatterTime(earlierSameYear, ref), "12月18日");
+  assert.equal(formatMatterTime(previousYear, ref), "2025-11-03");
+  assert.equal(formatMatterTime(0, ref), "");
+
+  assert.equal(formatMatterFullTime(earlierSameYear), "2026-12-18 09:07");
+  assert.equal(formatTimelineTime(yesterdayEvening, ref), "昨天 16:30");
+  assert.equal(formatTimelineTime(earlierSameYear, ref), "12月18日 09:07");
+  assert.equal(formatTimelineTime(previousYear, ref), "2025-11-03 08:04");
 });

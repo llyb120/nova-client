@@ -21,9 +21,10 @@ import {
 import { mobileNavOpen } from "../responsive";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import {
-  active, phases, queued, sensitive, taskMatter, unfinished, workMatters,
+  active, latestMatterTask, matterActivityTime, phases, queued, sensitive, taskActivityTime, taskMatter, unfinished, workMatters,
   type AskForm, type BotBrainConfig, type BrainMode, type ReplyTarget, type Task,
 } from "../bots/conversation";
+import { formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket } from "../bots/matterTime";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import {
   IconChat, IconCheck, IconChevronLeft, IconClock, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
@@ -613,32 +614,6 @@ async function openBotTask(bot: View, task: Task, targetScope: string | undefine
   if (matchMedia("(max-width: 720px)").matches) setCollapsed(true);
 }
 
-function isSameCalendarDay(a: Date, b: Date) {
-  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-}
-
-function dateBucketLabel(at: number): "今天" | "昨天" | "更早" {
-  const target = new Date(at);
-  const now = new Date();
-  if (isSameCalendarDay(target, now)) return "今天";
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (isSameCalendarDay(target, yesterday)) return "昨天";
-  return "更早";
-}
-
-function formatTimelineTime(at: number): string {
-  const d = new Date(at);
-  const now = new Date();
-  const hhmm = d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
-  if (isSameCalendarDay(d, now)) return hhmm;
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
-}
-
-function formatClockOnly(at: number): string {
-  return new Date(at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
-}
-
 function pendingMessages(bot: View) {
   const current = bot.pending && bot.lines.find(l => l.id === bot.pending && l.role === "user");
   return [...(current ? [current] : []), ...(bot.inbox ?? [])];
@@ -686,7 +661,7 @@ function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: M
   if (tasks.some(queued)) {
     return { label: "等待前置", kind: "queued" };
   }
-  const latest = tasks.at(-1)!;
+  const latest = latestMatterTask(tasks);
   if (latest.phase === "failed" || latest.phase === "interrupted") {
     return { label: phases[latest.phase], kind: "error" };
   }
@@ -721,10 +696,28 @@ function DotRightSidebar(props: {
   const [search, setSearch] = createSignal("");
   const [showEarlier, setShowEarlier] = createSignal(false);
 
-  const matters = createMemo(() => workMatters(props.bot.tasks));
+  const threadUpdatedAt = createMemo(() => {
+    const map = new Map<string, number>();
+    if (!desktop && targetScope !== pairedBotTarget()) return map;
+    for (const thread of state.threads) {
+      if (thread.updatedAt > 0) map.set(thread.id, thread.updatedAt);
+    }
+    return map;
+  });
+  const activityContext = createMemo(() => ({
+    matterNotes: props.bot.matterNotes,
+    lines: props.bot.lines,
+    threadUpdatedAt: threadUpdatedAt(),
+  }));
+
+  const matters = createMemo(() => workMatters(props.bot.tasks, activityContext()));
   const incoming = createMemo(() => pendingMessages(props.bot));
   const standaloneQuestions = createMemo(() =>
-    openQuestions(props.bot).filter(q => !q.topicTask || !props.bot.tasks.some(t => t.id === q.topicTask)),
+    openQuestions(props.bot)
+      .filter(q => !q.topicTask || !props.bot.tasks.some(t => t.id === q.topicTask))
+      .slice()
+      .reverse()
+      .sort((a, b) => (b.at ?? 0) - (a.at ?? 0)),
   );
   const hasAttention = createMemo(() =>
     openQuestions(props.bot).length > 0
@@ -756,18 +749,23 @@ function DotRightSidebar(props: {
   });
 
   const groupedMatters = createMemo(() => {
-    const buckets: { label: "今天" | "昨天" | "更早"; items: ReturnType<typeof matters> }[] = [
+    const ctx = activityContext();
+    const buckets: { label: "今天" | "昨天" | "更早"; items: { matter: ReturnType<typeof matters>[number]; latestAt: number }[] }[] = [
       { label: "今天", items: [] },
       { label: "昨天", items: [] },
       { label: "更早", items: [] },
     ];
-    for (const m of filteredMatters()) {
-      const latest = m.tasks.at(-1)!;
-      const ts = Math.max(latest.completedAt ?? 0, latest.started);
-      const label = dateBucketLabel(ts);
-      buckets.find(b => b.label === label)!.items.push(m);
+    for (const matter of filteredMatters()) {
+      const latestAt = matterActivityTime(matter, ctx);
+      const label = matterDateBucket(latestAt);
+      buckets.find(b => b.label === label)!.items.push({ matter, latestAt });
     }
-    return buckets.filter(b => b.items.length > 0);
+    return buckets
+      .filter(b => b.items.length > 0)
+      .map(b => ({
+        label: b.label,
+        items: b.items.sort((a, bItem) => bItem.latestAt - a.latestAt),
+      }));
   });
 
   const openTask = (task: Task) => void openBotTask(props.bot, task, targetScope, desktop).catch(notifyError);
@@ -776,9 +774,9 @@ function DotRightSidebar(props: {
     const status = createMemo(() => resolveMatterStatus(props.bot, matter().tasks));
     const orderedSteps = createMemo(() => matter().tasks.slice().sort((a, b) => a.started - b.started));
     const firstStep = () => orderedSteps()[0];
-    const latestStep = () => orderedSteps().at(-1)!;
+    const latestStep = () => latestMatterTask(orderedSteps(), threadUpdatedAt());
     const latestLinkedStep = () => [...orderedSteps()].reverse().find(s => s.linked);
-    const latestTs = () => Math.max(latestStep().completedAt ?? 0, latestStep().started);
+    const latestTs = () => matterActivityTime(matter(), activityContext());
     const latestSummary = () => taskSummaryText(latestStep());
     const matterPermissions = createMemo(() =>
       state.permissions.filter(p => matter().tasks.some(t => t.id === p.threadId)),
@@ -841,8 +839,10 @@ function DotRightSidebar(props: {
             <span class={["bot-goal-status", "is-" + status().kind]}>{status().label}</span>
             <Show when={latestSummary()}>
               <p class="bot-goal-summary">
-                <span class="bot-goal-time">{formatClockOnly(latestTs())}</span>
-                {" "}
+                <Show when={latestTs() > 0}>
+                  <span class="bot-goal-time" title={formatMatterFullTime(latestTs())}>{formatMatterTime(latestTs())}</span>
+                  {" "}
+                </Show>
                 {latestSummary().slice(0, 260)}
               </p>
             </Show>
@@ -927,7 +927,10 @@ function DotRightSidebar(props: {
                 const text = taskSummaryText(step);
                 return text && text !== stepHeading() ? text.slice(0, 260) : "";
               };
-              const stepTime = () => Math.max(step.completedAt ?? 0, step.started);
+              const stepTime = () => Math.max(
+                taskActivityTime(step),
+                step.linked ? (threadUpdatedAt().get(step.id) ?? 0) : 0,
+              );
               return (
                 <li
                   class={{
@@ -1111,6 +1114,13 @@ function DotRightSidebar(props: {
                         <div class="bot-matter-info">
                           <div class="bot-matter-top">
                             <strong class="bot-matter-title">{q.text}</strong>
+                            <Show when={q.at && formatMatterTime(q.at)}>
+                              <time
+                                class="bot-matter-time"
+                                datetime={new Date(q.at!).toISOString()}
+                                title={formatMatterFullTime(q.at!)}
+                              >{formatMatterTime(q.at!)}</time>
+                            </Show>
                           </div>
                           <div class="bot-matter-sub">
                             <span class="bot-matter-status is-attention">需要关注</span>
@@ -1133,14 +1143,18 @@ function DotRightSidebar(props: {
                 }>{group =>
                   <section class="bot-date-group">
                     <div class="bot-date-heading">{group.label}</div>
-                    <For each={group.items}>{matter => {
+                    <For each={group.items}>{item => {
+                      const { matter, latestAt } = item;
                       const st = () => resolveMatterStatus(props.bot, matter.tasks);
-                      const latest = () => matter.tasks.at(-1)!;
+                      const latest = () => latestMatterTask(matter.tasks, threadUpdatedAt());
                       const summary = () => taskSummaryText(latest());
+                      const timeText = () => formatMatterTime(latestAt);
+                      const fullTimeText = () => formatMatterFullTime(latestAt);
                       return (
                         <button
                           type="button"
                           class="bot-matter-row bot-track-row"
+                          data-matter-id={matter.id}
                           onClick={() => props.onSelectMatter(matter.id)}
                         >
                           <span class={["bot-matter-thumb", "is-" + st().kind]} aria-hidden="true">
@@ -1157,7 +1171,13 @@ function DotRightSidebar(props: {
                           <div class="bot-matter-info">
                             <div class="bot-matter-top">
                               <strong class="bot-matter-title">{matter.title}</strong>
-                              <span class="bot-matter-clock" aria-hidden="true"><IconClock size={12} /></span>
+                              <Show when={timeText()}>
+                                <time
+                                  class="bot-matter-time"
+                                  datetime={new Date(latestAt).toISOString()}
+                                  title={fullTimeText()}
+                                >{timeText()}</time>
+                              </Show>
                             </div>
                             <div class="bot-matter-sub">
                               <span class={["bot-matter-status", "is-" + st().kind]}>{st().label}</span>

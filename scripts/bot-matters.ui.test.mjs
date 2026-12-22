@@ -715,6 +715,208 @@ try {
     await page.locator(".bot-panel").screenshot({ path: process.env.BOT_LAYOUT_SCREENSHOT });
   }
 
+  // Sidebar matters list: time labels, descending order by latest activity within each date bucket,
+  // live reordering on new activity, title truncation without overlap, and persistence across reload.
+  await page.setViewportSize({ width: 1400, height: 860 });
+  const sidebarOrderCheck = await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts");
+    const botId = crypto.randomUUID();
+    await rt.createBot("时间排序测试机", botId);
+    const now = new Date();
+    const atLocal = (daysAgo, hour, minute) => {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, hour, minute, 0, 0);
+      return d.getTime();
+    };
+    const tTodayEarly = atLocal(0, 8, 15);
+    const tTodayMid = atLocal(0, 9, 40);
+    const tTodayLate = atLocal(0, 10, 5);
+    const tYesterdayEarly = atLocal(1, 9, 10);
+    const tYesterdayLate = atLocal(1, 18, 25);
+    const tEarlierOld = atLocal(4, 11, 20);
+    const tEarlierNew = atLocal(3, 15, 45);
+    const mkTask = (id, title, phase, started, extra = {}) => ({
+      id,
+      request: id,
+      title,
+      stepTitle: title,
+      phase,
+      target: { agentKind: "lyra", model: "test/worker" },
+      after: 0,
+      started,
+      linked: false,
+      matter: { id, title },
+      ...extra,
+    });
+    const commitTasks = async (tasks) => {
+      const current = structuredClone(rt.bots().find(x => x.id === botId));
+      const { lines: _ignored, ...body } = current;
+      const expected = current.revision;
+      body.tasks = tasks;
+      body.revision = expected + 1;
+      await window.nativeBotStore({
+        kind: "commit",
+        id: botId,
+        expected,
+        body,
+        changes: [],
+        append: [],
+        wake: false,
+      });
+      await rt.loadLocalHistory(botId).catch(() => {});
+      // Trigger store read so local signal catches up immediately.
+      rt.select(botId);
+      await new Promise(r => setTimeout(r, 120));
+    };
+    const longTitle = "超长标题用于验证侧栏事项时间显示时不会挤压换行或者与右侧时间标签发生任何重叠";
+    const initialTasks = [
+      mkTask("m-today-early", longTitle, "done", tTodayEarly, { completedAt: tTodayEarly }),
+      mkTask("m-today-late", "今天最新中断事项", "interrupted", tTodayEarly, { completedAt: tTodayLate }),
+      mkTask("m-today-mid", "今天中间完成事项", "done", tTodayMid, { completedAt: tTodayMid }),
+      mkTask("m-yest-early", "昨天较早事项", "done", tYesterdayEarly, { completedAt: tYesterdayEarly }),
+      mkTask("m-yest-late", "昨天较晚事项", "done", tYesterdayLate, { completedAt: tYesterdayLate }),
+      mkTask("m-earlier-old", "更早旧事项", "done", tEarlierOld, { completedAt: tEarlierOld }),
+      mkTask("m-earlier-new", "更早新事项", "done", tEarlierNew, { completedAt: tEarlierNew }),
+    ];
+    await commitTasks(initialTasks);
+    // Force full reload of bot from hostStore to reflect committed revision.
+    rt.closeBotPane(botId);
+    rt.select(botId);
+    await new Promise(r => setTimeout(r, 180));
+
+    const snapshotDom = () => {
+      const groups = Array.from(document.querySelectorAll(".bot-tracker .bot-date-group")).map(g => {
+        const heading = g.querySelector(".bot-date-heading")?.textContent?.trim() ?? "";
+        const rows = Array.from(g.querySelectorAll(".bot-matter-row")).map(row => {
+          const titleEl = row.querySelector(".bot-matter-title");
+          const timeEl = row.querySelector(".bot-matter-time");
+          const rowRect = row.getBoundingClientRect();
+          const titleRect = titleEl?.getBoundingClientRect();
+          const timeRect = timeEl?.getBoundingClientRect();
+          return {
+            id: row.getAttribute("data-matter-id") || "",
+            title: titleEl?.textContent?.trim() || "",
+            time: timeEl?.textContent?.trim() || "",
+            timeTitle: timeEl?.getAttribute("title") || "",
+            overlap: !!(titleRect && timeRect && titleRect.right > timeRect.left + 1),
+            timeOutOfBounds: !!(timeRect && timeRect.right > rowRect.right + 1),
+            timeMultiline: !!(timeRect && timeRect.height > 26),
+          };
+        });
+        return { heading, rows };
+      });
+      return groups;
+    };
+
+    const beforeUpdate = snapshotDom();
+
+    // Update the bottom item in "今天" with newer activity -> must move to the very top of "今天".
+    const bumpedToday = atLocal(0, 11, 55);
+    const nextTasks = initialTasks.map(t => t.id === "m-today-early"
+      ? { ...t, updatedAt: bumpedToday, updates: [{ at: bumpedToday, stage: "done", text: "补充了新进展" }] }
+      : t);
+    await commitTasks(nextTasks);
+    rt.closeBotPane(botId);
+    rt.select(botId);
+    await new Promise(r => setTimeout(r, 180));
+    const afterSameGroupBump = snapshotDom();
+
+    // Update an item from "昨天" with an activity today -> must move into "今天" at the top.
+    const bumpedYesterday = atLocal(0, 12, 30);
+    const promotedTasks = nextTasks.map(t => t.id === "m-yest-early"
+      ? { ...t, updatedAt: bumpedYesterday, updates: [{ at: bumpedYesterday, stage: "running", text: "今天恢复执行" }] }
+      : t);
+    await commitTasks(promotedTasks);
+    rt.closeBotPane(botId);
+    rt.select(botId);
+    await new Promise(r => setTimeout(r, 180));
+    const afterCrossGroupBump = snapshotDom();
+
+    return { botId, beforeUpdate, afterSameGroupBump, afterCrossGroupBump };
+  });
+
+  assert.deepEqual(sidebarOrderCheck.beforeUpdate.map(g => g.heading), ["今天", "昨天", "更早"]);
+  assert.deepEqual(
+    sidebarOrderCheck.beforeUpdate[0].rows.map(r => [r.id, r.time]),
+    [
+      ["m-today-late", "10:05"],
+      ["m-today-mid", "09:40"],
+      ["m-today-early", "08:15"],
+    ],
+    "今天 group must be ordered descending by latest activity time and show HH:mm",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.beforeUpdate[1].rows.map(r => [r.id, r.time]),
+    [
+      ["m-yest-late", "昨天 18:25"],
+      ["m-yest-early", "昨天 09:10"],
+    ],
+    "昨天 group must be ordered descending and show 昨天 HH:mm",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.beforeUpdate[2].rows.map(r => r.id),
+    ["m-earlier-new", "m-earlier-old"],
+    "更早 group must be ordered descending by latest activity time",
+  );
+  for (const g of sidebarOrderCheck.beforeUpdate) {
+    for (const r of g.rows) {
+      assert.ok(r.time.length > 0 && r.timeTitle.length > 0, `every matter row must render visible time and tooltip: ${JSON.stringify(r)}`);
+      assert.equal(r.overlap, false, `title must truncate cleanly without overlapping time: ${JSON.stringify(r)}`);
+      assert.equal(r.timeOutOfBounds, false, `time must stay inside matter row bounds: ${JSON.stringify(r)}`);
+      assert.equal(r.timeMultiline, false, `time must stay single-line: ${JSON.stringify(r)}`);
+    }
+  }
+  assert.deepEqual(
+    sidebarOrderCheck.afterSameGroupBump[0].rows.map(r => [r.id, r.time]),
+    [
+      ["m-today-early", "11:55"],
+      ["m-today-late", "10:05"],
+      ["m-today-mid", "09:40"],
+    ],
+    "updating an older item in 今天 must move it to the top of 今天 with updated time",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.afterCrossGroupBump[0].rows.map(r => [r.id, r.time]),
+    [
+      ["m-yest-early", "12:30"],
+      ["m-today-early", "11:55"],
+      ["m-today-late", "10:05"],
+      ["m-today-mid", "09:40"],
+    ],
+    "updating an item from 昨天 with today activity must move it to the top of 今天",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.afterCrossGroupBump[1].rows.map(r => [r.id, r.time]),
+    [["m-yest-late", "昨天 18:25"]],
+  );
+
+  // Reload page and confirm time labels, buckets, and ordering stay identical.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(`.bot-panel[data-bot-pane="${sidebarOrderCheck.botId}"] .bot-matter-row`).first().waitFor();
+  const afterReload = await page.evaluate(() =>
+    Array.from(document.querySelectorAll(".bot-tracker .bot-date-group")).map(g => ({
+      heading: g.querySelector(".bot-date-heading")?.textContent?.trim() ?? "",
+      rows: Array.from(g.querySelectorAll(".bot-matter-row")).map(row => ({
+        id: row.getAttribute("data-matter-id") || "",
+        time: row.querySelector(".bot-matter-time")?.textContent?.trim() || "",
+      })),
+    })),
+  );
+  assert.deepEqual(
+    afterReload,
+    sidebarOrderCheck.afterCrossGroupBump.map(g => ({
+      heading: g.heading,
+      rows: g.rows.map(r => ({ id: r.id, time: r.time })),
+    })),
+    "sidebar matter timestamps, grouping, and sort order must persist consistently after reload",
+  );
+
+  // Restore secondId selection for open-state persistence checks below.
+  await page.evaluate(async (id) => {
+    const rt = await import("/src/bots/runtime.ts");
+    rt.select(id);
+    await new Promise(r => setTimeout(r, 80));
+  }, switchCheck.secondId);
+
   // Bot open-state persistence across normal restart and update restart.
   const secondId = switchCheck.secondId;
   const openUpdatePayload = await page.evaluate(async () => {

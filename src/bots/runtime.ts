@@ -753,6 +753,8 @@ async function launchWorkSession(params: {
       await edit(id, bot => {
         const work = bot.tasks.find(t => t.request === request);
         if (!work || work.phase !== "starting") return false;
+        const prevPhase = work.phase;
+        const prevAttention = work.attention;
         taskTitle = work.title;
         work.linked = true;
         const source = images.length && bot.lines.find(l => l.role === "user" && l.id === request);
@@ -766,6 +768,9 @@ async function launchWorkSession(params: {
           if (!receipt?.report) acknowledge(bot, work, reply);
           if (receipt?.report) applyReport(bot, work, receipt.report);
           else if (receipt?.running) work.phase = "running";
+        }
+        if (work.phase !== prevPhase || work.attention !== prevAttention) {
+          work.updatedAt = Math.max(work.updatedAt ?? 0, Date.now());
         }
       });
       if (receipt?.report) void advanceQueuedTasks(id);
@@ -896,6 +901,7 @@ async function launchQueuedTask(id: string, taskId: string, resolvedDeps: Task[]
     const now = Date.now();
     work.phase = "starting";
     work.started = now;
+    work.updatedAt = now;
     delete work.attention;
     delete work.queuedSpec;
     work.dispatchedText = displayText ?? workText;
@@ -950,6 +956,7 @@ async function advanceQueuedTasks(id: string) {
             const t = b.tasks.find(x => x.id === liveTask.id && x.phase === "queued");
             if (!t) return false;
             t.waitForTitles = nextTitles;
+            t.updatedAt = Math.max(t.updatedAt ?? 0, Date.now());
           }).catch(() => {});
         }
         continue;
@@ -1058,6 +1065,7 @@ async function stopOwnedWork(id: string, request: string, target: Task) {
         const t = bot.tasks.find(t => t.id === taskId);
         if (!t || !active(t)) return false;
         t.phase = "cancelling";
+        t.updatedAt = Math.max(t.updatedAt ?? 0, Date.now());
         line(bot, "assistant", "已请求停止，正在等待工作会话确认。");
       });
     } catch {
@@ -1115,7 +1123,9 @@ async function appendWork(
     task.request = request;
     task.dispatchedText = text;
     task.after = live.cursor;
-    task.started = Date.now();
+    const now = Date.now();
+    task.started = now;
+    task.updatedAt = now;
     task.phase = "starting";
     task.stepTitle = stepTitle || input.slice(0, 56);
     delete task.attention;
@@ -1339,6 +1349,7 @@ async function dispatchSingleTask(
         stepTitle,
         request,
         started,
+        updatedAt: started,
         phase: "queued",
         linked: false,
         after: 0,
@@ -1401,6 +1412,7 @@ async function dispatchSingleTask(
         if (prior.id === parent?.id && prior.id !== request && active(prior)) {
           prior.phase = "cancelled";
           prior.completedAt = started;
+          prior.updatedAt = started;
           prior.supersededBy = request;
           prior.updates = [...(prior.updates ?? []).slice(-31), { at: started, stage: "cancelled", text: "已因后续补充/切换执行器自动停止" }];
           supersededTasks.push({ ...prior });
@@ -1408,7 +1420,7 @@ async function dispatchSingleTask(
       }
     }
     const task: Task = {
-      id: request, title, stepTitle, request, started, phase: "starting", linked: false, after: 0,
+      id: request, title, stepTitle, request, started, updatedAt: started, phase: "starting", linked: false, after: 0,
       matter,
       ...(waitForIds.length ? { dependsOn: waitForIds } : {}),
       target: {
@@ -1427,7 +1439,10 @@ async function dispatchSingleTask(
       ...(background ? { background: true } : {}),
     };
     const answered = parent && bot.tasks.find(t => t.id === parent.id && t.phase === "waiting" && !t.approval && t.question);
-    if (answered) answered.answeredBy = task.id;
+    if (answered) {
+      answered.answeredBy = task.id;
+      answered.updatedAt = Math.max(answered.updatedAt ?? 0, started);
+    }
     bot.tasks.push(task);
     bot.selected = task.id;
     const entry = bot.lines.find(item => item.id === request && item.role === "user");
@@ -2741,10 +2756,15 @@ async function reconcile(id: string, snapshot: Task) {
     const task = bot.tasks.find(t => t.id === snapshot.id);
     if (!task || task.request !== snapshot.request || task.after !== snapshot.after ||
         (repair ? !missingTerminalReceipt(task) : !watched(task))) return false;
+    const prevPhase = task.phase;
+    const prevAttention = task.attention;
     if (awaitingReceipt) {
       if (task.phase !== snapshot.phase) return false;
       task.phase = "syncing";
       delete task.attention;
+      if (task.phase !== prevPhase || task.attention !== prevAttention) {
+        task.updatedAt = Math.max(task.updatedAt ?? 0, Date.now());
+      }
       return;
     }
     if (found?.running && !found.report && !task.linked && task.phase === "starting" && found.terminal !== "command") {
@@ -2775,6 +2795,9 @@ async function reconcile(id: string, snapshot: Task) {
     else if (!grace) {
       finish(bot, task, "interrupted", "未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。");
     } else return false;
+    if (task.phase !== prevPhase || task.attention !== prevAttention) {
+      task.updatedAt = Math.max(task.updatedAt ?? 0, Date.now());
+    }
   });
   if (completedBg) {
     void maybeExtractMemories(id, snapshot.request, completedBg.userText, completedBg.answer);

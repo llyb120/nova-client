@@ -121,7 +121,7 @@ export type QueuedTaskSpec = {
 export type Task = {
   id: string; title: string; stepTitle?: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
   terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; agyAccountId?: string; attention?: string;
-  request: string; after: number; started: number; completedAt?: number; linked: boolean; approval?: boolean;
+  request: string; after: number; started: number; updatedAt?: number; completedAt?: number; linked: boolean; approval?: boolean;
   /** Earlier human request IDs when several inputs share a work session. */
   priorRequests?: string[];
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
@@ -242,7 +242,81 @@ export function taskMatter(task: Task) {
     : { id: task.id, title: task.title });
 }
 
-export function workMatters(tasks: Task[]) {
+export type MatterActivityContext = {
+  matterNotes?: Bot["matterNotes"];
+  lines?: readonly ChatLine[];
+  threadUpdatedAt?: ReadonlyMap<string, number>;
+};
+
+const validTimestamp = (at?: number) => (typeof at === "number" && Number.isFinite(at) && at > 0 ? at : 0);
+
+export function taskActivityTime(
+  task: Pick<Task, "started" | "updatedAt" | "completedAt" | "lastReceipt" | "updates">,
+): number {
+  let latest = Math.max(
+    validTimestamp(task.started),
+    validTimestamp(task.updatedAt),
+    validTimestamp(task.completedAt),
+    validTimestamp(task.lastReceipt?.at),
+  );
+  if (task.updates?.length) {
+    for (const u of task.updates) {
+      const at = validTimestamp(u.at);
+      if (at > latest) latest = at;
+    }
+  }
+  return latest;
+}
+
+export function matterActivityTime(
+  matter: { id: string; tasks: readonly Task[] },
+  context?: MatterActivityContext,
+): number {
+  let latest = 0;
+  const taskIds = new Set<string>();
+  for (const task of matter.tasks) {
+    taskIds.add(task.id);
+    const taskAt = taskActivityTime(task);
+    if (taskAt > latest) latest = taskAt;
+    if (task.linked && context?.threadUpdatedAt) {
+      const threadAt = validTimestamp(context.threadUpdatedAt.get(task.id));
+      if (threadAt > latest) latest = threadAt;
+    }
+  }
+  const noteAt = validTimestamp(context?.matterNotes?.[matter.id]?.updatedAt);
+  if (noteAt > latest) latest = noteAt;
+  if (context?.lines?.length) {
+    for (const entry of context.lines) {
+      const entryAt = validTimestamp(entry.at);
+      if (entryAt <= latest) continue;
+      if ((entry.task && taskIds.has(entry.task)) || (entry.askForm && entry.topicTask && taskIds.has(entry.topicTask))) {
+        latest = entryAt;
+      }
+    }
+  }
+  return latest;
+}
+
+export function latestMatterTask(
+  tasks: readonly Task[],
+  threadUpdatedAt?: ReadonlyMap<string, number>,
+): Task {
+  let picked = tasks[tasks.length - 1]!;
+  let best = -1;
+  for (const task of tasks) {
+    const at = Math.max(
+      taskActivityTime(task),
+      task.linked && threadUpdatedAt ? validTimestamp(threadUpdatedAt.get(task.id)) : 0,
+    );
+    if (at >= best) {
+      best = at;
+      picked = task;
+    }
+  }
+  return picked;
+}
+
+export function workMatters(tasks: Task[], context?: MatterActivityContext) {
   const groups = new Map<string, { id: string; title: string; tasks: Task[] }>();
   for (const task of tasks) {
     const matter = taskMatter(task);
@@ -250,11 +324,9 @@ export function workMatters(tasks: Task[]) {
     if (group) group.tasks.push(task);
     else groups.set(matter.id, { ...matter, tasks: [task] });
   }
-  const latestActivity = (list: Task[]) => {
-    const last = list.at(-1)!;
-    return Math.max(last.completedAt ?? 0, last.started);
-  };
-  return [...groups.values()].reverse().sort((a, b) => latestActivity(b.tasks) - latestActivity(a.tasks));
+  return [...groups.values()]
+    .reverse()
+    .sort((a, b) => matterActivityTime(b, context) - matterActivityTime(a, context));
 }
 
 // The native conversation does not observe host-side status replies or
@@ -834,8 +906,10 @@ export function questionForm(options: string[] = []): AskForm {
 export type WorkUpdate = "dispatch" | keyof typeof phases;
 
 function recordUpdate(task: Task, stage: WorkUpdate, text: string) {
+  const now = Date.now();
   const summary = publicText(text).trim().slice(0, 360);
-  task.updates = [...(task.updates ?? []).slice(-31), { at: Date.now(), stage, text: summary }];
+  task.updatedAt = Math.max(validTimestamp(task.updatedAt), now);
+  task.updates = [...(task.updates ?? []).slice(-31), { at: now, stage, text: summary }];
 }
 
 export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string) {
@@ -848,6 +922,7 @@ export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string)
   delete task.attention;
   task.phase = phase;
   const now = Date.now();
+  task.updatedAt = Math.max(validTimestamp(task.updatedAt), now);
   if (["done", "failed", "cancelled", "interrupted"].includes(phase)) task.completedAt = now;
   if (phase === "cancelled" || phase === "interrupted") {
     const matter = taskMatter(task);
@@ -909,13 +984,14 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       : workSummary(body);
     if (!failed && body !== summaryLine) task.dependencyResult = body.slice(0, 2200);
     else delete task.dependencyResult;
+    const now = Date.now();
     task.lastReceipt = {
       taskId: task.id,
       title: task.title,
       phase,
       result: summaryLine,
       verification: failed ? "未完成" : "未报告",
-      at: Date.now(),
+      at: now,
     };
     recordUpdate(task, phase, summaryLine);
     const matter = taskMatter(task);
@@ -925,7 +1001,8 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     });
     delete task.attention;
     task.phase = phase;
-    task.completedAt = Date.now();
+    task.completedAt = now;
+    task.updatedAt = Math.max(validTimestamp(task.updatedAt), now);
     // When another turn has intervened, anchor the late answer to its
     // original question so it cannot be mistaken for a reply to the new one.
     const delayed = bot.lines.findLast(l => l.role === "user")?.id !== task.request;
