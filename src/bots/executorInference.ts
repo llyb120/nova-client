@@ -53,6 +53,7 @@ export type ExecutorInferenceContext = {
   legacyProfile?: SessionProfile;
   legacyWorker?: { agentKind: string; model: string; reasoningEffort?: string };
   legacyCwd?: string;
+  avoidAntigravity?: boolean;
   now?: number;
 };
 
@@ -63,11 +64,17 @@ export type InferredExecutor = {
   terminalMenuId?: string;
   agyAccountId?: string;
   simple?: boolean;
+  genericLyra?: boolean;
   reason: "simple_mode" | "context" | "memory" | "project_history" | "global_history" | "legacy" | "brain" | "default";
 };
 
 export type ExecutorAmbiguity = {
-  kind: "antigravity_preset" | "antigravity_account" | "antigravity_account_unbound" | "antigravity_missing";
+  kind:
+    | "antigravity_preset"
+    | "antigravity_account"
+    | "antigravity_account_unbound"
+    | "antigravity_missing"
+    | "executor_unmatched";
   question: string;
   options: string[];
 };
@@ -187,12 +194,22 @@ export function inferWorkCwd(ctx: ExecutorInferenceContext): string {
   return ctx.legacyProfile?.cwd?.trim() || ctx.legacyCwd?.trim() || "";
 }
 
-const EXECUTOR_NEGATION_BEFORE = /(?:不要|别|不用|不必|无需|没|非|勿|不)\s*(?:用|使用|采用|选择|选|让|交给|派给|切到|切换(?:到|成)?|改用|换成|换|走|跑)\s*$/i;
+const EXECUTOR_NEGATION_BEFORE = /(?:(?:不是|并非|而非|没有)\s*|(?:^|[\s，,。；;：:！!()（）])无\s*|(?:不要|别|不用|不必|无需|没|非|勿|不)\s*(?:用|使用|采用|选择|选|让|交给|派给|切到|切换(?:到|成)?|改用|换成|换|走|跑))\s*$|(?<![a-z0-9_])(?:not|don't\s+use|do\s+not\s+use|avoid|without)\s+$/i;
 const EXECUTOR_STRONG_CUE_BEFORE = /(?:使用|采用|改用|换成|切到|切换(?:到|成)?|交给|派给|就用|请用|帮我用|给我用|直接用|优先用|默认用|统一用|这次用|本次用|还是用|再用|先用|都用)\s*$/i;
 const EXECUTOR_CUE_BEFORE = /(?:^|[\s，,。；;：:！？!()（）]|(?:请|帮我|给我|那就|那我|我|直接|优先|默认|平时|习惯|一直|经常|统一|主要|这次|本次|今天|以后|还是|就|先|再|都|全部|这个|那个|任务|项目|代码|问题|方面|这边|这里|账号|模型))\s*(?:用|选|让|换|走|跑)\s*$|(?<![a-z0-9_])(?:via|with|using|prefer|use)\s+$/i;
 const EXECUTOR_CUE_AFTER = /^\s*(?:来|去|帮我|处理|做|改|写|修|查|看|执行|开发|编码|排查|重构|分析|跑|写代码)/;
 const ACCOUNT_CUE_AFTER = /^\s*(?:账号|账户|号|来|去|帮我|处理|做|改|写|修|查|看|执行|开发|编码|排查|重构|分析|跑)/;
-const MODEL_ID_SHAPE = /(?:gpt-\d|claude[- ]|deepseek[- ]|gemini[- ]|qwen[- ]?\d|o[134]-|kimi[- ]|glm[- ]|sonnet|opus|haiku|flash|codex[- ])/i;
+const MODEL_ID_SHAPE = /(?:gpt[- ]?\d|claude[- ]|deepseek[- ]|gemini[- ]|qwen[- ]?\d|o[134][- ]|kimi[- ]|glm[- ]|sonnet|opus|haiku|flash|codex[- ])/i;
+const AGY_TOKENS = ["antigravity cli", "antigravity", "agy cli", "agy", "反重力cli", "反重力 cli", "反重力"] as const;
+const EXPLICIT_LYRA_PHRASE = /lyra\s*(?:里|中)?(?:的)?\s*(?:普通|默认|原生|内置)?\s*模型|普通\s*lyra\s*模型/i;
+const EXEC_MEMORY_KEY_RE = /执行器|模型|cli|工具|编码|开发|默认|习惯|派发|账号|预设|agent|model|executor|account|codex|claude|agy|antigravity/i;
+const GENERIC_IGNORED_HINT = /^(?:默认|自动|系统默认|当前默认|随便|任意|auto|default|any|none|null)$/i;
+
+function isExecutorPreferenceMemory(m: Memory): boolean {
+  if (m.kind === "preference" || m.kind === "decision") return true;
+  if (!m.kind && EXEC_MEMORY_KEY_RE.test(m.key)) return true;
+  return false;
+}
 
 function cliModeAliasesFor(preset: TerminalMenuItem): string[] {
   const out = new Set<string>();
@@ -218,32 +235,83 @@ function cliModeAliasesFor(preset: TerminalMenuItem): string[] {
   return [...out].sort((a, b) => b.length - a.length);
 }
 
-function findTokenMatch(text: string, token: string): { index: number; length: number } | null {
-  const lower = text.toLowerCase();
-  const t = token.toLowerCase();
-  if (!t) return null;
-  const ascii = /^[a-z0-9._/-]+$/i.test(t);
-  if (ascii) {
-    const re = new RegExp(`(?:^|[^a-z0-9._/-])(${escapeRegExp(t)})(?:$|[^a-z0-9._/-])`, "i");
-    const m = re.exec(lower);
-    if (!m) return null;
-    const offset = m[0].toLowerCase().indexOf(t);
-    return { index: m.index + offset, length: t.length };
-  }
-  const idx = lower.indexOf(t);
-  return idx >= 0 ? { index: idx, length: t.length } : null;
+function isNegatedAt(text: string, index: number): boolean {
+  const before = text.slice(Math.max(0, index - 24), index);
+  return EXECUTOR_NEGATION_BEFORE.test(before);
 }
 
-function findPresetNameMatch(text: string, presetName: string): { index: number; length: number } | null {
+function findAllTokenMatches(text: string, token: string): { index: number; length: number }[] {
+  const lower = text.toLowerCase();
+  const t = token.toLowerCase();
+  if (!t) return [];
+  const out: { index: number; length: number }[] = [];
+  const ascii = /^[a-z0-9._/-]+$/i.test(t);
+  if (ascii) {
+    const re = new RegExp(`(?:^|[^a-z0-9._/-])(${escapeRegExp(t)})(?=$|[^a-z0-9._/-])`, "gi");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(lower)) !== null) {
+      const offset = m[0].toLowerCase().indexOf(t);
+      out.push({ index: m.index + offset, length: t.length });
+    }
+    return out;
+  }
+  const startsAscii = /^[a-z0-9]/i.test(t);
+  let pos = 0;
+  while (pos <= lower.length - t.length) {
+    const idx = lower.indexOf(t, pos);
+    if (idx < 0) break;
+    if (!startsAscii || idx === 0 || !/[a-z0-9._/-]/i.test(lower[idx - 1])) {
+      out.push({ index: idx, length: t.length });
+    }
+    pos = idx + t.length;
+  }
+  return out;
+}
+
+function findTokenMatch(text: string, token: string): { index: number; length: number } | null {
+  return findAllTokenMatches(text, token)[0] ?? null;
+}
+
+function findAllFlexibleTokenMatches(text: string, token: string): { index: number; length: number }[] {
+  const trimmed = token.trim();
+  if (!trimmed) return [];
+  const parts = trimmed.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length >= 2 && parts.every(p => /^[a-z0-9./]+$/i.test(p))) {
+    const lower = text.toLowerCase();
+    const pattern = parts.map(escapeRegExp).join("[\\s_-]+");
+    const re = new RegExp(`(?:^|[^a-z0-9._/-])(${pattern})(?=$|[^a-z0-9._/-])`, "gi");
+    const out: { index: number; length: number }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(lower)) !== null) {
+      const matched = m[1];
+      const offset = m[0].length - matched.length;
+      out.push({ index: m.index + offset, length: matched.length });
+    }
+    return out;
+  }
+  return findAllTokenMatches(text, trimmed);
+}
+
+function expandLyraModelShorthand(text: string): string {
+  // Expand common compact shorthand only for Lyra model matching, e.g.:
+  //   "dsv4.1f 1214" -> "deepseek v4.1 flash 1214"
+  //   "ds-v4.1-flash" -> "deepseek -v4.1-flash" (matched by flexible [\s_-]+ separators)
+  return text
+    .replace(/(?<![a-z0-9])ds(?=[-\s_.]?v?\d)/gi, "deepseek ")
+    .replace(/(?<=deepseek[\s_-]+v?\d+(?:\.\d+)?)f(?![a-z])/gi, " flash")
+    .replace(/\s{2,}/g, " ");
+}
+
+function findPresetNameMatches(text: string, presetName: string): { index: number; length: number }[] {
   const trimmed = presetName.trim();
-  if (trimmed.length < 2) return null;
-  const direct = findTokenMatch(text, trimmed);
-  if (direct) return direct;
+  if (trimmed.length < 2) return [];
+  const direct = findAllTokenMatches(text, trimmed);
+  if (direct.length) return direct;
   const compact = trimmed.replace(/\s+/g, "");
   if (compact !== trimmed && compact.length >= 2) {
-    return findTokenMatch(text, compact);
+    return findAllTokenMatches(text, compact);
   }
-  return null;
+  return [];
 }
 
 function isBareReply(text: string): boolean {
@@ -252,8 +320,8 @@ function isBareReply(text: string): boolean {
 }
 
 function matchCueOk(text: string, match: { index: number; length: number }, allowAccountAfter = false): boolean {
+  if (isNegatedAt(text, match.index)) return false;
   const before = text.slice(Math.max(0, match.index - 24), match.index);
-  if (EXECUTOR_NEGATION_BEFORE.test(before)) return false;
   const after = text.slice(match.index + match.length, match.index + match.length + 18);
   return EXECUTOR_STRONG_CUE_BEFORE.test(before)
     || EXECUTOR_CUE_BEFORE.test(before)
@@ -279,15 +347,216 @@ function findMatchingPresetsByName(
   const hits: { preset: TerminalMenuItem; len: number }[] = [];
   for (const preset of presets) {
     if (ignoreGenericAgy && preset.mode === "antigravity" && isGenericAgyName(preset.name)) continue;
-    const m = findPresetNameMatch(text, preset.name);
-    if (!m) continue;
-    if (!requireCue || bareOk || matchCueOk(text, m, preset.mode === "antigravity")) {
+    const matches = findPresetNameMatches(text, preset.name);
+    const ok = matches.some(m => !isNegatedAt(text, m.index) && (!requireCue || bareOk || matchCueOk(text, m, preset.mode === "antigravity")));
+    if (ok) {
       hits.push({ preset, len: preset.name.trim().length });
     }
   }
   if (hits.length <= 1) return hits.map(h => h.preset);
   const maxLen = Math.max(...hits.map(h => h.len));
   return hits.filter(h => h.len === maxLen).map(h => h.preset);
+}
+
+type ParsedLyraModel = {
+  value: string;
+  name: string;
+  baseNoVariant: string;
+  providerSlug: string;
+  providerName: string;
+  slug: string;
+  cleanName: string;
+  variantSlug: string;
+  variantName: string;
+};
+
+function parseLyraModel(opt: { value: string; name?: string }): ParsedLyraModel | null {
+  const value = opt.value?.trim();
+  if (!value) return null;
+  const name = opt.name?.trim() ?? "";
+  const variantMatch = value.match(/\/variant\/([^/]+)$/i);
+  const variantSlug = variantMatch?.[1]?.trim() ?? "";
+  const baseNoVariant = value.replace(/\/variant\/[^/]+$/i, "");
+  const slashIdx = baseNoVariant.indexOf("/");
+  const providerSlug = slashIdx > 0 ? baseNoVariant.slice(0, slashIdx).trim() : "";
+  const slug = (slashIdx >= 0 ? baseNoVariant.slice(slashIdx + 1) : baseNoVariant).split("/").pop()?.trim() ?? "";
+
+  let providerName = "";
+  let restName = name;
+  const nameSlash = restName.match(/^([^/]{1,40}?)\s+\/\s+(.+)$/);
+  if (nameSlash) {
+    providerName = nameSlash[1].trim();
+    restName = nameSlash[2].trim();
+  }
+  let cleanName = restName;
+  let variantName = "";
+  const variantDot = restName.match(/^(.+?)\s*[·•]\s*([^·•]+)$/);
+  if (variantDot) {
+    cleanName = variantDot[1].trim();
+    variantName = variantDot[2].trim();
+  }
+  return { value, name, baseNoVariant, providerSlug, providerName, slug, cleanName, variantSlug, variantName };
+}
+
+function variantPriorityScore(parsed: ParsedLyraModel): number {
+  const v = (parsed.variantSlug || parsed.variantName).toLowerCase();
+  if (!v) return 6;
+  if (v === "high") return 5;
+  if (v === "medium") return 4;
+  if (v === "max") return 3;
+  if (v === "xhigh") return 2;
+  if (v === "low") return 1;
+  return 0;
+}
+
+function textMentionsTokenPositive(text: string, token: string): boolean {
+  const t = token.trim();
+  if (t.length < 2) return false;
+  return findAllFlexibleTokenMatches(text, t).some(m => !isNegatedAt(text, m.index));
+}
+
+function pickBestLyraModelMatch(
+  candidates: readonly ParsedLyraModel[],
+  text: string,
+  ctx?: ExecutorInferenceContext,
+  cwd = "",
+): ParsedLyraModel {
+  if (candidates.length === 1) return candidates[0];
+  let pool = [...candidates];
+
+  // 1. Narrow by explicit provider mention in text (e.g. "梦嘉", "opendesign", "codebuddy").
+  const byProvider = pool.filter(p =>
+    (p.providerSlug && textMentionsTokenPositive(text, p.providerSlug))
+    || (p.providerName && textMentionsTokenPositive(text, p.providerName)),
+  );
+  if (byProvider.length > 0 && byProvider.length < pool.length) pool = byProvider;
+  if (pool.length === 1) return pool[0];
+
+  // 2. Narrow by explicit variant mention in text (e.g. "high", "low", "max", "epic", "legend").
+  const byVariant = pool.filter(p =>
+    (p.variantSlug && textMentionsTokenPositive(text, p.variantSlug))
+    || (p.variantName && textMentionsTokenPositive(text, p.variantName)),
+  );
+  if (byVariant.length > 0 && byVariant.length < pool.length) pool = byVariant;
+  if (pool.length === 1) return pool[0];
+
+  // 3. Rank by recent non-terminal Lyra session habits (project first, then global):
+  //    exact model value first, then provider + variant habit.
+  if (ctx?.sessions?.length) {
+    const lyraSessions = ordinarySessions(ctx.sessions).filter(
+      s => !s.terminalThread && s.agentKind === "lyra" && !!s.model?.trim(),
+    );
+    const projectLyra = cwd
+      ? lyraSessions.filter(s => normPath(s.cwd) === normPath(cwd))
+      : [];
+    const poolByVal = new Map(pool.map(p => [p.value.toLowerCase(), p]));
+    const buckets = [projectLyra, lyraSessions];
+
+    for (const bucket of buckets) {
+      if (!bucket.length) continue;
+      const exactPick = scoreRecentKeys(bucket, s => {
+        const key = s.model?.trim().toLowerCase() ?? "";
+        const hit = poolByVal.get(key);
+        return hit ? { key, value: hit } : undefined;
+      });
+      if (exactPick.winner) return exactPick.winner;
+    }
+
+    // Provider habit from recent Lyra sessions (e.g. user mostly uses "梦嘉/...").
+    const poolProviders = new Set(pool.map(p => p.providerSlug.toLowerCase()).filter(Boolean));
+    if (poolProviders.size > 1) {
+      for (const bucket of buckets) {
+        if (!bucket.length) continue;
+        const provPick = scoreRecentKeys(bucket, s => {
+          const m = s.model?.trim() ?? "";
+          const slash = m.indexOf("/");
+          const prov = slash > 0 ? m.slice(0, slash).toLowerCase() : "";
+          return prov && poolProviders.has(prov) ? { key: prov, value: prov } : undefined;
+        });
+        if (provPick.winner) {
+          const narrowed = pool.filter(p => p.providerSlug.toLowerCase() === provPick.winner);
+          if (narrowed.length > 0) {
+            pool = narrowed;
+            break;
+          }
+        }
+      }
+    }
+    if (pool.length === 1) return pool[0];
+
+    // Variant habit from recent Lyra sessions (e.g. "/variant/high").
+    const poolVariants = new Set(pool.map(p => p.variantSlug.toLowerCase()).filter(Boolean));
+    if (poolVariants.size > 1) {
+      for (const bucket of buckets) {
+        if (!bucket.length) continue;
+        const varPick = scoreRecentKeys(bucket, s => {
+          const vm = s.model?.trim().match(/\/variant\/([^/]+)$/i)?.[1]?.toLowerCase() ?? "";
+          return vm && poolVariants.has(vm) ? { key: vm, value: vm } : undefined;
+        });
+        if (varPick.winner) {
+          const narrowed = pool.filter(p => p.variantSlug.toLowerCase() === varPick.winner);
+          if (narrowed.length > 0) {
+            pool = narrowed;
+            break;
+          }
+        }
+      }
+    }
+    if (pool.length === 1) return pool[0];
+  }
+
+  // 4. Prefer configured defaultLyraModel if present in pool.
+  const def = ctx?.defaultLyraModel?.trim().toLowerCase();
+  if (def) {
+    const defHit = pool.find(p => p.value.toLowerCase() === def);
+    if (defHit) return defHit;
+  }
+
+  // 5. Prefer sensible default variant (base / high / medium / max over low / none / exotic).
+  pool.sort((a, b) => variantPriorityScore(b) - variantPriorityScore(a));
+  return pool[0];
+}
+
+function pickDefaultLyraExecutor(
+  ctx: ExecutorInferenceContext | undefined,
+  cwd: string,
+  reason: InferredExecutor["reason"],
+): InferredExecutor | undefined {
+  if (!ctx) return undefined;
+  const availableModelSet = new Set(ctx.availableModels.map(m => m.value).filter(Boolean));
+  const lyraSessions = ordinarySessions(ctx.sessions).filter(
+    s => !s.terminalThread && s.agentKind === "lyra" && !!s.model?.trim(),
+  );
+  const normTarget = normPath(cwd);
+  if (normTarget) {
+    const projectLyra = lyraSessions.filter(s => normPath(s.cwd) === normTarget);
+    const fromProject = pickFromHistoryBucket(projectLyra, [], availableModelSet, "project_history");
+    if (fromProject) return { ...fromProject, genericLyra: true, reason };
+  }
+  const fromGlobal = pickFromHistoryBucket(lyraSessions, [], availableModelSet, "global_history");
+  if (fromGlobal) return { ...fromGlobal, genericLyra: true, reason };
+  if (ctx.defaultLyraModel?.trim()) {
+    return { agentKind: "lyra", model: ctx.defaultLyraModel.trim(), reasoningEffort: "", terminalMenuId: undefined, genericLyra: true, reason };
+  }
+  if (ctx.lightweightModel?.trim()) {
+    return { agentKind: "lyra", model: ctx.lightweightModel.trim(), reasoningEffort: "", terminalMenuId: undefined, genericLyra: true, reason };
+  }
+  const firstModel = ctx.availableModels.find(m => m.value?.trim())?.value.trim();
+  if (firstModel) {
+    return { agentKind: "lyra", model: firstModel, reasoningEffort: "", terminalMenuId: undefined, genericLyra: true, reason };
+  }
+  return undefined;
+}
+
+function mentionsExplicitLyraGeneric(text: string, requireCue: boolean, allowBare: boolean): boolean {
+  const phraseMatch = EXPLICIT_LYRA_PHRASE.exec(text);
+  if (phraseMatch && !isNegatedAt(text, phraseMatch.index)) return true;
+  const bareOk = allowBare && isBareReply(text);
+  for (const m of findAllTokenMatches(text, "lyra")) {
+    if (isNegatedAt(text, m.index)) continue;
+    if (!requireCue || bareOk || matchCueOk(text, m)) return true;
+  }
+  return false;
 }
 
 function matchExecutorInText(
@@ -297,6 +566,8 @@ function matchExecutorInText(
   requireCue: boolean,
   reason: InferredExecutor["reason"],
   allowBare = false,
+  ctx?: ExecutorInferenceContext,
+  cwd = "",
 ): InferredExecutor | undefined {
   if (!text.trim()) return undefined;
   const bareOk = allowBare && isBareReply(text);
@@ -317,9 +588,10 @@ function matchExecutorInText(
   // 1b. Check generic AI CLI mode aliases (Codex / Antigravity / Devin / Claude Code).
   for (const preset of cliPresets) {
     for (const alias of cliModeAliasesFor(preset)) {
-      const m = findTokenMatch(text, alias);
-      if (!m) continue;
-      if (!requireCue || bareOk || matchCueOk(text, m)) {
+      const ok = findAllTokenMatches(text, alias).some(
+        m => !isNegatedAt(text, m.index) && (!requireCue || bareOk || matchCueOk(text, m)),
+      );
+      if (ok) {
         return {
           agentKind: "lyra",
           model: preset.model || "",
@@ -330,35 +602,71 @@ function matchExecutorInText(
     }
   }
 
-  // 2. Check available Lyra models by exact value, display name, or trailing slug.
-  const modelCandidates: { token: string; value: string; specific: boolean }[] = [];
-  for (const opt of availableModels) {
-    const value = opt.value?.trim();
-    if (!value) continue;
-    modelCandidates.push({ token: value, value, specific: true });
-    if (opt.name?.trim() && opt.name.trim().length >= 3) {
-      modelCandidates.push({ token: opt.name.trim(), value, specific: MODEL_ID_SHAPE.test(opt.name) });
-    }
-    const baseNoVariant = value.replace(/\/variant\/[^/]+$/i, "");
-    const slug = baseNoVariant.split("/").pop()?.trim() ?? "";
-    if (slug.length >= 4) {
-      modelCandidates.push({ token: slug, value, specific: MODEL_ID_SHAPE.test(slug) });
-    }
-  }
-  modelCandidates.sort((a, b) => b.token.length - a.token.length);
+  // 2. Check available Lyra models by exact value, full display name, base value (no variant),
+  //    clean display name (provider/variant stripped), or trailing slug, with separator normalization
+  //    (" " vs "-" vs "_") and compact shorthand expansion (e.g. "dsv4.1f 1214").
+  const expanded = expandLyraModelShorthand(text);
+  const expandedBareOk = allowBare && isBareReply(expanded);
+  type ModelHit = { parsed: ParsedLyraModel; normLen: number; tier: number };
+  const hits: ModelHit[] = [];
 
-  for (const cand of modelCandidates) {
-    const m = findTokenMatch(text, cand.token);
-    if (!m) continue;
-    if (!requireCue || matchCueOk(text, m) || cand.specific) {
-      return {
-        agentKind: "lyra",
-        model: cand.value,
-        reasoningEffort: "",
-        terminalMenuId: undefined,
-        reason,
-      };
+  for (const opt of availableModels) {
+    const parsed = parseLyraModel(opt);
+    if (!parsed) continue;
+    const probes: { token: string; tier: number; flexible: boolean; specific: boolean }[] = [
+      { token: parsed.value, tier: 4, flexible: false, specific: true },
+    ];
+    if (parsed.name.length >= 3) {
+      probes.push({ token: parsed.name, tier: 4, flexible: false, specific: MODEL_ID_SHAPE.test(parsed.name) });
     }
+    if (parsed.baseNoVariant && parsed.baseNoVariant !== parsed.value) {
+      probes.push({ token: parsed.baseNoVariant, tier: 3, flexible: false, specific: true });
+    }
+    if (parsed.cleanName.length >= 3) {
+      probes.push({ token: parsed.cleanName, tier: 2, flexible: true, specific: MODEL_ID_SHAPE.test(parsed.cleanName) });
+    }
+    if (parsed.slug.length >= 4) {
+      probes.push({ token: parsed.slug, tier: 1, flexible: true, specific: MODEL_ID_SHAPE.test(parsed.slug) });
+    }
+
+    let bestForOpt: ModelHit | undefined;
+    for (const probe of probes) {
+      const searchText = probe.flexible ? expanded : text;
+      const localBareOk = probe.flexible ? expandedBareOk : bareOk;
+      const matches = probe.flexible
+        ? findAllFlexibleTokenMatches(searchText, probe.token)
+        : findAllTokenMatches(searchText, probe.token);
+      const matched = matches.find(m =>
+        !isNegatedAt(searchText, m.index)
+        && (!requireCue || localBareOk || matchCueOk(searchText, m) || probe.specific),
+      );
+      if (!matched) continue;
+      const normLen = probe.token.trim().replace(/[\s_-]+/g, " ").length;
+      if (!bestForOpt || normLen > bestForOpt.normLen || (normLen === bestForOpt.normLen && probe.tier > bestForOpt.tier)) {
+        bestForOpt = { parsed, normLen, tier: probe.tier };
+      }
+    }
+    if (bestForOpt) hits.push(bestForOpt);
+  }
+
+  if (hits.length > 0) {
+    const maxLen = Math.max(...hits.map(h => h.normLen));
+    const longest = hits.filter(h => h.normLen === maxLen);
+    const maxTier = Math.max(...longest.map(h => h.tier));
+    const finalists = longest.filter(h => h.tier === maxTier).map(h => h.parsed);
+    const winner = pickBestLyraModelMatch(finalists, expanded, ctx, cwd);
+    return {
+      agentKind: "lyra",
+      model: winner.value,
+      reasoningEffort: "",
+      terminalMenuId: undefined,
+      reason,
+    };
+  }
+
+  // 3. Explicit generic Lyra request without naming a specific model (e.g. "用 lyra 的普通模型", "改用 lyra").
+  if (availableModels.length > 0 && mentionsExplicitLyraGeneric(text, requireCue, allowBare)) {
+    return pickDefaultLyraExecutor(ctx, cwd, reason);
   }
 
   return undefined;
@@ -470,11 +778,11 @@ function findMatchingAccounts(
 ): AntigravityAccountSummary[] {
   if (!text.trim() || !accounts.length) return [];
   const bareOk = allowBare && isBareReply(text);
-  return accounts.filter(acc => accountTokens(acc).some(tok => {
-    const m = findTokenMatch(text, tok);
-    if (!m) return false;
-    return !requireCue || bareOk || matchCueOk(text, m, true);
-  }));
+  return accounts.filter(acc => accountTokens(acc).some(tok =>
+    findAllTokenMatches(text, tok).some(
+      m => !isNegatedAt(text, m.index) && (!requireCue || bareOk || matchCueOk(text, m, true)),
+    ),
+  ));
 }
 
 function findMatchingAgyModel(text: string, models: readonly { value: string; name?: string }[]): string | undefined {
@@ -492,18 +800,36 @@ function findMatchingAgyModel(text: string, models: readonly { value: string; na
   }
   candidates.sort((a, b) => b.token.length - a.token.length);
   for (const cand of candidates) {
-    if (findTokenMatch(text, cand.token)) return cand.value;
+    if (findAllTokenMatches(text, cand.token).some(m => !isNegatedAt(text, m.index))) return cand.value;
   }
   return undefined;
 }
 
-function mentionsAntigravityRequest(text: string, allowBare = false): boolean {
+function hasPositiveAntigravityMention(text: string, requireCue: boolean, allowBare = false): boolean {
   const bareOk = allowBare && isBareReply(text);
-  for (const token of ["antigravity cli", "antigravity", "agy cli", "agy", "反重力cli", "反重力 cli", "反重力"]) {
-    const m = findTokenMatch(text, token);
-    if (m && (bareOk || matchCueOk(text, m))) return true;
+  for (const token of AGY_TOKENS) {
+    for (const m of findAllTokenMatches(text, token)) {
+      if (isNegatedAt(text, m.index)) continue;
+      if (!requireCue || bareOk || matchCueOk(text, m)) return true;
+    }
   }
   return false;
+}
+
+function mentionsAntigravityRequest(text: string, allowBare = false): boolean {
+  return hasPositiveAntigravityMention(text, true, allowBare);
+}
+
+export function excludesAntigravity(text: string): boolean {
+  if (!text.trim()) return false;
+  let sawNegated = false;
+  for (const token of AGY_TOKENS) {
+    for (const m of findAllTokenMatches(text, token)) {
+      if (isNegatedAt(text, m.index)) sawNegated = true;
+      else if (matchCueOk(text, m)) return false;
+    }
+  }
+  return sawNegated;
 }
 
 function formatAgyPresetOption(preset: TerminalMenuItem, accounts: readonly AntigravityAccountSummary[]): string {
@@ -626,8 +952,8 @@ function resolveAntigravityRequest(
       } else if (!skipMemory) {
         // 2. Account preference in Bot memory
         for (const m of rankedMemories) {
+          if (!isExecutorPreferenceMemory(m)) continue;
           const text = `${m.key} ${m.value}`;
-          if (m.kind !== "preference" && m.kind !== "decision" && !/反重力|antigravity|agy|账号|account|执行器/i.test(text)) continue;
           const memMatch = findMatchingAccounts(text, accounts);
           if (memMatch.length === 1) {
             resolvedAccountId = memMatch[0].id;
@@ -683,8 +1009,8 @@ function resolveAntigravityRequest(
       } else if (!skipMemory) {
         // 2. Model preference in Bot memory
         for (const m of rankedMemories) {
+          if (!isExecutorPreferenceMemory(m)) continue;
           const text = `${m.key} ${m.value}`;
-          if (m.kind !== "preference" && m.kind !== "decision" && !/反重力|antigravity|agy|模型|model|执行器/i.test(text)) continue;
           const memModel = findMatchingAgyModel(text, agyModels);
           if (memModel) {
             resolvedModel = memModel;
@@ -779,8 +1105,8 @@ function resolveAntigravityRequest(
   // 2. Check Bot memory for an explicit preset / account / model preference.
   if (!skipMemory) {
     for (const m of rankedMemories) {
+      if (!isExecutorPreferenceMemory(m)) continue;
       const text = `${m.key} ${m.value}`;
-      if (m.kind !== "preference" && m.kind !== "decision" && !/反重力|antigravity|agy|执行器|账号|模型/i.test(text)) continue;
       let narrowed = false;
       const memByName = findMatchingPresetsByName(text, candidates, { ignoreGenericAgy: true });
       if (memByName.length > 0) {
@@ -903,17 +1229,100 @@ export function resolveRequestedExecutor(
     return resolveAntigravityRequest(ctx, cwd, agyPresets);
   }
 
-  const matches = presets.filter(p => matchExecutorInText(ctx.input, [p], [], true, "context", allowBare));
+  const matches = presets.filter(p => matchExecutorInText(ctx.input, [p], [], true, "context", allowBare, ctx, cwd));
   if (matches.length > 1) {
     const named = findMatchingPresetsByName(ctx.input, matches, { requireCue: !allowBare, allowBare });
-    if (named.length === 1) return { executor: matchExecutorInText(ctx.input, named, [], true, "context", allowBare) };
+    if (named.length === 1) return { executor: matchExecutorInText(ctx.input, named, [], true, "context", allowBare, ctx, cwd) };
     const ids = new Set(matches.map(p => p.id));
     const history = ordinarySessions(ctx.sessions).filter(t => t.terminalThread && ids.has(t.terminalConfig?.menuItemId ?? ""));
     const project = history.filter(t => cwd && normPath(t.cwd) === normPath(cwd));
     const preferred = pickFromHistoryBucket(project.length ? project : history, matches, new Set(), "project_history");
     if (preferred) return { executor: { ...preferred, reason: "context" as const } };
   }
-  return { executor: matchExecutorInText(ctx.input, presets, ctx.availableModels, true, "context", allowBare) };
+  return { executor: matchExecutorInText(ctx.input, presets, ctx.availableModels, true, "context", allowBare, ctx, cwd) };
+}
+
+function buildUnmatchedExecutorAmbiguity(
+  ctx: ExecutorInferenceContext,
+  hint: string,
+  cwd = "",
+): ExecutorAmbiguity {
+  const options: string[] = [];
+  const seen = new Set<string>();
+  const addOption = (label: string) => {
+    const clean = label.trim();
+    if (!clean || seen.has(clean.toLowerCase()) || options.length >= 6) return;
+    seen.add(clean.toLowerCase());
+    options.push(clean);
+  };
+
+  // 1. Closest Lyra models by token overlap with expanded hint (deduplicated by base model).
+  const queryTokens = expandLyraModelShorthand(hint)
+    .toLowerCase()
+    .split(/[^a-z0-9.\u4e00-\u9fff]+/)
+    .filter(t => t.length >= 2 && !/^(?:lyra|cli|model|普通|模型|账号|预设|执行器)$/i.test(t));
+  if (queryTokens.length > 0 && ctx.availableModels.length > 0) {
+    const byBase = new Map<string, { score: number; parsed: ParsedLyraModel }>();
+    for (const opt of ctx.availableModels) {
+      const parsed = parseLyraModel(opt);
+      if (!parsed) continue;
+      const hay = `${parsed.value} ${parsed.name}`.toLowerCase();
+      let score = 0;
+      for (const tok of queryTokens) {
+        if (hay.includes(tok)) score += tok.length >= 4 ? 3 : 2;
+      }
+      if (score <= 0) continue;
+      const baseKey = parsed.baseNoVariant.toLowerCase();
+      const prev = byBase.get(baseKey);
+      if (!prev || score > prev.score || (score === prev.score && variantPriorityScore(parsed) > variantPriorityScore(prev.parsed))) {
+        byBase.set(baseKey, { score, parsed });
+      }
+    }
+    const ranked = [...byBase.values()]
+      .sort((a, b) => b.score - a.score || variantPriorityScore(b.parsed) - variantPriorityScore(a.parsed))
+      .slice(0, 3);
+    for (const item of ranked) {
+      addOption(`用 ${item.parsed.name || item.parsed.value}`);
+    }
+  }
+
+  // 2. Habitual/default Lyra model.
+  const defaultLyra = pickDefaultLyraExecutor(ctx, cwd, "default");
+  if (defaultLyra?.model) {
+    const opt = ctx.availableModels.find(m => m.value === defaultLyra.model);
+    addOption(`用 ${opt?.name?.trim() || defaultLyra.model}`);
+  }
+
+  // 3. Available CLI presets (skip Antigravity presets if hint explicitly excludes Antigravity).
+  const skipAgy = excludesAntigravity(hint);
+  const accounts = ctx.antigravityAccounts ?? [];
+  const presets = ctx.terminalMenuItems.filter(m => m.name.trim() && m.mode && m.mode !== "command");
+  for (const preset of presets) {
+    if (skipAgy && preset.mode === "antigravity") continue;
+    addOption(preset.mode === "antigravity" ? formatAgyPresetOption(preset, accounts) : `用 ${preset.name.trim()}`);
+  }
+
+  return {
+    kind: "executor_unmatched",
+    question: `未在当前可用的 CLI 预设或 Lyra 模型中找到「${hint}」，为避免误切到其他执行器已暂停派发。这次要改用哪一个（或直接告诉我准确模型名）？`,
+    options,
+  };
+}
+
+export function resolveExecutorHint(
+  ctx: ExecutorInferenceContext,
+  hint: string,
+  cwd = "",
+): { executor?: InferredExecutor; ambiguity?: ExecutorAmbiguity } {
+  const cleaned = hint.trim();
+  if (!cleaned || GENERIC_IGNORED_HINT.test(cleaned) || ctx.simpleMode) return {};
+  const resolved = resolveRequestedExecutor({ ...ctx, input: cleaned }, cwd, { allowBare: true });
+  if (resolved.executor || resolved.ambiguity) return resolved;
+  // Pure exclusion hints (e.g. "不要用反重力") should flow into resolveWorkExecutor with avoidAntigravity.
+  if (excludesAntigravity(cleaned)) return {};
+  return {
+    ambiguity: buildUnmatchedExecutorAmbiguity(ctx, cleaned, cwd),
+  };
 }
 
 export function requestedExecutor(ctx: ExecutorInferenceContext, cwd = "") {
@@ -937,45 +1346,55 @@ export function resolveWorkExecutor(
   }
 
   const now = ctx.now ?? Date.now();
-  const cliPresets = ctx.terminalMenuItems.filter(m => m.name.trim() && m.mode && m.mode !== "command");
-  const agyPresets = cliPresets.filter(p => p.mode === "antigravity");
+  const avoidAntigravity = !!ctx.avoidAntigravity || excludesAntigravity(ctx.input);
+  const allCliPresets = ctx.terminalMenuItems.filter(m => m.name.trim() && m.mode && m.mode !== "command");
+  const cliPresets = avoidAntigravity
+    ? allCliPresets.filter(m => m.mode !== "antigravity")
+    : allCliPresets;
+  const agyPresets = avoidAntigravity ? [] : allCliPresets.filter(p => p.mode === "antigravity");
   const availableModelSet = new Set(ctx.availableModels.map(m => m.value).filter(Boolean));
 
   // 1. Explicit executor/preset/account request in current input always wins.
   const requested = resolveRequestedExecutor(ctx, targetCwd);
   if (requested.executor || requested.ambiguity) return requested;
   if (previous) {
-    const prevSession = ctx.sessions.find(s => s.id === previous.id);
-    const same = sessionToExecutor({
-      id: previous.id,
-      ...previous.target,
-      terminalThread: !!previous.terminal,
-      terminalConfig: {
-        menuItemId: previous.menuId ?? prevSession?.terminalConfig?.menuItemId,
-        mode: previous.terminal ?? prevSession?.terminalConfig?.mode,
-        model: previous.target.model?.trim() || prevSession?.terminalConfig?.model?.trim() || "",
-        agyAccountId: previous.agyAccountId?.trim() || prevSession?.terminalConfig?.agyAccountId?.trim() || undefined,
-      },
-    }, cliPresets, availableModelSet, "project_history");
-    if (same) return { executor: same.executor };
+    const prevIsAgy = previous.terminal === "antigravity" || previous.target?.agentKind === "antigravity";
+    if (!avoidAntigravity || !prevIsAgy) {
+      const prevSession = ctx.sessions.find(s => s.id === previous.id);
+      const same = sessionToExecutor({
+        id: previous.id,
+        ...previous.target,
+        terminalThread: !!previous.terminal,
+        terminalConfig: {
+          menuItemId: previous.menuId ?? prevSession?.terminalConfig?.menuItemId,
+          mode: previous.terminal ?? prevSession?.terminalConfig?.mode,
+          model: previous.target.model?.trim() || prevSession?.terminalConfig?.model?.trim() || "",
+          agyAccountId: previous.agyAccountId?.trim() || prevSession?.terminalConfig?.agyAccountId?.trim() || undefined,
+        },
+      }, cliPresets, availableModelSet, "project_history");
+      if (same) return { executor: same.executor };
+    }
   }
 
   // 2. User habits recorded in Bot memory (project-scoped first, then global).
+  //    Only explicit preferences/decisions (never descriptive facts or negated mentions) can drive executor selection.
   const memories = activeMemory(ctx.memory, now);
   const cwdBase = targetCwd ? pathBasename(targetCwd) : "";
   const inputLower = ctx.input.toLowerCase();
-  const execKeyRe = /执行器|模型|cli|工具|编码|开发|默认|习惯|派发|账号|预设|agent|model|executor|account|codex|claude|agy|antigravity/i;
   const scopedMemories = memories.filter(m =>
     m.scope && ((cwdBase && m.scope.toLowerCase().includes(cwdBase)) || inputLower.includes(m.scope.toLowerCase())),
   );
   const globalMemories = memories.filter(m => !m.scope);
   for (const m of [...scopedMemories, ...globalMemories]) {
-    if (m.kind !== "preference" && m.kind !== "decision" && !execKeyRe.test(m.key)) continue;
+    if (!isExecutorPreferenceMemory(m)) continue;
     const text = `${m.key} ${m.value}`;
     const mentionsAgyMemory =
-      /(?:反重力|antigravity|agy)/i.test(text)
-      || findMatchingPresetsByName(text, agyPresets).length > 0
-      || findMatchingAccounts(text, ctx.antigravityAccounts ?? [], false).length > 0;
+      !avoidAntigravity
+      && (
+        hasPositiveAntigravityMention(text, false)
+        || findMatchingPresetsByName(text, agyPresets).length > 0
+        || findMatchingAccounts(text, ctx.antigravityAccounts ?? [], false).length > 0
+      );
     if (mentionsAgyMemory && agyPresets.length > 0) {
       const agyResolved = resolveAntigravityRequest(ctx, targetCwd, agyPresets, {
         sourceText: text,
@@ -984,12 +1403,14 @@ export function resolveWorkExecutor(
       });
       if (agyResolved.executor || agyResolved.ambiguity) return agyResolved;
     }
-    const matched = matchExecutorInText(text, cliPresets, ctx.availableModels, false, "memory");
+    const matched = matchExecutorInText(text, cliPresets, ctx.availableModels, false, "memory", false, ctx, targetCwd);
     if (matched) return { executor: matched };
   }
 
   // 3. History session habits: project-matched sessions first, then global history.
-  const recentSessions = ordinarySessions(ctx.sessions);
+  const recentSessions = ordinarySessions(ctx.sessions).filter(s =>
+    !avoidAntigravity || (s.terminalConfig?.mode !== "antigravity" && s.agentKind !== "antigravity"),
+  );
   const normTarget = normPath(targetCwd);
   if (normTarget) {
     const projectSessions = recentSessions.filter(s => normPath(s.cwd) === normTarget);
@@ -1020,29 +1441,33 @@ export function resolveWorkExecutor(
     const model = ctx.legacyProfile.model?.trim();
     if (model) {
       const kind = ctx.legacyProfile.agentKind === "antigravity" ? "antigravity" : "lyra";
-      return {
-        executor: {
-          agentKind: kind,
-          model,
-          reasoningEffort: model.includes("/variant/") ? "" : (ctx.legacyProfile.reasoningEffort || ""),
-          terminalMenuId: undefined,
-          reason: "legacy",
-        },
-      };
+      if (!avoidAntigravity || kind !== "antigravity") {
+        return {
+          executor: {
+            agentKind: kind,
+            model,
+            reasoningEffort: model.includes("/variant/") ? "" : (ctx.legacyProfile.reasoningEffort || ""),
+            terminalMenuId: undefined,
+            reason: "legacy",
+          },
+        };
+      }
     }
   }
   if (ctx.legacyWorker?.model?.trim()) {
     const kind = ctx.legacyWorker.agentKind === "antigravity" ? "antigravity" : "lyra";
     const model = ctx.legacyWorker.model.trim();
-    return {
-      executor: {
-        agentKind: kind,
-        model,
-        reasoningEffort: model.includes("/variant/") ? "" : (ctx.legacyWorker.reasoningEffort || ""),
-        terminalMenuId: undefined,
-        reason: "legacy",
-      },
-    };
+    if (!avoidAntigravity || kind !== "antigravity") {
+      return {
+        executor: {
+          agentKind: kind,
+          model,
+          reasoningEffort: model.includes("/variant/") ? "" : (ctx.legacyWorker.reasoningEffort || ""),
+          terminalMenuId: undefined,
+          reason: "legacy",
+        },
+      };
+    }
   }
 
   // 5. Bot's own configured brain.
@@ -1078,6 +1503,75 @@ export function resolveWorkExecutor(
 
 export function inferWorkExecutor(ctx: ExecutorInferenceContext, targetCwd = "", previous?: Task): InferredExecutor | undefined {
   return resolveWorkExecutor(ctx, targetCwd, previous).executor;
+}
+
+export function summarizeLyraModelsForPrompt(
+  availableModels: readonly { value: string; name?: string }[],
+  options?: {
+    sessions?: readonly HistorySessionSummary[];
+    favorites?: readonly string[];
+    defaultModel?: string;
+    lightweightModel?: string;
+    limit?: number;
+  },
+): string[] {
+  const limit = Math.max(1, options?.limit ?? 16);
+  const parsedList = availableModels
+    .map(parseLyraModel)
+    .filter((p): p is ParsedLyraModel => !!p);
+  if (!parsedList.length) return [];
+
+  // Deduplicate effort variants by baseNoVariant, keeping the highest-priority variant.
+  const bestByBase = new Map<string, ParsedLyraModel>();
+  for (const p of parsedList) {
+    const key = p.baseNoVariant.toLowerCase();
+    const prev = bestByBase.get(key);
+    if (!prev || variantPriorityScore(p) > variantPriorityScore(prev)) {
+      bestByBase.set(key, p);
+    }
+  }
+
+  const ordered: ParsedLyraModel[] = [];
+  const seenBase = new Set<string>();
+  const pushByValue = (rawVal?: string | null) => {
+    const val = rawVal?.trim();
+    if (!val || ordered.length >= limit) return;
+    const base = val.replace(/\/variant\/[^/]+$/i, "").toLowerCase();
+    if (seenBase.has(base)) return;
+    const exact = parsedList.find(p => p.value.toLowerCase() === val.toLowerCase()) ?? bestByBase.get(base);
+    if (!exact) return;
+    seenBase.add(base);
+    ordered.push(exact);
+  };
+
+  // 1. User favorites (lyra:<modelId>)
+  for (const fav of options?.favorites ?? []) {
+    if (fav.startsWith("lyra:")) pushByValue(fav.slice(5));
+  }
+  // 2. Recently used non-terminal Lyra sessions
+  for (const s of ordinarySessions(options?.sessions ?? [])) {
+    if (!s.terminalThread && s.agentKind === "lyra" && s.model) pushByValue(s.model);
+  }
+  // 3. Default & lightweight Lyra models
+  pushByValue(options?.defaultModel);
+  pushByValue(options?.lightweightModel);
+  // 4. Fill remaining slots with remaining unique base models
+  for (const p of bestByBase.values()) {
+    if (ordered.length >= limit) break;
+    const key = p.baseNoVariant.toLowerCase();
+    if (seenBase.has(key)) continue;
+    seenBase.add(key);
+    ordered.push(p);
+  }
+
+  const lines: string[] = [];
+  for (const p of ordered) {
+    const label = publicText(p.providerName && p.cleanName ? `${p.providerName} / ${p.cleanName}` : (p.cleanName || p.name || p.baseNoVariant)).trim();
+    const id = publicText(p.baseNoVariant).trim();
+    if (!label || !id || sensitive(label) || sensitive(id)) continue;
+    lines.push(label.toLowerCase() === id.toLowerCase() ? `- ${id}` : `- ${label} (${id})`);
+  }
+  return lines;
 }
 
 export type ToolItemLike = {

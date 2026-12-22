@@ -153,7 +153,7 @@ impl Kind {
                     "reply":{"type":"string","maxLength":600,"description":"立刻发给用户的一句自然简短回执，说明准备怎么查或怎么改。"},
                     "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，交付改动和验证结果。仅做只读调查并把完整答案发回聊天时用 answer。"},
                     "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
-                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/预设名/账号/模型（如 Codex、反重力、119 N哥、aj、llyb119）时填写；务必保留用户指定的具体预设名或账号名，不要泛化成「反重力」。"},
+                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/CLI预设名/账号/Lyra普通模型（如 Codex、119 N哥、aj、llyb119、DeepSeek V4.1 Flash 1214 或完整 model ID）时填写；务必保留用户指定的具体预设名、账号名或模型名，不要泛化成「反重力」。"},
                     "wait_for":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":120},"description":"当用户要求「等某任务/前置步骤完成后再做这件事」时，填入前置事项的 matterId 或 latestTaskId（来自【当前事项列表】）。填写后系统会登记为等待步骤、不中止前置任务，并在所有前置任务成功完成后自动启动并带入前置结果。"}
                 },"required":["action"],"additionalProperties":false})
             }

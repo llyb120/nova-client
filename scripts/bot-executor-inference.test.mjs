@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  excludesAntigravity,
   extractReadOnlyClues,
   inferWorkCwd,
   inferWorkExecutor,
   isReadOnlyToolItem,
+  resolveExecutorHint,
   resolveRequestedExecutor,
   resolveWorkExecutor,
+  summarizeLyraModelsForPrompt,
 } from "../src/bots/executorInference.ts";
 
 const cliItems = [
@@ -493,4 +496,173 @@ test("Antigravity preset & account mentions in input, memory, clarification, and
   assert.equal(activeFallback.ambiguity, undefined);
   assert.equal(activeFallback.executor?.terminalMenuId, "p-flex");
   assert.equal(activeFallback.executor?.agyAccountId, "acc-119");
+});
+
+test("Lyra model matching supports spaces/hyphens, shorthand, provider/variant ranking, and generic Lyra cues", () => {
+  const realModels = [
+    { value: "codebuddy/deepseek-v4.1-flash/variant/high", name: "CodeBuddy / DeepSeek-V4.1-Flash · High" },
+    { value: "opencode-go/deepseek-v4.1-flash/variant/high", name: "OpenCode Go / DeepSeek V4.1 Flash 1214 · High" },
+    { value: "opendesign/deepseek-v4.1-flash-1214/variant/low", name: "OpenDesign / DeepSeek V4.1 Flash 1214 · Low" },
+    { value: "opendesign/deepseek-v4.1-flash-1214/variant/high", name: "OpenDesign / DeepSeek V4.1 Flash 1214 · High" },
+    { value: "梦嘉/deepseek-v4.1-flash/variant/high", name: "梦嘉 / DeepSeek V4.1 Flash · High" },
+    { value: "梦嘉/deepseek-v4.1-flash-1214/variant/low", name: "梦嘉 / DeepSeek V4.1 Flash 1214 · Low" },
+    { value: "梦嘉/deepseek-v4.1-flash-1214/variant/high", name: "梦嘉 / DeepSeek V4.1 Flash 1214 · High" },
+    { value: "anthropic/claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+  ];
+  const agyPresets = [
+    { id: "p-120n", name: "120 N哥", mode: "antigravity", agyAccountId: "acc-120", model: "gemini-4-neon-xhigh", command: "", shell: "", args: [] },
+    { id: "p-120h", name: "120 H哥", mode: "antigravity", agyAccountId: "acc-120", model: "gemini-helium-high", command: "", shell: "", args: [] },
+  ];
+  const project = "D:\\code\\nova-client-master";
+  const sessions = [
+    { id: "agy-1", cwd: project, updatedAt: 9000, terminalThread: true, terminalConfig: { mode: "antigravity", menuItemId: "p-120n", agyAccountId: "acc-120", model: "gemini-4-neon-xhigh" } },
+    { id: "lyra-1", cwd: project, updatedAt: 7000, agentKind: "lyra", model: "梦嘉/deepseek-v4.1-flash-1214/variant/high" },
+    { id: "lyra-2", cwd: "D:\\code\\vega-master-dev", updatedAt: 6000, agentKind: "lyra", model: "梦嘉/deepseek-v4.1-flash-1214/variant/high" },
+  ];
+  const ctx = baseCtx({
+    terminalMenuItems: agyPresets,
+    availableModels: realModels,
+    sessions,
+    defaultLyraModel: "codebuddy/deepseek-v4.1-flash/variant/high",
+  });
+
+  // 1. Space-separated display name (without provider/variant) matches and ranks by Lyra habit ("梦嘉/.../high")
+  const bySpaces = resolveRequestedExecutor({ ...ctx, input: "用deepseek v4.1 flash 1214" }, project);
+  assert.equal(bySpaces.ambiguity, undefined);
+  assert.equal(bySpaces.executor?.terminalMenuId, undefined);
+  assert.equal(bySpaces.executor?.model, "梦嘉/deepseek-v4.1-flash-1214/variant/high");
+
+  // 2. Compact shorthand ("dsv4.1f 1214") resolves cleanly both in input and executor_hint
+  const byShorthand = resolveRequestedExecutor({ ...ctx, input: "涉及git的查询任务，都用dsv4.1f 1214" }, project);
+  assert.equal(byShorthand.executor?.terminalMenuId, undefined);
+  assert.equal(byShorthand.executor?.model, "梦嘉/deepseek-v4.1-flash-1214/variant/high");
+
+  const byHint = resolveExecutorHint(ctx, "lyra 普通模型 deepseek v4.1 flash 1214", project);
+  assert.equal(byHint.ambiguity, undefined);
+  assert.equal(byHint.executor?.terminalMenuId, undefined);
+  assert.equal(byHint.executor?.model, "梦嘉/deepseek-v4.1-flash-1214/variant/high");
+  assert.equal(byHint.executor?.genericLyra, undefined);
+
+  // 3. Explicit provider & variant override habit
+  const byExplicitProv = resolveRequestedExecutor({ ...ctx, input: "用 opendesign deepseek v4.1 flash 1214 low" }, project);
+  assert.equal(byExplicitProv.executor?.model, "opendesign/deepseek-v4.1-flash-1214/variant/low");
+
+  // 4. Generic "not antigravity, use lyra ordinary model" selects habitual Lyra model (never Antigravity!)
+  const byGenericLyra = resolveRequestedExecutor({ ...ctx, input: "不是反重力，是lyra的普通模型" }, project);
+  assert.equal(byGenericLyra.ambiguity, undefined);
+  assert.equal(byGenericLyra.executor?.terminalMenuId, undefined);
+  assert.equal(byGenericLyra.executor?.model, "梦嘉/deepseek-v4.1-flash-1214/variant/high");
+  assert.equal(byGenericLyra.executor?.genericLyra, true);
+  assert.equal(excludesAntigravity("不是反重力，是lyra的普通模型"), true);
+
+  // 5. Discussing lyra source code without an executor cue must NOT hijack history
+  const lyraDiscussion = resolveRequestedExecutor({ ...ctx, input: "看看 lyra 的路由代码怎么写的" }, project);
+  assert.equal(lyraDiscussion.executor, undefined);
+  assert.equal(lyraDiscussion.ambiguity, undefined);
+});
+
+test("negated Antigravity mentions and descriptive fact memories never force Antigravity CLI", () => {
+  const realModels = [
+    { value: "梦嘉/deepseek-v4.1-flash-1214/variant/high", name: "梦嘉 / DeepSeek V4.1 Flash 1214 · High" },
+    { value: "anthropic/claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+  ];
+  const presets = [
+    { id: "p-119n", name: "119 N哥", mode: "antigravity", agyAccountId: "acc-119", model: "gemini-4-neon-high", command: "", shell: "", args: [] },
+    { id: "p-120n", name: "120 N哥", mode: "antigravity", agyAccountId: "acc-120", model: "gemini-4-neon-xhigh", command: "", shell: "", args: [] },
+    { id: "p-120h", name: "120 H哥", mode: "antigravity", agyAccountId: "acc-120", model: "gemini-helium-high", command: "", shell: "", args: [] },
+    { id: "p-aj", name: "aj", mode: "antigravity", agyAccountId: "acc-aj", model: "gemini-4-neon-xhigh", command: "", shell: "", args: [] },
+  ];
+  const project = "D:\\code\\nova-client-master";
+  const agyOnlyHistory = [
+    { id: "s1", cwd: project, updatedAt: 5000, terminalThread: true, terminalConfig: { mode: "antigravity", menuItemId: "p-120n", agyAccountId: "acc-120", model: "gemini-4-neon-xhigh" } },
+  ];
+
+  // Exact reproduction: fact memories saying "不是反重力预设" / "反重力预设清单" must be ignored,
+  // allowing the actual preference ("dsv4.1f 1214") to resolve to Lyra.
+  const fromMemories = resolveWorkExecutor(baseCtx({
+    input: "现在用它重跑 vega / nova 未提交统计（新建事项）",
+    terminalMenuItems: presets,
+    availableModels: realModels,
+    sessions: agyOnlyHistory,
+    defaultLyraModel: "梦嘉/deepseek-v4.1-flash-1214/variant/high",
+    memory: [
+      { key: "git查询执行器", scope: "", kind: "preference", value: "涉及git的查询任务使用dsv4.1f 1214", source: "m1", version: 5, createdAt: 1, updatedAt: 100 },
+      { key: "反重力预设清单", scope: "", kind: "fact", value: "可用预设含119 N哥、120 N哥、120 H哥、aj、Devin；无dsv4.1f 1214", source: "m2", version: 6, createdAt: 1, updatedAt: 200 },
+      { key: "常用模型来源", scope: "", kind: "fact", value: "dsv4.1f 1214 是 lyra 里的普通模型（DeepSeek V4.1 Flash），不是反重力预设", source: "m3", version: 7, createdAt: 1, updatedAt: 300 },
+    ],
+  }), project);
+  assert.equal(fromMemories.ambiguity, undefined);
+  assert.equal(fromMemories.executor?.terminalMenuId, undefined);
+  assert.equal(fromMemories.executor?.model, "梦嘉/deepseek-v4.1-flash-1214/variant/high");
+  assert.equal(fromMemories.executor?.reason, "memory");
+
+  // Even a preference memory that negates Antigravity must NOT trigger Antigravity
+  const negatedPref = resolveWorkExecutor(baseCtx({
+    input: "帮我查一下接口",
+    terminalMenuItems: presets,
+    availableModels: realModels,
+    sessions: agyOnlyHistory,
+    memory: [
+      { key: "执行器偏好", scope: "", kind: "preference", value: "以后不要用反重力，改用 Claude Sonnet 4.6", source: "m4", version: 8, createdAt: 1, updatedAt: 400 },
+    ],
+  }), project);
+  assert.equal(negatedPref.executor?.terminalMenuId, undefined);
+  assert.equal(negatedPref.executor?.model, "anthropic/claude-sonnet-4-6");
+
+  // Explicit Antigravity exclusion in input bypasses previous Antigravity task, history, and CLI brain -> falls back to Lyra
+  const prevAgyTask = {
+    id: "prev-agy",
+    terminal: "antigravity",
+    menuId: "p-120n",
+    agyAccountId: "acc-120",
+    target: { agentKind: "lyra", model: "gemini-4-neon-xhigh" },
+  };
+  const excluded = resolveWorkExecutor(baseCtx({
+    input: "不要用反重力，重新统计一遍",
+    terminalMenuItems: presets,
+    availableModels: realModels,
+    sessions: agyOnlyHistory,
+    botBrain: { mode: "cli", profile: { terminalMenuId: "p-120h", agentKind: "lyra", model: "gemini-helium-high", cwd: "", freshScratch: true, mode: "build", quote: "", reasoningEffort: "", roam: null } },
+    defaultLyraModel: "梦嘉/deepseek-v4.1-flash-1214/variant/high",
+  }), project, prevAgyTask);
+  assert.equal(excluded.executor?.terminalMenuId, undefined);
+  assert.equal(excluded.executor?.model, "梦嘉/deepseek-v4.1-flash-1214/variant/high");
+});
+
+test("unmatched explicit executor_hint asks for clarification instead of silently falling back to Antigravity", () => {
+  const realModels = [
+    { value: "梦嘉/deepseek-v4.1-flash-1214/variant/high", name: "梦嘉 / DeepSeek V4.1 Flash 1214 · High" },
+    { value: "梦嘉/deepseek-v4.1-flash-1214/variant/low", name: "梦嘉 / DeepSeek V4.1 Flash 1214 · Low" },
+    { value: "anthropic/claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+  ];
+  const ctx = baseCtx({
+    availableModels: realModels,
+    defaultLyraModel: "梦嘉/deepseek-v4.1-flash-1214/variant/high",
+  });
+
+  const unmatched = resolveExecutorHint(ctx, "qwen-99-ultra", "D:\\code\\nova-client-master");
+  assert.equal(unmatched.executor, undefined);
+  assert.equal(unmatched.ambiguity?.kind, "executor_unmatched");
+  assert.match(unmatched.ambiguity?.question ?? "", /qwen-99-ultra/);
+  assert.ok((unmatched.ambiguity?.options.length ?? 0) >= 2);
+
+  // Clicking the first offered Lyra option resolves cleanly back to that exact model
+  const clicked = resolveRequestedExecutor({ ...ctx, input: unmatched.ambiguity.options[0] }, "D:\\code\\nova-client-master", { allowBare: true });
+  assert.equal(clicked.ambiguity, undefined);
+  assert.equal(clicked.executor?.terminalMenuId, undefined);
+  assert.equal(clicked.executor?.model, "梦嘉/deepseek-v4.1-flash-1214/variant/high");
+
+  // Generic hints like "默认" / "auto" stay non-blocking
+  assert.deepEqual(resolveExecutorHint(ctx, "默认"), {});
+  assert.deepEqual(resolveExecutorHint(ctx, "auto"), {});
+
+  // Prompt summary deduplicates effort variants and prioritizes favorites & recent Lyra sessions
+  const summary = summarizeLyraModelsForPrompt(realModels, {
+    favorites: ["lyra:anthropic/claude-sonnet-4-6"],
+    defaultModel: "梦嘉/deepseek-v4.1-flash-1214/variant/high",
+    limit: 5,
+  });
+  assert.equal(summary.length, 2);
+  assert.match(summary[0], /Claude Sonnet 4\.6/);
+  assert.match(summary[1], /梦嘉 \/ DeepSeek V4\.1 Flash 1214/);
 });
