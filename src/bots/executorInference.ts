@@ -1329,11 +1329,40 @@ export function requestedExecutor(ctx: ExecutorInferenceContext, cwd = "") {
   return resolveRequestedExecutor(ctx, cwd).executor;
 }
 
+// A different reasoning effort on the same model is not a second opinion.
+// Keep the existing project/history ordering among eligible alternatives.
+export function requestsDifferentModel(input: string) {
+  const match = /(?:换(?:用|成)?(?:另)?(?:一?个|一种)|用另(?:一?个|一种)|换用别的|用其他|用不同的)\s*模型|\b(?:another|a different) model\b/i.exec(input);
+  return !!match && !isNegatedAt(input, match.index) &&
+    !/(?:不要|别|不用|不必|无需|勿|不|do not|don't)\s*$/i.test(input.slice(0, match.index));
+}
+
 export function resolveWorkExecutor(
   ctx: ExecutorInferenceContext,
   targetCwd = "",
   previous?: Task,
 ): { executor?: InferredExecutor; ambiguity?: ExecutorAmbiguity } {
+  if (previous && requestsDifferentModel(ctx.input)) {
+    const family = (id: string) => id.trim().toLowerCase().replace(/\/variant\/[^/]+$/, "").split("/").at(-1);
+    const prior = [previous.target?.model, previous.confirmed].filter((v): v is string => !!v).map(family);
+    const availableModels = ctx.availableModels.filter(m => m.value.trim() && !prior.includes(family(m.value)));
+    const eligible = (model?: string) => availableModels.some(m => m.value === model) ? model : undefined;
+    if (!ctx.simpleMode && prior.length && availableModels.length) {
+      const executor = pickDefaultLyraExecutor({
+        ...ctx, availableModels,
+        defaultLyraModel: eligible(ctx.defaultLyraModel),
+        lightweightModel: eligible(ctx.lightweightModel),
+        sessions: ctx.sessions.filter(s => s.model && !prior.includes(family(s.model))),
+      }, targetCwd, "context");
+      if (executor) return { executor };
+    }
+    return { ambiguity: {
+      kind: "executor_unmatched",
+      question: ctx.simpleMode ? "简易模式的模型已固定，请先切换模式再指定其他模型。"
+        : "无法自动确定与上次不同的模型。你希望这次用哪个？",
+      options: ctx.simpleMode ? [] : availableModels.slice(0, 4).map(m => m.value),
+    } };
+  }
   if (ctx.simpleMode && ctx.simpleTarget?.model?.trim()) {
     return {
       executor: {

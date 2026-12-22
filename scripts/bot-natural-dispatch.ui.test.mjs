@@ -23,6 +23,7 @@ try {
   await page.evaluate(async({fileA,fileB,brief,accept,action,advice})=>{
     const api=window.__TAURI_INTERNALS__, base=api.invoke;
     const brains=new Map();
+    window.intentPrompts=[];
     api.invoke=async(cmd,a={})=>{
       if(cmd==="create_thread" && a.botBrain){
         const t={...await base(cmd,a),id:crypto.randomUUID(),botBrain:true,items:[]};
@@ -33,7 +34,34 @@ try {
         const t=brains.get(a.threadId),input=a.text.slice(a.text.lastIndexOf("【用户消息】")).split("\n").at(-1);
         const push=item=>t.items.push({id:t.items.length+1,...item});
         push({type:"user",text:a.text});
-        if(["继续补上边界测试","配置文件","继续核查附带的文档"].includes(input)){
+        window.intentPrompts.push({input,text:a.text});
+        const call=(kind,rawInput)=>{
+          push({type:"tool",kind,status:"completed",rawInput});
+          push({type:"turn",stopReason:"bot_handoff"});
+        };
+        if(input==="持续运行登录检查") {
+          call("bot_dispatch",{action:"start",title:"登录检查",step_title:"检查登录状态"});
+        } else if(input==="持续运行索引检查") {
+          call("bot_dispatch",{action:"start",title:"索引检查",step_title:"检查索引"});
+        } else if(input==="用 Lyra 写一份说明") {
+          call("bot_dispatch",{action:"start",title:"使用说明",step_title:"撰写文档"});
+        } else if(input==="解释下两种模式的区别") {
+          call("bot_ask",{question:"想先了解哪个？",options:["用 Lyra","用 Codex"]});
+        } else if(input==="用 Lyra") {
+          push({type:"assistant",text:"这是模式介绍。"});
+          push({type:"turn",stopReason:"end_turn"});
+        } else if(input==="等登录检查完成后只查日志，不要改代码") {
+          call("bot_dispatch",{action:"start",title:"日志调查",delivery:"answer",executor_hint:"unknown-model-zzz",
+            wait_for:[window.loginCheck],cwd:"/synthetic",prompt:"调查登录日志，按时间排列"});
+        } else if(input==="导出本周数据") {
+          call("bot_ask",{question:"导出格式？",options:["CSV","JSON"]});
+        } else if(input==="CSV") {
+          call("bot_ask",{question:"选择编码",options:["UTF-8","GBK"]});
+        } else if(input==="UTF-8") {
+          // The answer belongs to a new request. A stale matter ID must not
+          // cancel the unrelated check running in the background.
+          call("bot_dispatch",{action:"continue",matter_id:window.loginCheck,title:"导出数据",step_title:"生成表格"});
+        } else if(["继续补上边界测试","配置文件","继续核查附带的文档"].includes(input)){
           push({type:"tool",kind:"bot_dispatch",status:"completed",rawInput:{action:"continue"}});
           push({type:"turn",stopReason:"bot_handoff"});
         } else if(input===action || input==="能再把默认值统一一下吗？"){
@@ -130,5 +158,89 @@ try {
   assert.equal(choices.forwarded.displayText,"继续补上边界测试","a named choice forwards the unresolved goal, not the name");
   assert.equal(choices.count,3);
   assert.match(choices.missing.text,/附件/);
+  const intent=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const state=()=>rt.bots().find(b=>b.id===id);
+    const startCount=state().tasks.length;
+    const send=text=>rt.send(id,text);
+    await send("持续运行登录检查");
+    window.loginCheck=state().tasks.at(-1).id;
+    await send("用 Lyra 写一份说明");
+    await send("解释下两种模式的区别");
+    await send("用 Lyra");
+    const explanation=state().lines.at(-1).text;
+    await send("导出本周数据");
+    await send("CSV");
+    await send("UTF-8");
+    const tasks=state().tasks.slice(startCount);
+    const final=window.calls.find(c=>c.cmd==="send_prompt" && c.threadId===tasks.at(-1).id);
+    const prompt=window.intentPrompts.find(p=>p.input==="用 Lyra 写一份说明")?.text;
+    return {tasks,explanation,prompt,work:final?.text,cancelled:window.calls.some(c=>c.cmd==="cancel_turn" && c.threadId===window.loginCheck)};
+  },id);
+  assert.equal(intent.tasks.length,3);
+  assert.equal(intent.tasks[0].phase,"running");
+  assert.equal(intent.cancelled,false);
+  assert.equal(new Set(intent.tasks.map(t=>t.matter.id)).size,3);
+  assert.match(intent.prompt,/持续运行登录检查/);
+  assert.equal(intent.explanation,"这是模式介绍。");
+  for(const part of ["导出本周数据","CSV","UTF-8"]) assert.ok(intent.work.includes(part),part);
+  assert.doesNotMatch(intent.work,/登录检查|使用说明/);
+  const resumed=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const state=()=>rt.bots().find(b=>b.id===id);
+    const text="等登录检查完成后只查日志，不要改代码";
+    await rt.send(id,text);
+    const card=state().lines.at(-1);
+    const before=await window.viewerBotAction({kind:"read",id});
+    const option=card.askForm?.fields[0]?.options?.[0]?.value;
+    if(!option) throw Error(JSON.stringify(card));
+    await rt.send(id,option);
+    return {text,choice:card.askPurpose,task:state().tasks.at(-1),pending:state().pendingExecutor,
+      projected:before.bot.pendingExecutor,prerequisite:window.loginCheck};
+  },id);
+  assert.equal(resumed.choice,"executor");
+  assert.equal(resumed.task.phase,"queued");
+  assert.equal(resumed.task.queuedSpec.background,true);
+  assert.equal(resumed.task.queuedSpec.input,resumed.text);
+  assert.ok(resumed.task.sourceNotes.includes(resumed.text));
+  assert.equal(resumed.task.queuedSpec.cwd,"/synthetic");
+  assert.match(resumed.task.queuedSpec.brief,/按时间排列/);
+  assert.deepEqual(resumed.task.dependsOn,[resumed.prerequisite]);
+  assert.equal(resumed.projected,undefined);
+  assert.equal(resumed.pending,undefined);
+  const stop=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const state=()=>rt.bots().find(b=>b.id===id);
+    const pending=state().tasks.at(-1);
+    const send=(text,ref,key=crypto.randomUUID())=>rt.send(id,text,undefined,key,[],ref);
+    await send("取消等待");
+    const waitPhase=state().tasks.find(t=>t.id===pending.id)?.phase;
+    await send("持续运行索引检查");
+    const second=state().tasks.at(-1);
+    const count=state().tasks.length;
+    await send("换个话题");
+    await send("你先停止吧");
+    const choice=state().lines.at(-1).routeChoices;
+    if(!choice?.stop) throw Error(JSON.stringify(state().lines.at(-1)));
+    const candidate=choice.candidates.find(c=>c.id===second.id);
+    const key=crypto.randomUUID();
+    await send("你先停止吧",candidate,key);
+    await send("你先停止吧",candidate,key);
+    return {
+      waitPhase, choices:choice.candidates.map(c=>c.id), added:state().tasks.length-count,
+      primary:state().tasks.find(t=>t.id===window.loginCheck)?.phase,
+      second:state().tasks.find(t=>t.id===second.id)?.phase,
+      cancelled:window.calls.filter(c=>c.cmd==="cancel_turn" && c.threadId===second.id).length,
+    };
+  },id);
+  assert.equal(stop.waitPhase,"cancelled");
+  assert.equal(stop.choices.length,2);
+  assert.equal(stop.added,0);
+  assert.equal(stop.primary,"running");
+  assert.equal(stop.second,"cancelled");
+  assert.equal(stop.cancelled,1);
+  console.log("PASS natural stop handles queued, disambiguated and replayed requests without cancelling unrelated work");
+  console.log("PASS executor choice retains read-only request, project and prerequisite without exposing host notes");
+  console.log("PASS independent work with explicit model, conversational model answer, multi-round clarification and stale matter isolation");
   console.log("PASS Nova composer: advice/no dispatch + polite request/grounded worker prompt; paired Starlink host: new sessions grouped into one matter, attachment, replay, direct quick answer");
 } finally {store.close();await browser?.close();await server.close();}

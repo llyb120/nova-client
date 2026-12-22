@@ -58,6 +58,9 @@ export function nativeFixture() {
         case "starlink_finish_bot": {const p=requests.get(args.id); if(!p)return null;requests.delete(args.id);if(args.error)p.reject(Error(args.error));else p.resolve(args.data); return null;}
         case "plugin:app|version": return "0.1.820";
         case "starlink_status": return { active: false };
+        case "vega_action":
+          if (args.op === "catalog" || args.op === "catalog_refresh") return { available:false, status:"empty", targets:[], tasks:[] };
+          return null;
         case "get_settings": return settings;
         case "get_model_options": return { agentKind: "lyra", configOptions: [{ id: "model", options:
           ["test/manual", "test/light", "test/worker", "test/override/variant/high"].map(value => ({ value, name: value })).concat([{value:"test/bad/variant/high", name:"bad", _meta:{"nova.ai/botUnavailable":true}}]) }] };

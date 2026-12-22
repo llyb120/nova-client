@@ -132,7 +132,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "将明确的实际工作（查代码/查文件/排查原因/写代码/修Bug/跑测试/执行命令/调研/导出等）派单到新开的独立工作会话执行。单独调用。若用户意图含糊请先 ask_user 不要盲目派单。仅当属于【当前事项列表】中某个未作废事项的同一具体目标时才填 action=\"continue\" 和对应 matter_id；新 Bug、新需求或上一项已被用户停止/取消时一律用 action=\"start\" 新建独立事项。当用户要求「等某任务完成后再做这件事」（如「等 A 完成了做 B」）时，必须调用 delegate_work 并在 wait_for 中填入前置事项的 matterId 或 latestTaskId（系统会自动等待前置完成且不中止前置任务，绝不要只口头答应）。请给出简洁的 title、step_title、清晰的 prompt 和一句自然简短的 reply 回执。只读调查直接回传完整答案用 delivery=\"answer\"。",
+            Self::Delegate => "单独调用，异步新开工作会话获取新证据或执行用户要求的工作。已有结论、进度、历史追问优先查记录，要求复查才重新执行。同一目标填 continue + matter_id，独立目标填 start。等待前置任务时填 wait_for。提供 title、step_title、自包含的 prompt 和自然简短的 reply。只读调查用 delivery=\"answer\"。",
         }
     }
     fn schema(self) -> Value {
