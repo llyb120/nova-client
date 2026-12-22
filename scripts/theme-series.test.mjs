@@ -838,11 +838,15 @@ try {
   await page.locator('.kiri-page .zoomed').waitFor();
   await readComic.click();
   assert.ok(!fateArt.has('moon.webp') && !fateArt.has('promise.webp'), 'Moonlight is opt-in');
-  await page.locator('.kiri-tools button[title="月下的约定"]').click();
+  // The slider may be clamped to its new range before the two image requests start.
+  await Promise.all([
+    page.waitForRequest('**/kiritsugu/moon.webp'),
+    page.waitForRequest('**/kiritsugu/promise.webp'),
+    page.locator('.kiri-tools button[title="月下的约定"]').click(),
+  ]);
   await page.waitForFunction(()=>{
     const el=document.querySelector('.kiri-seek');
-    // The new max can initially clamp the old 13.8 s value while the plates load.
-    return +el.max < 13 && el.valueAsNumber > 0 && el.valueAsNumber < +el.max;
+    return +el.max < 13 && el.valueAsNumber > 0 && el.valueAsNumber < 12;
   });
   assert.ok(fateArt.has('moon.webp') && fateArt.has('promise.webp'));
   await shot('kiritsugu-moon');
