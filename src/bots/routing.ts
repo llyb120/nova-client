@@ -1,14 +1,17 @@
-import type { Bot, ReplyTarget, Task } from "./conversation.ts";
+import type { Bot, ChatLine, ReplyTarget, Task } from "./conversation.ts";
 import { publicText } from "./privacy.ts";
 
 export type RouteChoice = Extract<ReplyTarget, { kind: "task" | "session" }>;
 
 const normalize = (text: string) => text.normalize("NFKC").trim().toLocaleLowerCase();
 const follow = /(?:继续|续聊|续做|补充|补上|补个|补一下|追加|更正|纠正|改为|改成|接着|顺便|再把|同一个|再查|再看|重查|重新查|再试|重试|再跑|重新跑)|\b(?:continue|follow up|add to (?:that|the same)|recheck|retry)\b/i;
+// Only a complete, object-less instruction can override a proposed new
+// goal. A cue such as “顺便” inside a longer request is evidence, not scope.
+export const followUpOnly = /^(?:(?:请|帮我|那就|麻烦|你)\s*)*(?:(?:用|改用|换成|使用)\s*[^，,。！？?\n]{1,32}做[，,]\s*)?(?:继续|接着|再试|重试|重做|重跑|(?:重新|再)(?:看看?|查查?|跑跑?|做做?|试试?|检查|验证|复核|复查)|continue|retry|recheck)(?:一下|下|一次|一遍|吧|呢|刚才的)?[。！!\s]*$/i;
 const contextual = /(?:刚才|刚刚|前面|刚说的|上一个|那项|那个|这项|这条|这个|上次)|\b(?:previous|that one|same session)\b/i;
 // Keep status requests observational even if the model mistakenly proposes
 // work. Only match an entire question, never a clause of a compound request.
-const progress = /^(?:(?:请问|现在|目前|刚才的|这个|那个|任务)\s*)*(?:(?:进度|进展|状态|结果)(?:如何|怎样|怎么样|呢)?|(?:完成|结束|通过|(?:做|处理|弄|搞|改|修|跑)?(?:好|完))(?:了吗|了没(?:有)?|没(?:有)?|了[？?])|(?:做|处理)?到哪一步了|怎么样了|有(?:什么)?(?:新)?进展(?:吗|没(?:有)?)?)[?？。!！\s]*$/;
+const progress = /^(?:(?:请问|现在|目前|刚才的|这个|那个|任务)\s*)*(?:(?:进度|进展|状态|结果)(?:如何|怎样|怎么样|呢)?|(?:完成|结束|通过|(?:做|处理|弄|搞|改|修|跑)?(?:好|完))(?:了吗|了没(?:有)?|没(?:有)?|了[？?])|(?:做|处理|跑)?到哪(?:一步|里)?了|(?:做|处理|跑|改|修)得怎么样了|怎么样了|还要多久|还有多久|有(?:什么)?(?:新)?进展(?:吗|没(?:有)?)?)[?？。!！\s]*$/;
 export function isProgressQuestion(input: string) {
   const text = normalize(input);
   return progress.test(text) || /^(?:any updates?|status(?: update)?|is (?:it|that) (?:done|ready|finished)|how(?:'s| is) it going)[?!. ]*$/i.test(text);
@@ -75,12 +78,17 @@ export function buildRouting(
   const human = latestVisibleHumanTurn(bot) ?? bot.lastHumanTurn;
   const visibleId = human?.task;
   const rawPrevious = visibleId ? byId.get(visibleId) : undefined;
-  const statusOnly = isProgressQuestion(input);
+  const statusOnly = isProgressQuestion(input) || matches.some(({title}) => {
+    const name = normalize(title);
+    if (!name) return false;
+    const remainder = comparable.replace(citedName, "").replace(name, "").replace(/[「」“”《》"]/g, "").trim();
+    return isProgressQuestion(remainder.replace(/^的/, ""));
+  });
   const wantsRetry = retryIntent.test(input);
   const previous = rawPrevious && (!(rawPrevious.kind === "task" && isStoppedPhase(rawPrevious.phase)) || statusOnly || wantsRetry)
     ? rawPrevious
     : undefined;
-  const follows = follow.test(input) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
+  const follows = (!!own.length && followUpOnly.test(comparable)) || follow.test(input) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
   // Short distinctive keyword replies (e.g. "lyra" for "Bot · 看看lyra怎么实现的") match active/completed titles directly.
   if (!named && !statusOnly && !matches.length && !follows && !contextual.test(input) && !genericShortInput.test(comparable)) {
     matches = activeOwn.filter(t => keywordMatchesTitle(normalize(t.title), comparable));
@@ -92,8 +100,11 @@ export function buildRouting(
   // Only a literal option can override an accidental "start". For free text
   // the model sees the pending question and can choose to continue as usual.
   const shortAnswer = !!waiting?.question && comparable.length >= 1 &&
-    normalize(waiting.question).includes(comparable) && !/[?？]/.test(input);
-  const related = follows || shortAnswer || statusOnly || contextual.test(input);
+    normalize(waiting.question).split(/[\s,、/|:;?。！“”「」]+|或者|还是|或/).includes(comparable);
+  // Keep an explanation of the last result on topic without turning the
+  // explanation itself into a request to rerun anything.
+  const related = follows || shortAnswer || statusOnly || contextual.test(input)
+    || /^(?:为啥|为什么|为何|怎么)(?:没|不|还|又|会|这样|回事)/.test(comparable);
   // Autonomous receipts must not move the human conversational focus.
   const target = matches.length === 1 ? matches[0]
     : matches.length || named ? undefined
@@ -101,6 +112,8 @@ export function buildRouting(
     : undefined;
   const choices = (matches.length ? matches : named ? [] : activeOwn.slice().reverse()).slice(0, 6);
   return { follows, shortAnswer, statusOnly, named, matches, target, previous, choices,
+    // previous is grouped by matter, whereas a stop applies to one exact step.
+    exactHumanTaskId: visibleId,
     uniqueWork: !human && activeOwn.length === 1 ? activeOwn[0] : undefined };
 }
 
@@ -126,6 +139,32 @@ export function pendingRouteChoice(bot: Pick<Bot, "lines">, request: string, tar
   if (index < 0) return;
   const original = earlier[index];
   const choice = earlier.slice(index + 1).findLast(l => l.role === "assistant" && l.routeChoices)?.routeChoices;
-  if (!choice || choice.request !== original.id || !choice.candidates.some(c => c.id === target.id && c.kind === target.kind)) return;
+  if (!choice || choice.stop || choice.request !== original.id || !choice.candidates.some(c => c.id === target.id && c.kind === target.kind)) return;
   return { text:original.text, needsFiles:!!choice.hasAttachments };
+}
+
+function matchesAskOption(line: ChatLine, input: string) {
+  const fields = line.askForm?.fields;
+  if (line.role !== "assistant" || fields?.length !== 1) return false;
+  return fields[0].options?.some(option => option.value === input || option.label === input) === true;
+}
+
+export function clarificationReference(
+  bot: Pick<Bot, "lines" | "lastHumanTurn">,
+  input: string,
+  explicit?: ReplyTarget,
+): ReplyTarget | undefined {
+  if (explicit) return explicit;
+  const index = bot.lines.findLastIndex(line => line.role === "user");
+  const source = bot.lines[index]?.id ?? bot.lastHumanTurn?.id;
+  if (!source) return;
+  const matches = bot.lines.slice(index + 1).filter(line =>
+    (line.askSource === source || (!line.askSource && index >= 0 && !line.task && !line.workUpdate))
+    && matchesAskOption(line, input));
+  if (matches.length !== 1) return;
+  return { kind: "message", id: matches[0].id, role: "assistant", snippet: "" };
+}
+
+export function isExecutorClarificationChoice(line: ChatLine | undefined | null, input: string) {
+  return line?.askPurpose === "executor" && matchesAskOption(line, input);
 }

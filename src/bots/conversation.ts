@@ -5,7 +5,8 @@ import { capture, expire, recall, takeChanges, upsertMatterNote, type MatterNote
 export type { MatterNote } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
 import type { NativeHandoff } from "./handoff.ts";
-import { isProgressQuestion, type RouteChoice, type RoutingContext } from "./routing.ts";
+import { isDirectStop } from "./stopIntent.ts";
+import { followUpOnly, isProgressQuestion, type RouteChoice, type RoutingContext } from "./routing.ts";
 export { sensitive, publicText } from "./privacy.ts";
 export { remember, forget } from "./memory.ts";
 
@@ -66,6 +67,7 @@ export type ChatLine = {
   replyTo?: ReplyTarget;
   askForm?: AskForm;
   askSource?: string;
+  askPurpose?: "executor";
   historyMatches?: { id: string; title: string; snippet: string }[];
   chatModel?: string;
   configureWork?: boolean;
@@ -76,7 +78,7 @@ export type ChatLine = {
   privateContext?: boolean;
   workUpdate?: WorkUpdate;
   topicTask?: string;
-  routeChoices?: { request: string; candidates: RouteChoice[]; hasAttachments?: boolean };
+  routeChoices?: { request: string; candidates: RouteChoice[]; hasAttachments?: boolean; stop?: boolean };
 };
 
 export const phases = {
@@ -155,6 +157,8 @@ export type Bot = BotSettings & MemoryBook & {
     model: string; route: RoutingContext; needsFiles: boolean; needsProfile: boolean;
   };
   conciergeContextStart?: number;
+  /** One validated dispatch awaiting an executor choice, never sent to viewers. */
+  pendingExecutor?: { question: string; input: string; decision: Exclude<Decision, { action: "chat" }> };
   /** Dedicated restricted conversation session. */
   brainThreadId?: string;
   /** Schema version of the active brainThreadId; bumped when tool contracts change. */
@@ -244,6 +248,27 @@ export function workMatters(tasks: Task[]) {
   return [...groups.values()].reverse().sort((a, b) => latestActivity(b.tasks) - latestActivity(a.tasks));
 }
 
+// The native conversation does not observe host-side status replies or
+// worker completions. Restore the human thread without replaying other work.
+export function focusContext(bot: Pick<Bot, "tasks" | "lines">, focus: Task, current?: string) {
+  const matterId = taskMatter(focus).id;
+  const steps = bot.tasks.filter(t => taskMatter(t).id === matterId && (!stopped(t.phase) || !!t.supersededBy));
+  const ids = new Set(steps.map(t => t.id));
+  const requests = new Set(steps.map(t => t.request));
+  const turns = bot.lines.filter(l => l.id !== current && l.role === "user" && !l.preference &&
+    (l.topicTask ? ids.has(l.topicTask) : requests.has(l.id)) && !sensitive(l.text));
+  const recentRequests = turns.slice(-3).map(l => publicText(l.text).slice(0, 300));
+  const lastAnswer = focus.background && focus.phase === "done"
+    ? bot.lines.findLast(l => l.role === "assistant" && l.topicTask === focus.id && !l.privateContext &&
+        !l.workUpdate && l.chatModel === undefined && !l.askForm && !sensitive(l.text))
+    : undefined;
+  return {
+    matterId, taskId: focus.id,
+    ...(recentRequests.length ? { recentRequests } : {}),
+    ...(lastAnswer ? { lastAnswer: publicText(lastAnswer.text).slice(0, 800) } : {}),
+  };
+}
+
 export type MatterDigestItem = {
   matterId: string;
   title: string;
@@ -286,6 +311,11 @@ export function buildMattersDigest(
   const matters = workMatters(bot.tasks).filter(matter =>
     includeStopped || includeIds?.has(matter.id) || !isStoppedMatter(matter.tasks),
   );
+  // Explicitly selected and referenced matters may be older than a page of
+  // background completions. Keep those IDs addressable within the same cap.
+  if (includeIds?.size) {
+    matters.sort((a, b) => Number(includeIds.has(b.id)) - Number(includeIds.has(a.id)));
+  }
   return matters.slice(0, max).map(matter => {
     const latest = matter.tasks.at(-1)!;
     const runningTask = [...matter.tasks].reverse().find(active);
@@ -573,21 +603,36 @@ export function parseAskForm(raw: unknown): AskForm | undefined {
 export const WAIT_FOR_COMPLETION_RE = /(?:(?:先)?(?:等|待)[^，,。；;？?\n]{0,48}?(?:完成|做完|结束|跑完|查完|写完|改完|修完|建完|打包完|编译完|构建完|执行完|处理完|统计完|扫描完|测试完|出结果|跑通|好了)(?!\s*(?:了\s*)?(?:吗|么|没|[？?]))|[^，,。；;？?\n]{1,36}(?:完成|做完|结束|跑完|查完|执行完|处理完|构建完|编译完|打包完)(?:了)?(?:之后|以后|后)\s*(?:再|就|然后|接着|帮我|请|给|直接|去|做|执行|开始|启动|继续|修|改|跑|发|写|看|查)|\b(?:wait\s+(?:for|until)\b[\s\S]{0,60}\b(?:finish(?:es|ed)?|complete(?:s|d)?|done|ends?)|(?:after|once)\b[\s\S]{0,48}\b(?:finish(?:es|ed)?|complete(?:s|d)?|is\s+done)\b))/i;
 export function hasWaitForCompletionIntent(input: string) {
   const trimmed = input.trim();
-  return !!trimmed && !isProgressQuestion(trimmed) && WAIT_FOR_COMPLETION_RE.test(trimmed);
+  return !!trimmed && !isProgressQuestion(trimmed) && (WAIT_FOR_COMPLETION_RE.test(trimmed) ||
+    /^(?:这[个项步]|它|上[个一步项]|前面那个|当前任务).{0,18}(?:做完|跑完|完成|结束|通过|出结果)(?:了)?(?:后|以后|之后)[，,、\s]+\S/.test(trimmed));
 }
 
 export const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
 const supplement = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:补充|更正|纠正|改为|继续|接着|顺便|改成|追加|再把|同一个|follow[- ]?up|continue\b)/i;
 export const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|看一下|看下|查一下|查查|查下|实现|修复|修改|编码|开发|检查|验证|调研|调查|执行|实施|测试|交付|导出|生成|整理|复核|审核|排查|重做|重构|跑|写|做|改|处理|派|开|移除|删除|清理|读取|读一下|提交|发布|部署|合并|合入|补(?:充|个|上)|调整|优化|解决|更新|加上|开始|去吧|来吧|干吧)|\b(?:scan|list|search|run|test|fix|implement|write|review|investigate|execute|start|check|build|update|export|create|add|read|deliver|deploy|refactor|clean)\b/i;
 const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
-const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|看看|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析|看看)|(?:别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动|执行|实现|实施|修改|改|运行|派发|操作|写)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
+const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析)|(?:先别|别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动手|执行|实施|运行|派发|操作|重跑)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
+const noChanges = /(?:先别|别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:动|实现|修改|改|写)|(?:先|只(?:想|要|是)?)看看/;
 const pureQuestionPrefix = /^(?:为啥|为何|为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
-const discussionOnly = (input: string) => {
-  if (explicitRefusal.test(input) || isProgressQuestion(input)) return true;
+const reactionOnly = /^(?:算了|先停(?:一下|下)?|先别做了?|不用了|取消|停止|不对|你说呢|我没让你(?:做|改|执行).*)[，,。！!？?\s]*$/i;
+const directRequest = /^(?:请|帮我|麻烦|直接|实际|去|重新|再查|再跑|再试|只查|只改)/;
+const discussionOnly = (input: string, readOnly: boolean) => {
+  if (isDirectStop(input) || /^(?:请|你)?(?:不要|别|不用)(?:停(?:止|下)?|取消)(?:任务|工作)?[了吧。！!\s]*$/.test(input) || isProgressQuestion(input) || reactionOnly.test(input) || explicitRefusal.test(input)) return true;
+  const clauses = input.split(/[，,。；;！!？?\n]+/).map(s => s.trim()).filter(Boolean);
+  // A prohibition by itself authorizes nothing, including a read-only probe.
+  // Keep both clauses of a scope correction (“别改 A，只改 B”) in the task.
+  if (noChanges.test(input)) {
+    const positive = clauses.filter(c => !noChanges.test(c));
+    if (!positive.length && !/^(?:先|只(?:想|要|是)?)看看.+/.test(input)) return true;
+    if (!readOnly && !positive.some(c => /^(?:只|请|帮我)?(?:修改|改|修复|实现)/.test(c))) return true;
+  }
+  // A separate explicit instruction can require new evidence. For single
+  // questions keep the backstop against dispatching casual discussion.
+  if (clauses.slice(1).some(c => directRequest.test(c) && !/^(?:请问|请解释|帮我解释)/.test(c))) return false;
   if (pureQuestionPrefix.test(input) && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
+  if (readOnly && /^(?:请|帮我)?(?:对比|比较|compare\b)/i.test(input) && !/[?？]$/.test(input)) return false;
   const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
     !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
-  // The model makes the semantic decision; keep a backstop for clearly advisory questions.
   return discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
     /(?:有(?:没有)?必要|值不值得|是否值得|该不该|要不要|合适(?:吗|么)|可行(?:吗|么)|怎么样|should (?:i|we)\b|is it worth\b)[^，,。；;！!？?\n]*[？?。 ]*$/i.test(input);
 };
@@ -671,7 +716,8 @@ export function decide(raw: string, input: string, selected?: Task, replyTo?: Re
 }
 
 // Shared by the native typed tool and legacy text-capable CLI responses.
-export function resolveBotDecision(output: Record<string, unknown> | undefined, prose: string, input: string, selected?: Task, replyTo?: ReplyTarget, route?: RoutingContext, deliberate = false): Decision {
+export function resolveBotDecision(output: Record<string, unknown> | undefined, prose: string, input: string, selected?: Task, replyTo?: ReplyTarget, route?: RoutingContext, deliberate = false,
+  native?: { independent: boolean; readOnly: boolean }): Decision {
   const chat = (reply: string, form?: AskForm): Decision => (form ? { action: "chat", reply, title: "", form } : { action: "chat", reply, title: "" });
   if (!output) return chat(prose || "请重新描述需求。");
   const reply = (typeof output.reply === "string" ? publicText(output.reply).trim() : "") || prose;
@@ -684,7 +730,7 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
     return chat("请打开原工作会话停止任务；我不会替你中止运行。");
   }
   if (action === "chat" || action === "ask") return chat(reply || (form ? "请补充以下信息：" : "请说明想讨论或交付的内容。"), form);
-  if (discussionOnly(input) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) {
+  if (route?.statusOnly || discussionOnly(input, !!native?.readOnly) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) {
     return chat(reply || "这次没有派发工作。");
   }
   if (action !== "start" && action !== "continue") {
@@ -695,6 +741,9 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
   const reference = replyTo?.kind === "message" ? replyTo.task : replyTo?.id;
   const meta = { ...(brief ? { brief } : {}), ...(acceptance ? { acceptance } : {}), ...(reply ? { reply } : {}) };
   if (standalone.test(input)) return { action: "start", title: title ?? input.slice(0, 56), ...meta, ...(cwd ? { cwd } : {}) };
+  if (native?.independent && !reference && !route?.named && !route?.shortAnswer && !followUpOnly.test(input)) {
+    return { action: "start", title: title ?? input.slice(0, 56), ...meta };
+  }
   const followUp = supplement.test(input) || route?.follows;
   const answersSelected = route?.shortAnswer || (action === "continue" && selected && /^(?:用|采用|使用|选(?:择)?|就用|按)[^？?]+$/.test(input));
   const authorized = deliberate || followUp || answersSelected || workWords.test(input) || shortApproval.test(input) || !!reference || !!brief;
