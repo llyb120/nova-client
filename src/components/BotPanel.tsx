@@ -2,6 +2,8 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show
 import { enabledAgentKinds, ensureModelOptions, modelChoices, refreshThreads, showToast, state } from "../store";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { Markdown } from "./Markdown";
+import { seriesForTheme } from "../themes";
+import { teamFor, teams } from "./shinjuku/teams";
 import type { SessionInput, SessionProfile } from "../newSession";
 import { activateTab } from "../sessionTabsStore";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
@@ -30,6 +32,7 @@ import {
   IconAlertCircle, IconChat, IconCheck, IconChevronLeft, IconClock, IconFolder, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
 } from "./icons";
 import "./BotPanel.css";
+import "./BotThemes.css";
 
 // Ephemeral in-memory image preview cache (never persisted to SQLite).
 const sentImagePreviews = new Map<string, string[]>();
@@ -146,17 +149,42 @@ function lyraModelOptions() {
 /* ==========================================================================
    Inline Icons (Dot-inspired crisp minimal iconography)
    ========================================================================== */
-const DotMascot = (props: { name: string }) => (
+// One half of the profile ornament. Mirror it around the Bot, never behind text.
+function ornament() {
+  const theme = state.theme;
+  if (theme === "ink-dark") return "M1 30 20 20 34 24 51 8 70 16 84 12 96 25 M16 20h8m-4-4v8M47 8h8m-4-4v8M80 12h8m-4-4v8M66 31h5m-2.5-2.5v5";
+  if (theme === "ink-light") return "M3 24H96M14 20v8m10-6v4m10-4v4m10-4v4m10-6v8m24-18v28M68 24a10 10 0 1 0 20 0 10 10 0 1 0-20 0";
+  if (theme === "fate-kiritsugu") return "M4 21H64l8-10m-53 16h53l8-10m-2 14 10-14m-4 14 10-14";
+  switch (seriesForTheme(theme).id) {
+    case "steins": return "M1 14h30l10 10h55M2 19h28l10 10h35l6-6M1 24h28l10 10h18M58 34a2 2 0 1 0 4 0 2 2 0 1 0-4 0M48 19h29l6-6h11M57 14h17";
+    case "fate": return "M1 24h55l12-6 12 6-12 6-12-6M80 24h18M16 20h34l18-5 18 5h10M68 12l3 12-3 12-3-12zM35 28h14";
+    case "shinjuku": return "M4 27h32l9-10-4 6h18L81 6 68 21l28-3M15 31h42l-4 6 18-11h21";
+    case "conan": return "M1 24h57l12-9 13 9-13 9-12-9M83 24h14M64 20h13l-7 13zM30 18h21m-11 12h11";
+    case "xuandi":
+    case "zhaolie": return "M1 26h51c9 0 9-11 2-11-6 0-7 7-2 7h18c1-13 18-13 18-2h9M22 30h54c8 0 8-10 1-10-4 0-5 6 0 6h20";
+    case "natsume": return "M2 22q25 15 54 0t42 0M30 28q-8-11-16-9 3 10 16 9ZM65 18q1-12 16-12-4 10-16 12ZM51 24q8 12 20 8-6-9-20-8Z";
+    default: return "M0 22Q27 7 52 23T99 22M0 26Q27 11 52 27T99 26M0 30Q27 15 52 31T99 30";
+  }
+}
+
+const Ornament = () => (
+  <svg class="bot-ornament" viewBox="0 0 100 48" fill="none" stroke="currentColor" stroke-linejoin="round">
+    <path d={ornament()} />
+  </svg>
+);
+
+const DotMascot = () => (
   <div class="bot-mascot" aria-hidden="true">
-    <svg width="44" height="44" viewBox="0 0 48 48" fill="none">
+    <Ornament />
+    <svg class="bot-face" width="50" height="50" viewBox="0 0 48 48" fill="none">
       <rect x="8" y="13" width="32" height="25" rx="10" fill="currentColor" fill-opacity="0.12" stroke="currentColor" stroke-width="2.2" />
       <path d="M24 6v7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
-      <circle cx="24" cy="5.5" r="2.6" fill="var(--accent)" />
+      <circle cx="24" cy="5.5" r="2.6" fill="currentColor" />
       <circle cx="18.5" cy="24.5" r="2.5" fill="currentColor" />
       <circle cx="29.5" cy="24.5" r="2.5" fill="currentColor" />
       <path d="M19.5 31c1.3 1.4 3 2 4.5 2s3.2-.6 4.5-2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
     </svg>
-    <span class="bot-mascot-letter">{Array.from(props.name)[0] || "B"}</span>
+    <Ornament />
   </div>
 );
 
@@ -1047,7 +1075,7 @@ function DotRightSidebar(props: {
             <div class="bot-tracker-scroll">
               {/* Centered Dot Bot Profile Header */}
               <div class="bot-profile-head">
-                <DotMascot name={props.bot.name} />
+                <DotMascot />
                 <h2 class="bot-profile-name">{props.bot.name}</h2>
                 <div class="bot-profile-tabs" role="tablist" aria-label="右侧视图">
                   <button
@@ -1599,7 +1627,7 @@ function Conversation(props: {
       <div class="bot-history-inner" ref={historyInner}>
         <Show when={!props.bot.lines.length}>
           <div class="bot-empty">
-            <DotMascot name={props.bot.name} />
+            <DotMascot />
             <h3>和 {props.bot.name} 聊聊</h3>
             <p>随时沟通想法、查询历史会话，或把需要处理的工作直接交给我派单并跟踪任务链。</p>
             <div class="bot-empty-suggestions">
@@ -1920,7 +1948,7 @@ function Conversation(props: {
             ><IconStop size={11} /></button>
           </Show>
           <button
-            class="bot-primary bot-send-btn"
+            class="composer-btn send bot-send-btn"
             aria-label="发送给 Bot"
             title="发送"
             disabled={(!desktop && !readyToWrite(id)) || (!draft().trim() && !attachments().length) || submitting() || attach.reading()}
@@ -1972,6 +2000,14 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   const [sidebarWidth, setSidebarWidth] = createSignal<number | null>(readSavedWidth(sidebarKey(), MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
 
   const bot = () => getBotView(props.id);
+  // Scope the model palette to this pane. No scene, canvas or playback is needed.
+  const team = createMemo(() => {
+    if (state.theme !== "shinjuku") return;
+    const brain = bot()?.brain;
+    const model = (brain?.mode === "lyra" && brain.profile?.model?.trim()) || currentScene();
+    const label = modelChoices("lyra", state.modelOptions.lyra).find(m => m.value === model)?.name;
+    return teamFor(model, label, "lyra") ?? teams[0];
+  });
   const displayName = () => bot()?.name || directory().find(d => d.id === props.id)?.name || "Bot";
   const matterCount = createMemo(() => {
     const b = bot();
@@ -2133,7 +2169,11 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   return (
     <aside
       class={["bot-panel", { "bot-collapsed": collapsed(), "bot-focused": botId() === props.id, "is-full-stage": props.fullStage }]}
-      style={!props.fullStage && paneWidth() ? { width: `${paneWidth()}px` } : undefined}
+      style={{
+        width: !props.fullStage && paneWidth() ? `${paneWidth()}px` : undefined,
+        "--accent": team()?.tone,
+        "--sj-deep": team()?.deep,
+      }}
       aria-label={bot() ? `${bot()!.name} Bot 分屏` : "个人 Bot 聊天"}
       data-bot-pane={props.id}
       onPointerDown={() => setBotId(props.id)}
