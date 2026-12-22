@@ -56,21 +56,57 @@ export function JeanneSwitch() {
   );
 }
 
-// Each WebP is a 4 × 5 contact sheet. Hold the poses on the original 24 fps
-// timeline, with separate camera motion so the hit and recoil stay sharp.
-const ruler = {
-  url: new URL("../../assets/fate/jeanne/ruler.webp", import.meta.url).href,
-  cuts: [0, 6, 10, 17, 23, 30, 38, 42, 47, 49, 50, 55, 60, 64, 67, 70, 73, 79, 85, 93],
-};
-const avenger = {
-  url: new URL("../../assets/fate/jeanne/avenger.webp", import.meta.url).href,
-  cuts: [0, 8, 12, 16, 23, 32, 38, 41, 47, 49, 50, 55, 60, 63, 66, 69, 71, 79, 85, 93],
-};
-const frames = 104;
-const duration = frames * 1000 / 24;
+// Both pages share one 2 × 4 atlas per outcome. The browser moves the
+// panels on one clock, with no per-frame JS.
+const ruler = new URL("../../assets/fate/jeanne/ruler.webp", import.meta.url).href;
+const avenger = new URL("../../assets/fate/jeanne/avenger.webp", import.meta.url).href;
 
-export function JeanneBattle(props: { enabled: boolean; art: string }) {
-  let stage!: HTMLButtonElement, lens!: HTMLSpanElement, sheet!: HTMLImageElement;
+function playSpread(stage: HTMLElement, finish: () => void) {
+  const move = (selector: string, start: number, duration: number, frames: Keyframe[], easing = "ease-out") =>
+    stage.querySelector(selector)!.animate(frames, { delay: start, duration, easing, fill: "both" });
+  const enter = (selector: string, start: number, duration: number, x: number, y: number) =>
+    move(selector, start, duration, [
+      { transform: `translate(${x}%, ${y}%)`, opacity: 0 },
+      { opacity: 1, offset: .52 },
+      { transform: "translate(0, 0)", opacity: 1 },
+    ], "cubic-bezier(.2,.68,.24,1)");
+  const push = (selector: string, start: number, duration: number, from: number, to: number) =>
+    move(selector, start, duration, [{ scale: from }, { scale: to }]);
+  const appear = [{ opacity: 0 }, { opacity: 1 }];
+
+  // Portrait, gaze and the raised standard accumulate on the first page.
+  move(".jeanne-paper", 0, 540, appear);
+  enter(".jeanne-oath", 0, 390, -45, 0);
+  enter(".jeanne-gaze", 160, 350, 58, 0);
+  move(".jeanne-iris", 490, 135, appear);
+  push(".jeanne-gaze .jeanne-ink", 170, 1530, 1.01, 1.17);
+  enter(".jeanne-raise", 440, 360, 12, 65);
+  enter(".jeanne-invocation", 600, 320, 0, 14);
+
+  // Impact opens the second spread. Its bottom panel breaks out to full
+  // bleed, leaving the losing character in a final sliver of the page.
+  enter(".jeanne-strike", 1490, 305, -12, -70);
+  enter(".jeanne-guard", 1640, 315, 55, 0);
+  move(".jeanne-verse", 1650, 360, [{ opacity: 1 }, { opacity: 0 }]);
+  enter(".jeanne-clash", 1800, 320, 0, 38);
+  push(".jeanne-strike .jeanne-ink", 1490, 1100, 1.19, 1.01);
+  move(".jeanne-clash", 2450, 500, [
+    { clipPath: "polygon(0 61%,100% 43%,100% 100%,0 100%)" },
+    { clipPath: "polygon(0 0,100% 0,100% 100%,0 100%)" },
+  ], "cubic-bezier(.65,0,.16,1)");
+  move(".jeanne-clash .jeanne-ink", 2450, 500, [
+    { transform: "translateY(27%) scale(1.1)" }, { transform: "translateY(0) scale(1)" },
+  ], "cubic-bezier(.65,0,.16,1)");
+  push(".jeanne-clash", 2950, 1260, 1, 1.09);
+  enter(".jeanne-recoil", 3000, 290, 70, 0);
+  move(".jeanne-recoil", 3740, 370, [{ translate: "0 0" }, { translate: "105% 0" }], "ease-in");
+  stage.animate([{ opacity: 1 }, { opacity: 0 }], {
+    delay: 3840, duration: 430, fill: "forwards",
+  }).onfinish = finish;
+}
+
+export function JeanneBattle(props: { enabled: boolean; art: string; title: string }) {
+  let stage!: HTMLButtonElement, spread!: HTMLSpanElement, sheet!: HTMLImageElement;
   let previous: string | undefined;
   let skip: (() => void) | undefined;
   createEffect(
@@ -79,7 +115,6 @@ export function JeanneBattle(props: { enabled: boolean; art: string }) {
       const from = previous;
       previous = art;
       if (!enabled || !from || from === art || document.hidden) return;
-      const clip = theme === "fate-jeanne" ? ruler : avenger;
       const owner = new AbortController();
       const { signal } = owner;
       let timeout: number;
@@ -90,42 +125,49 @@ export function JeanneBattle(props: { enabled: boolean; art: string }) {
         skip = undefined;
         stage.hidden = true;
         stage.style.backgroundImage = "";
+        spread.style.removeProperty("--jeanne-sheet");
         for (const animation of stage.getAnimations({ subtree: true })) animation.cancel();
         sheet.removeAttribute("src");
       };
       skip = stop;
       document.addEventListener("visibilitychange", stop, { signal });
       window.addEventListener("keydown", e => { if (e.key === "Escape") stop(); }, { signal });
-      // Commit the user's choice immediately. Mask the new poster until the
-      // first cel is ready, and never block the workspace on a slow relay.
+      // Never hold up the new workspace for a slow or unavailable relay.
       stage.style.backgroundImage = "url(" + from + ")";
       stage.hidden = false;
-      lens.hidden = true;
+      spread.hidden = true;
       timeout = window.setTimeout(stop, 1500);
-      sheet.src = clip.url;
+      sheet.src = theme === "fate-jeanne" ? ruler : avenger;
       sheet.decode().then(() => {
         if (signal.aborted) return;
         clearTimeout(timeout);
-        stage.style.backgroundImage = "";
-        lens.hidden = false;
-        sheet.animate(clip.cuts.map((frame, i) => ({
-          offset: frame / frames,
-          transform: `translate(${-(i % 4) * 25}%, ${-Math.floor(i / 4) * 20}%)`,
-          easing: "steps(1, end)",
-        })), { duration, fill: "forwards" });
-        lens.animate([
-          [0, 1.01], [15, 1.055], [23, 1.01], [46, 1.065], [49, 1.01],
-          [50, 1.095], [55, 1.015], [72, 1.065], [79, 1.01], [85, 1.085], [93, 1.04], [104, 1.01],
-        ].map(([frame, zoom]) => ({ offset: frame / frames, transform: "scale(" + zoom + ")" })), duration);
-        const dissolve = stage.animate([{ opacity: 1, offset: .94 }, { opacity: 0 }], duration);
-        dissolve.onfinish = stop;
+        spread.style.setProperty("--jeanne-sheet", "url(" + sheet.src + ")");
+        spread.hidden = false;
+        playSpread(stage, stop);
       }).catch(stop);
       return stop;
     },
   );
   return (
     <button type="button" ref={stage} hidden class="jeanne-battle" aria-label="跳过宝具动画" onClick={() => skip?.()}>
-      <span class="jeanne-screen"><span ref={lens} hidden><img ref={sheet} alt="" draggable={false} /></span></span>
+      <img ref={sheet} alt="" hidden />
+      <span ref={spread} hidden class="jeanne-spread" aria-hidden="true">
+        <span class="jeanne-paper" />
+        <span class="jeanne-pages">
+          <span class="jeanne-verse">
+            <span class="jeanne-panel jeanne-oath"><span class="jeanne-ink" /></span>
+            <span class="jeanne-panel jeanne-gaze">
+              <span class="jeanne-ink"><span class="jeanne-iris" /></span>
+            </span>
+            <span class="jeanne-panel jeanne-raise"><span class="jeanne-ink" /></span>
+            <span class="jeanne-invocation"><span>{props.title}</span></span>
+          </span>
+          <span class="jeanne-panel jeanne-strike"><span class="jeanne-ink" /></span>
+          <span class="jeanne-panel jeanne-guard"><span class="jeanne-ink" /></span>
+          <span class="jeanne-panel jeanne-clash"><span class="jeanne-ink" /></span>
+          <span class="jeanne-panel jeanne-recoil"><span class="jeanne-ink" /></span>
+        </span>
+      </span>
     </button>
   );
 }

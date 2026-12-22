@@ -129,14 +129,178 @@
   overflow: hidden;
   cursor: pointer;
 }
-.jeanne-screen {
-  width: min(100cqw, 200cqh);
-  aspect-ratio: 2;
-  display: block;
-  overflow: hidden;
+/* The Avenger atlas is packed with mirrored cells. Reverse the entire
+   page once so the art is upright and the blows travel right to left. */
+.jeanne-spread:not([hidden]) {
+  --reading: 1;
+  --paper: #fffaf0;
+  --rule: #9e6c24;
+  --letter: #28243f;
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
 }
-.jeanne-screen > span:not([hidden]) { display: block; width: 100%; height: 100%; }
-.jeanne-screen img { display: block; width: 400%; height: 500%; max-width: none; }
+[data-scene="jeanne-alter"] .jeanne-spread:not([hidden]) {
+  --reading: -1;
+  --paper: #170c1c;
+  --rule: #df5176;
+  --letter: #fff4e9;
+}
+.jeanne-paper, .jeanne-verse {
+  position: absolute;
+  inset: 0;
+}
+.jeanne-paper {
+  background: var(--paper);
+}
+.jeanne-pages {
+  position: relative;
+  width: min(100cqw, 240cqh);
+  height: min(100cqh, 114cqw);
+  overflow: hidden;
+  isolation: isolate;
+  transform: scaleX(var(--reading));
+}
+.jeanne-panel {
+  position: absolute;
+  overflow: clip;
+  container-type: size;
+}
+/* Crop each 2:1 drawing directly to its panel before compositing. */
+.jeanne-ink, .jeanne-iris {
+  --w: max(100cqw, 200cqh);
+  --h: max(100cqh, 50cqw);
+  position: absolute;
+  inset: 0;
+  background: var(--jeanne-sheet) no-repeat;
+  background-size: calc(2 * var(--w)) calc(4 * var(--h));
+  background-position:
+    calc((100cqw - var(--w)) * var(--focus, .5) - var(--col) * var(--w))
+    calc((100cqh - var(--h)) * var(--line, .5) - var(--row) * var(--h));
+}
+.jeanne-oath {
+  --focus: .53;
+  --col: 0;
+  --row: 0;
+  inset: 0 54% 0 0;
+  clip-path: polygon(0 0,100% 0,65% 100%,0 100%);
+}
+[data-scene="jeanne-alter"] .jeanne-oath { --focus: .63; }
+.jeanne-gaze {
+  --col: 1;
+  --row: 0;
+  inset: 0 0 56% 39.5%;
+  clip-path: polygon(11.65% 0,100% 0,100% 75%,0 100%);
+}
+.jeanne-iris { --col: 0; --row: 1; }
+.jeanne-raise {
+  --col: 1;
+  --row: 1;
+  --line: .18;
+  inset: 34% 0 0 30.5%;
+  clip-path: polygon(12.9% 16.6%,100% 0,100% 100%,0 100%);
+}
+.jeanne-invocation {
+  position: absolute;
+  left: 38%;
+  top: 50%;
+  translate: -50% -50%;
+  padding: 1px;
+  background: var(--paper);
+  border: .16em solid var(--letter);
+  box-shadow: 0 5px 14px #0b041c55;
+}
+.jeanne-invocation span {
+  display: flex;
+  align-items: center;
+  gap: .48em;
+  padding: .45em .32em;
+  writing-mode: vertical-rl;
+  white-space: nowrap;
+  font: 700 min(4.1cqw, 6.4cqh) / 1.18 var(--fate-serif);
+  letter-spacing: .1em;
+  color: var(--letter);
+  border: 1px solid var(--rule);
+  transform: scaleX(var(--reading));
+}
+.jeanne-invocation span::before, .jeanne-invocation span::after {
+  content: "";
+  width: .33em;
+  height: .33em;
+  transform: rotate(45deg);
+  background: var(--rule);
+}
+.jeanne-strike {
+  --col: 0;
+  --row: 2;
+  --line: .65;
+  --focus: .68;
+  inset: 0 40% 40% 0;
+  clip-path: polygon(0 0,100% 0,83% 85%,0 100%);
+}
+.jeanne-guard {
+  --col: 1;
+  --row: 2;
+  --line: .23;
+  inset: 0 0 49% 50.4%;
+  clip-path: polygon(20.56% 0,100% 0,100% 82.35%,0 100%);
+}
+.jeanne-clash {
+  --col: 0;
+  --row: 3;
+  inset: 0;
+}
+.jeanne-recoil {
+  --col: 1;
+  --row: 3;
+  --focus: .6;
+  inset: 0 0 0 54%;
+  clip-path: polygon(34% 0,100% 0,100% 100%,0 100%);
+}
+[data-scene="jeanne-alter"] .jeanne-recoil { --focus: .52; }
+.jeanne-recoil::after, .jeanne-clash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.jeanne-recoil::after {
+  background: var(--paper);
+  clip-path: polygon(34% 0,35.4% 0,1.4% 100%,0 100%);
+}
+.jeanne-clash::after {
+  background: repeating-conic-gradient(from 40deg at 50% 52%, #fffa 0 .25deg, transparent .35deg 2.6deg, #fff6 2.7deg 3deg, transparent 3.1deg 8deg);
+  mask-image: radial-gradient(ellipse, transparent 30%, #000a 76%);
+}
+
+@container painting (aspect-ratio < 4/5) {
+  .jeanne-pages { height: min(100cqh, 208cqw); }
+  .jeanne-oath {
+    inset: 0 0 57% 0;
+    clip-path: polygon(0 0,100% 0,100% 79%,0 100%);
+  }
+  .jeanne-gaze {
+    inset: 34.5% 0 36% 0;
+    clip-path: polygon(0 31%,100% 0,100% 69%,0 100%);
+  }
+  .jeanne-raise {
+    inset: 55.5% 0 0;
+    clip-path: polygon(0 20.5%,100% 0,100% 100%,0 100%);
+  }
+  .jeanne-invocation { left: 12%; }
+  .jeanne-invocation span { font-size: 6cqw; }
+  [data-scene="jeanne-alter"] .jeanne-strike { --focus: .592; }
+  [data-scene="jeanne"] .jeanne-guard { --focus: .565; }
+  .jeanne-clash { --focus: .76; }
+  [data-scene="jeanne-alter"] .jeanne-clash { --focus: .52; }
+  .jeanne-recoil {
+    inset: 36% 0 0 18%;
+    clip-path: polygon(30% 9%,100% 0,100% 100%,0 100%);
+  }
+  .jeanne-recoil::after {
+    clip-path: polygon(30% 9%,100% 0,100% 1%,32% 10%,2% 100%,0 100%);
+  }
+}
 
 @container painting (aspect-ratio < 7/4) {
   .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {

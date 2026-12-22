@@ -330,6 +330,17 @@ try {
     const duel = page.locator('.jeanne-battle');
     const sun = page.getByRole('button',{name:'贞德 · 亮色',exact:true});
     const moon = page.getByRole('button',{name:'黑贞德 · 暗色',exact:true});
+    const checkSpread = async (atlas, title) => {
+      await page.locator(`.jeanne-battle:has(img[src$="${atlas}"]) .jeanne-spread`).waitFor();
+      assert.equal(await duel.locator('.jeanne-invocation').textContent(),title);
+      assert.equal(await duel.locator('.jeanne-panel').count(),7);
+      const continuous = await duel.evaluate(el => {
+        const effects = el.getAnimations({subtree:true}).map(a=>a.effect);
+        return effects.some(e=>e.target?.matches('.jeanne-clash')) &&
+          effects.every(e=>!e.getTiming().easing.includes('steps('));
+      });
+      assert.ok(continuous);
+    };
     const checkPhase = async (id, mode) => {
       await theme(id);
       await painting.evaluate(el=>el.decode());
@@ -344,7 +355,7 @@ try {
     await shot('jeanne-light');
     await moon.click();
     await checkPhase('fate-jeanne-alter','dark');
-    await page.locator('.jeanne-screen img[src$="avenger.webp"]').waitFor();
+    await checkSpread('avenger.webp','咆哮吧，吾之愤怒');
     assert.ok(!fateArt.has('ruler.webp'));
     await page.keyboard.press('Escape');
     await duel.waitFor({state:'hidden'});
@@ -361,9 +372,10 @@ try {
     await moon.click();
     await duel.click();
     await sun.click();
-    await page.locator('.jeanne-screen img[src$="ruler.webp"]').waitFor();
+    await checkSpread('ruler.webp','吾主在此');
     await duel.waitFor({state:'hidden'});
     assert.equal(await duel.locator('img').getAttribute('src'),null);
+    assert.equal(await duel.evaluate(el=>el.getAnimations({subtree:true}).length),0);
     await page.evaluate(()=>window.test.setHome(false));
     await page.getByText('Ruler  ⁄  贞德').waitFor();
     await checkContrast(['.fate-banner strong','.ht-user-bubble','.ht-assistant','.chat-foot .composer-input']);

@@ -142,7 +142,7 @@ export default function FateHome(props: { hasRecent: boolean }) {
         <Loading><KiritsuguHome cover={entry().art} enabled={mode() === "on"} /></Loading>
       </Show>
       <Show when={isJeanne(entry())}>
-        <JeanneBattle enabled={mode() === "on" && !gallery()} art={entry().art} />
+        <JeanneBattle enabled={mode() === "on" && !gallery()} art={entry().art} title={entry().poem} />
       </Show>
       <div class="fate-controls">
         <Show when={entry().key === "kiritsugu"}>
