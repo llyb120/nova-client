@@ -1910,8 +1910,18 @@ function Conversation(props: {
         <Show when={moreLines()}><button class="bot-load-more" onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
         <For each={rows()}>{(l, idx) => {
           const prevSameRole = () => idx() > 0 && rows()[idx() - 1]?.role === l.role;
-          const linkedTask = () => l.task ? props.bot.tasks.find(t => t.id === l.task) : undefined;
+          const linkedTask = createMemo(() => l.task ? props.bot.tasks.find(t => t.id === l.task) : undefined);
+          // Consecutive updates for one session share the last row's controls.
+          const footerTask = () => {
+            const next = rows()[idx() + 1];
+            if (l.workUpdate && next?.role === "assistant" && next.task === l.task) return;
+            return linkedTask();
+          };
           const notice = createMemo(() => workNotice(l, linkedTask()));
+          const noticeTitle = () => {
+            const title = notice()?.title, task = footerTask();
+            return task && taskMatter(task).title === title ? "" : title;
+          };
           const previews = () => sentImagePreviews.get(l.id) ?? [];
           return (
             <div
@@ -1972,7 +1982,11 @@ function Conversation(props: {
                   <article
                     tabindex={0}
                     onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l.id); } if (e.key === "Escape") setReplyMenu(""); }}
-                    class={["bot-assistant", { "bot-show-actions": replyMenu() === l.id, "bot-work-update": !!l.workUpdate }]}
+                    class={["bot-assistant", {
+                      "bot-show-actions": replyMenu() === l.id,
+                      "bot-work-update": !!l.workUpdate,
+                      "bot-dispatch": l.workUpdate === "dispatch",
+                    }]}
                     data-work-status={notice()?.kind}
                     onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
                     onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }}
@@ -1983,6 +1997,7 @@ function Conversation(props: {
                           ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
                       </div>
                     }</Show>
+                    <Show when={l.workUpdate === "dispatch"}><IconClock size={14} class="bot-dispatch-icon" /></Show>
                     <Show when={notice()}>{n =>
                       <div class="bot-notice-heading">
                         <span class="bot-notice-badge">
@@ -1992,10 +2007,10 @@ function Conversation(props: {
                           <Show when={n().kind === "cancelled"}><IconX size={13} /></Show>
                           {n().label}
                         </span>
-                        <Show when={n().title}><strong>{n().title}</strong></Show>
+                        <Show when={noticeTitle()}>{title => <strong>{title()}</strong>}</Show>
                       </div>
                     }</Show>
-                    <div class="bot-msg-body"><Markdown text={notice()?.body ?? l.text} wrapTables /></div>
+                    <div class="bot-msg-body"><Markdown text={notice()?.body ?? l.text} botReply /></div>
                     <Show when={!!l.retryRequest && props.bot.lines.find(item => item.id === l.retryRequest && item.role === "user")}>{original =>
                       <div class="bot-msg-footer">
                         <button class="bot-link" disabled={!!draft() || !!replyTo() || submitting()}
@@ -2075,7 +2090,7 @@ function Conversation(props: {
                     </button>
                   </div>
                 </div>
-                <Show when={linkedTask()}>{task =>
+                <Show when={footerTask()}>{task =>
                   <div class="bot-msg-links">
                     <button
                       type="button"
@@ -2083,6 +2098,7 @@ function Conversation(props: {
                       title="在右侧查看任务链进度"
                       onClick={() => props.onFocusMatter(taskMatter(task()).id)}
                     >
+                      <IconFolder size={13} />
                       <span>{taskMatter(task()).title}</span>
                     </button>
                     <Show when={queued(task())}>
@@ -2113,7 +2129,7 @@ function Conversation(props: {
         <Show when={props.bot.pending}>
           <Show when={live()?.preview}>
             <article class="bot-assistant bot-live-stream" aria-live="polite">
-              <div class="bot-msg-body"><Markdown text={live()!.preview!} wrapTables /></div>
+              <div class="bot-msg-body"><Markdown text={live()!.preview!} botReply /></div>
             </article>
           </Show>
           <div class="bot-pending-pill" aria-live="polite">

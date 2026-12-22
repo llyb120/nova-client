@@ -30,14 +30,16 @@ try {
     body.brain = { mode: "lyra", profile: { model: "test/deepseek-v4.1-flash/variant/high", agentKind: "lyra" } };
     for (const [title, request, phase, response] of [
       ["交付版本预览", "上次的预览功能做完了吗？", "interrupted", "暂时没查到完成记录，可以打开工作会话核对进度。"],
-      ["统计今日提交量", "帮我看一下今天的代码提交量", "done", "Nova 和 Vega 今天共提交了 **18 次**，新增 438 行，删除 96 行。"],
-      ["检查工作区", "那 Nova 还有未提交的改动吗？", "done", "有，`develop` 分支有 **3 个文件**尚未提交。\n\n主要是侧栏布局和输入框的样式调整。"],
+      ["统计今日提交量", "帮我看一下今天的代码提交量", "done", "Nova 和 Vega 今天共提交了 **18 次**，新增 1,438 行，删除 96 行。\n验证：2 项未通过。\n限制：只统计本地提交。"],
+      ["检查工作区", "那 Nova 还有未提交的改动吗？", "done", "有，`develop` 分支有 **3 个文件**尚未提交。\n\n主要是侧栏布局和输入框的样式调整。\n\n[10 次](https://example.org/) 和 `限制：8 次`。\n\n```txt\n验证：1 个\n```"],
     ]) {
       const key = crypto.randomUUID(), at = now - (3 - body.tasks.length) * 60000;
       body.tasks.push({ id: key, request: key, title, phase, target: { agentKind: "lyra", model: "test/light" },
         after: 0, started: at - 5000, linked: true, matter: { id: key, title }, completedAt: at, updates: [{ at, stage: phase, text: response }] });
-      lines.push({ id: key, role: "user", text: request, topicTask: key },
-        { id: crypto.randomUUID(), role: "assistant", task: key, workUpdate: phase, text: title + " · " + (phase === "done" ? "完成" : "已中断") + "\n" + response });
+      lines.push({ id: key, role: "user", text: request, topicTask: key });
+      if (phase === "done") lines.push({ id: crypto.randomUUID(), role: "assistant", task: key, workUpdate: "dispatch", text: "正在核对。" });
+      lines.push({ id: crypto.randomUUID(), role: "assistant", task: key, workUpdate: phase,
+        text: phase === "done" ? response : title + " · 已中断\n" + response });
     }
     await window.nativeBotStore({ kind: "commit", id, expected, body, changes: [], wake: false, append: lines });
     rt.select(id);
@@ -45,6 +47,19 @@ try {
   });
   const panel = page.locator(".bot-panel:visible").first();
   await panel.locator(".bot-assistant").first().waitFor();
+  const history = panel.locator(".bot-history");
+  const answer = history.locator(".bot-assistant[data-work-status=done]").first();
+  const strong = answer.locator("strong");
+  assert.deepEqual(await history.locator(".bot-quantity").allTextContents(), ["1,438 行", "96 行", "2 项"]);
+  assert.deepEqual(await history.locator(".bot-prose-label").allTextContents(), ["验证：", "限制："]);
+  assert.equal(await answer.locator(".bot-msg-body").innerText(),
+    "Nova 和 Vega 今天共提交了 18 次，新增 1,438 行，删除 96 行。\n验证：2 项未通过。\n限制：只统计本地提交。");
+  assert.equal(await history.locator(".bot-msg-body a").getAttribute("href"), "https://example.org/");
+  assert.equal(await history.locator("pre code").innerText().then(text => text.trim()), "验证：1 个");
+  assert.equal(await history.locator(".bot-dispatch").count(), 2);
+  assert.equal(await history.locator(".bot-msg-links").count(), 3, "one footer per consecutive run of updates");
+  assert.equal(await history.locator(".bot-msg-row:has(.bot-dispatch) .bot-msg-links").count(), 0);
+  assert.equal(await history.locator(".bot-msg-row-assistant").first().getByText("交付版本预览", { exact: true }).count(), 1);
   const draft = panel.locator(".bot-composer textarea");
   await draft.fill("只看侧栏相关的改动");
   const switchTo = theme => page.evaluate(async t => {
@@ -58,7 +73,7 @@ try {
   }, theme);
   const checkLayout = async label => {
     const overflow = await panel.evaluate(el => [el, ...el.querySelectorAll(
-      ".bot-tracker-scroll,.bot-history,.bot-profile-tabs,.bot-header,.bot-composer,.bot-form,.bot-mobile-switcher",
+      ".bot-tracker-scroll,.bot-history,.bot-msg-row,.bot-msg-links,.bot-profile-tabs,.bot-header,.bot-composer,.bot-form,.bot-mobile-switcher",
     )].filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.className));
     assert.deepEqual(overflow, [], label);
   };
@@ -90,9 +105,32 @@ try {
       };
       const button = send(el.querySelector(".bot-send-btn")), native = send(reference);
       probe.remove();
-      return { theme: document.documentElement.dataset.theme, surface, expected, button, native };
+      // Composite the text and its translucent ancestor backgrounds over the pane base.
+      const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+      const luminance = color => {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, v => v / 255)
+          .map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+        return .2126 * r + .7152 * g + .0722 * b;
+      };
+      const contrast = node => {
+        const stack = [];
+        for (let n = node; n !== el; n = n.parentElement) stack.push(getComputedStyle(n).backgroundColor);
+        let bg = luminance(getComputedStyle(el).getPropertyValue("--bg"));
+        for (const color of stack.reverse()) bg = luminance(color);
+        const fg = luminance(getComputedStyle(node).color);
+        return (Math.max(bg, fg) + .05) / (Math.min(bg, fg) + .05);
+      };
+      const prose = el.querySelector(".bot-assistant[data-work-status=done] .bot-msg-body");
+      const ink = selector => getComputedStyle(prose.querySelector(selector)).color;
+      const colors = [ink("p"), ink("strong"), ink(".bot-prose-label.is-warning")];
+      const ratios = Array.from(el.querySelectorAll(".bot-msg-body :is(p, strong, .bot-quantity, .bot-prose-label, a, code)"), contrast);
+      return { theme: document.documentElement.dataset.theme, surface, expected, button, native, colors, minContrast: Math.min(...ratios) };
     });
     assert.equal(look.theme, theme);
+    assert.equal(new Set(look.colors).size, 3, theme + " body, emphasis and warning");
+    assert.ok(look.minContrast >= 4.5, theme + " text contrast " + look.minContrast);
     assert.deepEqual(look.surface, look.expected, theme + " user bubble");
     assert.deepEqual(look.button, look.native, theme + " send button");
     assert.notDeepEqual(await paint(panel.locator(".bot-assistant[data-work-status=error] .bot-notice-badge")),
@@ -101,7 +139,7 @@ try {
   }
   await switchTo("shinjuku");
   const send = panel.locator(".bot-send-btn"), user = panel.locator(".bot-user").first();
-  const before = await paint(send), bubble = await paint(user);
+  const before = await paint(send), bubble = await paint(user), emphasis = await paint(strong);
   const rootAccent = () => page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent"));
   const original = await rootAccent();
   await page.evaluate(async () => {
@@ -112,6 +150,7 @@ try {
   await panel.locator(".bot-brain-badge", { hasText: "claude" }).waitFor();
   assert.notDeepEqual(await paint(send), before);
   assert.notDeepEqual(await paint(user), bubble);
+  assert.notDeepEqual(await paint(strong), emphasis);
   assert.equal(await rootAccent(), original, "changing the Bot must not recolour the workspace");
   await switchTo("steins-gate");
   assert.equal(await panel.evaluate(el => getComputedStyle(el).getPropertyValue("--accent")), await rootAccent());
@@ -130,6 +169,11 @@ try {
   await checkLayout("mobile");
   await page.setViewportSize({ width: 320, height: 680 });
   await checkLayout("narrow mobile");
+  assert.ok(await answer.evaluate(el => {
+    const row = el.closest(".bot-msg-row");
+    const box = el.getBoundingClientRect(), actions = row.querySelector(".bot-msg-actions").getBoundingClientRect();
+    return box.width >= row.clientWidth - 1 && actions.top >= box.bottom - 1;
+  }), "long replies use the narrow row width and put actions below");
   assert.ok((await panel.locator(".bot-mobile-switcher select").boundingBox()).width >= 48);
   await panel.locator(".bot-matters-trigger").click();
   await panel.locator(".bot-tracker").waitFor();
