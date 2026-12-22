@@ -86,7 +86,7 @@ export function snapshot(bots: Bot[], id: string, revision?: number) {
   const recent = page(lines, lines.length);
   const links = new Set(recent.map(l => l.task));
   const visible = tasks.filter((t, i) => i >= tasks.length - 32 || t.id === selected || links.has(t.id) ||
-    ["queued","running","waiting","starting","cancelling"].includes(t.phase));
+    ["queued","running","waiting","starting","cancelling","syncing"].includes(t.phase));
   const bot: View = { id: b.id, revision: b.revision, name, profile, brain, brainThreadId, matterNotes, worker, cwd, remember,
     ...(allowSubagents ? { allowSubagents: true } : {}),
     selected, pending, ...(b.inbox?.length ? { inbox: b.inbox } : {}), lines: recent, tasks: visible.map(taskView) };

@@ -183,7 +183,7 @@ export function resolveHandoff(
   if (explicitWaitFor.length) {
     result.waitFor = explicitWaitFor;
   } else if (hasWaitForCompletionIntent(input)) {
-    const isUnfinished = (t: Task) => t.id !== request && (active(t) || queued(t) || (t.phase === "waiting" && !t.answeredBy));
+    const isUnfinished = (t: Task) => t.id !== request && (active(t) || queued(t) || t.phase === "syncing" || (t.phase === "waiting" && !t.answeredBy));
     const pendingMatters = allMatters
       .map(matter => ({ matter, latestPending: [...matter.tasks].reverse().find(isUnfinished) }))
       .filter((item): item is { matter: (typeof allMatters)[number]; latestPending: Task } => !!item.latestPending);

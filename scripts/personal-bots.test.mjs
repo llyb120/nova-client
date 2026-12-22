@@ -333,6 +333,37 @@ test("chat returns the reported total and caveat with a link, dependent work sti
   assert.doesNotMatch(bot.lines.at(-1).text, /alpha/);
 });
 
+test("query summaries keep the significant comparison, method and caveat without all the detail", () => {
+  const bot = newBot(settings);
+  const job = {...task(),background:true};
+  bot.tasks.push(job);
+  const answer = [
+    "结论：今天共提交 40 次。", "要点：原始记录 51 次，其中 11 次是重复提交。",
+    "限制：只统计本地可见分支。", "", "| 目录 | 次数 |", "|---|---|", "| alpha | 20 |", "| beta | 20 |",
+  ].join("\n");
+  applyReport(bot, job, { id: 1, reason: "end_turn", answer });
+  assert.equal(bot.lines.at(-1).text, "今天共提交 40 次。\n原始记录 51 次，其中 11 次是重复提交。\n限制：只统计本地可见分支。");
+  assert.ok(buildDependencyContext(bot,[job]).includes("| beta |"));
+});
+
+test("delivery keeps the verification and its exception even with noisy, long output", () => {
+  const bot = newBot(settings);
+  const job = task();
+  bot.tasks.push(job);
+  const answer = [
+    "### 改动文件", "明细".repeat(2500), "~~~text", "失败：示例文本", "~~~",
+    "**结果：** 默认显示 Markdown 预览。", "**要点：** 可切回原文，按版本记住选择。",
+    "验证：" + "执行很长的命令、".repeat(50) + "47 项检查通过，2 项未验证。",
+    "限制：没有人工检查大屏排版。",
+  ].join("\n");
+  applyReport(bot, job, { id:1,reason:"end_turn",answer });
+  assert.equal(job.phase,"done");
+  const text = bot.lines.at(-1).text;
+  assert.match(text,/默认显示 Markdown 预览。[\s\S]*按版本记住选择[\s\S]*47 项检查通过[\s\S]*2 项未验证[\s\S]*没有人工检查/);
+  assert.doesNotMatch(text,/示例文本|很长的命令|改动文件/);
+  assert.ok(text.length<140);
+});
+
 test("short distinctive keyword matches a single linked Bot task title without requiring full 'Bot · ' prefix", () => {
   const b = newBot(settings);
   b.tasks.push(

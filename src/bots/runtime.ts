@@ -31,13 +31,14 @@ import { hasAutoSendTerminalDraft, saveSessionDraft, terminalDraftKey } from "..
 import { dispatchRemoteTerminalCancel, getTerminalGroup, onTerminalCancelSent } from "../terminalSessions";
 import { setTerminalCliPhase } from "../terminalCliState";
 import type { Item, PromptImage, PermissionRequest, ThreadMeta } from "../types";
-import { projectTerminal } from "./terminalStatus";
+import { missingTerminalReceipt, projectTerminal } from "./terminalStatus";
+import { replyText, workSummary } from "./workReply";
 import { buildRouting, clarificationReference, isExecutorClarificationChoice, pendingRouteChoice, referencedId, routePacket, narrowsScope, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
   active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, evaluateDependencies, focusContext,
   hasWaitForCompletionIntent, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
   queued, sensitive, stopped, stripLiveActionFence, unfinished, workInput, workMatters, workUpdate,
-  retireLegacyCoordination, taskMatter, workSummary,
+  retireLegacyCoordination, taskMatter,
   type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
@@ -641,12 +642,14 @@ async function firstStatus(id: string, task: Task) {
 }
 
 function shortAcknowledgement(customReply?: string) {
-  const custom = customReply && !sensitive(customReply) ? publicText(customReply).split("\n")[0].trim() : "";
-  return custom.length <= 90 ? custom : "";
+  const custom = customReply && !sensitive(customReply) ? publicText(customReply).split(/\n\s*\n/)[0].trim() : "";
+  if (custom.length <= 180) return custom;
+  return custom.match(/^.{1,180}?[。！？]/s)?.[0] ?? "";
 }
 
 function acknowledge(bot: Bot, task: Task, customReply?: string) {
-  const fallback = task.sessionName ? `已交给 ${task.sessionName}。` : `正在处理「${task.stepTitle || task.title}」。`;
+  const goal = task.stepTitle || task.title;
+  const fallback = task.sessionName ? `已交给 ${task.sessionName} 处理「${goal}」。` : `正在处理「${goal}」。`;
   workUpdate(bot, task, "dispatch", shortAcknowledgement(customReply) || fallback);
 }
 
@@ -1160,7 +1163,9 @@ async function appendWork(
     const pending = queuedPrompts().some(p => p.id === request) || terminalQueuedPrompts().some(p => p.id === request);
     if (pending) task.attention = "已排队";
     else if (live.running) task.phase = "running";
-    workUpdate(bot, task, "dispatch", pending ? "已在原工作会话排队。" : "已追加到原工作会话。");
+    const change = excerpt(stepTitle, 80) || (input.length <= 80 ? excerpt(input, 80) : "");
+    const target = change ? "「" + change + "」" : "补充要求";
+    workUpdate(bot, task, "dispatch", target + (pending ? "已在原工作会话排队。" : "已追加到原工作会话。"));
     bot.context.push({ role: "assistant", content: JSON.stringify({ action: "continue", matterId: taskMatter(task).id, stepTitle: task.stepTitle }) });
   });
   return true;
@@ -1252,7 +1257,7 @@ async function dispatchSingleTask(
       !decision.waitFor?.length && !restart && !KEEP_PRIOR_RUNNING_RE.test(input) &&
       (narrowing || background === !!parent.background) &&
       !launches.has(parent.id) && !stoppingWorkers.has(parent.id) &&
-      (parent.phase === "running" || (narrowing && ["done", "interrupted", "starting"].includes(parent.phase)))) {
+      (parent.phase === "running" || (narrowing && ["done", "interrupted", "starting", "syncing"].includes(parent.phase)))) {
     const append = appendWork(id, parent, request, input, images, decision.stepTitle, checkStopped);
     launches.set(parent.id, append);
     try {
@@ -2194,8 +2199,7 @@ async function sendLocal(
         if (prior) {
           const receipt = prior.lastReceipt?.phase === prior.phase ? prior.lastReceipt : undefined;
           const detail = prior.question || receipt?.result || prior.attention;
-          work.reply = [`「${publicText(prior.title)}」${phases[prior.phase]}。`, excerpt(detail, 160),
-            receipt?.verification && receipt.verification !== "未报告" ? "验证：" + excerpt(receipt.verification, 60) : "",
+          work.reply = [`「${publicText(prior.title)}」${phases[prior.phase]}。`, replyText(excerpt(detail, 500), receipt?.verification),
           ].filter(Boolean).join("\n");
         }
       }
@@ -2251,11 +2255,11 @@ async function sendLocal(
     } else if (progress) {
       // Synchronize once before answering. The normal watcher and this poll
       // share the same request/cursor check, so a final receipt is shown once.
-      if (watched(progress)) await bounded(reconcile(id, progress), 500, "读取状态超时").catch(() => {});
+      if (watched(progress) || missingTerminalReceipt(progress)) await bounded(reconcile(id, progress), 500, "读取状态超时").catch(() => {});
       checkTurn();
       const current = bots().find(b => b.id === id);
       const work = current?.tasks.find(t => t.id === progress.id) ?? progress;
-      if (work.after !== progress.after || (work.phase !== progress.phase && !active(work) && !queued(work))) {
+      if (work.after !== progress.after || (work.phase !== progress.phase && !active(work) && !queued(work) && work.phase !== "syncing")) {
         await edit(id, b => {
           if (b.pending !== request) return false;
           delete b.pending;
@@ -2266,7 +2270,7 @@ async function sendLocal(
       }
       const detail = work.phase === "queued"
         ? (work.waitForTitles?.length ? `正在等待「${work.waitForTitles.join("、")}」完成后自动开始` : "正在等待前置任务完成后自动开始")
-        : work.lastReceipt?.phase === work.phase ? work.lastReceipt.result : work.question || work.attention;
+        : work.lastReceipt?.phase === work.phase ? replyText(work.lastReceipt.result, work.lastReceipt.verification) : work.question || work.attention;
       decision = { action:"chat", title:"", reply:`「${publicText(work.title)}」${phases[work.phase]}${detail ? "。"+publicText(detail) : "。"}` };
     } else if (clarificationExecutorReply && pendingExecutor && original) {
       // Restore the authorized work, including read-only delivery, project,
@@ -2688,38 +2692,62 @@ export function watchRemote() {
 }
 
 const manualNotice = "命令终端已创建。请打开工作会话检查草稿后手动发送，终端不提供结构化结果。";
-const watched = (task: Task) => active(task) || (task.phase === "waiting" && !task.answeredBy);
+const watched = (task: Task) => active(task) || task.phase === "syncing" || (task.phase === "waiting" && !task.answeredBy);
 const runningIdlePolls = new Map<string, number>();
 
 async function reconcile(id: string, snapshot: Task) {
-  if ((snapshot.terminal === "command" && snapshot.phase === "waiting") || !watched(snapshot) || (launches.has(snapshot.id) && snapshot.phase === "starting")) return;
+  const repair = missingTerminalReceipt(snapshot);
+  if ((snapshot.terminal === "command" && snapshot.phase === "waiting") || (!watched(snapshot) && !repair) || (launches.has(snapshot.id) && snapshot.phase === "starting")) return;
   const found = await status(id, snapshot.id, snapshot.after);
+  if (repair && (found?.report?.reason !== "end_turn" || found.report.id <= snapshot.after || !found.report.answer.trim())) return;
   if (found?.running || found?.report) {
     runningIdlePolls.delete(snapshot.id);
   }
   let grace = Date.now() - snapshot.started < (found?.worktree || found?.roaming || found?.terminal ? 90000 : 12000);
-  if (snapshot.phase === "running" && !found?.terminal && !found?.running && !found?.report) {
+  const cli = snapshot.terminal && snapshot.terminal !== "command";
+  // Idle and transcript delivery are independent. A long job must not use
+  // up its entire settlement window while it was still running.
+  const awaitingReceipt = cli && snapshot.linked && !found?.running && !found?.report &&
+    (snapshot.phase === "running" || (snapshot.phase === "starting" && !grace));
+  if (snapshot.phase === "syncing" && !found?.running && !found?.report) return;
+  if (snapshot.phase === "running" && !cli && !found?.running && !found?.report) {
     const streak = (runningIdlePolls.get(snapshot.id) ?? 0) + 1;
     runningIdlePolls.set(snapshot.id, streak);
-    if (streak >= 3) {
-      grace = false;
-      runningIdlePolls.delete(snapshot.id);
-    }
+    grace = streak < 3;
+    if (!grace) runningIdlePolls.delete(snapshot.id);
   }
-  const changed = found?.running && (snapshot.phase === "starting" || snapshot.phase === "waiting" || found.confirmed !== snapshot.confirmed || snapshot.attention !== found.attention);
+  const changed = awaitingReceipt || (found?.running && (snapshot.phase === "starting" || snapshot.phase === "waiting" ||
+    snapshot.phase === "syncing" || found.confirmed !== snapshot.confirmed || snapshot.attention !== found.attention));
   if (found?.terminal !== "command" && !found?.report && !changed && (found?.running || grace || (found && snapshot.phase === "waiting"))) return;
   let completedBg: { userText: string; answer: string } | undefined;
   await edit(id, bot => {
     const task = bot.tasks.find(t => t.id === snapshot.id);
-    if (!task || task.request !== snapshot.request || task.after !== snapshot.after || !watched(task)) return false;
+    if (!task || task.request !== snapshot.request || task.after !== snapshot.after ||
+        (repair ? !missingTerminalReceipt(task) : !watched(task))) return false;
+    if (awaitingReceipt) {
+      if (task.phase !== snapshot.phase) return false;
+      task.phase = "syncing";
+      delete task.attention;
+      return;
+    }
     if (found?.running && !found.report && !task.linked && task.phase === "starting" && found.terminal !== "command") {
       acknowledge(bot, task);
     }
     if (found) { task.linked = true; task.confirmed = found.confirmed; task.attention = found.attention; }
     if (found?.terminal === "command") finish(bot, task, "waiting", manualNotice);
     else if (found?.report) {
+      const oldNotice = repair && bot.lines.findLast(l => l.task === task.id && l.workUpdate === "interrupted" && l.text.includes("未找到运行中的轮次或完成记录"));
+      if (repair) {
+        bot.stoppedNotices = bot.stoppedNotices?.filter(n => n.id !== task.id);
+        task.updates?.pop();
+      }
       applyReport(bot, task, found.report);
-      if (task.background && bot.remember && found.report.answer?.trim()) {
+      if (oldNotice) {
+        // Correct the existing bubble in place, retaining its ID for quotes.
+        const corrected = bot.lines.pop()!;
+        Object.assign(oldNotice, corrected, { id: oldNotice.id, workUpdate: corrected.workUpdate });
+      }
+      if (!repair && task.background && bot.remember && found.report.answer?.trim()) {
         const sourceLine = bot.lines.find(l => l.id === task.request && l.role === "user");
         if (sourceLine && !sourceLine.preference) {
           completedBg = { userText: sourceLine.text, answer: found.report.answer };
@@ -2767,10 +2795,13 @@ export function watchBots() {
   let offTermCancel: (() => void) | undefined;
   let timer: number;
   const checking = new Set<string>();
+  // Poll newly idle sessions promptly. Back off if history is unavailable.
+  // Live events and explicit progress requests always bypass this timer.
+  const nextCheck = new Map<string, { since: number; next: number }>();
   const reconcileThreadNow = (threadId?: string) => {
     if (disposed || !localBots() || !threadId) return;
     for (const bot of bots()) {
-      const task = bot.tasks.find(t => t.id === threadId && watched(t));
+      const task = bot.tasks.find(t => t.id === threadId && (watched(t) || missingTerminalReceipt(t)));
       if (!task || checking.has(task.id)) continue;
       checking.add(task.id);
       void reconcile(bot.id, task).catch(e => console.warn("Bot 工作即时核对失败", e))
@@ -2782,9 +2813,27 @@ export function watchBots() {
     for (const bot of bots()) {
       if (bot.pending && !busy.has(bot.id)) void recoverPending(bot).catch(notifyError);
       else if (bot.inbox?.length) drainInbox(bot.id);
+      let repairing = false;
       for (const task of bot.tasks) {
         if (disposed || !localBots()) return;
-        if (!watched(task) || checking.has(task.id)) continue;
+        if (checking.has(task.id)) continue;
+        const repair = missingTerminalReceipt(task);
+        if (repair || task.phase === "syncing") {
+          const now = Date.now();
+          const check = nextCheck.get(task.request);
+          if (check && now < check.next) continue;
+          // Older Bots can have many stale notices. Avoid reading every
+          // historical transcript in the same tick on startup.
+          if (repair && repairing) continue;
+          if (repair) repairing = true;
+          const since = check?.since ?? now;
+          const elapsed = now - since;
+          const delay = repair ? Infinity : elapsed < 12000 ? 1200 : elapsed < 90000 ? 5000 : 60000;
+          nextCheck.set(task.request, { since, next: now + delay });
+        } else {
+          nextCheck.delete(task.request);
+          if (!watched(task)) continue;
+        }
         checking.add(task.id);
         void reconcile(bot.id, task).catch(e => console.warn("Bot 工作核对失败", e))
           .finally(() => checking.delete(task.id));

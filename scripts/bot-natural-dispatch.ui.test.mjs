@@ -430,7 +430,64 @@ try {
   assert.equal(cli.sent.length,1,JSON.stringify(cli.last));
   assert.equal(cli.sent[0].steer,true);
   assert.match(cli.sent[0].text,/只看前两个项目/);
+  assert.match(cli.last.text,/只统计前两项.*已追加到原工作会话/);
   assert.deepEqual(cli.calls.filter(c=>c.botLink || c.cmd==="cancel_turn"),[]);
+  // CLI state and transcript are separate IPC snapshots. Simulate a five-minute
+  // job finishing between reads, alongside an old unconfirmed receipt.
+  const lag=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const id=crypto.randomUUID(),current=crypto.randomUUID(),legacy=crypto.randomUUID(),notice=crypto.randomUUID();
+    await rt.createBot("同步结果",id);
+    const {lines,...body}=structuredClone(rt.bots().find(b=>b.id===id));
+    const expected=body.revision++,now=Date.now();
+    const text="旧任务 · 已中断\n未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。";
+    const job=(key,phase,title)=>({id:key,request:key,title,phase,terminal:"antigravity",
+      target:{agentKind:"lyra",model:"cli-test"},after:0,started:now-300000,linked:true,
+      dispatchedText:"请核对"+title,matter:{id:key,title}});
+    body.tasks.push({...job(legacy,"interrupted","旧任务"),completedAt:now-20000,updates:[{at:now-20000,stage:"interrupted",text}]},
+      job(current,"running","预览切换"));
+    body.stoppedNotices=[{id:legacy,matterId:legacy,title:"旧任务",phase:"interrupted",at:now-20000}];
+    await window.nativeBotStore({kind:"commit",id,expected,body,changes:[],wake:true,append:[
+      {id:legacy,role:"user",text:"请核对旧任务",topicTask:legacy},
+      {id:notice,role:"assistant",task:legacy,text,workUpdate:"interrupted"},
+      {id:current,role:"user",text:"请核对预览切换",topicTask:current,attachmentCount:1},
+    ]});
+    const api=window.__TAURI_INTERNALS__,base=api.invoke;
+    window.finishPreview=false;
+    window.previewBot=()=>rt.bots().find(b=>b.id===id);
+    api.invoke=async(cmd,args={})=>{
+      if([current,legacy].includes(args.threadId)) {
+        if(cmd==="bot_work_status")return {cursor:0,target:{agentKind:"lyra",model:"cli-test"},terminal:"antigravity"};
+        if(cmd==="get_terminal_cli_state")return {phase:"idle"};
+        if(cmd==="get_agy_terminal_turns")return args.threadId===legacy
+          ? [{prompt:"请核对旧任务",response:"结果：原记录已核对。\n验证：测试通过。",model:"cli-test"},
+             {prompt:"另一个手动任务",response:"结果：不属于旧任务"}]
+          : [{prompt:"请核对预览切换 [Image #1]",model:"cli-test",response:window.finishPreview
+            ? "结果：交付卡片默认显示预览。\n要点：可切回原文，并按版本记住选择。\n验证：构建和 47 项测试通过。\n限制：桌面长文滚动未实测。" : ""}];
+      }
+      return base(cmd,args);
+    };
+    rt.select(id);
+    return {id,current,legacy,notice,from:window.calls.length};
+  });
+  await page.waitForFunction(()=>window.previewBot().tasks[1].phase==="syncing" && window.previewBot().tasks[0].phase==="done");
+  await tracker.locator(".bot-matter-row").filter({hasText:"预览切换"}).click();
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"结果待同步");
+  assert.equal(await tracker.locator(".bot-track-events li.is-current").count(),0);
+  await page.evaluate(()=>{window.finishPreview=true;});
+  await page.waitForFunction(()=>window.previewBot().tasks[1].phase==="done");
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"已完成");
+  const checked=await page.evaluate(async({id,from})=>({
+    stored:(await window.nativeBotStore({kind:"read",id})).bot,
+    writes:window.calls.slice(from).filter(c=>c.botLink || ["send_prompt","cancel_turn","claim_bot_input"].includes(c.cmd)),
+  }),lag);
+  assert.deepEqual(checked.writes,[]);
+  assert.equal(checked.stored.stoppedNotices.length,0);
+  assert.equal(checked.stored.lines.length,4);
+  assert.match(checked.stored.lines.find(l=>l.id===lag.notice).text,/原记录已核对/);
+  assert.doesNotMatch(JSON.stringify(checked.stored.lines),/已中断|不属于旧任务/);
+  assert.match(checked.stored.lines.at(-1).text,/默认显示预览[\s\S]*按版本记住选择[\s\S]*47 项测试通过[\s\S]*未实测/);
+  console.log("PASS delayed terminal receipt and exact old-record repair without a resend or duplicate bubble");
   console.log("PASS terminal preset reuse sends a single steer to the active CLI");
   console.log("PASS same-session correction, replay protection and scoped executor choice across reload");
   console.log("PASS open matter reflects manual cancellation and a new attempt without reopening");

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { formatTerminalPromptWithPaths } from "../src/agyTerminalPrompt.ts";
-import { matchingTerminalTurn, projectTerminal } from "../src/bots/terminalStatus.ts";
+import { matchingTerminalTurn, missingTerminalReceipt, projectTerminal } from "../src/bots/terminalStatus.ts";
 import { applyReport, newBot, workInput } from "../src/bots/conversation.ts";
 
 const input = workInput("实现独立导出");
@@ -77,6 +77,46 @@ test("CLI brain ignores interleaved manual turns, even when they contain a plaus
     {prompt:formatTerminalPromptWithPaths(prompt,["a b.txt"])}, {prompt:"another user message"}];
   assert.equal(matchingTerminalTurn(turns,1,prompt),2);
   assert.equal(matchingTerminalTurn(turns,3,prompt),-1);
+});
+
+test("typed CLI receipts survive image placeholders, normalized input and terminal reclamation", () => {
+  const expected = "检查预览\u0000\n验证原文切换";
+  const prompt = "检查预览\r\n验证原文切换";
+  const typed = {prompt:prompt+" [Image #1] [图片]",responses:[{text:"结果：可以预览。\n验证：通过。"},{text:" "}]};
+  const earlier = {prompt, response:"结果：旧回复"};
+  const turns = [earlier, typed, {prompt:"手动操作", response:"结果：后续操作"}];
+  const archived = projectTerminal({running:false, report:null}, turns.slice(0,2), null, undefined,
+    task({phase:"interrupted",after:1}), expected);
+  assert.equal(archived.report.id, 2);
+  assert.equal(archived.report.answer, typed.responses[0].text);
+  assert.equal(matchingTerminalTurn(turns, 1, expected), 1);
+  assert.equal(matchingTerminalTurn([{prompt:prompt + " 再改一遍 [图片]"}],0,expected), -1);
+  assert.equal(view([{...turn,response:"正在检查"}],null,{phase:"syncing"},null).report,null);
+  assert.equal(view([turn],null,{phase:"syncing"},"exited").report.reason,"end_turn");
+  assert.equal(view([turn],"error",{phase:"syncing"}).report.reason,"error");
+  assert.equal(view([turn],"working",{phase:"syncing"}).report,null);
+});
+
+test("only an unconfirmed interrupted CLI record can be repaired from history", () => {
+  const old = task({phase:"interrupted",linked:true,dispatchedText:input,
+    updates:[{stage:"interrupted",text:"任务 · 已中断\n未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。"}]});
+  assert.ok(missingTerminalReceipt(old));
+  for (const delta of [{phase:"cancelled"},{phase:"failed"},{supersededBy:"new"},{dispatchedText:""},
+    {linked:false},{terminal:"command"},{updates:[{stage:"interrupted",text:"工作中断，未自动重试。"}]}]) {
+    assert.ok(!missingTerminalReceipt({...old,...delta}));
+  }
+});
+
+test("a progress message followed by tool output or an unrelated manual reply is not a final result", () => {
+  const partial = {prompt:input,response:"开始检查",responses:[{text:"开始检查",stepIndex:1}],
+    processItems:[{itemType:"tool",stepIndex:3,status:"completed"}]};
+  const manual = {prompt:"另一条用户消息",response:"结果：这不是原任务"};
+  assert.equal(view([partial],"idle").report,null);
+  assert.equal(view([partial,manual],"idle").report,null);
+  assert.equal(view([{prompt:input},manual],"idle").report,null);
+  partial.responses.push({text:"结果：检查完成",stepIndex:4});
+  partial.response="结果：检查完成";
+  assert.equal(view([partial,manual],"idle").report.answer,partial.response);
 });
 
 test("manual stop in CLI work session (Esc / Stop / turnCancelled) immediately reports cancelled", () => {

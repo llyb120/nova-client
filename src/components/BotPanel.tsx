@@ -650,6 +650,7 @@ function openQuestions(bot: View) {
 }
 
 function taskSummaryText(task: Task): string {
+  if (task.phase === "syncing") return "正在核对本轮工作记录，未重复执行。";
   if (task.phase === "queued") {
     const deps = task.waitForTitles?.filter(Boolean);
     return deps?.length ? `等待「${deps.join("、")}」完成后自动开始` : "等待前置步骤完成后自动开始";
@@ -681,6 +682,7 @@ function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: M
   if (tasks.some(active)) {
     return { label: "进行中", kind: "running" };
   }
+  if (tasks.at(-1)?.phase === "syncing") return { label: phases.syncing, kind: "queued" };
   if (tasks.some(queued)) {
     return { label: "等待前置", kind: "queued" };
   }
@@ -907,6 +909,7 @@ function DotRightSidebar(props: {
             <For each={visibleSteps()}>{step => {
               const isRunning = () => active(step);
               const isQueued = () => queued(step);
+              const showClock = () => isQueued() || step.phase === "syncing";
               const isAttention = () =>
                 (step.phase === "waiting" && !step.answeredBy)
                 || !!step.approval
@@ -929,17 +932,17 @@ function DotRightSidebar(props: {
                 <li
                   class={{
                     "is-current": isRunning(),
-                    "is-queued": isQueued(),
+                    "is-queued": showClock(),
                     "is-attention": !isRunning() && !isQueued() && isAttention(),
                     "is-error": !isRunning() && !isQueued() && isError(),
                     "is-cancelled": !isRunning() && !isQueued() && isCancelled(),
                   }}
                 >
                   <span class="bot-track-marker">
-                    <Show when={isQueued()}>
+                    <Show when={showClock()}>
                       <IconClock size={10} />
                     </Show>
-                    <Show when={!isRunning() && !isQueued() && !isError() && !isAttention() && !isCancelled()}>
+                    <Show when={!isRunning() && !showClock() && !isError() && !isAttention() && !isCancelled()}>
                       <IconCheck size={10} />
                     </Show>
                     <Show when={!isRunning() && !isQueued() && isCancelled()}>
