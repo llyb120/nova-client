@@ -1108,7 +1108,8 @@ async function testMobileHistory(page) {
   assert.equal(await input.inputValue(), "乙的草稿");
   await select(b); // selecting the same tab closes the list, without another detail entry
   await page.waitForFunction(() => !history.state?.novaMobile?.layer);
-  await btn("返回上一页").tap();
+  assert.equal(await btn("返回上一页").count(), 0, "mobile top bar must not render a back button");
+  await page.goBack();
   await active(a);
   await select(b);
   await select(c);
@@ -1344,18 +1345,30 @@ async function testPairedBot(page) {
   assert.ok(!actions().includes("memory"));
   const draft = page.getByLabel("Bot 消息");
   await draft.fill("临时私人草稿");
-  const choose = page.getByLabel("选择 Bot", {exact:true});
-  await choose.selectOption("second-bot");
+  const topBotBtn = page.locator(".mobile-bar .mobile-bot-btn");
+  const switchBotFromTop = async (botName) => {
+    await topBotBtn.tap();
+    await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: botName }).tap();
+  };
+  assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "配对助手");
+  await switchBotFromTop("第二助手");
   await page.locator(".bot-history").getByText("第二段聊天").waitFor();
+  assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二助手");
   assert.equal(await draft.inputValue(),"");
-  await choose.selectOption("host-bot");
+  await switchBotFromTop("配对助手");
   await page.locator(".bot-history").getByText("目标机历史").waitFor();
+  assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "配对助手");
   assert.equal(await draft.inputValue(),"临时私人草稿");
   const rect = await page.locator(".bot-panel").boundingBox();
   assert.equal(rect.width, page.viewportSize().width);
   await button("记忆").tap();
   await page.locator(".bot-form section").getByText("测试地区").waitFor();
   assert.ok(actions().includes("memory"));
+  await page.goBack();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".bot-panel").isVisible(), true, "Back inside Bot drawer returns to Bot chat first");
+  await button("记忆").tap();
+  await page.locator(".bot-form section").getByText("测试地区").waitFor();
   await button("返回聊天").tap();
   windowTabs = {...windowTabs,revision:2};
   invalidateWindowTabs();
@@ -1473,7 +1486,11 @@ async function testBotSidebarAndRecovery(page) {
   const chat = page.locator(".bot-history");
   const menu = () => button("打开导航").tap();
   const dismissMenu = () => button("收起导航").tap({ position: { x: page.viewportSize().width - 10, y: 100 } });
-  const choose = page.getByLabel("选择 Bot", { exact: true });
+  const topBotBtn = page.locator(".mobile-bar .mobile-bot-btn");
+  const switchBotFromTop = async (botName) => {
+    await topBotBtn.tap();
+    await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: botName }).tap();
+  };
   const count = calls.length;
   const actions = (kind, session) => calls.slice(count).filter(([cmd, p]) =>
     cmd === "host_bot_request" && p.action.kind === kind && (!session || p.session === session));
@@ -1515,8 +1532,9 @@ async function testBotSidebarAndRecovery(page) {
     };
     await button("选择 目标机助手").tap();
     await until(() => releaseOld);
-    await choose.selectOption("second-bot");
+    await switchBotFromTop("第二台位");
     await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二台位");
     releaseOld();
     holdBotReply = undefined;
     const afterSwitch = actions("read").length;
@@ -1525,7 +1543,26 @@ async function testBotSidebarAndRecovery(page) {
     assert.equal(await chat.getByText("目标机独有对话", { exact: true }).count(), 0);
     assert.ok(actions("read").length - afterSwitch <= 3, "stable selection must reuse detail, not restart reads");
 
+    // Exiting Bot mode retains the last-used Bot at top-left; tapping top-left re-enters that same Bot directly.
     await button("退出 Bot 模式").tap();
+    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二台位");
+    assert.equal(await page.locator('.mobile-bar button[aria-label="返回上一页"]').count(), 0);
+    await topBotBtn.tap();
+    await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+    // System / browser Back exits Bot overlay cleanly back to the underlying session without dead-ends.
+    await page.waitForFunction(() => history.state?.novaMobile?.layer === true);
+    await page.goBack();
+    await panes.waitFor({ state: "hidden" });
+    await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二台位");
+
+    // Reloading the page restores the persisted last-used Bot ("第二台位") at top-left and 320px does not overflow.
+    await page.setViewportSize({ width: 320, height: 780 });
+    await page.reload();
+    await topBotBtn.filter({ hasText: "第二台位" }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.setViewportSize({ width: 390, height: 844 });
+
     const stopped = actions("read").length;
     legacyBots.push({ id: "new-on-host", name: "电脑新 Bot", body: "电脑正文" });
     await menu();
@@ -1533,9 +1570,10 @@ async function testBotSidebarAndRecovery(page) {
     assert.equal(actions("read").length, stopped, "closed panel must not poll details");
     await button("选择 电脑新 Bot").tap();
     await chat.getByText("电脑正文", { exact: true }).waitFor();
+    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "电脑新 Bot");
 
     rejectedBotRead = "second-bot";
-    await choose.selectOption("second-bot");
+    await switchBotFromTop("第二台位");
     const error = panes.getByRole("alert");
     await error.getByText(/无法读取目标机 Bot/).waitFor();
     assert.equal(await panes.locator(".bot-loading").count(), 0);
@@ -1546,10 +1584,12 @@ async function testBotSidebarAndRecovery(page) {
     await error.getByRole("button", { name: "重试" }).tap();
     await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
 
-    await button("创建 Bot").tap();
+    await topBotBtn.tap();
+    await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: "创建个人 Bot" }).tap();
     await page.getByLabel("Bot 名称", { exact: true }).fill("网页新 Bot");
     await panes.getByRole("button", { name: "创建", exact: true }).tap();
     await chat.getByText("网页新建正文", { exact: true }).waitFor();
+    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "网页新 Bot");
     assert.equal(legacyBots.filter(b => b.name === "网页新 Bot").length, 1);
     await menu();
     await button("选择 网页新 Bot").waitFor();
@@ -2124,7 +2164,7 @@ async function testCompactCli(page) {
   listedThreads = [cli, ...Array.from({ length: 5 }, (_, i) => ({
     ...demoThreadMeta, id: "stage-" + i, title: "阶段 " + "LongTaskTitle".repeat(i + 1), parentThreadId: cli.id,
   }))];
-  windowTabs = hostLayout("busy", 1, [cli], cli);
+  windowTabs = { ...hostLayout("busy", 1, [cli], cli), editSession: "phone", personalBots: 2, personalBotIndex: true };
   liveTerminals = [{ id: "busy-pty", cliKind: "antigravity", threadId: cli.id, running: true }];
   const before = calls.length;
   const original = { ...mockSettings };
