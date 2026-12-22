@@ -5,6 +5,7 @@ const FATE_THEMES = [
   "fate-jeanne", "fate-jeanne-alter",
 ] as const;
 export type FateTheme = (typeof FATE_THEMES)[number];
+export const JEANNE_DUEL_LABEL = "Ruler/Avenger";
 
 /** 界面皮肤标识。新增皮肤在此统一注册，供 store / UI / 终端 / 看板复用。 */
 export type ThemePref =
@@ -159,7 +160,7 @@ export const THEMES: readonly ThemeMeta[] = [
   { id: "shinjuku", mode: "dark", title: "算力回战 · 新宿决战", eyebrow: "SHINJUKU", shortLabel: "算力回战" },
 ];
 
-/** 外观页只选择系列。首页展示 themeIds，隐藏世界线仅通过变动率仪进入。 */
+/** 首页展示 themeIds。系列内的特殊切换（变动率仪、双贞德明暗）不再单列。 */
 export const THEME_SERIES: readonly ThemeSeries[] = [
   {
     id: "classic",
@@ -202,7 +203,8 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
     id: "fate",
     title: "Fate/stay night",
     note: "Saber · 双 Archer · Assassin · Lancer · Master · 双贞德",
-    themeIds: FATE_THEMES,
+    themeIds: FATE_THEMES.filter(id => id !== "fate-jeanne-alter"),
+    hiddenTheme: "fate-jeanne-alter",
   },
   {
     id: "shinjuku",

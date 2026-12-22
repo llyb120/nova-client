@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
+import { checkJeanneBattle } from './jeanne-battle.mjs';
 
 const name = `theme-series-${process.pid}`;
 const output = process.env.TEST_OUTPUT_DIR;
@@ -324,64 +325,48 @@ try {
   await page.locator('.fate-gallery').waitFor();
   await page.keyboard.press('Escape');
   await input.waitFor();
-  assert.equal(await picker.count(), 8);
+  assert.equal(await picker.count(), 7);
+  assert.equal(await page.locator('.home-theme-picker [data-choice^="fate-jeanne"]').count(), 1);
   // Both outcomes are persistent themes. Only an actual duel needs the cels.
   {
     const duel = page.locator('.jeanne-battle');
     const sun = page.getByRole('button',{name:'贞德 · 亮色',exact:true});
     const moon = page.getByRole('button',{name:'黑贞德 · 暗色',exact:true});
-    const checkSpread = async atlas => {
-      const canvas = page.locator(`.jeanne-battle:has(img[src$="${atlas}"]) .jeanne-page`);
-      await canvas.waitFor();
-      // Seek the live clock. Both the invocation and the losing side's
-      // reaction must have distinct, full-colour drawings before the fade.
-      const [call, recoil] = await canvas.evaluate(async el => {
-        const [clock] = el.parentElement.getAnimations();
-        const sample = document.createElement('canvas');
-        sample.width = 32;
-        sample.height = 20;
-        const ctx = sample.getContext('2d');
-        const frames = [];
-        clock.pause();
-        for (const t of [1170, 3300]) {
-          clock.currentTime = t;
-          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-          ctx.drawImage(el, 0, 0, 32, 20);
-          const data = ctx.getImageData(0, 0, 32, 20).data;
-          const colors = [];
-          for (let i=0; i<data.length; i+=4) {
-            const [r,g,b] = data.subarray(i,i+3);
-            if (Math.max(r,g,b)-Math.min(r,g,b) > 26) colors.push(r,g,b);
-          }
-          frames.push(colors);
-        }
-        clock.play();
-        return frames;
-      });
-      assert.ok(call.length > 300 && recoil.length > 300);
-      assert.notDeepEqual(call, recoil);
-    };
     const checkPhase = async (id, mode) => {
       await theme(id);
       await painting.evaluate(el=>el.decode());
       assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),mode);
       assert.equal(await page.evaluate(()=>localStorage.getItem('fd:theme')),id);
       assert.equal(await (mode==='light'?sun:moon).getAttribute('aria-pressed'),'true');
+      assert.equal(await page.locator('.jeanne-menu summary').innerText(), 'Ruler/Avenger');
+      assert.equal(await page.locator('.jeanne-switch button[aria-pressed="true"]').count(), 1);
     };
     await input.fill('双旗之下');
-    await page.getByRole('button',{name:'Ruler · 贞德'}).click();
+    const choice = page.getByRole('button',{name:'Ruler/Avenger',exact:true});
+    await choice.click();
     await checkPhase('fate-jeanne','light');
     assert.ok(!fateArt.has('night.webp') && !fateArt.has('ruler.webp') && !fateArt.has('avenger.webp'));
     await shot('jeanne-light');
     await moon.click();
     await checkPhase('fate-jeanne-alter','dark');
-    await checkSpread('avenger.webp');
+    await checkJeanneBattle(page, 'avenger');
     assert.ok(!fateArt.has('ruler.webp'));
     await page.keyboard.press('Escape');
     await duel.waitFor({state:'hidden'});
     assert.equal(await input.inputValue(),'双旗之下');
     await input.fill('');
     await shot('jeanne-dark');
+    await page.locator('.jeanne-menu summary').click();
+    assert.equal(await choice.getAttribute('aria-pressed'), 'true');
+    await choice.click();
+    assert.ok(await duel.isHidden());
+    await checkPhase('fate-jeanne-alter','dark');
+    await page.locator('.jeanne-menu summary').click();
+    await page.getByRole('button',{name:'Saber · 遥远的理想乡'}).click();
+    await theme('fate-saber');
+    await choice.click();
+    await checkPhase('fate-jeanne-alter','dark');
+    assert.ok(await duel.isHidden());
     await page.emulateMedia({reducedMotion:'reduce'});
     await page.locator('.fate-home[data-motion="off"]').waitFor();
     await sun.click();
@@ -392,7 +377,7 @@ try {
     await moon.click();
     await duel.click();
     await sun.click();
-    await checkSpread('ruler.webp');
+    await checkJeanneBattle(page, 'ruler');
     await duel.waitFor({state:'hidden'});
     assert.equal(await duel.locator('img').getAttribute('src'),null);
     assert.equal(await duel.evaluate(el=>el.getAnimations({subtree:true}).length),0);

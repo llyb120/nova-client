@@ -10,6 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { checkJeanneBattle } from "./jeanne-battle.mjs";
 import { attachWsStream, createStarlinkRelayServer } from "./starlink-web-server.mjs";
 
 const distDir = path.resolve("dist");
@@ -1749,6 +1750,8 @@ async function testMobileFate(browser) {
   };
   const checkHome = async () => {
     await page.locator(".fate-art").evaluate(img => img.decode());
+    assert.equal(await page.locator(".jeanne-menu summary").innerText(), "Ruler/Avenger");
+    assert.equal(await page.locator(".jeanne-switch button").count(), 2);
     const layout = await page.locator(".home").evaluate(home => {
       const rect = sel => home.querySelector(sel).getBoundingClientRect();
       const bar = rect(".composer-bar");
@@ -1760,7 +1763,8 @@ async function testMobileFate(browser) {
         oneRow: bar.height < 60 && rect(".proj-picker").bottom >= rect(".composer-btn.send").top,
         tappable: [...controls].every(el => {
           const r = el.getBoundingClientRect();
-          return r.width >= 40 && r.height >= 40 && el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+          return r.width >= 40 && r.height >= 40 && r.left >= 0 && r.right <= innerWidth &&
+            el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
         }),
       };
     });
@@ -1773,6 +1777,10 @@ async function testMobileFate(browser) {
     await page.locator(".jeanne-switch").waitFor();
     await checkHome();
     await page.locator(".jeanne-menu summary").tap();
+    const choice = page.locator('.jeanne-menu [data-choice^="fate-jeanne"]');
+    assert.equal(await choice.count(), 1);
+    assert.equal(await choice.innerText(), "Ruler/Avenger");
+    assert.equal(await choice.getAttribute("aria-pressed"), "true");
     await back(".jeanne-menu .home-theme-picker");
     await page.locator(".fate-history").tap();
     await back(".home .recent");
@@ -1783,12 +1791,19 @@ async function testMobileFate(browser) {
     await page.locator(".jeanne-page").waitFor();
     const stage = await page.locator(".jeanne-battle").boundingBox();
     assert.equal(stage.height, (await page.locator(".home").boundingBox()).height);
+    await checkJeanneBattle(page, "avenger");
     await back(".jeanne-page");
     await page.locator('.fate-home[data-scene="jeanne-alter"]').waitFor();
     for (const [width, height] of [[844, 390], [320, 568]]) {
       await page.setViewportSize({ width, height });
       await checkHome();
     }
+    await page.locator(".jeanne-menu summary").tap();
+    assert.equal(await choice.getAttribute("aria-pressed"), "true");
+    await choice.tap();
+    await page.waitForFunction(() => !history.state?.novaMobile?.layer);
+    assert.equal(await page.locator(".jeanne-switch button").last().getAttribute("aria-pressed"), "true");
+    assert.ok(await page.locator(".jeanne-battle").isHidden());
     assert.equal(await input.inputValue(), "切换主题时保留");
     const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator(".home-composer .attach").tap()]);
     await chooser.setFiles(Array.from({ length: 6 }, (_, n) => ({
