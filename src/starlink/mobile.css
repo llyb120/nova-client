@@ -64,6 +64,34 @@
   min-height: 76px;
   max-height: calc(var(--app-height, 100dvh) * .32);
 }
+/* Shrink the project/model labels before wrapping the send button. Let
+   extra rows (accounts, quotas and active delegation) keep their own space. */
+:root[data-mobile] .home .home-composer .composer-bar:not(:has(
+  > :not(.proj-picker, .sel, .composer-actions), .sdb-active-strip, .vega-trigger
+)) {
+  flex-wrap: nowrap;
+  padding-top: 7px;
+  gap: 5px;
+}
+:root[data-mobile] .home .home-composer .composer-actions { gap: 3px; }
+:root[data-mobile] .home .home-composer .composer-btn { width: 42px; height: 42px; }
+:root[data-mobile] .home .home-composer :is(.pill, .sdb-trigger) { min-height: 40px; }
+:root[data-mobile] :is(.home-composer, .chat-foot) .image-strip {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding-bottom: 6px;
+}
+:root[data-mobile] :is(.home-composer, .chat-foot) .image-chip { flex: none; }
+:root[data-mobile] :is(.home-composer, .chat-foot) .image-remove { width: 28px; height: 28px; }
+@container home-actions (width < 475px) {
+  :root[data-mobile] .home .home-composer .sdb-trigger { width: 40px; }
+  :root[data-mobile] .home .home-composer .composer-bar > :is(.sel.wide, .proj-picker) {
+    flex: 1 1 0;
+    min-width: 52px;
+  }
+  :root[data-mobile] .home .home-composer .pill-prefix { position: absolute; clip-path: inset(50%); }
+}
 :root[data-mobile="1"] .recent {
   overflow: visible;
 }
@@ -660,6 +688,7 @@
 :root[data-mobile] .chat .fate-banner strong { display: none; }
 :root[data-mobile] .chat .fate-banner small { font-size: 10px; letter-spacing: .09em; }
 :root[data-mobile] .chat .fate-banner button { top: 5px; right: 9px; min-height: 38px; }
+:root[data-mobile][data-short-viewport] .chat .fate-banner { display: none; }
 :root[data-mobile][data-theme^="fate-"] .chat-primary .html-turn > .ht-assistant {
   padding: 26px 0 4px 12px;
   background: var(--reply-trim) 38px 12px / 76% 1px no-repeat;

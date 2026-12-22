@@ -1,3 +1,5 @@
+import { isMobileViewport } from "../../responsive";
+
 // The atlas contains six rows of colour cels. The second column of the last
 // row closes the eye shown in the first cell.
 // Both storyboards are drawn left-to-right. Reverse the Avenger page once,
@@ -61,7 +63,7 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
   const shade = dark ? "#230e22" : "#fcf7e9";
   const textInk = dark ? "#fff4e6" : "#262543";
   const [call, answer] = dark ? title.split("，") : [title.slice(0, 2), title.slice(2)];
-  let w = 1600, time = 0;
+  let w = 1600, time = 0, portrait = false;
   const r = (start: number, end: number) => range(time, start, end);
   const out = (start: number, end: number) => 1 - (1 - r(start, end)) ** 3;
   const rush = (start: number, end: number) => r(start, end) ** 3;
@@ -293,23 +295,31 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     const hold = out(2530, 2640);
     const pressure = r(2730, 3690), recoil = out(2860, 3070);
     const crack = rush(3490, 3840);
-    const seam = w * (.03 + .29 * hold + .22 * pressure + .57 * crack);
-    const bottom = H * (1 - .35 * recoil);
-    panel(6, [seam-w*.13,0, w,0, w,bottom, seam-w*.03,bottom],
+    // On narrow pages the impact travels down the page. Keep the defender
+    // and their reaction in two wide panels instead of a thin vertical sliver.
+    const seam = (portrait ? H : w) * (.03 + .29 * hold + .22 * pressure + .57 * crack);
+    const bottom = H * (1 - (portrait ? .12 : .35) * recoil);
+    const defend = portrait ? [0,seam-H*.08, w,seam-H*.02, w,bottom, 0,bottom]
+      : [seam-w*.13,0, w,0, w,bottom, seam-w*.03,bottom];
+    panel(6, defend,
       1.01 + .1 * pressure, dark ? .502 : .583, .295, .55, .4, 18);
     if (recoil > 0) {
-      const a = H * (1 - recoil * .54);
-      panel(7, [seam,a+.19*H, w,a, w,H, seam,H],
+      const a = H * (1 - recoil * (portrait ? .32 : .54));
+      const reaction = portrait ? [0,a+.09*H, w,a, w,H, 0,H] : [seam,a+.19*H, w,a, w,H, seam,H];
+      panel(7, reaction,
         1.27 + .54 * out(3040, 3670), dark ? .51 : .63, dark ? .495 : .337, .54, .56, 17);
     }
     // Jagged spine erodes as the winning force drives through the page.
     const tear = [0,0];
     for (let i = 0; i <= 24; i++) {
       const tooth = rand(i) * (.016 + .09 * pressure);
-      tear.push(seam + w * (i / 24 * .19 - .12 + tooth), i * H / 24);
+      const shift = i / 24 * .19 - .12 + tooth;
+      if (portrait) tear.push(i * w / 24, seam + H * shift * .56);
+      else tear.push(seam + w * shift, i * H / 24);
     }
-    tear.push(0,H);
-    panel(8, tear, 1.42 - .36 * pressure, dark ? .506 : .72, .47, .57, .5, 14);
+    if (portrait) tear.push(w,0);
+    else tear.push(0,H);
+    panel(8, tear, (portrait ? 1.36 : 1.42) - .36 * pressure, dark ? .506 : .72, .47, .57, .5, 14);
     const x = tear[26], y = tear[27];
     g.beginPath();
     g.moveTo(tear[2], tear[3]);
@@ -338,7 +348,16 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
       path(p);
       g.clip();
     }
-    const front = panel(9, box(w), 1.28 - .28 * pull, focus, dark ? .24 : .49, center/w, .5);
+    // Pull back to the city beneath the winning standard. Match the slanted
+    // cut of the phone home screen as the real workspace fades back in.
+    const cut = portrait ? out(3970, 4710) * H * .66 : 0;
+    const field = cut ? [0,cut, w,cut*.94, w,H, 0,H] : box(w);
+    const front = panel(9, field, 1.28 - .28 * pull, focus - (portrait ? .22 * pull : 0),
+      dark ? .24 : .49, center/w, .5);
+    if (cut) {
+      panel(dark ? 2 : 3, [0,0, w,0, w,cut*.94, 0,cut],
+        1.22 - .22 * pull, dark ? .59 : .52, .23, .5, .24, 12);
+    }
     if (burst < 1) g.restore();
     shards(center, H*.46, out(3650, 4700), .44);
     speed(center, H*.46, .88 * (1-pull));
@@ -349,6 +368,7 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     time = milliseconds;
     const scale = g.canvas.height / H;
     w = g.canvas.width / scale;
+    portrait = w < H && isMobileViewport();
     g.setTransform(dark ? -scale : scale, 0, 0, scale, dark ? g.canvas.width : 0, 0);
     g.lineJoin = "bevel";
     g.fillStyle = ink;

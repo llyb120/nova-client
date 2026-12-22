@@ -1733,6 +1733,107 @@ async function testThemeCache(browser) {
   }
 }
 
+async function testMobileFate(browser) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const theme = mockSettings.theme;
+  const errors = [];
+  page.setDefaultTimeout(12000);
+  page.on("pageerror", error => errors.push(error.message));
+  const input = page.locator(".home-composer textarea.composer-input");
+  const back = async selector => {
+    await page.locator(selector).waitFor();
+    await page.waitForFunction(() => history.state?.novaMobile?.layer);
+    await page.goBack();
+    await page.locator(selector).waitFor({ state: "hidden" });
+    await page.waitForFunction(() => !history.state?.novaMobile?.layer);
+  };
+  const checkHome = async () => {
+    await page.locator(".fate-art").evaluate(img => img.decode());
+    const layout = await page.locator(".home").evaluate(home => {
+      const rect = sel => home.querySelector(sel).getBoundingClientRect();
+      const bar = rect(".composer-bar");
+      const film = rect(".fate-film");
+      const controls = home.querySelectorAll(".jeanne-menu summary,.fate-controls > button,.jeanne-switch button,.composer-actions button");
+      return {
+        within: home.scrollWidth <= home.clientWidth && home.scrollHeight <= home.clientHeight,
+        separate: film.bottom <= rect(".home-composer").top + 1,
+        oneRow: bar.height < 60 && rect(".proj-picker").bottom >= rect(".composer-btn.send").top,
+        tappable: [...controls].every(el => {
+          const r = el.getBoundingClientRect();
+          return r.width >= 40 && r.height >= 40 && el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+        }),
+      };
+    });
+    assert.deepEqual(layout, { within: true, separate: true, oneRow: true, tappable: true });
+  };
+  try {
+    mockSettings.theme = "fate-jeanne";
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await page.locator(".jeanne-switch").waitFor();
+    await checkHome();
+    await page.locator(".jeanne-menu summary").tap();
+    await back(".jeanne-menu .home-theme-picker");
+    await page.locator(".fate-history").tap();
+    await back(".home .recent");
+    await page.locator(".fate-expand").tap();
+    await back(".fate-gallery");
+    await input.fill("切换主题时保留");
+    await page.getByRole("button", { name: "黑贞德 · 暗色", exact: true }).tap();
+    await page.locator(".jeanne-page").waitFor();
+    const stage = await page.locator(".jeanne-battle").boundingBox();
+    assert.equal(stage.height, (await page.locator(".home").boundingBox()).height);
+    await back(".jeanne-page");
+    await page.locator('.fate-home[data-scene="jeanne-alter"]').waitFor();
+    for (const [width, height] of [[844, 390], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      await checkHome();
+    }
+    assert.equal(await input.inputValue(), "切换主题时保留");
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator(".home-composer .attach").tap()]);
+    await chooser.setFiles(Array.from({ length: 6 }, (_, n) => ({
+      name: `frame-${n}.png`, mimeType: "image/png", buffer: Buffer.from(DEMO_PNG_BASE64, "base64"),
+    })));
+    await page.locator(".home-composer .image-chip").nth(5).waitFor();
+    const draft = "键盘弹起的多行草稿\n".repeat(9);
+    await input.fill(draft);
+    // Keep the layout viewport tall, like a phone with an overlay keyboard.
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, "height", { configurable: true, value: 268 });
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await page.waitForFunction(() => document.querySelector(".app").clientHeight === 268);
+    const send = await page.locator(".home-composer .send").boundingBox();
+    assert.ok(send.y >= 0 && send.y + send.height <= 268);
+    assert.equal(await input.inputValue(), draft);
+    await page.evaluate(() => {
+      delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await page.locator(".jeanne-switch").waitFor();
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.locator('.fate-home[data-motion="off"]').waitFor();
+    await page.locator(".jeanne-switch button").first().tap();
+    await page.locator('.fate-home[data-scene="jeanne"]').waitFor();
+    assert.equal(await page.locator(".jeanne-battle").isVisible(), false);
+    assert.equal(await input.inputValue(), draft);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "搜索会话", exact: true }).tap();
+    await page.locator(".session-manager-row .session-search-recent-main").first().tap();
+    await page.locator(".chat .fate-banner").waitFor();
+    await page.setViewportSize({ width: 390, height: 395 });
+    await page.locator(".chat .fate-banner").waitFor({ state: "hidden" });
+    await page.locator(".chat-foot .composer").waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator(".chat .fate-banner").waitFor();
+    assert.deepEqual(errors, []);
+    console.log("PASS Starlink Fate portrait, landscape, Back, duel, reduced motion, keyboard and attachments");
+  } finally {
+    mockSettings.theme = theme;
+    await page.close();
+  }
+}
+
 async function testThemeReload(browser) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   page.setDefaultTimeout(12000);
@@ -2498,6 +2599,7 @@ try {
     assert.equal(await input.inputValue(), "保留草稿\n");
     await snapshot("wide");
     if (relayServer) {
+      await testMobileFate(browser);
       await testRestoredTabs(page, snapshot);
       await testHostWindowTabs(page);
       await testMobileProgress(page);

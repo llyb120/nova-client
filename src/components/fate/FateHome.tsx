@@ -1,5 +1,7 @@
 import { isWebStarlinkMode } from "../../starlink/env";
 import { onStarlinkReconnected } from "../../starlink/bridge";
+import { useMobileDismiss } from "../../starlink/mobileHistory";
+import { isMobileViewport } from "../../responsive";
 import { lazyTheme, themeModule } from "../../themeAssets";
 import { createEffect, createMemo, createSignal, For, Loading, Show, onSettled } from "solid-js";
 import { state } from "../../store";
@@ -8,6 +10,7 @@ import { fateScene, type FateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import "./home.css";
 import { JeanneBattle, JeanneMenu, JeanneSwitch } from "./Jeanne";
+import "./mobile.css";
 
 const KiritsuguHome = lazyTheme("KiritsuguHome", () => import("./kiritsugu/KiritsuguHome"));
 
@@ -23,6 +26,12 @@ export default function FateHome(props: { hasRecent: boolean }) {
   const [recent, setRecent] = createSignal(false);
   const mode = useMode();
   const entry = createMemo(() => fateScene(state.theme, state.fateChapter));
+  const portrait = () => {
+    const scene = entry();
+    return "portrait" in scene ? `url("${scene.portrait}")` : undefined;
+  };
+  useMobileDismiss(gallery, () => setGallery(false));
+  useMobileDismiss(recent, () => setRecent(false));
   let film!: HTMLDivElement, art!: HTMLImageElement, canvas!: HTMLCanvasElement, poem!: HTMLDivElement;
   const staticGallery = () => entry().key === "gilgamesh" || entry().key === "assassin" || entry().key === "lancer";
   let introduced = false;
@@ -117,12 +126,12 @@ export default function FateHome(props: { hasRecent: boolean }) {
   createEffect(gallery, () => {
     measure?.();
   });
-  return (
+  return (<>
     <div
       class={["fate-home", { "fate-gallery": gallery() }]}
       data-scene={entry().key}
       data-motion={mode()}
-      style={{ "--crop": entry().crop + "%" }}
+      style={{ "--crop": entry().crop + "%", "--jeanne-portrait": portrait() }}
     >
       <div ref={film} class="fate-film">
         <img
@@ -141,14 +150,13 @@ export default function FateHome(props: { hasRecent: boolean }) {
       <Show when={entry().key === "kiritsugu"}>
         <Loading><KiritsuguHome cover={entry().art} enabled={mode() === "on"} /></Loading>
       </Show>
-      <Show when={isJeanne(entry())}>
-        <JeanneBattle enabled={mode() === "on" && !gallery()} art={entry().art} title={entry().poem} />
-      </Show>
       <div class="fate-controls">
         <Show when={entry().key === "kiritsugu"}>
           <span class="kiri-brand">Fate<i>/</i>Zero</span>
         </Show>
-        <Show when={isJeanne(entry())} fallback={<HomeThemePicker />}><JeanneMenu /></Show>
+        <Show when={isJeanne(entry()) || (isMobileViewport() && entry().key !== "kiritsugu")} fallback={<HomeThemePicker />}>
+          <JeanneMenu label={isMobileViewport() && isJeanne(entry()) ? entry().name : entry().role} onOpen={() => setRecent(false)} />
+        </Show>
         <button
           type="button"
           class="fate-motion"
@@ -159,18 +167,19 @@ export default function FateHome(props: { hasRecent: boolean }) {
           ✧ {labels[mode()]}
         </button>
         <Show when={props.hasRecent}>
-          <button type="button" class="fate-history" aria-expanded={recent() ? "true" : "false"} onClick={() => setRecent((v) => !v)}>
-            <Show when={entry().key === "kiritsugu"}>
+          <button type="button" class="fate-history" aria-label="最近会话" aria-expanded={recent() ? "true" : "false"} onClick={() => setRecent((v) => !v)}>
+            <Show when={entry().key === "kiritsugu" || isMobileViewport()}>
               <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.6">
                 <path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 6v7l4 2" />
               </svg>
             </Show>
-            最近会话
+            <Show when={!isMobileViewport() || entry().key === "kiritsugu"}>最近会话</Show>
           </button>
         </Show>
         <button
           type="button"
           class="fate-expand"
+          aria-label={gallery() ? "退出原画" : "欣赏原画"}
           aria-pressed={gallery() ? "true" : "false"}
           title={gallery() ? "退出原画" : "欣赏原画"}
           onClick={() => {
@@ -199,5 +208,10 @@ export default function FateHome(props: { hasRecent: boolean }) {
         </div>
       </div>
     </div>
-  );
+    {/* The battle spans the entire workspace even when the keyboard or
+        attachments have reduced the space available to the painting. */}
+    <Show when={isJeanne(entry())}>
+      <JeanneBattle enabled={mode() === "on" && !gallery()} art={entry().art} title={entry().poem} />
+    </Show>
+  </>);
 }
