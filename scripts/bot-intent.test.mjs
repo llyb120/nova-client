@@ -25,6 +25,37 @@ function resolve(input, packet, source = bot, ref) {
 const fresh = { action: "start", title: "生成文档", prompt: "更新 README" };
 const again = { action: "continue", matter_id: "m-a", step_title: "再次核实", delivery: "answer" };
 
+test("a repeated user goal survives a manual stop without merging other dates, projects or ambiguous lookalikes", () => {
+  const work = {...task("g","统计今日提交代码量",Date.now()), phase:"cancelled",project:"/one"};
+  const text = "查查看我今天一共提交了多少代码";
+  const prior = {tasks:[work],lines:[{id:"g",role:"user",text,topicTask:"g"}]};
+  const packet = {action:"start",title:"统计今日代码提交量",step_title:"核实提交量"};
+  for (const input of [text,"再查一下","再统计一下今天的代码提交量","统计今日代码提交量"]) {
+    const result = resolve(input,packet,prior);
+    assert.equal(result.threadId,"g",input);
+    assert.equal(result.matterId,"m-g");
+  }
+  for (const input of ["统计昨天的代码提交量","统计今日代码提交次数","另开任务统计今日代码提交量","统计仓库 A 今天的代码提交量"]) {
+    assert.equal(resolve(input,packet,prior).action,"start",input);
+  }
+  assert.equal(resolve(text,{...packet,cwd:"/two"},prior).action,"start");
+  assert.equal(resolve(text,packet,{...prior,tasks:[work,{...task("other",work.title,Date.now()),project:"/two"}]}).action,"start");
+  assert.equal(resolve(text,packet,{...prior,tasks:[{...work,started:Date.now()-86400000}]}).action,"start");
+});
+
+test("a narrower scope targets the same active or interrupted job, but a change of subject drops it", () => {
+  const text = "只看nova和vega就行了";
+  for (const phase of ["running","interrupted"]) {
+    const prior = {...bot,tasks:[{...login,phase},build]};
+    assert.equal(resolve(text,fresh,prior).threadId,"a");
+    assert.equal(resolve(text,again,prior).threadId,"a");
+    assert.equal(resolve("只看另一个项目的登录记录",fresh,prior).action,"start");
+    const changed = {...prior,lines:[...prior.lines,{id:"switch",role:"user",text:"刚才看了个电影"}]};
+    assert.equal(resolve(text,fresh,changed).action,"start");
+  }
+  assert.equal(resolve(text,fresh,{...bot,tasks:[{...login,phase:"cancelled"}]}).action,"start");
+});
+
 test("an independent goal stays independent even when it names an earlier task or uses a conversational cue", () => {
   for (const text of ["顺便查下另一个项目的构建失败", "用 Codex 给 README 写目录", "参考修登录按钮的做法写份教程"]) {
     const work = resolve(text, fresh);

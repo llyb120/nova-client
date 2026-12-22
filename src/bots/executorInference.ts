@@ -1,5 +1,6 @@
 import type { BotBrainConfig, Task } from "./conversation.ts";
-import type { Memory } from "./memory.ts";
+import { isOperationDefault, matchesOperation, type Memory } from "./memory.ts";
+import { narrowsScope } from "./routing.ts";
 import { publicText, sensitive } from "./privacy.ts";
 import type { SessionProfile } from "../newSession";
 import type { TerminalMenuItem, TerminalMenuMode } from "../types";
@@ -131,7 +132,7 @@ function extractExplicitDirPath(input: string): string | undefined {
 
 function activeMemory(memory: readonly Memory[], now: number): Memory[] {
   return memory
-    .filter(m => m.expiresAt === undefined || m.expiresAt > now)
+    .filter(m => !isOperationDefault(m) && (m.expiresAt === undefined || m.expiresAt > now))
     .slice()
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
@@ -1341,6 +1342,7 @@ export function resolveWorkExecutor(
   ctx: ExecutorInferenceContext,
   targetCwd = "",
   previous?: Task,
+  executorHint?: string,
 ): { executor?: InferredExecutor; ambiguity?: ExecutorAmbiguity } {
   if (previous && requestsDifferentModel(ctx.input)) {
     const family = (id: string) => id.trim().toLowerCase().replace(/\/variant\/[^/]+$/, "").split("/").at(-1);
@@ -1386,6 +1388,22 @@ export function resolveWorkExecutor(
   // 1. Explicit executor/preset/account request in current input always wins.
   const requested = resolveRequestedExecutor(ctx, targetCwd);
   if (requested.executor || requested.ambiguity) return requested;
+  // A user-defined operation default outranks the brain's guess and the
+  // previous session. Short retries inherit the subject, not its executor.
+  const subject = previous && /^(?:继续|再查|再看|重跑|重试|重新跑|再试|再跑)(?:一下|一遍|一次|吧|呢)?[！!。 ]*$/.test(ctx.input)
+    ? previous.matter?.title ?? previous.title : ctx.input;
+  // Restricting an existing job to fewer items must not select a new executor.
+  const rule = previous && narrowsScope(ctx.input) ? undefined : ctx.memory.filter(m => isOperationDefault(m) && (m.expiresAt === undefined || m.expiresAt > now)
+    && matchesOperation(m.scope, subject)).sort((a,b) => b.updatedAt - a.updatedAt)[0];
+  if (rule && !(avoidAntigravity && mentionsAntigravityRequest(rule.value, true))) {
+    const chosen = resolveExecutorHint(ctx, rule.value, targetCwd);
+    if (chosen.ambiguity) return chosen;
+    if (chosen.executor) return { executor: { ...chosen.executor, reason: "memory" } };
+  }
+  if (executorHint) {
+    const hinted = resolveExecutorHint(ctx, executorHint, targetCwd);
+    if (hinted.executor || hinted.ambiguity) return hinted;
+  }
   if (previous) {
     const prevIsAgy = previous.terminal === "antigravity" || previous.target?.agentKind === "antigravity";
     if (!avoidAntigravity || !prevIsAgy) {

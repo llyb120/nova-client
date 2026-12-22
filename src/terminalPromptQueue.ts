@@ -442,7 +442,7 @@ async function sendTerminalPayload(
     !!threadMeta?.codexSessionId;
   const supportsRichCli = (isAgy || isCodex) && !isDevin;
   const submitMode: boolean | "steer" =
-    steerNow && untrack(() => !!state.running[threadId]) ? "steer" : true;
+    steerNow && untrack(() => !!state.running[threadId] || isTerminalCliPhaseBusy(threadId)) ? "steer" : true;
   const partitioned = supportsRichCli && paths.length > 0
     ? partitionAgyAttachmentPaths(paths)
     : null;

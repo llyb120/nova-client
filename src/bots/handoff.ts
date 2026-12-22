@@ -1,6 +1,7 @@
 import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
 import { active, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
-import { followUpOnly, referencedId, type RoutingContext } from "./routing.ts";
+import { followUpOnly, narrowsScope, referencedId, type RoutingContext } from "./routing.ts";
+import { matchesOperation, operationPreference } from "./memory.ts";
 
 // A short delegation can refer to a discussion that has no worker yet.
 // Bind it to a verified human turn instead of borrowing a recent matter.
@@ -103,8 +104,17 @@ export function resolveHandoff(
 
   // Check if the model explicitly linked this dispatch to an existing matter in this Bot.
   const rawMatterId = typeof p.matter_id === "string" ? p.matter_id.trim() : "";
-  const candidateMatter = rawMatterId && !standalone.test(input)
-    ? allMatters.find(m => m.id === rawMatterId || m.tasks.some(t => t.id === rawMatterId))
+  const preference = operationPreference(input);
+  const correction = preference && !preference.futureOnly && route.previous?.kind === "task" &&
+    ["running", "starting"].includes(route.previous.phase ?? "") && matchesOperation(preference.scope, route.previous.title);
+  const userTarget = !ref && !hasAttachments && !explicitWaitFor.length && !route.named
+    ? route.repeated ?? (narrowsScope(input) || correction || followUpOnly.test(input) ? route.previous : undefined)
+    : undefined;
+  const sameWork = userTarget && bot.tasks.find(t => t.id === userTarget.id);
+  const sameProject = !sameWork?.project || !p.cwd || (typeof p.cwd === "string" && normPath(p.cwd) === normPath(sameWork.project));
+  const candidateId = rawMatterId || (sameProject ? sameWork?.id : undefined);
+  const candidateMatter = candidateId && !standalone.test(input)
+    ? allMatters.find(m => m.id === candidateId || m.tasks.some(t => t.id === candidateId))
     : undefined;
   const explicitRefId = referencedId(ref);
   // Never transfer a missing or contradictory model reference to whatever
@@ -115,17 +125,19 @@ export function resolveHandoff(
     ...(route.choices.length ? { choices: route.choices } : {}),
   });
   const candidateStopped = !!candidateMatter && isStoppedMatter(candidateMatter.tasks);
+  const userMatched = !!sameWork && candidateMatter?.id === taskMatter(sameWork).id;
   const explicitlyTargetsStopped = !!candidateMatter && (
     (!!explicitRefId && (candidateMatter.id === explicitRefId || candidateMatter.tasks.some(t => t.id === explicitRefId)))
     || route.matches.some(m => candidateMatter.id === m.id || candidateMatter.tasks.some(t => t.id === m.id))
-    || retryStoppedIntent.test(input)
+    || userMatched || (retryStoppedIntent.test(input) && route.previous?.id === candidateMatter.tasks.at(-1)?.id)
   );
-  // Never silently attach a new request onto a manually cancelled or interrupted matter.
+  // An explicit retry may add an attempt to the same matter, never revive
+  // the cancelled worker. A new topic still drops the old association.
   const rejectedStoppedContinue = candidateStopped && !explicitlyTargetsStopped;
   const matchedMatter = candidateMatter && !rejectedStoppedContinue ? candidateMatter : undefined;
 
   // If the user didn't explicitly pick a different reference and the model named a valid matter,
-  // route cleanly into that matter's latest task (a brand-new session will still be spawned!).
+  // route cleanly into that matter's latest task.
   const effectiveRoute: RoutingContext = matchedMatter && !explicitRefId
     ? {
         ...route,
@@ -148,6 +160,7 @@ export function resolveHandoff(
   if (result.action === "chat") return result;
   if (!explicitRefId && !standalone.test(input) && rawMatterId) {
     if (!candidateMatter) return unresolved();
+    if (sameWork && !userMatched) return unresolved();
     const contains = (taskId: string) => candidateMatter.tasks.some(t => t.id === taskId);
     if ((route.named && !route.matches.some(m => contains(m.id))) ||
         ((followUpOnly.test(input) || refersBack) && (!route.previous || !contains(route.previous.id)))) return unresolved();

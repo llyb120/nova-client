@@ -11,6 +11,23 @@ const turn = { prompt: input, model: "fixture", response: "结果：@Bot 立刻�
 const view = (turns, phase = "idle", extra, tab = "ready") =>
   projectTerminal({ running: false, report: null }, turns, phase && { phase }, tab, task(extra), input);
 
+test("long CLI reports retain the final verification without printing logs or a missing verification placeholder", () => {
+  const bot = newBot({});
+  const t = task();
+  bot.tasks.push(t);
+  const long = "验证命令和过程\n".repeat(800) + "\n**结果：** 已恢复打开状态。\n**验证：** " + "测试命令、".repeat(60) + "构建和回归通过。";
+  applyReport(bot, t, view([{ ...turn, response: long }]).report);
+  assert.equal(t.phase, "done");
+  assert.match(bot.lines.at(-1).text, /^已恢复打开状态。\n验证：.*构建和回归通过。$/);
+  assert.ok(bot.lines.at(-1).text.length < 80);
+  assert.doesNotMatch(bot.lines.at(-1).text, /命令和过程|未报告/);
+  const other = task({ id: "unverified" });
+  bot.tasks.push(other);
+  applyReport(bot, other, { id: 1, reason: "end_turn", answer: "结果：已生成文件，尚未执行测试。" });
+  assert.doesNotMatch(bot.lines.at(-1).text, /未报告|通过/);
+  assert.match(bot.lines.at(-1).text, /尚未执行测试/);
+});
+
 test("a public terminal receipt belongs to an exact input after its cursor", () => {
   assert.equal(view([]).report, null);
   assert.equal(view([{ ...turn, prompt: input + " 这是别的工作" }]).report, null);

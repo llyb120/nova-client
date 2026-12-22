@@ -21,19 +21,23 @@ export async function priorMatterContext(
   const chain = tasks.slice(0, tasks.findIndex(t => t.id === parent.id) + 1)
     .filter(t => taskMatter(t).id === matter.id);
   const root = chain[0];
+  // The host only passes a stopped parent when the user chose to retry it.
+  // Its user goal can explain a short correction. Never include its output.
   const recent = chain.reverse().filter(t => t.phase !== "cancelling" &&
-    (!stopped(t.phase) || (t.phase === "cancelled" && t.supersededBy)));
+    (!stopped(t.phase) || t.id === parent.id || (t.phase === "cancelled" && t.supersededBy)));
   // Keep the original goal as well as recent corrections even after paging.
-  const requests = [...new Set(recent.map(t => t.request))].slice(0, 5);
-  if (root && recent.includes(root) && !requests.includes(root.request)) requests.push(root.request);
+  const requestIds = (t: Task) => [t.request, ...[...(t.priorRequests ?? [])].reverse()];
+  const requests = [...new Set(recent.flatMap(requestIds))].slice(0, 5);
+  const original = root && recent.includes(root) ? root.priorRequests?.[0] ?? root.request : undefined;
+  if (original && !requests.includes(original)) requests.push(original);
   const allowed = new Set(recent.map(t => t.id));
-  const excluded = new Set(tasks.filter(t => !allowed.has(t.id)).map(t => t.request));
+  const excluded = new Set(tasks.filter(t => !allowed.has(t.id)).flatMap(requestIds));
   const cache = new Map<string, ChatLine | null | undefined>(visible.map(l => [l.id, l]));
   let remaining = 6;
   async function lookup(id: string) {
     if (excluded.has(id)) return;
     if (!cache.has(id)) {
-      const reserveRoot = root && allowed.has(root.id) && id !== root.request && !cache.has(root.request);
+      const reserveRoot = original && id !== original && !cache.has(original);
       if (remaining <= (reserveRoot ? 1 : 0)) return;
       remaining--;
       cache.set(id, await read(id));
@@ -53,7 +57,7 @@ export async function priorMatterContext(
   const notes: string[] = [];
   let title = "";
   for (const request of requests) {
-    const task = recent.find(t => t.request === request)!;
+    const task = recent.find(t => t.request === request || t.priorRequests?.includes(request))!;
     const row = await lookup(request);
     if (row?.role !== "user" || row.preference ||
         (row.topicTask && row.topicTask !== task.id) || (row.task && row.task !== task.id)) continue;
@@ -90,7 +94,7 @@ export async function priorMatterContext(
     } else addTurn(text);
     // Recalling memory marks even an ordinary user message privateContext.
     // The line itself is the user's input; generated notes may echo memory.
-    if (privateNotes) continue;
+    if (privateNotes || request !== task.request) continue;
     if (task === root) title = excerpt(matter.title, 100);
     // An executor switch can replace the session while its user's original
     // constraints still apply. Only forward results from surviving sessions.

@@ -137,7 +137,10 @@ export function recall(book: MemoryBook, input: string, selectedTitle = "", now 
   const ranked: { score: number; m: Memory }[] = [];
   for (const m of book.memory) {
     if (m.expiresAt !== undefined && m.expiresAt <= now) continue;
-    if (m.scope) {
+    const operation = isOperationDefault(m);
+    if (operation) {
+      if (!matchesOperation(m.scope, scopeText)) continue;
+    } else if (m.scope) {
       const scope = normalize(m.scope);
       if (/^[a-z0-9_-]+$/.test(scope) ? !scopeTokens.has(scope) : !scopeText.includes(scope)) continue;
     }
@@ -147,7 +150,7 @@ export function recall(book: MemoryBook, input: string, selectedTitle = "", now 
     const key = search(m.key);
     const exact = key.length > 1 && q.includes(key);
     const global = !m.scope && (key === "称呼" || key === "回复语言" || key === "回复格式");
-    let score = exact ? 100 + key.length : global ? 18 : 0;
+    let score = exact ? 100 + key.length : operation ? 60 : global ? 18 : 0;
     if (!score) {
       const parts = terms(key);
       let hits = 0;
@@ -183,6 +186,35 @@ const normalizedTopic = (query: string, key: string) =>
   (key.includes("截止") && /哪天|什么时候|多久/.test(query)) ||
   (key.includes("时间") && /几点|何时/.test(query));
 
+// Operation defaults share the editable, versioned Bot memory book, but
+// their scope describes work, not a substring of a project directory.
+const operationKey = "操作默认执行器";
+export const isOperationDefault = (m: Memory) => m.kind === "preference" && m.key === operationKey && !!m.scope;
+
+export function matchesOperation(scope: string, input: string) {
+  const topic = normalize(scope);
+  if (topic === "查询") return /查询|查查|查一下|查下|查看|检查|统计|搜索|检索|看下|看看|核实|盘点|列出|多少/.test(input);
+  if (topic !== "git") return normalize(input).includes(topic);
+  return /\b(?:git|commits?|rebase|cherry-pick)\b/i.test(input)
+    || /(?:代码|仓库|分支)(?:的)?提交|提交(?:了)?(?:多少行?|几|的|过)?(?:行|代码|记录|次数|历史|明细|统计|量|哈希)|未提交(?:的)?(?:改动|变更|代码|统计)/.test(input)
+    || /(?:合并|合入|推送|拉取|切换|新建|创建|删除|查看|列出|回退).{0,10}分支|(?:推送|拉取|回退|提交)代码|(?:合入|合并到?)\s*(?:master|main|develop)\b|(?:开|提|合并|合入)\s*(?:一个)?\s*pr\b/i.test(input);
+}
+
+// A complete, habitual statement only. Never teach a one-off switch,
+// quoted example, question or second instruction as a standing rule.
+export function operationPreference(input: string) {
+  const text = input.trim().replace(/[。.!！]$/, "");
+  if (text.length > 180 || /这次|本次|临时|暂时|现在|刚才|今天|这回|不要|别用|不用|不想|他说|她说|引用|转述|例如|比如|请问|帮我|为什么|为何|怎么|之前|以前|过去|[?？\n\r]/.test(text)) return;
+  const parts = text.match(/^(?:(以后|今后|平时|通常|一般)\s*)?(?:涉及到?|关于|处理)?\s*([a-z0-9_+#-]+|[\u4e00-\u9fff]{2,16}?)(?:\s*(?:相关)?的?(?:操作|工作|任务|查询|类操作|方面))?\s*[，,：:]?\s*(?:我)?(一般|通常|平时|默认|习惯|优先|一律|统一|都)?\s*(?:都)?(?:用|使用|交给|走)\s*(.+)$/i);
+  if (!parts || (!parts[1] && !parts[3])) return;
+  const scope = /^git$/i.test(parts[2]) ? "Git" : parts[2];
+  const executor = parts[4].replace(/\s*(?:来)?(?:做|处理|执行|跑)$/, "").trim();
+  const namedPreset = /^\d{1,5}\s*[a-z][a-z0-9_-]*\s*[\u4e00-\u9fff]{0,4}$/i.test(executor);
+  if (!namedPreset && (!/^(?:反重力(?:\s*cli)?|[a-z][a-z0-9._/+:-]*(?: [a-z0-9._+-]+){0,5})$/i.test(executor) ||
+      !/反重力|\b(?:lyra|codex|claude|devin|antigravity|agy|deepseek|gemini|gpt|qwen|kimi|glm|cli)\b|[a-z][\w.-]*[-./][\w.-]*\d/i.test(executor))) return;
+  return { scope, executor, futureOnly: /^(?:以后|今后)/.test(text) };
+}
+
 // Revocations invalidate old cached values even on unrelated turns. Actual
 // replacement values are included only when relevant. A large batch of changes
 // instead starts a fresh context in appendInput.
@@ -199,7 +231,7 @@ export function takeChanges(book: MemoryBook, rows: { key: string; scope?: strin
 // Explicit controls are local operations, even with automatic learning off.
 // A model reply, result or quoted third party never runs this parser.
 const help = "请给出一个明确的主题和内容，例如「记住 时区：上海」或「记住 [春季活动] 决定：发布渠道：官网」。";
-export function capture(book: MemoryBook, input: string, source: string): { local?: string; learned?: boolean } {
+export function capture(book: MemoryBook, input: string, source: string, currentWork = ""): { local?: string; learned?: boolean } {
   const command = input.match(/^(?:请|帮我|请帮我)?(记住|记下|忘记|忘掉|删除记忆|更正记忆|更新记忆|remember\b|forget\b)[\s：:,，]*(.*)$/is);
   if (!command && !book.remember) return {};
   const reject = (local: string) => command ? { local } : {};
@@ -220,6 +252,21 @@ export function capture(book: MemoryBook, input: string, source: string): { loca
     return { local: "已忘记「" + match.key + "」。原聊天记录仍保留。" };
   }
 
+  const rule = !scope && operationPreference(content);
+  if (rule) {
+    try {
+      const learned = remember(book, operationKey, rule.executor, source, {
+        kind: "preference", scope: rule.scope, automatic: !command,
+      });
+      if (!learned) return { local: "这条偏好已删除或由你手动维护。如需覆盖，请明确说「记住」并给出新值。" };
+      // A correction to matching live work is both a durable preference and
+      // a normal turn. Do not mark it preference-only and swallow the handoff.
+      if (!command && !rule.futureOnly && matchesOperation(rule.scope, currentWork)) return {};
+      return { learned, local: "已记住，以后 " + rule.scope + " 相关操作优先用 " + rule.executor + "。" };
+    } catch (e) {
+      return { local: String(e) };
+    }
+  }
   let expiresAt: number | undefined;
   const timed = content.match(/^(今天|本周|未来(\d{1,3})天)[，,：:\s]*/);
   if (timed) {

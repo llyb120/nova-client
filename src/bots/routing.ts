@@ -37,6 +37,24 @@ function taskChoice(task: Task): RouteChoice {
 
 const genericShortInput = /^(?:看看|看下|查一下|查下|再查下|查查|实现|修复|修改|测试|处理|确认|好的?|可以|行|继续|补充|追加|开始|结束|完成|什么|怎么|为什么|帮我|请)$/;
 const retryIntent = /(?:重试|再试|重跑|重新跑|恢复|重启|继续刚才|接着刚才|\b(?:retry|resume|restart)\b)/i;
+export function narrowsScope(input: string) {
+  return !/另一个|另一项|新任务|其他项目|另外|独立|单独开/.test(input)
+    && /^(?:(?:那|你|请|先|这次|现在|还是|就)\s*)*(?:只|仅)(?:需要|用|要)?(?:看|查|统计|算|保留|考虑|检查|处理|改|做|验证|包含|限于)[^？?\n]{1,100}$/.test(input);
+}
+
+// Compare whole goals, not overlapping keywords. Keep repository names,
+// time ranges, numbers and other constraints intact.
+function goalKey(text: string) {
+  return normalize(text).replace(/[。!！?？\s]+$/g, "")
+    .replace(/^(?:(?:请你|请|麻烦|帮我|给我|再帮我)\s*)+/, "")
+    .replace(/^(?:重新|再)(?=统计|查|看|算|检查|验证|测试|执行|生成|导出|跑)/, "")
+    .replace(/^(?:查查看|查查|查看|查询|看看|查|看)(?:一下|下)?\s*/, "查询")
+    .replace(/^(统计|检查|测试|验证)(?:一下|下)\s*/, "$1")
+    .replace(/今日/g, "今天").replace(/昨日/g, "昨天")
+    .replace(/(?:我)?(今天|昨天|本周|上周|本月|上月)(?:一共|总共|的)?/g, "$1")
+    .replace(/提交了?多少代码|代码提交量/g, "提交代码量")
+    .replace(/^查询(?=.*提交代码量)/, "统计");
+}
 const isStoppedPhase = (phase?: Task["phase"]) => phase === "cancelled" || phase === "interrupted";
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -84,11 +102,33 @@ export function buildRouting(
     const remainder = comparable.replace(citedName, "").replace(name, "").replace(/[「」“”《》"]/g, "").trim();
     return isProgressQuestion(remainder.replace(/^的/, ""));
   });
-  const wantsRetry = retryIntent.test(input);
+  const narrows = narrowsScope(comparable);
+  const recheck = followUpOnly.test(comparable) && /重|再|retry|recheck/.test(comparable);
+  const wantsRetry = retryIntent.test(input) || recheck;
   const previous = rawPrevious && (!(rawPrevious.kind === "task" && isStoppedPhase(rawPrevious.phase)) || statusOnly || wantsRetry)
     ? rawPrevious
+    : narrows && rawPrevious?.kind === "task" && rawPrevious.phase === "interrupted" ? rawPrevious
     : undefined;
-  const follows = (!!own.length && followUpOnly.test(comparable)) || follow.test(input) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
+  const follows = (!!own.length && followUpOnly.test(comparable)) || follow.test(input) || (narrows && !!previous) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
+  // Repeating the actual request is an explicit retry even when the Bot
+  // previously cleared focus on cancellation. Never infer it from its new title.
+  const goal = goalKey(comparable);
+  let repeated: RouteChoice | undefined;
+  if (!named && !statusOnly && goal.length >= 5 && !followUpOnly.test(comparable) && comparable.length <= 500) {
+    const day = new Date().toDateString();
+    const dated = /今天|昨天|本周|本月|上周|上月|today|yesterday/.test(goal);
+    const requests = new Map(bot.lines.filter(l => l.role === "user" && !l.preference).map(l => [l.id, l]));
+    const hits = new Set<RouteChoice>();
+    for (const t of steps) {
+      if (dated && new Date(t.started).toDateString() !== day) continue;
+      const row = requests.get(t.priorRequests?.[0] ?? t.request);
+      if (row?.attachmentCount || t.adopted) continue;
+      if ((row && goalKey(row.text) === goal) || goalKey(t.matter?.title ?? t.title) === goal) {
+        hits.add(byId.get(t.id)!);
+      }
+    }
+    if (hits.size === 1) repeated = [...hits][0];
+  }
   // Short distinctive keyword replies (e.g. "lyra" for "Bot · 看看lyra怎么实现的") match active/completed titles directly.
   if (!named && !statusOnly && !matches.length && !follows && !contextual.test(input) && !genericShortInput.test(comparable)) {
     matches = activeOwn.filter(t => keywordMatchesTitle(normalize(t.title), comparable));
@@ -106,12 +146,12 @@ export function buildRouting(
   const related = follows || shortAnswer || statusOnly || contextual.test(input)
     || /^(?:为啥|为什么|为何|怎么)(?:没|不|还|又|会|这样|回事)/.test(comparable);
   // Autonomous receipts must not move the human conversational focus.
-  const target = matches.length === 1 ? matches[0]
+  const target = repeated ?? (matches.length === 1 ? matches[0]
     : matches.length || named ? undefined
     : related && previous ? previous
-    : undefined;
+    : undefined);
   const choices = (matches.length ? matches : named ? [] : activeOwn.slice().reverse()).slice(0, 6);
-  return { follows, shortAnswer, statusOnly, named, matches, target, previous, choices,
+  return { follows, shortAnswer, statusOnly, named, matches, target, previous, choices, repeated,
     // previous is grouped by matter, whereas a stop applies to one exact step.
     exactHumanTaskId: visibleId,
     uniqueWork: !human && activeOwn.length === 1 ? activeOwn[0] : undefined };

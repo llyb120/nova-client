@@ -16,11 +16,24 @@ try {
   await page.route("**/*",r=>new URL(r.request().url()).hostname==="127.0.0.1"?r.continue():r.abort());
   await page.exposeFunction("nativeBotStore",store.run);
   await page.addInitScript(nativeFixture);
+  await page.addInitScript(()=>{
+    const api=window.__TAURI_INTERNALS__, base=api.invoke;
+    api.invoke=async(cmd,a)=>{
+      const result=await base(cmd,a);
+      if(cmd==="get_settings" && sessionStorage.getItem("restore-git")) {
+        result.terminalMenuItems=[{id:"agy1",mode:"antigravity",name:"42 T组",bypassPermissions:false}];
+      }
+      if(cmd==="get_model_options") result.configOptions[0].options.push({
+        value:"test/deepseek-v4.1-flash-1214/variant/high",name:"DeepSeek V4.1 Flash 1214 · High",
+      });
+      return result;
+    };
+  });
   await page.goto(server.resolvedUrls.local[0],{waitUntil:"domcontentloaded"});
   const fileA="app.json", fileB="test.toml", brief="保留原来的超时", accept="现有测试通过";
   const setup=`配置文件是 ${fileA}、${fileB}；${brief}；${accept}。`;
   const action="能把这两个配置文件改一下吗？",advice="这两个配置文件有必要改吗？";
-  await page.evaluate(async({fileA,fileB,brief,accept,action,advice})=>{
+  const installBrain=()=>page.evaluate(async({fileA,fileB,brief,accept,action,advice})=>{
     const api=window.__TAURI_INTERNALS__, base=api.invoke;
     const brains=new Map();
     window.intentPrompts=[];
@@ -39,7 +52,22 @@ try {
           push({type:"tool",kind,status:"completed",rawInput});
           push({type:"turn",stopReason:"bot_handoff"});
         };
-        if(input==="持续运行登录检查") {
+        if(input==="查查看我今天一共提交了多少代码") {
+          call("bot_dispatch",{action:"start",title:"统计今日提交代码量",prompt:"持续运行，统计各仓库提交行数"});
+        } else if(input==="涉及到git的操作，一般用deepseek-v4.1-flash-1214做") {
+          call("bot_dispatch",{action:"continue",matter_id:window.gitTask,step_title:"换指定模型重跑提交统计",
+            prompt:"持续运行，按仓库给出明细",executor_hint:"deepseek-v4.1-flash-1214",delivery:"answer"});
+        } else if(input==="再统计一下今天的代码提交量") {
+          call("bot_dispatch",{action:"start",title:"统计今日代码提交量",prompt:"持续运行，重新统计提交行数",executor_hint:"反重力"});
+        } else if(input==="只看nova和vega就行了") {
+          call("bot_dispatch",{action:"start",title:"统计两个仓库的提交量",step_title:"只统计两个仓库",delivery:"answer"});
+        } else if(input==="查下上周各仓库的提交行数") {
+          call("bot_dispatch",{action:"start",title:"上周提交行数",step_title:"按仓库汇总",executor_hint:"反重力",delivery:"answer"});
+        } else if(input==="查一下各项目缓存大小") {
+          call("bot_dispatch",{action:"start",title:"查询缓存大小",step_title:"统计缓存占用",delivery:"answer"});
+        } else if(input==="只看前两个项目") {
+          call("bot_dispatch",{action:"start",title:"前两个项目的缓存",step_title:"只统计前两项",delivery:"answer"});
+        } else if(input==="持续运行登录检查") {
           call("bot_dispatch",{action:"start",title:"登录检查",step_title:"检查登录状态"});
         } else if(input==="持续运行索引检查") {
           call("bot_dispatch",{action:"start",title:"索引检查",step_title:"检查索引"});
@@ -79,6 +107,7 @@ try {
       return base(cmd,a);
     };
   },{fileA,fileB,brief,accept,action,advice});
+  await installBrain();
   const id=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
     await rt.createBot("自然派单测试",id);
@@ -155,7 +184,7 @@ try {
   },{id,work});
   assert.equal(choices.question.routeChoices.candidates.length,1);
   assert.equal(choices.question.routeChoices.candidates[0].id,remote.workInputs[1].threadId);
-  assert.equal(choices.forwarded.displayText,"继续补上边界测试","a named choice forwards the unresolved goal, not the name");
+  assert.ok(choices.forwarded.displayText.endsWith("继续补上边界测试"),"a named choice forwards the unresolved goal, not the name");
   assert.equal(choices.count,3);
   assert.match(choices.missing.text,/附件/);
   const intent=await page.evaluate(async id=>{
@@ -239,6 +268,172 @@ try {
   assert.equal(stop.primary,"running");
   assert.equal(stop.second,"cancelled");
   assert.equal(stop.cancelled,1);
+  const early=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    await rt.createBot("启动中补充",id);
+    const api=window.__TAURI_INTERNALS__,base=api.invoke,from=window.calls.length;
+    const opening=Promise.withResolvers(),ready=Promise.withResolvers();
+    api.invoke=async(cmd,a={})=>{
+      if(cmd==="create_thread" && a.botLink?.botId===id){
+        opening.resolve();
+        await ready.promise;
+      }
+      return base(cmd,a);
+    };
+    try {
+      const first=rt.send(id,"查查看我今天一共提交了多少代码");
+      await opening.promise;
+      const state=()=>rt.bots().find(b=>b.id===id);
+      const phase=state().tasks[0].phase;
+      const next=rt.send(id,"只看nova和vega就行了");
+      for(let i=0;i<100 && window.intentPrompts.at(-1)?.input!=="只看nova和vega就行了";i++)await new Promise(r=>setTimeout(r,10));
+      ready.resolve();
+      await Promise.all([first,next]);
+      return {phase,tasks:state().tasks,calls:window.calls.slice(from)};
+    } finally { ready.resolve();api.invoke=base; }
+  });
+  assert.equal(early.phase,"starting");
+  assert.equal(early.tasks.length,1);
+  assert.equal(early.calls.filter(c=>c.cmd==="cancel_turn").length,0);
+  assert.equal(early.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===early.tasks[0].id).length,2);
+  const git=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    await rt.createBot("事项进度",id);
+    rt.select(id);
+    window.gitState=()=>rt.bots().find(b=>b.id===id);
+    window.gitTask=crypto.randomUUID();
+    await rt.send(id,"查查看我今天一共提交了多少代码",undefined,window.gitTask);
+    return {id,task:window.gitTask};
+  });
+  const tracker=page.locator(".bot-tracker:visible");
+  await tracker.locator(".bot-matter-row").filter({hasText:"统计今日提交代码量"}).click();
+  await tracker.locator(".bot-track-events li.is-current").waitFor();
+  const model="test/deepseek-v4.1-flash-1214/variant/high";
+  const switched=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    await rt.send(id,"涉及到git的操作，一般用deepseek-v4.1-flash-1214做");
+    const {tasks,memory}=window.gitState();
+    return {tasks,memory,worker:window.calls.find(c=>c.cmd==="send_prompt" && c.threadId===tasks[1]?.id)};
+  },git.id);
+  assert.deepEqual(switched.tasks.map(t=>t.phase),["cancelled","running"]);
+  assert.equal(switched.tasks[1].target.model,model);
+  await tracker.locator(".bot-track-events li.is-current").getByText("换指定模型重跑提交统计").waitFor();
+  await page.evaluate(id=>window.__TAURI_INTERNALS__.invoke("cancel_turn",{threadId:id}),switched.tasks[1].id);
+  await page.waitForFunction(()=>window.gitState().tasks[1]?.phase==="cancelled");
+  // No new Bot message, refresh, back navigation or reopening the matter.
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"已取消");
+  assert.equal(await tracker.locator(".bot-track-events li.is-current").count(),0);
+  assert.equal(await tracker.locator(".bot-track-events li.is-cancelled").count(),2);
+  assert.doesNotMatch(await tracker.locator(".bot-tracker-scroll").innerText(),/正在由|处理中/);
+  assert.match(switched.worker.displayText,/统计今日提交代码量/);
+  assert.match(switched.worker.displayText,/换指定模型重跑提交统计/);
+  assert.match(switched.worker.displayText,/deepseek-v4\.1-flash-1214/);
+  assert.doesNotMatch(switched.worker.displayText,/任务简报|授权|验收标准|历史资料|持续运行/);
+  assert.match(switched.worker.text,/查查看我今天一共提交了多少代码/);
+  assert.match(switched.worker.text,/仅做只读调查/);
+  assert.equal(switched.tasks[1].dispatchedText,switched.worker.displayText);
+  assert.ok(switched.memory.some(m=>m.scope==="Git" && m.value.includes("deepseek-v4.1-flash-1214")));
+  await page.evaluate(async id=>(await import("/src/bots/runtime.ts")).send(id,"再统计一下今天的代码提交量"),git.id);
+  const attempts=await page.evaluate(()=>window.gitState().tasks);
+  assert.deepEqual(attempts.map(t=>t.phase),["cancelled","cancelled","running"]);
+  assert.deepEqual(attempts.map(t=>t.matter.id),[git.task,git.task,git.task]);
+  assert.equal(attempts[2].target.model,model);
+  await tracker.locator(".bot-track-events li.is-current").waitFor();
+  assert.equal(await tracker.locator(".bot-track-events li.is-cancelled").count(),2);
+  await tracker.getByRole("button",{name:"全部事项"}).click();
+  assert.equal(await tracker.locator(".bot-matter-row").count(),1);
+  await tracker.locator(".bot-matter-row").click();
+  await tracker.locator(".bot-track-events li.is-current").waitFor();
+  const appended=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const request=crypto.randomUUID(),threadId=window.gitState().tasks.at(-1).id;
+    const from=window.calls.length;
+    await rt.send(id,"只看nova和vega就行了",undefined,request);
+    await rt.send(id,"只看nova和vega就行了",undefined,request);
+    return {request,threadId,calls:window.calls.slice(from),tasks:window.gitState().tasks};
+  },git.id);
+  assert.equal(appended.tasks.length,3);
+  assert.equal(appended.tasks.at(-1).id,appended.threadId);
+  assert.equal(appended.tasks.at(-1).request,appended.request);
+  assert.equal(appended.calls.filter(c=>c.cmd==="claim_bot_input" && c.threadId===appended.threadId).length,1);
+  assert.deepEqual(appended.calls.filter(c=>c.botLink || c.cmd==="cancel_turn"),[]);
+  const steer=appended.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===appended.threadId);
+  assert.equal(steer.length,1);
+  assert.match(steer[0].text,/只看nova和vega就行了/);
+  assert.doesNotMatch(steer[0].text,/历史资料|持续运行|任务简报/);
+  await page.waitForFunction(()=>window.gitState().tasks.at(-1)?.phase==="done");
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"已完成");
+  assert.equal(await tracker.locator(".bot-track-events li.is-current").count(),0);
+  assert.doesNotMatch(await tracker.locator(".bot-tracker-scroll").innerText(),/正在由|处理中/);
+  await page.evaluate(()=>sessionStorage.setItem("restore-git","1"));
+  await page.reload({waitUntil:"domcontentloaded"});
+  await installBrain();
+  await page.waitForFunction(async()=>!!(await import("/src/store.ts")).state.settings);
+  const restored=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    rt.select(id);
+    await rt.send(id,"查下上周各仓库的提交行数");
+    const bot=rt.bots().find(b=>b.id===id);
+    return {memory:bot.memory,task:bot.tasks.at(-1),count:bot.tasks.length};
+  },git.id);
+  assert.equal(restored.memory.filter(m=>m.scope==="Git").length,1);
+  assert.equal(restored.count,4);
+  assert.notEqual(restored.task.matter.id,git.task);
+  assert.equal(restored.task.target.model,model);
+  const cli=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const {registerTerminalQueueDispatcher}=await import("/src/terminalPromptQueue.ts");
+    const {terminalApi,getTerminalGroup}=await import("/src/terminalSessions.ts");
+    const {terminalDraftKey,takeSessionDraft}=await import("/src/promptDraft.ts");
+    const threadId=crypto.randomUUID(),turns=[],sent=[];
+    let phase="working";
+    const api=window.__TAURI_INTERNALS__,base=api.invoke;
+    const bot=()=>rt.bots().find(b=>b.id===id);
+    terminalApi.create=async()=>({cliKind:"antigravity"});
+    api.invoke=async(cmd,args={})=>{
+      if(args.threadId===threadId) {
+        if(cmd==="bot_work_status")return {cursor:0,target:{agentKind:"lyra",model:""},terminal:"antigravity"};
+        if(cmd==="get_agy_terminal_turns")return turns;
+        if(cmd==="get_terminal_cli_state")return {phase};
+      }
+      return base(cmd,args);
+    };
+    const dispose=registerTerminalQueueDispatcher(threadId,async(item,steer)=>{
+      sent.push({threadId:item.threadId,text:item.text,steer});
+      return true;
+    });
+    await rt.send(id,"涉及查询的任务，都用42T组做");
+    await rt.send(id,"查一下各项目缓存大小",undefined,threadId);
+    const task=bot().tasks.at(-1);
+    if(task?.id!==threadId || !task?.terminal)throw Error(JSON.stringify([bot().memory,task,bot().lines.at(-1)]));
+    const tab=getTerminalGroup("thread:"+threadId).tabs()[0];
+    await tab.ready;
+    tab.setCliReady(true);
+    const draft=takeSessionDraft(terminalDraftKey(threadId));
+    turns.push({prompt:draft?.text || task.dispatchedText});
+    // A terminal can reconnect after an interruption. Restore its original
+    // live session before the user supplies a narrower scope.
+    phase="idle";
+    tab.setStatus("exited");
+    for(let i=0;i<100 && bot().tasks.at(-1).phase!=="interrupted";i++) await new Promise(r=>setTimeout(r,50));
+    const interrupted=bot().tasks.at(-1).phase;
+    phase="working";
+    tab.setStatus("running");
+    const before=window.calls.length;
+    await rt.send(id,"只看前两个项目");
+    dispose();
+    return {threadId,sent,interrupted,task:bot().tasks.at(-1),calls:window.calls.slice(before),last:bot().lines.at(-1)};
+  },git.id);
+  assert.equal(cli.interrupted,"interrupted");
+  assert.equal(cli.task.id,cli.threadId);
+  assert.equal(cli.task.menuId,"agy1");
+  assert.equal(cli.sent.length,1,JSON.stringify(cli.last));
+  assert.equal(cli.sent[0].steer,true);
+  assert.match(cli.sent[0].text,/只看前两个项目/);
+  assert.deepEqual(cli.calls.filter(c=>c.botLink || c.cmd==="cancel_turn"),[]);
+  console.log("PASS terminal preset reuse sends a single steer to the active CLI");
+  console.log("PASS same-session correction, replay protection and scoped executor choice across reload");
+  console.log("PASS open matter reflects manual cancellation and a new attempt without reopening");
   console.log("PASS natural stop handles queued, disambiguated and replayed requests without cancelling unrelated work");
   console.log("PASS executor choice retains read-only request, project and prerequisite without exposing host notes");
   console.log("PASS independent work with explicit model, conversational model answer, multi-round clarification and stale matter isolation");

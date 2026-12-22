@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { capture } from "../src/bots/memory.ts";
+import { newBot } from "../src/bots/conversation.ts";
 import {
   excludesAntigravity,
   extractReadOnlyClues,
@@ -34,6 +36,35 @@ const baseCtx = (overrides = {}) => ({
   defaultLyraModel: "codebuddy/deepseek-v4.1-flash",
   lightweightModel: "codebuddy/deepseek-v4.1-flash",
   ...overrides,
+});
+
+test("a scoped default wins over Antigravity history and guessed hints but not the user's explicit executor", () => {
+  const bot = newBot({remember:true});
+  const model = "test/deepseek-v4.1-flash-1214/variant/high";
+  capture(bot, "涉及到git的操作，一般用deepseek-v4.1-flash-1214做", "remember");
+  const cwd = "/projects/example";
+  const old = {id:"prev",title:"统计今日提交代码量",target:{agentKind:"lyra",model:""},terminal:"antigravity",menuId:"cli-agy"};
+  const ctx = baseCtx({
+    memory: bot.memory,
+    availableModels: [...availableModels, {value:model}],
+    sessions: [{id:old.id,cwd,terminalThread:true,terminalConfig:{mode:"antigravity",menuItemId:"cli-agy"}}],
+  });
+  for (const input of ["查查看我今天一共提交了多少代码","统计各仓库提交行数","git log","查看未提交的改动","列出分支"]) {
+    const {executor} = resolveWorkExecutor({...ctx,input},cwd,undefined,"反重力");
+    assert.equal(executor.model,model,input);
+    assert.equal(executor.reason,"memory");
+  }
+  assert.equal(resolveWorkExecutor({...ctx,input:"再查一下"},cwd,old).executor.model,model);
+  assert.equal(resolveWorkExecutor({...ctx,input:"这次用 Codex 查 git log"},cwd).executor.terminalMenuId,"cli-codex");
+  for (const input of ["提交表单","查看代码","看下 digital 登录页"]) {
+    assert.equal(resolveWorkExecutor({...ctx,input},cwd).executor.terminalMenuId,"cli-agy",input);
+  }
+  assert.equal(resolveWorkExecutor({...ctx,input:"查 Git 提交",availableModels},cwd).ambiguity.kind,"executor_unmatched");
+  capture(bot, "涉及查询的任务，都用42T组做", "preset");
+  const withPreset = {...ctx,terminalMenuItems:[...cliItems,{id:"other",mode:"antigravity",name:"42 T组"}]};
+  assert.equal(resolveWorkExecutor({...withPreset,input:"统计本周反馈条数"},cwd).executor.terminalMenuId,"other");
+  const active = {id:"ongoing",title:"统计提交量",target:{agentKind:"lyra",model}};
+  assert.equal(resolveWorkExecutor({...withPreset,input:"只统计两个仓库"},cwd,active).executor.model,model);
 });
 
 test("executor inference prioritizes explicit context over memory and history, without false positives", () => {
