@@ -43,7 +43,7 @@ export function projectTerminal(
   );
   if (turn && !last) {
     result.running = false;
-    result.report = { id: index + 1, reason: answer ? "end_turn" : "aborted", answer: answer?.slice(0, 2400) ?? "" };
+    result.report = { id: index + 1, reason: answer ? "end_turn" : "aborted", answer: answer ?? "" };
   } else if (userCancelled) {
     result.running = false;
     result.report = { id: Math.max(task.after + 1, index + 1), answer: "", reason: "cancelled" };
@@ -54,7 +54,8 @@ export function projectTerminal(
     result.running = false;
     result.report = { id: task.after + 1, answer: "失败：终端启动或执行出错，请查看工作会话。", reason: "error" };
   } else if (answer && phase === "idle" && !busy) {
-    result.report = { id: index + 1, reason: "end_turn", answer: answer.slice(0, 2400) };
+    // applyReport extracts the final result and verification after redaction.
+    result.report = { id: index + 1, reason: "end_turn", answer };
   } else if (tab === "exited") {
     result.running = false;
     result.report = { id: task.after + 1, answer: "", reason: "aborted" };

@@ -299,7 +299,7 @@ function Settings(props: { bot?: View; close: () => void; embedded?: boolean }) 
         </Show>
       </div>
     </Show>
-    <Show when={!id}><p class="bot-hint">创建后可随时在右侧「自定义」中切换对话模型；实际任务均会自动派发到新开的独立工作会话。</p></Show>
+    <Show when={!id}><p class="bot-hint">创建后可在右侧「自定义」中切换对话模型。任务在工作会话中执行，补充要求会优先追加到原会话。</p></Show>
     <div class="bot-row bot-form-actions">
       <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{savedTip() ? "已保存 ✓" : (id ? "保存" : "创建")}</button>
       <Show when={!props.embedded && directory().length}><button onClick={close}>返回</button></Show>
@@ -657,7 +657,7 @@ function taskSummaryText(task: Task): string {
   if (task.question) return plainSnippet(task.question);
   if (task.lastReceipt?.result) return plainSnippet(task.lastReceipt.result);
   if (task.attention) return plainSnippet(task.attention);
-  const latestUpdate = task.updates?.findLast(u => u.stage !== "dispatch" && u.text?.trim());
+  const latestUpdate = task.updates?.findLast(u => u.at >= task.started && u.stage !== "dispatch" && u.text?.trim());
   if (latestUpdate) {
     const cleaned = plainSnippet(latestUpdate.text.replace(/^[^\n]+ · [^\n]+\n/, ""));
     if (cleaned && cleaned !== task.title && cleaned !== task.stepTitle) return cleaned;
@@ -770,19 +770,19 @@ function DotRightSidebar(props: {
 
   const openTask = (task: Task) => void openBotTask(props.bot, task, targetScope, desktop).catch(notifyError);
 
-  const renderMatterDetail = (matter: { id: string; title: string; tasks: Task[] }) => {
-    const status = createMemo(() => resolveMatterStatus(props.bot, matter.tasks));
-    const orderedSteps = createMemo(() => matter.tasks.slice().sort((a, b) => a.started - b.started));
+  const renderMatterDetail = (matter: () => ReturnType<typeof matters>[number]) => {
+    const status = createMemo(() => resolveMatterStatus(props.bot, matter().tasks));
+    const orderedSteps = createMemo(() => matter().tasks.slice().sort((a, b) => a.started - b.started));
     const firstStep = () => orderedSteps()[0];
     const latestStep = () => orderedSteps().at(-1)!;
     const latestLinkedStep = () => [...orderedSteps()].reverse().find(s => s.linked);
     const latestTs = () => Math.max(latestStep().completedAt ?? 0, latestStep().started);
     const latestSummary = () => taskSummaryText(latestStep());
     const matterPermissions = createMemo(() =>
-      state.permissions.filter(p => matter.tasks.some(t => t.id === p.threadId)),
+      state.permissions.filter(p => matter().tasks.some(t => t.id === p.threadId)),
     );
     const matterQuestions = createMemo(() =>
-      openQuestions(props.bot).filter(q => matter.tasks.some(t => t.id === q.topicTask)),
+      openQuestions(props.bot).filter(q => matter().tasks.some(t => t.id === q.topicTask)),
     );
     const visibleSteps = createMemo(() => {
       const steps = orderedSteps();
@@ -810,7 +810,7 @@ function DotRightSidebar(props: {
               onClick={() => props.onReply({
                 kind: "task",
                 id: latestStep().id,
-                title: matter.title,
+                title: matter().title,
                 phase: latestStep().phase,
               })}
             ><ReplyIcon /></button>
@@ -835,7 +835,7 @@ function DotRightSidebar(props: {
 
         <div class="bot-tracker-scroll">
           <header class="bot-tracker-goal">
-            <h3>{matter.title}</h3>
+            <h3>{matter().title}</h3>
             <span class={["bot-goal-status", "is-" + status().kind]}>{status().label}</span>
             <Show when={latestSummary()}>
               <p class="bot-goal-summary">
@@ -916,7 +916,7 @@ function DotRightSidebar(props: {
               const isCancelled = () => step.phase === "cancelled";
               const stepHeading = () => {
                 const raw = (step.stepTitle || step.title || "").trim();
-                if (raw && raw !== matter.title) return raw;
+                if (raw && raw !== matter().title) return raw;
                 if (orderedSteps().length === 1) return isRunning() ? "正在独立会话中执行" : phases[step.phase];
                 return raw || phases[step.phase];
               };
@@ -1187,7 +1187,7 @@ function DotRightSidebar(props: {
           </>
         }
       >
-        {matter => renderMatterDetail(matter())}
+        {renderMatterDetail}
       </Show>
     </aside>
   );

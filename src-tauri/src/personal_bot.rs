@@ -914,6 +914,18 @@ fn claim_with_adopt(
     Ok(true)
 }
 
+// The conclusion for a query comes first, but workers put delivery and
+// verification at the end. Keep both within the old IPC budget. Never splice
+// across markup that could contain a private block or a tool invocation.
+fn report_excerpt(answer: &str) -> String {
+    if answer.contains('<') || answer.chars().nth(4400).is_none() {
+        return answer.chars().take(4400).collect();
+    }
+    let start = answer.chars().take(3200).collect::<String>();
+    let end = answer.char_indices().rev().nth(1196).unwrap().0;
+    format!("{start}\n…\n{}", &answer[end..])
+}
+
 // Select just the public answer immediately preceding the first new turn marker.
 // Later manual turns must never be misattributed to this request after restart.
 fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
@@ -938,7 +950,7 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
                 let mut payload = json!({
                     "id": id,
                     "reason": stop_reason,
-                    "answer": answer.chars().take(4400).collect::<String>(),
+                    "answer": report_excerpt(answer),
                 });
                 if !error.is_empty() {
                     payload["error"] = json!(error.chars().take(400).collect::<String>());
@@ -1206,6 +1218,17 @@ mod tests {
             assert_eq!(verify_effort(selection, &target).is_ok(), supported);
         }
         assert!(!config::bot_effort_matches("high", Some("high"), false));
+    }
+
+    #[test]
+    fn long_reports_keep_the_conclusion_and_verification_without_splitting_private_markup() {
+        let answer = format!("结论：12 项\n{}\n结果：已完成\n验证：通过", "明细\n".repeat(2000));
+        let excerpt = report_excerpt(&answer);
+        assert!(excerpt.starts_with("结论：12 项"));
+        assert!(excerpt.ends_with("结果：已完成\n验证：通过"));
+        assert_eq!(excerpt.chars().count(), 4400);
+        let private = format!("{}<think>private</think>", "长".repeat(5000));
+        assert!(!report_excerpt(&private).contains("private"));
     }
 
     #[test]

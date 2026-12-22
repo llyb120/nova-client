@@ -14,6 +14,17 @@ function context(tasks, parent, lines, reads = [], visible = []) {
   }, visible);
 }
 
+test("switching executors after in-session corrections keeps the original request and the narrowed scope", async () => {
+  const parent = step("root",{request:"latest",priorRequests:["root","middle"]});
+  const lines = [user("root","统计提交量"),user("middle","仅统计我本人"),user("latest","只看两个仓库")];
+  const text = await context([parent],parent,lines);
+  assert.match(text,/只看两个仓库[\s\S]*仅统计我本人[\s\S]*统计提交量/);
+  const retry = {...parent,phase:"interrupted",sourceNotes:"旧简报",lastReceipt:{result:"旧结果"}};
+  const retried = await context([retry],retry,lines);
+  assert.match(retried,/统计提交量/);
+  assert.doesNotMatch(retried,/旧简报|旧结果/);
+});
+
 test("an independent worker receives the original goal and intervening corrections from its own matter", async () => {
   const root = step("a", { sourceNotes: "配置文件是 app.json" });
   const parent = step("c", { question: "要保留示例吗？" });

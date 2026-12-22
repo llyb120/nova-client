@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, decide, forget, line, newBot, publicText, remember, stripLiveActionFence, workInput, retireLegacyCoordination, taskMatter, workMatters,
+  appendInput, applyReport, buildDependencyContext, decide, forget, line, newBot, publicText, remember, stripLiveActionFence, workInput, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
 
 import { buildRouting, latestVisibleHumanTurn } from "../src/bots/routing.ts";
@@ -287,7 +287,7 @@ test("ask action, polite action questions, short approvals, trailing prose, and 
   assert.equal(stripLiveActionFence(streaming), "好的，我来安排一个工作会话。");
 });
 
-test("promoted background brain tasks preserve full Markdown reports and surface real errors", () => {
+test("short background lists keep their answers and surface real errors", () => {
   const b = newBot(settings);
   const bg = {
     ...task(),
@@ -313,6 +313,24 @@ test("promoted background brain tasks preserve full Markdown reports and surface
   assert.equal(bgErr.phase, "failed");
   assert.equal(b.lines.at(-1).workUpdate, undefined);
   assert.match(b.lines.at(-1).text, /上游超时/);
+});
+
+test("chat returns the reported total and caveat with a link, dependent work still gets the breakdown", () => {
+  const bot = newBot(settings);
+  const bg = { ...task(), background: true };
+  bot.tasks.push(bg);
+  const table = "| 仓库 | 新增 | 删除 |\n|---|---|---|\n| alpha | 12 | 4 |\n| beta | 10 | 3 |\n| **合计** | 22 | 7 |";
+  const report = "### 分仓统计\n" + table + "\n限制：只含本地分支。";
+  applyReport(bot, bg, { id: 1, reason: "end_turn", answer: report });
+  assert.equal(bot.lines.at(-1).text, "合计 新增 22 删除 7\n限制：只含本地分支。");
+  assert.equal(bot.lines.at(-1).task, bg.id);
+  assert.ok(buildDependencyContext(bot, [bg]).includes(table));
+  const next = { ...task(), id: "b", background: true };
+  bot.tasks.push(next);
+  applyReport(bot, next, { id: 1, reason: "end_turn", answer: "失败：读取超时\n" + table });
+  assert.equal(next.phase, "failed");
+  assert.match(bot.lines.at(-1).text, /读取超时/);
+  assert.doesNotMatch(bot.lines.at(-1).text, /alpha/);
 });
 
 test("short distinctive keyword matches a single linked Bot task title without requiring full 'Bot · ' prefix", () => {

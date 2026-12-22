@@ -117,6 +117,8 @@ export type Task = {
   id: string; title: string; stepTitle?: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
   terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; agyAccountId?: string; attention?: string;
   request: string; after: number; started: number; completedAt?: number; linked: boolean; approval?: boolean;
+  /** Earlier human request IDs when several inputs share a work session. */
+  priorRequests?: string[];
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   matter?: { id: string; title: string };
   // Prerequisite task IDs that must complete (`done`) before this queued task launches.
@@ -131,6 +133,8 @@ export type Task = {
   answeredBy?: string;
   project?: string;
   lastReceipt?: WorkReceipt;
+  /** Host-only source for dependent tasks. The chat bubble contains just the answer. */
+  dependencyResult?: string;
   updates?: { at: number; stage: WorkUpdate; text: string }[];
   question?: string;
 };
@@ -426,7 +430,8 @@ export function buildDependencyContext(bot: Pick<Bot, "tasks" | "lines">, resolv
     const receiptVer = dep.lastReceipt?.verification && !sensitive(dep.lastReceipt.verification) && dep.lastReceipt.verification !== "未报告"
       ? `（验证：${publicText(dep.lastReceipt.verification).trim().slice(0, 180)}）`
       : "";
-    const detail = bgBody || (receiptResult ? receiptResult + receiptVer : "已完成");
+    const detail = (dep.dependencyResult && !sensitive(dep.dependencyResult) && publicText(dep.dependencyResult).slice(0, 2200))
+      || bgBody || (receiptResult ? receiptResult + receiptVer : "已完成");
     blocks.push(`- 前置任务「${title}」（已完成）：\n${detail}`);
   }
   if (!blocks.length) return "";
@@ -464,7 +469,9 @@ export function appendInput(
   const replyTo = options?.replyTo;
   const source = line(bot, "user", input, undefined, requestId, replyTo);
   if (options?.attachmentCount) bot.lines[bot.lines.length - 1].attachmentCount = options.attachmentCount;
-  const captured = capture(bot, input, source);
+  const selected = options && "focus" in options ? options.focus : selectedTask(bot);
+  const current = selected?.id ? bot.tasks.find(t => t.id === selected.id && active(t)) : undefined;
+  const captured = capture(bot, input, source, current ? taskMatter(current).title + " " + (current.stepTitle ?? "") : "");
   if (captured.local || captured.learned) bot.lines[bot.lines.length - 1].preference = true;
   if (captured.local) {
     // Local management does not call a provider, append a worker goal, or
@@ -472,7 +479,6 @@ export function appendInput(
     line(bot, "assistant", captured.local);
     return source;
   }
-  const selected = options && "focus" in options ? options.focus : selectedTask(bot);
   const size = bot.context.reduce((sum, m) => sum + m.content.length, 0);
   let recap: string[] | undefined;
   if (size + input.length > 48000 || bot.context.length >= 128 || bot.changes.length > 8) {
@@ -793,8 +799,8 @@ export function workInput(input: string, brief?: string, acceptance?: string, ba
   const briefBlock = cleanBrief ? `\n\n任务简报（由 Bot 基于前文讨论整理，仅供执行参考）：\n${cleanBrief}` : "";
   const acceptBlock = cleanAcceptance ? `\n验收标准：${cleanAcceptance}` : "";
   return "用户本次任务（仅按原授权执行，保留所有审批）：\n" + input + briefBlock + acceptBlock + history +
-    (background ? "\n\n仅做只读调查。直接给用户完整答案，说明依据或未能核实的部分。需要补充时只回复「待补充：具体问题」。" :
-    "\n\n请将日志留在此工作会话。需要用户补充时请仅回复「待补充：具体问题」。结束时用两行简述「结果：…」或「失败：…」和「验证：实际检查或未验证」，不含密钥或推理。");
+    (background ? "\n\n仅做只读调查。首行用「结论：」加一两句直接回答，包含关键数字、单位和未核实处，统计先说合计。空一行再给完整明细和依据。需要补充时只回复「待补充：具体问题」。" :
+    "\n\n请将细节和日志留在此工作会话。需要用户补充时请仅回复「待补充：具体问题」。结束时用两行简述「结果：一句话说明交付和重要限制」或「失败：原因」和「验证：通过情况或未验证项」，不含密钥或推理。");
 }
 
 export function questionForm(options: string[] = []): AskForm {
@@ -843,7 +849,30 @@ export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string)
   }
   if (phase === "waiting") task.question = publicText(text).slice(0, 360);
   else delete task.question;
-  workUpdate(bot, task, phase, task.title + " · " + phases[phase] + "\n" + text);
+  // The linked matter chip already carries the title below the answer.
+  workUpdate(bot, task, phase, phase === "done" ? text : task.title + " · " + phases[phase] + "\n" + text);
+}
+
+// Prefer the worker's own conclusion. For older workers extract reported totals
+// without adding up possibly overlapping rows or copying the whole report.
+export function workSummary(body: string, limit = 160) {
+  const lines = body.replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g, "").split(/\r?\n/)
+    .map(s => s.trim().replace(/^(?:#{1,6}|[-*])\s+/, "").replace(/\*\*/g, "")).filter(Boolean);
+  const prose = lines.filter(s => !s.startsWith("|"));
+  const label = /^(?:结论|结果|摘要|总结|summary|result)\s*[:：]\s*/i;
+  const lead = prose.findLast(s => label.test(s) && s.replace(label, ""))?.replace(label, "");
+  const total = prose.find(s => /^(?:合计|共计|总计|总共|total)/i.test(s) && /\d/.test(s));
+  const rows = lines.filter(s => s.startsWith("|") && !/^\|[\s:|-]+$/.test(s))
+    .map(s => s.slice(1).replace(/\|$/, "").split("|").map(c => c.trim()));
+  const sum = rows.find(row => /^(?:总计|合计|共计|total)$/i.test(row[0]));
+  const table = sum ? sum.map((c, i) => i && rows[0][i] ? rows[0][i] + " " + c : c).join(" ")
+    : rows.length > 1 && rows.length <= 3 ? rows.slice(1).map(r => r.join(" ")).join("，") : "";
+  const first = prose.find(s => !/[：:]$/.test(s) && !/^(?:明细|详情|报告|执行过程|详细结果)$/.test(s));
+  const main = lead || total || (sum && table) || first || table || "明细已整理在工作会话中。";
+  const risk = prose.find(s => !main.includes(s) && /^(?:风险|限制|阻塞|未核实|未完成|注意|失败|待确认|缺失|验证失败)[：:，\s]/.test(s));
+  const clip = (s: string, max: number) => s.length <= max ? s : s.slice(0, max - 1).trimEnd() + "…";
+  const warning = risk && limit >= 100 ? "\n" + clip(risk, 60) : "";
+  return clip(main, limit - warning.length) + warning;
 }
 
 export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus["report"]>) {
@@ -866,7 +895,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
   } else if (report.reason === "aborted") {
     finish(bot, task, "interrupted", "工作中断，未自动重试。验证未完成。");
   } else if (/^(cancelled|force_cancelled)$/.test(report.reason)) {
-    finish(bot, task, "cancelled", "已停止。验证未完成。");
+    finish(bot, task, "cancelled", "已停止。");
   } else if (report.reason === "end_turn" && question) {
     finish(bot, task, "waiting", question[1].slice(0, 360));
     const ask = bot.lines[bot.lines.length - 1];
@@ -874,12 +903,15 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     ask.askForm = questionForm();
   } else if (task.background) {
     const body = stripLiveActionFence(text).trim();
-    const failed = report.reason !== "end_turn" || !body;
+    const failure = body.match(/^失败[：:][ \t]*(.+)/)?.[1];
+    const failed = report.reason !== "end_turn" || !body || !!failure;
     const errText = report.error ? publicText(report.error).trim().slice(0, 300) : "";
     const phase = failed ? "failed" : "done";
     const summaryLine = failed
-      ? (errText || "后台处理未正常结束，请打开工作会话查看详情。")
-      : (body.split("\n").map(s => s.trim()).find(Boolean) ?? "已完成").slice(0, 320);
+      ? "查询失败，" + workSummary(errText || failure || "请打开工作会话查看详情。", 120)
+      : workSummary(body);
+    if (!failed && body !== summaryLine) task.dependencyResult = body.slice(0, 2200);
+    else delete task.dependencyResult;
     task.lastReceipt = {
       taskId: task.id,
       title: task.title,
@@ -901,7 +933,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     // original question so it cannot be mistaken for a reply to the new one.
     const delayed = bot.lines.findLast(l => l.role === "user")?.id !== task.request;
     const source = bot.lines.find(l => l.id === task.request && l.role === "user");
-    line(bot, "assistant", failed ? summaryLine : truncateMarkdownSafely(body, 3800), failed ? task.id : undefined);
+    line(bot, "assistant", summaryLine, task.id);
     if (!failed) {
       const response = bot.lines[bot.lines.length - 1];
       response.topicTask = task.id;
@@ -910,16 +942,19 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       };
     }
   } else {
-    const failure = text.match(/^失败[：:][ \t]*(.+)/m)?.[1];
+    const plain = text.replace(/\*\*/g, "").replace(/^[ \t]*(?:[-*] |#{1,6} )?/gm, "");
+    const failure = plain.match(/^失败[：:][ \t]*(.+)/m)?.[1];
     const failed = report.reason !== "end_turn" || !text || !!failure;
     const unconfirmed = !task.confirmed && report.reason === "error";
     const result = failed
-      ? failure ?? (unconfirmed ? "执行器未确认模型或推理档，请查看工作会话。" : "执行未正常结束，请查看工作会话。")
-      : text.match(/^结果[：:][ \t]*(.+)/m)?.[1] ?? text.split("\n")[0];
-    const verification = report.reason !== "end_turn" ? "未完成" : text.match(/^验证[：:][ \t]*(.+)/m)?.[1] ?? "未报告";
+      ? failure || (report.error && publicText(report.error)) || (unconfirmed ? "执行器未确认模型或推理档，请查看工作会话。" : "执行未正常结束，请查看工作会话。")
+      : plain.match(/^结果[：:][ \t]*(.+)/m)?.[1] ?? workSummary(text);
+    const verification = report.reason !== "end_turn" ? "未完成" : plain.match(/^验证[：:][ \t]*(.+)/m)?.[1] ?? "未报告";
     const phase = failed ? "failed" : "done";
     const cleanResult = result.slice(0, 420);
-    const cleanVerification = verification.slice(0, 180);
+    // Long lists of commands often end with the only pass/fail statement.
+    const cleanVerification = verification.length <= 180 ? verification
+      : verification.slice(0, 100) + "…" + verification.slice(-79);
     task.lastReceipt = {
       taskId: task.id,
       title: task.title,
@@ -933,6 +968,9 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       summary: `${phases[phase]}：${cleanResult}（验证：${cleanVerification}）`,
       nextStep: failed ? "排查失败原因或补充说明后重试" : undefined,
     });
-    finish(bot, task, phase, cleanResult + "\n验证：" + cleanVerification);
+    const verdict = cleanVerification.length <= 60 ? cleanVerification
+      : cleanVerification.slice(0, 24) + "…" + cleanVerification.slice(-35);
+    const check = verdict === "未报告" || (failed && verdict === "未完成") ? "" : "\n验证：" + verdict;
+    finish(bot, task, phase, workSummary(cleanResult, 120) + check);
   }
 }
