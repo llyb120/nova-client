@@ -30,8 +30,15 @@ import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { isThemePref, type ThemePref } from "./themes";
 import { canStartHistoryTerminal, hostWindowTarget, isHostWindowThread } from "./starlink/windowTabs";
-import { isStarlinkActive, isStarlinkReloading, onStarlinkReconnected } from "./starlink/bridge";
-import { isTauriRuntime } from "./starlink/env";
+import {
+  holdStarlinkResumeSync,
+  isStarlinkActive,
+  isStarlinkReloading,
+  onStarlinkForegroundResumed,
+  onStarlinkReconnected,
+} from "./starlink/bridge";
+import { isTauriRuntime, isWebStarlinkMode } from "./starlink/env";
+import { clearTerminalCliPhase, isRunningTerminalCliPhase, setTerminalCliPhase } from "./terminalCliState";
 import type { AgyTurn, TerminalCliKind } from "./types";
 
 export type { TerminalCliKind };
@@ -941,6 +948,8 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
           if (mirror) {
             if (typeof document !== "undefined" && document.visibilityState === "hidden") {
               tab.needsReattachOnVisible = true;
+              // 后台断流期间把 cliReady 置 false，防止排队消息在未重连 PTY 前误投递。
+              tab.setCliReady(false);
             } else if (tab.attached || isThreadGuardedFromReclaim(tab.threadId)) {
               retryMirroredTerminal(tab);
             } else {
@@ -960,7 +969,10 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
           if (mirror) setMirrorState("missing");
           tab.terminal.options.disableStdin = true;
           tab.terminal.write(`\r\n[进程已退出，退出码 ${event.code ?? "未知"}]\r\n`);
-          if (tab.threadId) resetBriefSentRevision(tab.threadId);
+          if (tab.threadId) {
+            clearTerminalCliPhase(tab.threadId);
+            resetBriefSentRevision(tab.threadId);
+          }
         } else {
           tab.setError(event.message);
         }
@@ -1482,6 +1494,9 @@ export async function closeTerminalTab(
   const tabs = typeof group.peekTabs === "function" ? group.peekTabs() : group.tabs(), index = tabs.indexOf(tab);
   const remaining = tabs.filter(item => !item.disposed);
   group.setTabs(remaining);
+  if (tab.threadId && !remaining.some(item => item.threadId === tab.threadId)) {
+    clearTerminalCliPhase(tab.threadId);
+  }
   if (!remaining.some(item => item.id === group.activeId())) group.setActiveId(remaining[Math.min(index, remaining.length - 1)]?.id ?? "");
   tab.terminal.dispose(); tab.host.remove();
   if (tab.ready) {
@@ -1581,7 +1596,9 @@ export async function sendTerminalInput(
         useBracketedPaste,
         allowEditorFastPath,
       });
-      if (outcome === "sent") return ready();
+      // `outcome === "sent"` 表示目标机 `terminal_write_prompt` 已成功返回；
+      // 即使并发重连递增了 `attachGen`，也不应误判发送失败导致队列重复或跳项。
+      if (outcome === "sent") return true;
       if (outcome === "error") return false;
     }
     const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
@@ -2306,23 +2323,38 @@ function findTerminalTabById(sessionId: string): TerminalTab | undefined {
   return undefined;
 }
 
-/** Starlink 断线重连后把运行中的标签重新挂回目标机 PTY，并回放历史输出。 */
-function reattachRunningTerminals(): void {
+/** Starlink 断线重连后把运行中的标签重新挂回目标机 PTY，并回放历史输出与 CLI 实时阶段。 */
+function reattachRunningTerminals(): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
   for (const group of groups.values()) {
     for (const tab of group.peekTabs()) {
       if (tab.disposed || !tab.ready) continue;
       if (tab.mirror) {
         if (!untrack(tab.mirrorState) || tab.attached || isThreadGuardedFromReclaim(tab.threadId)) {
           retryMirroredTerminal(tab);
+          const nextReady = (tab as { ready?: Promise<void> }).ready;
+          if (nextReady) {
+            const targetTab = tab;
+            tasks.push(
+              nextReady
+                .then(() => {
+                  if (targetTab.threadId && targetTab.cliKind && !targetTab.disposed && untrack(targetTab.status) === "running") {
+                    return syncInitialCliReady(targetTab.threadId, targetTab, { forceQuery: true });
+                  }
+                })
+                .catch(() => {}),
+            );
+          }
         }
         continue;
       }
       if (untrack(tab.status) !== "running") continue;
+      if (tab.cliKind) tab.setCliReady(false);
       const channel = new Channel<TerminalEvent>();
       tab.bindTerminalChannel(channel, { resetOnFirstChunk: true });
       // 连续两次重连时，旧请求的回调不能影响已由新 channel 接手的标签。
       const gen = tab.attachGen;
-      void terminalApi
+      const attachTask = terminalApi
         .attach(tab.id, channel)
         .then((info) => {
           if (tab.disposed || gen !== tab.attachGen) return;
@@ -2339,18 +2371,31 @@ function reattachRunningTerminals(): void {
           if (info.altScreen && !tab.altScreen) tab.setAltScreen(true);
           tab.syncReattachedSize(info.cols, info.rows);
           tab.requestReuseRedraw();
+          if (tab.threadId && tab.cliKind) {
+            return syncInitialCliReady(tab.threadId, tab, { forceQuery: true });
+          }
         })
         .catch((error) => {
           if (tab.disposed || gen !== tab.attachGen) return;
           // 瞬态错误（重连中/超时）只保留 running，等下一次重连；只有后端明确说会话没了才判 exited。
-          if (!isTerminalGoneError(error)) return;
+          if (!isTerminalGoneError(error)) {
+            if (tab.threadId && tab.cliKind) {
+              return syncInitialCliReady(tab.threadId, tab, { forceQuery: true });
+            }
+            return;
+          }
           tab.setCliReady(false);
           tab.setStatus("exited");
           tab.terminal.options.disableStdin = true;
           tab.terminal.write("\r\n[进程已退出]\r\n");
+          if (tab.threadId) clearTerminalCliPhase(tab.threadId);
         });
+      tasks.push(attachTask);
     }
   }
+  const combined = tasks.length > 0 ? Promise.allSettled(tasks).then(() => {}) : Promise.resolve();
+  if (tasks.length > 0) holdStarlinkResumeSync(combined);
+  return combined;
 }
 
 /** 只有后端明确表示会话不存在/已关闭/已退出时，才把标签永久标成 exited。 */
@@ -2380,22 +2425,69 @@ function markTabCliReadyAfterIdleSettle(tab: TerminalTab): void {
     });
 }
 
-function syncInitialCliReady(threadId: string, tab: TerminalTab): void {
-  if (!tab.cliKind || tab.disposed || untrack(tab.cliReady) || typeof api.getTerminalCliState !== "function") {
-    return;
+function syncInitialCliReady(
+  threadId: string,
+  tab: TerminalTab,
+  options?: { forceQuery?: boolean },
+): Promise<void> {
+  if (
+    !tab.cliKind ||
+    tab.disposed ||
+    (!options?.forceQuery && untrack(tab.cliReady)) ||
+    typeof api.getTerminalCliState !== "function"
+  ) {
+    return Promise.resolve();
   }
   const gen = tab.attachGen;
-  void api.getTerminalCliState(threadId, tab.id)
+  return api.getTerminalCliState(threadId, tab.id)
     .then((live) => {
-      if (!live || tab.disposed || gen !== tab.attachGen || untrack(tab.cliReady)) return;
+      if (!live || tab.disposed || gen !== tab.attachGen) return;
       const phase = live.phase;
-      if (phase === "working" || phase === "tool_use" || phase === "reviewing") {
+      // 必须先写入跨视图 CLI 运行态，再放开 cliReady；否则未挂载视图的队列会在工作态立刻抢发下一条。
+      setTerminalCliPhase(threadId, phase);
+      if (untrack(tab.cliReady)) return;
+      if (isRunningTerminalCliPhase(phase)) {
         tab.setCliReady(true);
       } else if (phase === "idle") {
         markTabCliReadyAfterIdleSettle(tab);
       }
     })
     .catch(() => {});
+}
+
+function syncTerminalsOnForegroundResume(): Promise<void> {
+  if (!isStarlinkActive()) return Promise.resolve();
+  const tasks: Promise<unknown>[] = [];
+  for (const group of groups.values()) {
+    for (const tab of group.peekTabs()) {
+      if (tab.disposed || !tab.ready) continue;
+      if (
+        tab.mirror &&
+        (tab.attached || isThreadGuardedFromReclaim(tab.threadId)) &&
+        (tab.needsReattachOnVisible || untrack(tab.mirrorState) === "offline")
+      ) {
+        retryMirroredTerminal(tab);
+        const nextReady = (tab as { ready?: Promise<void> }).ready;
+        if (nextReady) {
+          const targetTab = tab;
+          tasks.push(
+            nextReady
+              .then(() => {
+                if (targetTab.threadId && targetTab.cliKind && !targetTab.disposed && untrack(targetTab.status) === "running") {
+                  return syncInitialCliReady(targetTab.threadId, targetTab, { forceQuery: true });
+                }
+              })
+              .catch(() => {}),
+          );
+        }
+      } else if (tab.cliKind && tab.threadId && untrack(tab.status) === "running") {
+        tasks.push(syncInitialCliReady(tab.threadId, tab, { forceQuery: true }));
+      }
+    }
+  }
+  const combined = tasks.length > 0 ? Promise.allSettled(tasks).then(() => {}) : Promise.resolve();
+  if (tasks.length > 0) holdStarlinkResumeSync(combined);
+  return combined;
 }
 
 if (typeof window !== "undefined") {
@@ -2418,9 +2510,12 @@ if (typeof window !== "undefined") {
     }).catch(() => {});
     void listen<{ threadId: string; sessionId: string; state: string }>("terminal:agy-state", (event) => {
       const tab = findTerminalTabById(event.payload.sessionId);
-      if (!tab || tab.disposed || untrack(tab.cliReady)) return;
+      if (!tab || tab.disposed) return;
       const phase = event.payload.state;
-      if (phase === "working" || phase === "tool_use" || phase === "reviewing") {
+      // 持续把所有受管 CLI 的实时阶段同步到全局信号，即使视图未挂载或 cliReady 已置位。
+      setTerminalCliPhase(event.payload.threadId || tab.threadId, phase);
+      if (untrack(tab.cliReady)) return;
+      if (isRunningTerminalCliPhase(phase)) {
         tab.setCliReady(true);
         return;
       }
@@ -2436,6 +2531,7 @@ if (typeof window !== "undefined") {
   }, TERMINAL_RECLAIM_INTERVAL_MS);
   try {
     onStarlinkReconnected(reattachRunningTerminals);
+    onStarlinkForegroundResumed(syncTerminalsOnForegroundResume);
   } catch {
     // 非 Starlink 环境忽略
   }
@@ -2443,16 +2539,10 @@ if (typeof window !== "undefined") {
   const resumeMirroredTerminalsOnForeground = () => {
     if (!terminalPageHidden) return;
     terminalPageHidden = false;
-    if (!isStarlinkActive()) return;
-    for (const group of groups.values()) {
-      for (const tab of group.peekTabs()) {
-        if (tab.disposed || !tab.mirror || !tab.ready) continue;
-        if (!tab.attached && !isThreadGuardedFromReclaim(tab.threadId)) continue;
-        if (tab.needsReattachOnVisible || untrack(tab.mirrorState) === "offline") {
-          retryMirroredTerminal(tab);
-        }
-      }
-    }
+    // Web Starlink 由 webClient 探活确认后通过 onStarlinkForegroundResumed / onStarlinkReconnected 统一恢复，
+    // 避免刚切回前台就向可能半开的旧 WebSocket 发 attach RPC。
+    if (!isStarlinkActive() || isWebStarlinkMode()) return;
+    void syncTerminalsOnForegroundResume();
   };
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {

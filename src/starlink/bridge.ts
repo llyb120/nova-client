@@ -71,23 +71,104 @@ export const EMPTY_STATUS: StarlinkStatus = {
 
 const [starlinkStatus, setStarlinkStatus] = createSignal<StarlinkStatus>(EMPTY_STATUS);
 const [webAutoConnectError, setWebAutoConnectError] = createSignal<string | null>(null);
+const [starlinkLivenessProbing, setStarlinkLivenessProbing] = createSignal(false);
+const [starlinkPageFrozen, setStarlinkPageFrozen] = createSignal(false);
+const [starlinkInitialSyncPending, setStarlinkInitialSyncPending] = createSignal(false);
+const [starlinkResumeSyncCount, setStarlinkResumeSyncCount] = createSignal(0);
 export { starlinkStatus, webAutoConnectError };
 
 export function isStarlinkActive(): boolean {
   return starlinkStatus().active;
 }
 
-const reconnectHandlers = new Set<(sameTarget: boolean) => void>();
+const reconnectHandlers = new Set<(sameTarget: boolean) => unknown>();
+const foregroundResumedHandlers = new Set<() => unknown>();
 
 let starlinkReloading = false;
+
+const STARLINK_SYNC_GUARD_MAX_MS = 8_000;
+
+/**
+ * 登记一次 Starlink 断线重连 / 后台切回后的状态对账任务：
+ * 对账完成前暂停自动队列投递，避免基于过期 running 状态误发后续消息。
+ */
+export function holdStarlinkResumeSync(work: Promise<unknown>, timeoutMs = STARLINK_SYNC_GUARD_MAX_MS): void {
+  setStarlinkResumeSyncCount((n) => n + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (timer !== undefined) clearTimeout(timer);
+    setStarlinkResumeSyncCount((n) => Math.max(0, n - 1));
+  };
+  const timer = setTimeout(release, Math.max(200, timeoutMs));
+  void Promise.resolve(work).then(release, release);
+}
+
+function runWithResumeSyncBatch(run: () => void): void {
+  setStarlinkResumeSyncCount((n) => n + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    setStarlinkResumeSyncCount((n) => Math.max(0, n - 1));
+  };
+  try {
+    run();
+  } finally {
+    // 放行一个微任务，保证回调内同步或 microtask 登记的 holdStarlinkResumeSync 已递增计数。
+    queueMicrotask(release);
+  }
+}
+
+/** Web Starlink 首屏初始化完成（refreshThreads 返回）后解除启动期队列阻塞。 */
+export function markStarlinkInitialSyncReady(): void {
+  setStarlinkInitialSyncPending(false);
+}
+
+/**
+ * 响应式闸门：当前是否允许队列自动向目标机投递消息。
+ * 本地原生桌面模式恒为 true；Starlink 激活时，在断线重连、后台冻结、切回前台探活或状态对账期间返回 false。
+ */
+export function isStarlinkQueueDispatchReady(): boolean {
+  const status = starlinkStatus();
+  if (!status.active) return true;
+  if (status.state !== "connected") return false;
+  if (starlinkInitialSyncPending()) return false;
+  if (starlinkPageFrozen()) return false;
+  if (starlinkLivenessProbing()) return false;
+  if (starlinkResumeSyncCount() > 0) return false;
+  return true;
+}
+
+/** Web Starlink 后台标签页发送队列前主动探活，避免向手机半开死连接投递导致状态不明。 */
+export function verifyStarlinkDispatchConnection(): Promise<boolean> {
+  if (!isWebStarlinkMode() || !starlinkStatus().active) return Promise.resolve(true);
+  return webStarlinkClient.verifyConnectionAlive();
+}
+
+/** 判断错误是否由 Starlink 传输层在发送前拦截（100% 未在目标机执行，可等重连后自动重试）。 */
+export function isStarlinkTransientNotSentError(error: unknown): boolean {
+  const text = String((error as { message?: string } | undefined)?.message ?? error ?? "");
+  return /Starlink 正在重连中，未在目标机执行|Starlink 未连接|连接已取消/.test(text);
+}
 
 /**
  * 断线重连恢复后回调：重连期间漏掉的事件（事件订阅、文件列表、会话增量）需要主动补。
  * 只在「之前不是 connected、现在变成 connected」时触发，首次连接不算。
  */
-export function onStarlinkReconnected(cb: (sameTarget: boolean) => void): () => void {
+export function onStarlinkReconnected(cb: (sameTarget: boolean) => unknown): () => void {
   reconnectHandlers.add(cb);
   return () => reconnectHandlers.delete(cb);
+}
+
+/**
+ * Web Starlink 从后台切回前台且确认现有 WebSocket 仍然存活（未触发断线重连）时回调，
+ * 用于主动拉齐后台期间可能延迟或丢失的会话运行态与终端状态。
+ */
+export function onStarlinkForegroundResumed(cb: () => unknown): () => void {
+  foregroundResumedHandlers.add(cb);
+  return () => foregroundResumedHandlers.delete(cb);
 }
 
 // Web 模式下的本机事件总线（给 starlink:* 等不走远端的事件监听使用）。
@@ -117,22 +198,50 @@ export function emitLocalWebEvent(event: string, payload?: unknown): void {
   }
 }
 
+function triggerForegroundResumed(): void {
+  runWithResumeSyncBatch(() => {
+    for (const handler of [...foregroundResumedHandlers]) {
+      try {
+        const res = handler();
+        if (res && typeof (res as Promise<unknown>).then === "function") {
+          holdStarlinkResumeSync(res as Promise<unknown>);
+        }
+      } catch (error) {
+        console.error("[starlink] 前台恢复回调失败", error);
+      }
+    }
+  });
+}
+
 function mergeStatus(payload: Partial<StarlinkStatus> | null | undefined): StarlinkStatus {
   const prev = starlinkStatus();
   const next = { ...prev, ...(payload ?? {}) };
   next.host = { ...EMPTY_HOST, ...(payload?.host ?? prev.host) };
+  const reconnected = prev.active && prev.state !== "connected" && next.active && next.state === "connected";
+  if (reconnected) {
+    const sameTarget = !!prev.targetId && prev.targetId === next.targetId && prev.server === next.server;
+    // 先挂上对账闸门再把状态置为 connected，防止队列在重连瞬间抢跑于 refreshThreads 之前。
+    runWithResumeSyncBatch(() => {
+      setStarlinkStatus(next);
+      if (isWebStarlinkMode()) {
+        emitLocalWebEvent("starlink:state", next);
+      }
+      for (const handler of [...reconnectHandlers]) {
+        try {
+          const res = handler(sameTarget);
+          if (res && typeof (res as Promise<unknown>).then === "function") {
+            holdStarlinkResumeSync(res as Promise<unknown>);
+          }
+        } catch (error) {
+          console.error("[starlink] 重连回调失败", error);
+        }
+      }
+    });
+    return next;
+  }
   setStarlinkStatus(next);
   if (isWebStarlinkMode()) {
     emitLocalWebEvent("starlink:state", next);
-  }
-  if (prev.active && prev.state !== "connected" && next.active && next.state === "connected") {
-    for (const handler of [...reconnectHandlers]) {
-      try {
-        handler(!!prev.targetId && prev.targetId === next.targetId && prev.server === next.server);
-      } catch (error) {
-        console.error("[starlink] 重连回调失败", error);
-      }
-    }
   }
   return next;
 }
@@ -418,8 +527,12 @@ export async function initStarlinkBridge(): Promise<boolean> {
     scrubLaunchTokenFromUrl();
     if (!isCookieAuthWebHost()) return false;
     installWebAssetBridge();
+    setStarlinkInitialSyncPending(true);
     webStarlinkClient.onStatusChange((status) => mergeStatus(status));
     webStarlinkClient.onRemoteEvent((entry) => dispatchRemoteEvent(entry));
+    webStarlinkClient.onLivenessChange((probing) => setStarlinkLivenessProbing(probing));
+    webStarlinkClient.onPageFrozenChange((frozen) => setStarlinkPageFrozen(frozen));
+    webStarlinkClient.onForegroundAlive(() => triggerForegroundResumed());
     try {
       const status = await webStarlinkClient.connect(deriveWebStarlinkBaseUrl(location.origin, location.pathname));
       if (status.targetId) isolateLocalStorage(status.targetId);
@@ -427,6 +540,7 @@ export async function initStarlinkBridge(): Promise<boolean> {
       await followHostWindow();
       return true;
     } catch (error) {
+      setStarlinkInitialSyncPending(false);
       setWebAutoConnectError(error instanceof Error ? error.message : String(error));
       return false;
     }

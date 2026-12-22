@@ -8,7 +8,13 @@ import { LruMap } from "./lruMap";
 import { displayHistory, mergeHistoryPage, mergeHistoryTail, type DisplayHistory } from "./threadHistoryPaging";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
 import { hostWindowTabs, hostWindowTarget } from "./starlink/windowTabs";
-import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
+import {
+  holdStarlinkResumeSync,
+  isStarlinkActive,
+  markStarlinkInitialSyncReady,
+  onStarlinkForegroundResumed,
+  onStarlinkReconnected,
+} from "./starlink/bridge";
 import { isWebStarlinkMode } from "./starlink/env";
 import {
   closeTerminalGroup,
@@ -5425,14 +5431,37 @@ export async function initStore() {
       else reloadPaneThread(id);
     }
     void api.getSettings().then(applySettingsFromBackend).catch(() => {});
-    void refreshThreads().catch(() => {});
+    const threadsSync = refreshThreads().catch(() => {});
+    holdStarlinkResumeSync(threadsSync);
     void refreshProjects().catch(() => {});
     void refreshRoamingFolders().catch(() => {});
     void refreshCodexAccounts().catch(() => {});
+    return threadsSync;
+  });
+
+  // Web Starlink 切后台再切回前台、且底层 WebSocket 经 starlink_ping 确认存活时，
+  // 同样主动拉齐线程运行态与可见会话，避免后台期间漏收状态事件导致队列误发。
+  onStarlinkForegroundResumed(() => {
+    reportActivity(true);
+    const visible = visibleThreadIdsForReport() ?? (state.currentId ? [state.currentId] : []);
+    for (const id of visible) {
+      if (isPendingThreadId(id)) continue;
+      const isTerminal = !!state.threads.find((thread) => thread.id === id)?.terminalThread;
+      if (isTerminal) continue;
+      if (state.currentId === id) void openThread(id, { viewOnly: true, refreshVisible: true });
+      else reloadPaneThread(id);
+    }
+    const threadsSync = refreshThreads().catch(() => {});
+    holdStarlinkResumeSync(threadsSync);
+    return threadsSync;
   });
 
   // 会话/项目列表也是快的本地读取；升级重启后的会话恢复依赖 threads 已就绪，故这里 await 等它俩。
-  await Promise.all([refreshThreads(), refreshProjects()]);
+  try {
+    await Promise.all([refreshThreads(), refreshProjects()]);
+  } finally {
+    markStarlinkInitialSyncReady();
+  }
 
   // agent 连接状态与日志：getStatus 可能因 prewarm 抢连接锁而慢，单独异步拉取，绝不能再放进上面
   // 的关键路径阻塞 settings/团队状态/会话列表。

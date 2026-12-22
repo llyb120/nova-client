@@ -103,8 +103,16 @@ import {
   unregisterCurrentSessionActions,
 } from "../sessionTabsStore";
 import "./HtmlTurn.css";
-import { isStarlinkActive, onStarlinkReconnected } from "../starlink/bridge";
+import {
+  holdStarlinkResumeSync,
+  isStarlinkActive,
+  isStarlinkQueueDispatchReady,
+  onStarlinkForegroundResumed,
+  onStarlinkReconnected,
+} from "../starlink/bridge";
+import { isWebStarlinkMode } from "../starlink/env";
 import { hostWindowTarget } from "../starlink/windowTabs";
+import { setTerminalCliPhase } from "../terminalCliState";
 import WorkspaceTerminal, { confirmRemoteStart, RemoteTerminalNotice, type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
 
@@ -367,6 +375,13 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       optimisticStaleTimer = undefined;
       if (disposedView || untrack(() => props.threadId) !== tid) return;
       if (isRunningAgyPhase(untrack(agyPhase)) || untrack(() => !!state.running[tid])) return;
+      // Web Starlink 切后台或正在重连/探活/对账时，绝不因定时到期误清乐观态而提前放行队列。
+      if (
+        !untrack(isStarlinkQueueDispatchReady) ||
+        (isWebStarlinkMode() && typeof document !== "undefined" && document.visibilityState === "hidden")
+      ) {
+        return;
+      }
       const pending = reconcileOptimisticTurns(
         untrack(agyTurns),
         untrack(optimisticByThread)[tid] ?? [],
@@ -382,6 +397,10 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
             : Promise.resolve(null),
         ]);
         if (disposedView || untrack(() => props.threadId) !== tid) return;
+        // 两次远端查询均失败（如连接刚中断）时无法确认目标机状态：保留乐观占位，绝不误判空闲。
+        if (freshTurns === null && freshState === null) {
+          return;
+        }
         if (freshTurns) {
           setAgyTurns(freshTurns);
           setTurnsLoadedThreadId(tid);
@@ -393,6 +412,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           livePhase === "tool_use" ||
           livePhase === "reviewing"
         ) {
+          setTerminalCliPhase(tid, livePhase);
           setPhaseSessionId(tab?.id);
           setAgyPhase(livePhase);
           clearOptimisticTimers();
@@ -428,10 +448,10 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   useMobileDismiss(() => isFocused() && isCliSession() && showTerminal() && pipMode() === "expanded",
     () => setPipMode("pip"), "content");
 
-  const syncCliPhaseFromBackend = (tid: string, tab: TerminalTab | undefined, isCancelled?: () => boolean) => {
-    if (!tab || tab.status() !== "running") return;
+  const syncCliPhaseFromBackend = (tid: string, tab: TerminalTab | undefined, isCancelled?: () => boolean): Promise<void> => {
+    if (!tab || tab.status() !== "running") return Promise.resolve();
     const revision = phaseRevision;
-    void api.getTerminalCliState(tid, tab.id)
+    return api.getTerminalCliState(tid, tab.id)
       .then((runtime) => {
         if (
           disposedView ||
@@ -464,6 +484,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           return;
         }
         if (phase === "idle" || phase === "working" || phase === "tool_use" || phase === "reviewing" || phase === "error") {
+          setTerminalCliPhase(tid, phase);
           if (isRunningAgyPhase(phase)) {
             clearOptimisticTimers();
             tab.setCliReady?.(true);
@@ -577,12 +598,12 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     },
   );
 
-  const refreshCliTurns = (tid: string, opts?: { silent?: boolean }) => {
+  const refreshCliTurns = (tid: string, opts?: { silent?: boolean }): Promise<void> => {
     if (!opts?.silent) {
       setTurnsLoadedThreadId((prev) => (prev === tid ? prev : null));
     }
     const seq = ++turnRequestSeq;
-    void api.getAgyTerminalTurns(tid)
+    return api.getAgyTerminalTurns(tid)
       .then((turns) => {
         if (disposedView || seq !== turnRequestSeq || untrack(() => props.threadId) !== tid) return;
         setAgyTurns(turns);
@@ -614,18 +635,21 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       });
   };
 
-  const refreshLiveCliSnapshot = (syncThreads: boolean) => {
-    if (disposedView) return;
+  const refreshLiveCliSnapshot = (syncThreads: boolean): Promise<void> => {
+    if (disposedView) return Promise.resolve();
     const tid = untrack(() => props.threadId);
-    if (!tid || !untrack(isCliSession)) return;
-    refreshCliTurns(tid, { silent: true });
+    if (!tid || !untrack(isCliSession)) return Promise.resolve();
+    const tasks: Promise<unknown>[] = [
+      refreshCliTurns(tid, { silent: true }),
+      syncCliPhaseFromBackend(tid, untrack(activeTerminalTab)),
+    ];
     if (untrack(isAgySession)) {
       refreshCliSwarm(tid, { silent: true });
     }
-    syncCliPhaseFromBackend(tid, untrack(activeTerminalTab));
     if (syncThreads) {
-      void refreshThreads().catch(() => {});
+      tasks.push(refreshThreads().catch(() => {}));
     }
+    return Promise.allSettled(tasks).then(() => {});
   };
 
   createEffect(
@@ -805,15 +829,26 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       .catch(() => {});
     const offReconnect = onStarlinkReconnected(() => {
       if (disposed) return;
-      refreshLiveCliSnapshot(false);
+      const work = refreshLiveCliSnapshot(false);
+      holdStarlinkResumeSync(work);
+      return work;
+    });
+    const offForegroundResumed = onStarlinkForegroundResumed(() => {
+      if (disposed) return;
+      const work = refreshLiveCliSnapshot(false);
+      holdStarlinkResumeSync(work);
+      return work;
     });
     let wasHidden = false;
     let lastResumeRefreshAt = 0;
     const triggerForegroundRefresh = () => {
+      // Web Starlink 切回前台统一由 webClient 探活后经 onStarlinkForegroundResumed / onStarlinkReconnected 触发，
+      // 避免抢在半开连接检测完成前发远端快照请求。
+      if (isWebStarlinkMode()) return;
       const now = Date.now();
       if (now - lastResumeRefreshAt < 400) return;
       lastResumeRefreshAt = now;
-      if (isStarlinkActive()) refreshLiveCliSnapshot(true);
+      if (isStarlinkActive()) void refreshLiveCliSnapshot(true);
     };
     const onVisibilityChange = () => {
       if (disposed) return;
@@ -840,6 +875,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     return () => {
       disposed = true;
       offReconnect();
+      offForegroundResumed();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
@@ -980,14 +1016,20 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   const currentQueueHeld = () => terminalQueueHeldThreadIds().has(props.threadId);
 
   let lastBusyThreadId = untrack(() => props.threadId);
+  let lastActuallyRunning = untrack(isActuallyRunning);
   createEffect(
-    () => [props.threadId, isActuallyRunning() || hasPendingOptimistic() || isAgyStarting()] as const,
-    ([tid, busy]) => {
+    () => [props.threadId, isActuallyRunning(), isActuallyRunning() || hasPendingOptimistic() || isAgyStarting()] as const,
+    ([tid, actuallyRunning, busy]) => {
       if (lastBusyThreadId && lastBusyThreadId !== tid) {
         setTerminalQueueViewBusy(lastBusyThreadId, false, { preservePendingStart: true });
+        lastActuallyRunning = false;
       }
+      // 仅当真实运行态从 true 回落到 false 时才允许连带清掉 pendingStart；
+      // 乐观消息刚被 agyTurns 折叠、而 agyPhase 尚未切到 working 时必须保留 pendingStart，避免抢发下一条。
+      const preservePendingStart = !busy && !lastActuallyRunning;
       lastBusyThreadId = tid;
-      setTerminalQueueViewBusy(tid, busy);
+      lastActuallyRunning = actuallyRunning;
+      setTerminalQueueViewBusy(tid, busy, preservePendingStart ? { preservePendingStart: true } : undefined);
     },
   );
   onCleanup(() => {

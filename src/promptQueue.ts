@@ -1,6 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import { createEffect, createRoot, createSignal, untrack } from "solid-js";
 import { api } from "./ipc";
+import { loadPersistedPromptQueue, savePersistedPromptQueue } from "./promptQueueStorage";
+import {
+  isStarlinkQueueDispatchReady,
+  isStarlinkTransientNotSentError,
+  verifyStarlinkDispatchConnection,
+} from "./starlink/bridge";
+import { isWebStarlinkMode } from "./starlink/env";
 import { sendPrompt, sendPromptTo, setPromptQueuedThreads, state } from "./store";
 import type { PromptImage } from "./types";
 
@@ -12,11 +19,69 @@ export type QueuedPrompt = {
   images: PromptImage[];
 };
 
-const [queuedPrompts, setQueuedPrompts] = createSignal<QueuedPrompt[]>([]);
+const PROMPT_QUEUE_STORAGE_KEY = "fd:promptQueue:v1";
+
+function shouldPersistPromptQueue(): boolean {
+  return isWebStarlinkMode();
+}
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+const initialHydrated = shouldPersistPromptQueue()
+  ? loadPersistedPromptQueue(PROMPT_QUEUE_STORAGE_KEY)
+  : { items: [] as QueuedPrompt[], heldThreadIds: new Set<string>(), failedIds: new Set<string>() };
+
+const [queuedPrompts, setQueuedPrompts] = createSignal<QueuedPrompt[]>(initialHydrated.items);
 const [dispatchingQueueIds, setDispatchingQueueIds] = createSignal<Set<string>>(new Set());
-const [failedQueueIds, setFailedQueueIds] = createSignal<Set<string>>(new Set());
+const [failedQueueIds, setFailedQueueIds] = createSignal<Set<string>>(initialHydrated.failedIds);
 /** 用户主动停止后挂起自动投递，队列保留供手动发送或撤回。 */
-const [queueHeldThreadIds, setQueueHeldThreadIds] = createSignal<Set<string>>(new Set());
+const [queueHeldThreadIds, setQueueHeldThreadIds] = createSignal<Set<string>>(initialHydrated.heldThreadIds);
+/** 遇到发送前瞬态断线错误时的短暂退避锁，防止状态尚未同步到 reconnecting 时紧循环重试。 */
+const [transientCooldownThreads, setTransientCooldownThreads] = createSignal<Set<string>>(new Set());
+const transientCooldownTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function setTransientCooldown(threadId: string, ms = 400): void {
+  const prev = transientCooldownTimers.get(threadId);
+  if (prev !== undefined) clearTimeout(prev);
+  setTransientCooldownThreads((ids) => {
+    if (ids.has(threadId)) return ids;
+    const next = new Set(ids);
+    next.add(threadId);
+    return next;
+  });
+  const timer = setTimeout(() => {
+    transientCooldownTimers.delete(threadId);
+    setTransientCooldownThreads((ids) => {
+      if (!ids.has(threadId)) return ids;
+      const next = new Set(ids);
+      next.delete(threadId);
+      return next;
+    });
+  }, ms);
+  transientCooldownTimers.set(threadId, timer);
+}
+
+function clearTransientCooldown(threadId?: string): void {
+  if (threadId) {
+    const timer = transientCooldownTimers.get(threadId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      transientCooldownTimers.delete(threadId);
+    }
+    setTransientCooldownThreads((ids) => {
+      if (!ids.has(threadId)) return ids;
+      const next = new Set(ids);
+      next.delete(threadId);
+      return next;
+    });
+    return;
+  }
+  for (const timer of transientCooldownTimers.values()) clearTimeout(timer);
+  transientCooldownTimers.clear();
+  setTransientCooldownThreads((ids) => (ids.size === 0 ? ids : new Set<string>()));
+}
 
 export { queuedPrompts, dispatchingQueueIds, failedQueueIds, queueHeldThreadIds };
 
@@ -128,6 +193,17 @@ export function dropQueuedPromptsMatching(
 }
 
 const inFlight = new Set<string>();
+const transmittingIds = new Set<string>();
+
+function persistPromptQueueNow(): void {
+  if (!shouldPersistPromptQueue()) return;
+  savePersistedPromptQueue(PROMPT_QUEUE_STORAGE_KEY, {
+    items: untrack(queuedPrompts),
+    heldThreadIds: [...untrack(queueHeldThreadIds)],
+    failedIds: [...untrack(failedQueueIds)],
+    inFlightIds: [...transmittingIds],
+  });
+}
 
 function threadSupportsSteer(threadId: string): boolean {
   const kind = untrack(() =>
@@ -138,28 +214,50 @@ function threadSupportsSteer(threadId: string): boolean {
   return kind === undefined || kind === "lyra";
 }
 
-export async function dispatchQueuedPrompt(item: QueuedPrompt, steerNow = false) {
+export async function dispatchQueuedPrompt(
+  item: QueuedPrompt,
+  steerNow = false,
+  options?: { auto?: boolean },
+) {
   if (inFlight.has(item.id)) return;
+  const isAuto = options?.auto === true;
+  if (isAuto && !untrack(isStarlinkQueueDispatchReady)) return;
   if (steerNow && untrack(() => state.running[item.threadId]) && !threadSupportsSteer(item.threadId)) {
     return;
   }
   // 同步锁不依赖下一次响应式 flush，防止同一帧内重复投递。
   inFlight.add(item.id);
-  // 用户主动发送或恢复队列后，允许后续条目在回合结束后继续自动投递。
-  releasePromptQueue(item.threadId);
-  setFailedQueueIds((ids) => {
-    if (!ids.has(item.id)) return ids;
-    const next = new Set(ids);
-    next.delete(item.id);
-    return next;
-  });
-  setDispatchingQueueIds((ids) => new Set(ids).add(item.id));
+  let promptSendStarted = false;
   try {
+    if (isAuto && isWebStarlinkMode() && isDocumentHidden()) {
+      const alive = await verifyStarlinkDispatchConnection();
+      if (!alive || !untrack(isStarlinkQueueDispatchReady)) return;
+      const stillQueued = untrack(queuedPrompts).some((queued) => queued.id === item.id);
+      if (
+        !stillQueued ||
+        untrack(queueHeldThreadIds).has(item.threadId) ||
+        untrack(() => !!state.running[item.threadId])
+      ) {
+        return;
+      }
+    }
+    // 用户主动发送或恢复队列后，允许后续条目在回合结束后继续自动投递。
+    releasePromptQueue(item.threadId);
+    setFailedQueueIds((ids) => {
+      if (!ids.has(item.id)) return ids;
+      const next = new Set(ids);
+      next.delete(item.id);
+      return next;
+    });
+    setDispatchingQueueIds((ids) => new Set(ids).add(item.id));
     const hasMore = untrack(() => queuedPrompts()).some(
       (queued) => queued.threadId === item.threadId && queued.id !== item.id,
     );
     // 必须先更新后端标记再发下一轮，避免最后一轮仍被当作队列中间轮次。
     await api.setPromptQueuePending(item.threadId, hasMore);
+    promptSendStarted = true;
+    transmittingIds.add(item.id);
+    persistPromptQueueNow();
     if (steerNow && untrack(() => state.currentId) === item.threadId) {
       await sendPrompt(item.text, item.images);
     } else {
@@ -168,10 +266,21 @@ export async function dispatchQueuedPrompt(item: QueuedPrompt, steerNow = false)
     setQueuedPrompts((items) => items.filter((queued) => queued.id !== item.id));
   } catch (error) {
     console.error("发送排队提示词失败", error);
-    setFailedQueueIds((ids) => new Set(ids).add(item.id));
+    const notSent =
+      isStarlinkTransientNotSentError(error) ||
+      (!promptSendStarted && !untrack(isStarlinkQueueDispatchReady));
+    if (notSent) {
+      setTransientCooldown(item.threadId);
+    } else {
+      setFailedQueueIds((ids) => new Set(ids).add(item.id));
+    }
   } finally {
     inFlight.delete(item.id);
+    if (transmittingIds.delete(item.id)) {
+      persistPromptQueueNow();
+    }
     setDispatchingQueueIds((ids) => {
+      if (!ids.has(item.id)) return ids;
       const next = new Set(ids);
       next.delete(item.id);
       return next;
@@ -182,31 +291,58 @@ export async function dispatchQueuedPrompt(item: QueuedPrompt, steerNow = false)
 /** 任意会话回合结束后按 FIFO 自动投递；不依赖 Composer 是否挂载或是否为前台会话。 */
 function startPromptQueueDispatcher() {
   createRoot(() => {
+    // Web Starlink 持久化排队项，避免手机后台杀页/重载后丢失尚未发送的队列消息。
+    createEffect(() => {
+      const items = queuedPrompts();
+      const held = queueHeldThreadIds();
+      const failed = failedQueueIds();
+      return { items, held, failed };
+    }, ({ items, held, failed }) => {
+      if (!shouldPersistPromptQueue()) return;
+      savePersistedPromptQueue(PROMPT_QUEUE_STORAGE_KEY, {
+        items,
+        heldThreadIds: [...held],
+        failedIds: [...failed],
+        inFlightIds: [...transmittingIds],
+      });
+    });
+
     // 队列占位镜像进 store：回合结束到下一条自动投递之间的空档，任务链仍算未结束。
-    // 挂起的队列不占位（用户已主动停下）。
+    // 挂起的队列与队首已失败阻塞的队列不占位（不会继续自动投递）。
     createEffect(() => {
       const held = queueHeldThreadIds();
-      // 发送失败的条目不会再自动投递，不能继续占着「有待发条目」的位：否则它所在的
-      // 任务链会被永久当作未结束（unfinished 只认队列里有待发条目的会话）。
       const failed = failedQueueIds();
+      const blockedThreads = new Set<string>();
       const ids = new Set<string>();
       for (const item of queuedPrompts()) {
-        if (!held.has(item.threadId) && !failed.has(item.id)) ids.add(item.threadId);
+        if (held.has(item.threadId) || blockedThreads.has(item.threadId)) continue;
+        if (failed.has(item.id)) {
+          blockedThreads.add(item.threadId);
+          continue;
+        }
+        ids.add(item.threadId);
       }
       return ids;
     }, ids => untrack(() => setPromptQueuedThreads(ids)));
+    createEffect(() => isStarlinkQueueDispatchReady(), (ready, prevReady) => {
+      if (ready && prevReady === false) {
+        untrack(() => clearTransientCooldown());
+      }
+    });
     createEffect(() => {
+      if (!isStarlinkQueueDispatchReady()) return [];
       const items = queuedPrompts();
       const held = queueHeldThreadIds();
       const dispatching = dispatchingQueueIds();
       const failed = failedQueueIds();
+      const cooling = transientCooldownThreads();
       const seenThreads = new Set<string>();
       const ready: QueuedPrompt[] = [];
 
       for (const item of items) {
         if (seenThreads.has(item.threadId)) continue;
-        // 挂起/运行中：本会话后面的条目都先别动。
-        if (held.has(item.threadId) || state.running[item.threadId]) {
+        // 挂起/运行中/瞬态退避中：本会话后面的条目都先别动。
+        if (held.has(item.threadId) || state.running[item.threadId] || cooling.has(item.threadId)) {
           seenThreads.add(item.threadId);
           continue;
         }
@@ -216,15 +352,18 @@ function startPromptQueueDispatcher() {
           seenThreads.add(item.threadId);
           continue;
         }
-        // 失败的条目允许跳过，避免后续队列永久卡住。
-        if (failed.has(item.id)) continue;
+        // 队首失败时阻塞同会话后续条目，严格保序，避免跳过失败项乱序发送。
+        if (failed.has(item.id)) {
+          seenThreads.add(item.threadId);
+          continue;
+        }
         seenThreads.add(item.threadId);
         ready.push(item);
       }
       return ready;
     }, ready => {
       untrack(() => {
-        for (const item of ready) void dispatchQueuedPrompt(item);
+        for (const item of ready) void dispatchQueuedPrompt(item, false, { auto: true });
       });
     });
   });

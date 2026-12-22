@@ -737,3 +737,264 @@ test("background auto-send dispatches initial CLI draft after switching away bef
     mod.flush();
   }
 });
+
+let webStarlinkTerminalFixtureSeq = 0;
+
+async function loadWebStarlinkTerminalQueueFixture({ storageMap, initialReady = true, initialPhase = "idle" }) {
+  const instanceId = ++webStarlinkTerminalFixtureSeq;
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  let visibility = "visible";
+  const docListeners = new Map();
+  const localStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); },
+  };
+  globalThis.window = { localStorage };
+  globalThis.document = {
+    get visibilityState() { return visibility; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of [...(docListeners.get(type) ?? [])]) fn({});
+    },
+  };
+
+  const res = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      loader: "ts",
+      contents: `
+        export const __fixtureInstance = ${instanceId};
+        export * from './src/terminalPromptQueue';
+        export { setTerminalCliPhase, isTerminalCliPhaseBusy, clearTerminalCliPhase } from './src/terminalCliState';
+        export { state, setState } from './src/store';
+        export { setLiveCliPhase, getCliStateCalls } from './src/ipc';
+        export { sentInputs, setFakeTabState, setSendInputResult } from './src/terminalSessions';
+        export { setReady, setVerifyAlive, verifyCalls } from './src/starlink/bridge';
+        export { flush } from 'solid-js';
+      `,
+    },
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "esm",
+    conditions: ["browser", "development"],
+    plugins: [
+      {
+        name: "web-starlink-terminal-queue-fixture",
+        setup(builder) {
+          builder.onResolve(
+            { filter: /^(?:\.\/store|\.\/ipc|\.\/terminalSessions|\.\/agyTerminalPrompt|\.\/orchestrator|\.\/starlink\/bridge|\.\/starlink\/env)$/ },
+            ({ path }) => ({ path, namespace: "fixture" }),
+          );
+          builder.onResolve({ filter: /^\.\/src\/store$/ }, () => ({ path: "./store", namespace: "fixture" }));
+          builder.onResolve({ filter: /^\.\/src\/ipc$/ }, () => ({ path: "./ipc", namespace: "fixture" }));
+          builder.onResolve({ filter: /^\.\/src\/terminalSessions$/ }, () => ({ path: "./terminalSessions", namespace: "fixture" }));
+          builder.onResolve({ filter: /^\.\/src\/starlink\/bridge$/ }, () => ({ path: "./starlink/bridge", namespace: "fixture" }));
+          builder.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({
+            loader: "js",
+            resolveDir: process.cwd(),
+            contents: {
+              "./store": `
+                import { createStore } from 'solid-js';
+                export const [state, setState] = createStore({ running: {}, threads: [] });
+              `,
+              "./ipc": `
+                let livePhase = ${JSON.stringify(initialPhase)};
+                export const getCliStateCalls = [];
+                export function setLiveCliPhase(phase) { livePhase = phase; }
+                export const api = {
+                  setPromptQueuePending: async () => {},
+                  saveTerminalAttachments: async () => [],
+                  getTerminalCliState: async (tid, sid) => {
+                    getCliStateCalls.push({ tid, sid, phase: livePhase });
+                    return livePhase ? { phase: livePhase } : null;
+                  },
+                };
+              `,
+              "./terminalSessions": `
+                import { createSignal } from 'solid-js';
+                const [status, setStatus] = createSignal('running');
+                const [cliReady, setCliReady] = createSignal(true);
+                const [error, setError] = createSignal('');
+                const fakeTab = {
+                  id: 'tab-sl-1',
+                  disposed: false,
+                  mirror: true,
+                  needsReattachOnVisible: false,
+                  allowInitialAutoSend: false,
+                  status,
+                  error,
+                  terminal: { options: { disableStdin: false } },
+                  cliKind: 'antigravity',
+                  cliReady,
+                  setCliReady,
+                };
+                export const sentInputs = [];
+                let sendOk = true;
+                export function setSendInputResult(ok) { sendOk = ok; }
+                export function setFakeTabState(patch) {
+                  if ('status' in patch) setStatus(patch.status);
+                  if ('cliReady' in patch) setCliReady(patch.cliReady);
+                  if ('error' in patch) setError(patch.error);
+                  if ('needsReattachOnVisible' in patch) fakeTab.needsReattachOnVisible = patch.needsReattachOnVisible;
+                  if ('cliKind' in patch) fakeTab.cliKind = patch.cliKind;
+                }
+                export function getTerminalGroup() {
+                  return { tabs: () => [fakeTab] };
+                }
+                export async function sendTerminalInput(_tab, payload, options) {
+                  sentInputs.push({ payload, options });
+                  return sendOk;
+                }
+                export function registerTerminalReclaimGuard() { return () => {}; }
+              `,
+              "./agyTerminalPrompt": `
+                export const formatTerminalPromptWithPaths = (t) => t.trim();
+                export const partitionAgyAttachmentPaths = () => ({ nativeImagePaths: [], fallbackPaths: [] });
+                export const formatAgyPromptAfterImagePaste = (t) => t.trim();
+                export const isAgySlashUiCommand = () => false;
+              `,
+              "./orchestrator": `
+                export async function prepareTerminalPromptWithDelegateBrief(_tid, payload) {
+                  return { payload, injected: false, commit: () => {}, rollback: () => {} };
+                }
+                export function resetBriefSentRevision() {}
+              `,
+              "./starlink/env": `export const isWebStarlinkMode = () => true;`,
+              "./starlink/bridge": `
+                import { createSignal } from 'solid-js';
+                const [ready, setReady] = createSignal(${initialReady ? "true" : "false"});
+                let verifyAlive = true;
+                export const verifyCalls = [];
+                export { setReady };
+                export const setVerifyAlive = (v) => { verifyAlive = v; };
+                export const isStarlinkQueueDispatchReady = () => ready();
+                export const verifyStarlinkDispatchConnection = async () => {
+                  verifyCalls.push(Date.now());
+                  return verifyAlive;
+                };
+                export const isStarlinkTransientNotSentError = (error) =>
+                  /Starlink 正在重连中，未在目标机执行|Starlink 未连接|连接已取消/.test(String(error?.message ?? error ?? ''));
+              `,
+            }[path],
+          }));
+        },
+      },
+    ],
+  });
+
+  const fixtureMod = await import(
+    `data:text/javascript;base64,${Buffer.from(res.outputFiles[0].text).toString("base64")}`
+  );
+  return {
+    mod: fixtureMod,
+    setVisibility(next) {
+      visibility = next;
+      globalThis.document.dispatch("visibilitychange");
+    },
+    cleanup() {
+      if (prevWindow === undefined) delete globalThis.window; else globalThis.window = prevWindow;
+      if (prevDocument === undefined) delete globalThis.document; else globalThis.document = prevDocument;
+    },
+  };
+}
+
+test("web starlink terminal queue never bursts on expired pendingStart during background/resume, respects cli working phase, preserves FIFO on failure, and persists across reload", async () => {
+  const storageMap = new Map();
+  const f1 = await loadWebStarlinkTerminalQueueFixture({ storageMap, initialReady: true, initialPhase: "working" });
+  const tid = "sl-term-1";
+  try {
+    const m = f1.mod;
+    // 1. M1 just dispatched and started a short 60ms pendingStart timer; browser switches to background before running=true arrives.
+    m.setState((s) => { s.running[tid] = false; });
+    m.markTerminalPromptDispatched(tid, 60);
+    m.enqueueTerminalPrompt(tid, "term-msg-2", [], "stq-2");
+    m.enqueueTerminalPrompt(tid, "term-msg-3", [], "stq-3");
+    m.flush();
+
+    f1.setVisibility("hidden");
+    // Wait past the 60ms pendingStart timeout while backgrounded: MUST NOT expire blindly or dump stq-2!
+    await new Promise((r) => setTimeout(r, 110));
+    m.flush();
+    await new Promise(setImmediate);
+    assert.equal(m.sentInputs.length, 0, "pendingStart must not expire while Web Starlink is hidden");
+    assert.equal(m.isTerminalPromptPendingStart(tid), true);
+
+    // 2. Return to foreground while Starlink is probing/reconnecting (ready=false): STILL must not dump stq-2!
+    m.setReady(false);
+    f1.setVisibility("visible");
+    m.flush();
+    await new Promise(setImmediate);
+    assert.equal(m.sentInputs.length, 0);
+
+    // 3. Starlink finishes resume sync (ready=true), but Host getTerminalCliState reports phase='working' -> cliBusy takes over, stq-2 still waits!
+    m.setReady(true);
+    m.flush();
+    await new Promise((r) => setTimeout(r, 40));
+    m.flush();
+    assert.equal(m.getCliStateCalls.length >= 1, true);
+    assert.equal(m.isTerminalCliPhaseBusy(tid), true);
+    assert.equal(m.sentInputs.length, 0, "working CLI phase from backend must keep stq-2 queued");
+    assert.deepEqual(m.terminalQueuedPrompts().map((i) => i.id), ["stq-2", "stq-3"]);
+
+    // 4. Even if tab was detached while hidden (needsReattachOnVisible=true & cliReady=false) when phase becomes idle, MUST NOT dispatch until reattached!
+    m.setFakeTabState({ needsReattachOnVisible: true, cliReady: false });
+    m.setTerminalCliPhase(tid, "idle");
+    m.flush();
+    await new Promise(setImmediate);
+    assert.equal(m.sentInputs.length, 0, "tab needing reattach must not accept queued dispatch");
+
+    // 5. Tab reattached, but stq-2 fails -> stq-2 stays failed AND blocks stq-3 (never skips ahead!).
+    m.setSendInputResult(false);
+    m.setFakeTabState({ needsReattachOnVisible: false, cliReady: true });
+    m.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(m.terminalQueueFailedIds().has("stq-2"), true);
+    assert.deepEqual(m.sentInputs.map((x) => x.payload), ["term-msg-2"]);
+    assert.deepEqual(m.terminalQueuedPrompts().map((i) => i.id), ["stq-2", "stq-3"]);
+
+    // 6. Retry stq-2 succeeds -> stq-2 removed, stq-3 stays queued & persisted in localStorage!
+    m.setSendInputResult(true);
+    m.setLiveCliPhase("working");
+    const ok = await m.dispatchTerminalQueuedPrompt(m.terminalQueuedPrompts()[0], false);
+    m.flush();
+    assert.equal(ok, true);
+    assert.deepEqual(m.terminalQueuedPrompts().map((i) => i.id), ["stq-3"]);
+  } finally {
+    f1.cleanup();
+  }
+
+  // 7. Simulate mobile browser reloading the tab -> stq-3 hydrates intact and waits for sync + idle CLI!
+  const f2 = await loadWebStarlinkTerminalQueueFixture({ storageMap, initialReady: false, initialPhase: "working" });
+  try {
+    const m2 = f2.mod;
+    assert.deepEqual(m2.terminalQueuedPrompts().map((i) => i.id), ["stq-3"]);
+    m2.setFakeTabState({ cliReady: false });
+    // Simulate syncInitialCliReady seeing working BEFORE cliReady flips true.
+    m2.setTerminalCliPhase(tid, "working");
+    m2.setFakeTabState({ cliReady: true });
+    m2.setReady(true);
+    m2.flush();
+    await new Promise(setImmediate);
+    assert.equal(m2.sentInputs.length, 0, "cliReady flipping true during working phase must not dispatch stq-3");
+
+    // Host finishes working -> idle -> stq-3 dispatches cleanly!
+    m2.setTerminalCliPhase(tid, "idle");
+    m2.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.deepEqual(m2.sentInputs.map((x) => x.payload), ["term-msg-3"]);
+    assert.equal(m2.terminalQueuedPrompts().length, 0);
+  } finally {
+    f2.cleanup();
+  }
+});

@@ -926,3 +926,69 @@ test("attachment normalization sniffs mobile image magic bytes and repairs exten
   assert.equal(dottedAtt.name, "IMG.2026.12.20.png");
   assert.equal(dottedAtt.data, Buffer.from(pngBytes).toString("base64"));
 });
+
+test("mobile foreground liveness probe ignores stale buffered events and orders foregroundAlive before probing=false", { timeout: 5000 }, async t => {
+  const { window, document } = installMockMobileLifecycle(t);
+  const sockets = [];
+  let replyToPing = false;
+  const client = new mod.WebStarlinkClient(() => {
+    const ws = {
+      sent: [],
+      readyState: 1,
+      closed: false,
+      send(data) {
+        const frame = JSON.parse(data);
+        this.sent.push(frame);
+        if (frame.op === "invoke" && frame.cmd === "starlink_ping" && replyToPing) {
+          queueMicrotask(() => ws.onmessage?.({
+            data: JSON.stringify({ op: "invoke.res", id: frame.id, ok: true, kind: "json", data: "true" }),
+          }));
+        }
+      },
+      close() { this.closed = true; this.readyState = 3; },
+    };
+    sockets.push(ws);
+    queueMicrotask(() => ws.onmessage?.({ data: JSON.stringify({ op: "ready", targetId: "mobile-host" }) }));
+    return ws;
+  }, { livenessTimeoutMs: 60 });
+  t.after(() => client.disconnect());
+  await client.connect("https://relay.test");
+
+  const timeline = [];
+  client.onPageFrozenChange((frozen) => timeline.push(`frozen:${frozen}`));
+  client.onLivenessChange((probing) => timeline.push(`probing:${probing}`));
+  client.onForegroundAlive(() => timeline.push("foregroundAlive"));
+
+  // 1) Half-open socket: stale buffered acp:turn event arriving during probe must NOT falsely confirm liveness.
+  window.dispatch("pagehide");
+  assert.equal(timeline.at(-1), "frozen:true");
+  const reconnected = new Promise(resolve => client.onStatusChange(status => {
+    if (status.state === "connected" && sockets.length >= 2) resolve();
+  }));
+  window.dispatch("pageshow", { persisted: true });
+  assert.equal(client.isLivenessProbing(), true);
+  // Stale buffered RX event while TX is dead:
+  sockets[0].onmessage?.({ data: JSON.stringify({ op: "event", event: "acp:turn", id: 1, payload: { running: false } }) });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(client.isLivenessProbing(), true, "stale event frame must not clear liveness probe");
+  assert.equal(timeline.includes("foregroundAlive"), false);
+  await reconnected;
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[0].closed, true);
+
+  // 2) Healthy socket: ping succeeds -> foregroundAlive fires BEFORE probing:false (eliminating sync race gap).
+  timeline.length = 0;
+  replyToPing = true;
+  document.setVisibility("hidden");
+  document.dispatch("visibilitychange");
+  document.setVisibility("visible");
+  document.dispatch("visibilitychange");
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.deepEqual(timeline, ["probing:true", "foregroundAlive", "probing:false"]);
+
+  // 3) Background verifyConnectionAlive() confirms live socket and returns false when socket hangs.
+  assert.equal(await client.verifyConnectionAlive(), true);
+  replyToPing = false;
+  assert.equal(await client.verifyConnectionAlive(), false);
+  assert.equal(sockets.length, 3);
+});

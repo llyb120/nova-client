@@ -17,7 +17,19 @@ import {
   takeSessionDraft,
   terminalDraftKey,
 } from "./promptDraft";
+import { loadPersistedPromptQueue, savePersistedPromptQueue } from "./promptQueueStorage";
+import {
+  isStarlinkQueueDispatchReady,
+  isStarlinkTransientNotSentError,
+  verifyStarlinkDispatchConnection,
+} from "./starlink/bridge";
+import { isWebStarlinkMode } from "./starlink/env";
 import { state } from "./store";
+import {
+  isRunningTerminalCliPhase,
+  isTerminalCliPhaseBusy,
+  setTerminalCliPhase,
+} from "./terminalCliState";
 import { getTerminalGroup, registerTerminalReclaimGuard, sendTerminalInput, type TerminalTab } from "./terminalSessions";
 import type { PromptImage } from "./types";
 
@@ -34,11 +46,71 @@ export type TerminalQueueDispatcher = (
   steerNow: boolean,
 ) => Promise<boolean>;
 
-const [terminalQueuedPrompts, setTerminalQueuedPrompts] = createSignal<TerminalQueuedPrompt[]>([]);
+const TERMINAL_QUEUE_STORAGE_KEY = "fd:terminalPromptQueue:v1";
+
+function shouldPersistTerminalQueue(): boolean {
+  return isWebStarlinkMode();
+}
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+const initialHydrated = shouldPersistTerminalQueue()
+  ? loadPersistedPromptQueue(TERMINAL_QUEUE_STORAGE_KEY)
+  : { items: [] as TerminalQueuedPrompt[], heldThreadIds: new Set<string>(), failedIds: new Set<string>() };
+
+const [terminalQueuedPrompts, setTerminalQueuedPrompts] = createSignal<TerminalQueuedPrompt[]>(initialHydrated.items);
 const [terminalQueueDispatchingIds, setTerminalQueueDispatchingIds] = createSignal<Set<string>>(new Set());
-const [terminalQueueFailedIds, setTerminalQueueFailedIds] = createSignal<Set<string>>(new Set());
+const [terminalQueueFailedIds, setTerminalQueueFailedIds] = createSignal<Set<string>>(initialHydrated.failedIds);
 /** 用户主动停止后挂起自动投递，队列保留供手动发送、引导或撤回。 */
-const [terminalQueueHeldThreadIds, setTerminalQueueHeldThreadIds] = createSignal<Set<string>>(new Set());
+const [terminalQueueHeldThreadIds, setTerminalQueueHeldThreadIds] = createSignal<Set<string>>(initialHydrated.heldThreadIds);
+/** 页面可见性信号：Web Starlink 从后台切回前台时驱动延后复核 pendingStart。 */
+const [pageVisible, setPageVisible] = createSignal(!isDocumentHidden());
+/** 遇到发送前瞬态断线错误时的短暂退避锁，防止状态尚未同步到 reconnecting 时紧循环重试。 */
+const [terminalTransientCooldownThreads, setTerminalTransientCooldownThreads] = createSignal<Set<string>>(new Set());
+const terminalTransientCooldownTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function setTerminalTransientCooldown(threadId: string, ms = 400): void {
+  const prev = terminalTransientCooldownTimers.get(threadId);
+  if (prev !== undefined) clearTimeout(prev);
+  setTerminalTransientCooldownThreads((ids) => {
+    if (ids.has(threadId)) return ids;
+    const next = new Set(ids);
+    next.add(threadId);
+    return next;
+  });
+  const timer = setTimeout(() => {
+    terminalTransientCooldownTimers.delete(threadId);
+    setTerminalTransientCooldownThreads((ids) => {
+      if (!ids.has(threadId)) return ids;
+      const next = new Set(ids);
+      next.delete(threadId);
+      return next;
+    });
+  }, ms);
+  terminalTransientCooldownTimers.set(threadId, timer);
+}
+
+function clearTerminalTransientCooldown(threadId?: string): void {
+  if (threadId) {
+    const timer = terminalTransientCooldownTimers.get(threadId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      terminalTransientCooldownTimers.delete(threadId);
+    }
+    setTerminalTransientCooldownThreads((ids) => {
+      if (!ids.has(threadId)) return ids;
+      const next = new Set(ids);
+      next.delete(threadId);
+      return next;
+    });
+    return;
+  }
+  for (const timer of terminalTransientCooldownTimers.values()) clearTimeout(timer);
+  terminalTransientCooldownTimers.clear();
+  setTerminalTransientCooldownThreads((ids) => (ids.size === 0 ? ids : new Set<string>()));
+}
 /** 前台视图刚乐观发送或正在运行中的线程集合，防止后端running未同步前连发下一条。 */
 const [terminalQueueBusyThreads, setTerminalQueueBusyThreads] = createSignal<Set<string>>(new Set());
 /** 刚向终端提交了一条提示词、正在等待后端 running 置位的线程集合（跨视图切换保留，并带超时自愈）。 */
@@ -60,9 +132,28 @@ export {
 
 const viewDispatchers = new Map<string, TerminalQueueDispatcher>();
 const inFlight = new Set<string>();
+const transmittingIds = new Set<string>();
 const autoSendInFlight = new Set<string>();
 const pendingStartTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingStartSeq = new Map<string, number>();
+const deferredPendingStartChecks = new Set<string>();
 export const TERMINAL_QUEUE_PENDING_START_MS = 4000;
+
+function persistTerminalQueueNow(): void {
+  if (!shouldPersistTerminalQueue()) return;
+  savePersistedPromptQueue(TERMINAL_QUEUE_STORAGE_KEY, {
+    items: untrack(terminalQueuedPrompts),
+    heldThreadIds: [...untrack(terminalQueueHeldThreadIds)],
+    failedIds: [...untrack(terminalQueueFailedIds)],
+    inFlightIds: [...transmittingIds],
+  });
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    setPageVisible(document.visibilityState !== "hidden");
+  });
+}
 
 onSessionDraftChange(() => {
   setTerminalAutoDraftVersion((v) => v + 1);
@@ -75,6 +166,8 @@ export function isTerminalPromptPendingStart(threadId: string | null | undefined
 
 export function clearTerminalPromptDispatched(threadId: string | null | undefined): void {
   if (!threadId) return;
+  pendingStartSeq.set(threadId, (pendingStartSeq.get(threadId) ?? 0) + 1);
+  deferredPendingStartChecks.delete(threadId);
   const timer = pendingStartTimers.get(threadId);
   if (timer !== undefined) {
     clearTimeout(timer);
@@ -88,11 +181,55 @@ export function clearTerminalPromptDispatched(threadId: string | null | undefine
   });
 }
 
+function finalizePendingStartCheck(threadId: string, seq: number): void {
+  if (pendingStartSeq.get(threadId) !== seq) return;
+  if (untrack(() => !!state.running[threadId] || isTerminalCliPhaseBusy(threadId))) {
+    clearTerminalPromptDispatched(threadId);
+    return;
+  }
+  // Web Starlink 切后台或正处于断线重连 / 探活 / 对账阶段时，绝不盲目超时放开锁，
+  // 否则切回前台第一帧过期定时器会直接把下一条排队消息灌进仍在执行中的 CLI。
+  if (!untrack(isStarlinkQueueDispatchReady) || (isWebStarlinkMode() && isDocumentHidden())) {
+    deferredPendingStartChecks.add(threadId);
+    return;
+  }
+  const tab = untrack(() => getTerminalGroup(`thread:${threadId}`).tabs()[0]);
+  const getCliState = (api as { getTerminalCliState?: (tid: string, sid?: string) => Promise<{ phase?: string } | null> })
+    .getTerminalCliState;
+  if (tab?.cliKind && !tab.disposed && typeof getCliState === "function") {
+    void getCliState(threadId, tab.id)
+      .then((live) => {
+        if (pendingStartSeq.get(threadId) !== seq) return;
+        if (live?.phase) {
+          setTerminalCliPhase(threadId, live.phase);
+          if (isRunningTerminalCliPhase(live.phase)) {
+            clearTerminalPromptDispatched(threadId);
+            return;
+          }
+        }
+        clearTerminalPromptDispatched(threadId);
+      })
+      .catch(() => {
+        if (pendingStartSeq.get(threadId) !== seq) return;
+        if (!untrack(isStarlinkQueueDispatchReady)) {
+          deferredPendingStartChecks.add(threadId);
+          return;
+        }
+        clearTerminalPromptDispatched(threadId);
+      });
+    return;
+  }
+  clearTerminalPromptDispatched(threadId);
+}
+
 export function markTerminalPromptDispatched(
   threadId: string | null | undefined,
   timeoutMs = TERMINAL_QUEUE_PENDING_START_MS,
 ): void {
   if (!threadId) return;
+  const seq = (pendingStartSeq.get(threadId) ?? 0) + 1;
+  pendingStartSeq.set(threadId, seq);
+  deferredPendingStartChecks.delete(threadId);
   const prevTimer = pendingStartTimers.get(threadId);
   if (prevTimer !== undefined) clearTimeout(prevTimer);
   setTerminalQueuePendingStartThreads((ids) => {
@@ -103,12 +240,7 @@ export function markTerminalPromptDispatched(
   });
   const timer = setTimeout(() => {
     pendingStartTimers.delete(threadId);
-    setTerminalQueuePendingStartThreads((ids) => {
-      if (!ids.has(threadId)) return ids;
-      const next = new Set(ids);
-      next.delete(threadId);
-      return next;
-    });
+    finalizePendingStartCheck(threadId, seq);
   }, Math.max(50, timeoutMs));
   pendingStartTimers.set(threadId, timer);
 }
@@ -480,29 +612,70 @@ async function dispatchBackgroundAutoSendDraft(threadId: string): Promise<boolea
 export async function dispatchTerminalQueuedPrompt(
   item: TerminalQueuedPrompt,
   steerNow = false,
+  options?: { auto?: boolean },
 ): Promise<boolean> {
   if (inFlight.has(item.id)) return false;
+  const isAuto = options?.auto === true;
+  if (isAuto && !untrack(isStarlinkQueueDispatchReady)) return false;
   inFlight.add(item.id);
-  releaseTerminalPromptQueue(item.threadId);
-  setTerminalQueueFailedIds((ids) => {
-    if (!ids.has(item.id)) return ids;
-    const next = new Set(ids);
-    next.delete(item.id);
-    return next;
-  });
-  setTerminalQueueDispatchingIds((ids) => new Set(ids).add(item.id));
+  let enteredTransmit = false;
   try {
+    if (isAuto && isWebStarlinkMode() && isDocumentHidden()) {
+      const alive = await verifyStarlinkDispatchConnection();
+      if (!alive || !untrack(isStarlinkQueueDispatchReady)) return false;
+      const stillQueued = untrack(terminalQueuedPrompts).some((queued) => queued.id === item.id);
+      if (
+        !stillQueued ||
+        untrack(terminalQueueHeldThreadIds).has(item.threadId) ||
+        untrack(() => !!state.running[item.threadId]) ||
+        untrack(terminalQueueBusyThreads).has(item.threadId) ||
+        untrack(terminalQueuePendingStartThreads).has(item.threadId) ||
+        untrack(() => isTerminalCliPhaseBusy(item.threadId))
+      ) {
+        return false;
+      }
+      const tab = untrack(() => getTerminalGroup(`thread:${item.threadId}`).tabs()[0]);
+      if (
+        !tab ||
+        tab.disposed ||
+        tab.needsReattachOnVisible ||
+        untrack(tab.status) !== "running" ||
+        (tab.cliKind && tab.cliReady && !untrack(tab.cliReady))
+      ) {
+        return false;
+      }
+    }
+    releaseTerminalPromptQueue(item.threadId);
+    setTerminalQueueFailedIds((ids) => {
+      if (!ids.has(item.id)) return ids;
+      const next = new Set(ids);
+      next.delete(item.id);
+      return next;
+    });
+    setTerminalQueueDispatchingIds((ids) => new Set(ids).add(item.id));
     const hasMore = untrack(terminalQueuedPrompts).some(
       (queued) => queued.threadId === item.threadId && queued.id !== item.id,
     );
     void api.setPromptQueuePending(item.threadId, hasMore);
     const dispatcher = viewDispatchers.get(item.threadId);
     const wasRunning = untrack(() => !!state.running[item.threadId]);
+    enteredTransmit = true;
+    transmittingIds.add(item.id);
+    persistTerminalQueueNow();
     const ok = dispatcher
       ? await dispatcher(item, steerNow)
       : await fallbackDispatchTerminalItem(item, steerNow);
     if (!ok) {
-      setTerminalQueueFailedIds((ids) => new Set(ids).add(item.id));
+      const tab = untrack(() => getTerminalGroup(`thread:${item.threadId}`).tabs()[0]);
+      const tabError = tab?.error ? untrack(tab.error) : "";
+      const blockedBeforeSend =
+        !untrack(isStarlinkQueueDispatchReady) &&
+        (isStarlinkTransientNotSentError(tabError) || !tab || tab.disposed || untrack(tab.status) !== "running");
+      if (blockedBeforeSend) {
+        setTerminalTransientCooldown(item.threadId);
+      } else {
+        setTerminalQueueFailedIds((ids) => new Set(ids).add(item.id));
+      }
       void api.setPromptQueuePending(item.threadId, true);
       return false;
     }
@@ -514,12 +687,23 @@ export async function dispatchTerminalQueuedPrompt(
     return true;
   } catch (error) {
     console.error("发送终端排队提示词失败", error);
-    setTerminalQueueFailedIds((ids) => new Set(ids).add(item.id));
+    const notSent =
+      isStarlinkTransientNotSentError(error) ||
+      (!enteredTransmit && !untrack(isStarlinkQueueDispatchReady));
+    if (notSent) {
+      setTerminalTransientCooldown(item.threadId);
+    } else {
+      setTerminalQueueFailedIds((ids) => new Set(ids).add(item.id));
+    }
     void api.setPromptQueuePending(item.threadId, true);
     return false;
   } finally {
     inFlight.delete(item.id);
+    if (transmittingIds.delete(item.id)) {
+      persistTerminalQueueNow();
+    }
     setTerminalQueueDispatchingIds((ids) => {
+      if (!ids.has(item.id)) return ids;
       const next = new Set(ids);
       next.delete(item.id);
       return next;
@@ -530,12 +714,41 @@ export async function dispatchTerminalQueuedPrompt(
 /** 任意终端 CLI 会话回合结束后按 FIFO 自动投递；支持后台运行中的终端标签。 */
 function startTerminalPromptQueueDispatcher() {
   createRoot(() => {
-    // 后端确认进入 running 后释放乐观等待占位，由真实 running 状态接管阻塞。
+    // Web Starlink 持久化排队项，避免手机后台杀页/重载后丢失尚未发送的队列消息。
+    createEffect(() => {
+      const items = terminalQueuedPrompts();
+      const held = terminalQueueHeldThreadIds();
+      const failed = terminalQueueFailedIds();
+      return { items, held, failed };
+    }, ({ items, held, failed }) => {
+      if (!shouldPersistTerminalQueue()) return;
+      savePersistedPromptQueue(TERMINAL_QUEUE_STORAGE_KEY, {
+        items,
+        heldThreadIds: [...held],
+        failedIds: [...failed],
+        inFlightIds: [...transmittingIds],
+      });
+    });
+
+    // Starlink 恢复且页面切回前台后，补做后台期间推迟的 pendingStart 目标机状态核验。
+    createEffect(() => [isStarlinkQueueDispatchReady(), pageVisible()] as const, ([ready, visible]) => {
+      if (!ready || !visible || deferredPendingStartChecks.size === 0) return;
+      const pendingThreads = [...deferredPendingStartChecks];
+      deferredPendingStartChecks.clear();
+      untrack(() => {
+        for (const tid of pendingThreads) {
+          const seq = pendingStartSeq.get(tid);
+          if (seq !== undefined) finalizePendingStartCheck(tid, seq);
+        }
+      });
+    });
+
+    // 后端确认进入 running / working 后释放乐观等待占位，由真实运行状态接管阻塞。
     createEffect(() => {
       const pending = terminalQueuePendingStartThreads();
       const started: string[] = [];
       for (const tid of pending) {
-        if (state.running[tid]) started.push(tid);
+        if (state.running[tid] || isTerminalCliPhaseBusy(tid)) started.push(tid);
       }
       return started;
     }, (started) => {
@@ -545,13 +758,59 @@ function startTerminalPromptQueueDispatcher() {
       });
     });
 
+    // 若全局 state.running 从 true 回落为 false（如后台错过 terminal:agy-state:idle），
+    // 复核或释放 cliBusy 占位，避免后台队列永久卡住。
+    const prevRunningByThread = new Map<string, boolean>();
     createEffect(() => {
+      const queuedThreadIds = new Set(terminalQueuedPrompts().map((item) => item.threadId));
+      const dropped: string[] = [];
+      for (const tid of queuedThreadIds) {
+        const nowRunning = !!state.running[tid];
+        const wasRunning = prevRunningByThread.get(tid) ?? false;
+        prevRunningByThread.set(tid, nowRunning);
+        if (wasRunning && !nowRunning && isTerminalCliPhaseBusy(tid)) {
+          dropped.push(tid);
+        }
+      }
+      for (const tid of [...prevRunningByThread.keys()]) {
+        if (!queuedThreadIds.has(tid)) prevRunningByThread.delete(tid);
+      }
+      return dropped;
+    }, (dropped) => {
+      if (dropped.length === 0) return;
+      untrack(() => {
+        const getCliState = (api as { getTerminalCliState?: (tid: string, sid?: string) => Promise<{ phase?: string } | null> })
+          .getTerminalCliState;
+        for (const tid of dropped) {
+          const tab = getTerminalGroup(`thread:${tid}`).tabs()[0];
+          if (tab?.cliKind && !tab.disposed && typeof getCliState === "function") {
+            void getCliState(tid, tab.id)
+              .then((live) => {
+                setTerminalCliPhase(tid, live?.phase ?? "idle");
+              })
+              .catch(() => {});
+          } else {
+            setTerminalCliPhase(tid, "idle");
+          }
+        }
+      });
+    });
+
+    createEffect(() => isStarlinkQueueDispatchReady(), (ready, prevReady) => {
+      if (ready && prevReady === false) {
+        untrack(() => clearTerminalTransientCooldown());
+      }
+    });
+
+    createEffect(() => {
+      if (!isStarlinkQueueDispatchReady()) return [];
       const items = terminalQueuedPrompts();
       const held = terminalQueueHeldThreadIds();
       const dispatching = terminalQueueDispatchingIds();
       const failed = terminalQueueFailedIds();
       const busyThreads = terminalQueueBusyThreads();
       const pendingStart = terminalQueuePendingStartThreads();
+      const cooling = terminalTransientCooldownThreads();
       const seenThreads = new Set<string>();
       const ready: TerminalQueuedPrompt[] = [];
 
@@ -561,7 +820,9 @@ function startTerminalPromptQueueDispatcher() {
           held.has(item.threadId) ||
           state.running[item.threadId] ||
           busyThreads.has(item.threadId) ||
-          pendingStart.has(item.threadId)
+          pendingStart.has(item.threadId) ||
+          cooling.has(item.threadId) ||
+          isTerminalCliPhaseBusy(item.threadId)
         ) {
           seenThreads.add(item.threadId);
           continue;
@@ -570,13 +831,23 @@ function startTerminalPromptQueueDispatcher() {
           seenThreads.add(item.threadId);
           continue;
         }
-        if (failed.has(item.id)) continue;
+        // 队首失败时阻塞同会话后续条目，严格保序，避免跳过失败项乱序发送或连环出错。
+        if (failed.has(item.id)) {
+          seenThreads.add(item.threadId);
+          continue;
+        }
         const tab = getTerminalGroup(`thread:${item.threadId}`).tabs()[0];
+        if (!tab || tab.disposed) {
+          seenThreads.add(item.threadId);
+          continue;
+        }
+        // 无条件读取响应式信号，避免被普通布尔字段（如 needsReattachOnVisible）短路导致后续重连恢复无法唤醒 effect。
+        const tabStatus = tab.status();
+        const tabCliReady = tab.cliReady ? tab.cliReady() : true;
         if (
-          !tab ||
-          tab.disposed ||
-          tab.status() !== "running" ||
-          (tab.cliKind && tab.cliReady && !tab.cliReady())
+          tab.needsReattachOnVisible ||
+          tabStatus !== "running" ||
+          (tab.cliKind && !tabCliReady)
         ) {
           seenThreads.add(item.threadId);
           continue;
@@ -587,13 +858,14 @@ function startTerminalPromptQueueDispatcher() {
       return ready;
     }, (ready) => {
       untrack(() => {
-        for (const item of ready) void dispatchTerminalQueuedPrompt(item, false);
+        for (const item of ready) void dispatchTerminalQueuedPrompt(item, false, { auto: true });
       });
     });
 
     // 未挂载 TerminalSessionView（如初始化完成前已切到别的标签页）的受管 CLI，
     // 在后台就绪（cliReady=true）后自动投递来自首页或换号接力的首条待发草稿。
     createEffect(() => {
+      if (!isStarlinkQueueDispatchReady()) return [];
       void terminalAutoDraftVersion();
       const mounted = mountedTerminalViewThreads();
       const held = terminalQueueHeldThreadIds();
@@ -609,16 +881,20 @@ function startTerminalPromptQueueDispatcher() {
           state.running[tid] ||
           busyThreads.has(tid) ||
           pendingStart.has(tid) ||
-          sending.has(tid)
+          sending.has(tid) ||
+          isTerminalCliPhaseBusy(tid)
         ) {
           continue;
         }
         const tab = getTerminalGroup(`thread:${tid}`).tabs()[0];
+        if (!tab || tab.disposed) continue;
+        const tabStatus = tab.status();
+        const tabError = tab.error?.();
+        const tabCliReady = tab.cliReady ? tab.cliReady() : true;
         if (
-          !tab ||
-          tab.disposed ||
-          tab.status() !== "running" ||
-          tab.error?.() ||
+          tab.needsReattachOnVisible ||
+          tabStatus !== "running" ||
+          tabError ||
           tab.terminal?.options?.disableStdin ||
           (tab.mirror && !tab.allowInitialAutoSend)
         ) {
@@ -633,7 +909,7 @@ function startTerminalPromptQueueDispatcher() {
           tab.cliKind === "antigravity" ||
           tab.cliKind === "devin" ||
           tab.cliKind === "codex";
-        if (!isManagedCli || !tab.cliReady || !tab.cliReady()) continue;
+        if (!isManagedCli || !tab.cliReady || !tabCliReady) continue;
         readyThreadIds.push(tid);
       }
       return readyThreadIds;
