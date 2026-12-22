@@ -78,9 +78,10 @@ test("long qualifications remain intelligible without cutting a sentence in half
   assert.match(long, /仅限本地/);
 });
 
-test("private text, failures and questions retain their existing handling", () => {
+test("replies strip private reasoning, preserve visible text and keep failures and questions distinct", () => {
   assert.equal(receive("<think>草稿</think>答复：今天休息。").text, "今天休息。");
-  assert.match(receive("答复：token=synthetic").text, /已隐藏/);
+  assert.equal(receive("答复：token=synthetic").text, "token=synthetic");
+  assert.throws(() => workInput("token=synthetic"));
   assert.equal(receive("失败：读取超时").task.phase, "failed");
   assert.equal(receive("待补充：要看哪个目录？").task.phase, "waiting");
 });
