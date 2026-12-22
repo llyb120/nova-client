@@ -485,7 +485,7 @@ export function SearchSelect(props: {
     <div class={`sel ${props.wide ? "wide" : ""}`} ref={rootRef}>
       <button class="pill" onClick={toggle} title={props.title} disabled={props.disabled}>
         <span class="pill-text">
-          {props.prefix}：{currentLabel()}
+          <span class="pill-prefix">{props.prefix}：</span>{currentLabel()}
         </span>
         <IconChevron size={12} open={opened()} />
       </button>

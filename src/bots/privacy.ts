@@ -7,6 +7,5 @@ export function stripDsml(text: string) {
 }
 
 export function publicText(text: string) {
-  const clean = stripDsml(text.replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, "")).trim();
-  return sensitive(clean) ? "内容可能包含密钥，已隐藏。" : clean;
+  return stripDsml(text.replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, "")).trim();
 }
