@@ -2,6 +2,7 @@
 name = "nova-history-store"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../LICENSE"
 publish = false
 [dependencies]
 anyhow = "1"

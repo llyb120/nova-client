@@ -3,6 +3,7 @@ name = "nova"
 version = "0.1.0"
 description = "Nova — a Codex-style desktop client that drives ACP agents"
 edition = "2021"
+license-file = "../LICENSE"
 
 [lib]
 name = "nova_lib"

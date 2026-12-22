@@ -3,6 +3,7 @@ name = "nova-delta"
 version = "0.1.0"
 edition = "2021"
 description = "Shared BSDIFF40 binary delta library and CLI for Nova incremental updates"
+license-file = "../../LICENSE"
 
 [lib]
 name = "nova_delta"
