@@ -1,6 +1,6 @@
 import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
 import { active, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
-import { referencedId, type RoutingContext } from "./routing.ts";
+import { followUpOnly, referencedId, type RoutingContext } from "./routing.ts";
 
 const retryStoppedIntent = /(?:重试|再试|重跑|重新跑|恢复|重启|继续刚才|接着刚才|\b(?:retry|resume|restart)\b)/i;
 
@@ -99,6 +99,13 @@ export function resolveHandoff(
     ? allMatters.find(m => m.id === rawMatterId || m.tasks.some(t => t.id === rawMatterId))
     : undefined;
   const explicitRefId = referencedId(ref);
+  // Never transfer a missing or contradictory model reference to whatever
+  // happens to be running. Explicit user choices are resolved by the host.
+  const unresolved = (): Decision => ({
+    action: "chat", title: "", reply: route.choices.length
+      ? "我没能对应到原来的工作。你想接着做哪一件？" : "我没找到对应的工作，能给我一个关键词吗？",
+    ...(route.choices.length ? { choices: route.choices } : {}),
+  });
   const candidateStopped = !!candidateMatter && isStoppedMatter(candidateMatter.tasks);
   const explicitlyTargetsStopped = !!candidateMatter && (
     (!!explicitRefId && (candidateMatter.id === explicitRefId || candidateMatter.tasks.some(t => t.id === explicitRefId)))
@@ -109,33 +116,11 @@ export function resolveHandoff(
   const rejectedStoppedContinue = candidateStopped && !explicitlyTargetsStopped;
   const matchedMatter = candidateMatter && !rejectedStoppedContinue ? candidateMatter : undefined;
 
-  // When the brain explicitly starts a new matter that waits on another task (wait_for without matter_id),
-  // naming that prerequisite in the user's message should not force merging into the prerequisite's matter.
-  const waitMatterIds = new Set(explicitWaitFor.map(id => {
-    const t = bot.tasks.find(x => x.id === id);
-    return t ? taskMatter(t).id : id;
-  }));
-  const routeForDecision: RoutingContext = p.action === "start" && !rawMatterId && !explicitRefId && explicitWaitFor.length > 0
-    ? (() => {
-        const isWaitChoice = (id: string) => {
-          const t = bot.tasks.find(x => x.id === id);
-          return explicitWaitFor.includes(id) || (!!t && waitMatterIds.has(taskMatter(t).id));
-        };
-        const remainingMatches = route.matches.filter(m => !isWaitChoice(m.id));
-        const targetIsWait = !!route.target && isWaitChoice(route.target.id);
-        return {
-          ...route,
-          matches: remainingMatches,
-          target: targetIsWait && !route.follows ? undefined : route.target,
-        };
-      })()
-    : route;
-
   // If the user didn't explicitly pick a different reference and the model named a valid matter,
   // route cleanly into that matter's latest task (a brand-new session will still be spawned!).
   const effectiveRoute: RoutingContext = matchedMatter && !explicitRefId
     ? {
-        ...routeForDecision,
+        ...route,
         target: {
           kind: "task",
           id: matchedMatter.tasks.at(-1)!.id,
@@ -143,15 +128,30 @@ export function resolveHandoff(
           phase: matchedMatter.tasks.at(-1)!.phase,
         },
       }
-    : routeForDecision;
-  const noActiveContinueTarget = hasDotFields && !matchedMatter && !explicitRefId
-    && !effectiveRoute.target && !effectiveRoute.previous && !effectiveRoute.matches.length && !effectiveRoute.named && !effectiveRoute.follows && !effectiveRoute.choices.length;
-  const action = rejectedStoppedContinue || (p.action === "continue" && noActiveContinueTarget)
-    ? "start"
-    : matchedMatter && !standalone.test(input) && !explicitRefId ? "continue" : p.action;
-
-  const result = resolveBotDecision({ action, title: input.slice(0, 56) }, "", input, undefined, ref, effectiveRoute, !!p.action);
+    : route;
+  const action = rejectedStoppedContinue ? "start" : matchedMatter ? "continue" : p.action;
+  // For a structured new goal the model has already compared the user's
+  // request with the live matters. Mentioning a title or a prerequisite
+  // cannot silently turn that into a replacement for the running worker.
+  const independent = action === "start" && (rejectedStoppedContinue || explicitWaitFor.length > 0
+    || [p.title, p.step_title, p.prompt].some(value => typeof value === "string" && value.trim()));
+  const result = resolveBotDecision({ action, title: input.slice(0, 56) }, "", input, undefined, ref, effectiveRoute, true,
+    { independent, readOnly: p.delivery === "answer" });
   if (result.action === "chat") return result;
+  if (!explicitRefId && !standalone.test(input) && rawMatterId) {
+    if (!candidateMatter) return unresolved();
+    const contains = (taskId: string) => candidateMatter.tasks.some(t => t.id === taskId);
+    if ((route.named && !route.matches.some(m => contains(m.id))) ||
+        (followUpOnly.test(input) && (!route.previous || !contains(route.previous.id)))) return unresolved();
+  }
+  if (!ref && !hasAttachments && followUpOnly.test(input) && result.action === "start") {
+    // A generated title or prompt cannot supply a missing human goal. The
+    // exception is a direct recheck of something discussed before any worker.
+    const prior = sources(bot, request).find(source => source.role === "user");
+    const grounded = prior && Array.isArray(p.context) &&
+      p.context.some(q => typeof q === "string" && q.trim().length > 1 && prior.text.includes(q.trim()));
+    if (!grounded) return unresolved();
+  }
 
   if (result.action === "continue" && matchedMatter && !explicitRefId) {
     result.matterId = matchedMatter.id;
