@@ -33,7 +33,7 @@ import {
 import { formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket } from "../bots/matterTime";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import {
-  IconAlertCircle, IconChat, IconCheck, IconChevron, IconChevronLeft, IconClock, IconFolder, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
+  IconAlertCircle, IconChat, IconCheck, IconChevronLeft, IconClock, IconFolder, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
 } from "./icons";
 import "./BotPanel.css";
 import "./BotThemes.css";
@@ -84,13 +84,71 @@ export function MobileBotSwitch() {
     return target ? !botNeedsAttention(target.id) && botHasRunning(target.id) : false;
   };
   const activeSelectedId = () => (!creatingPane() && openBotIds()[0]) || "";
+  const statusSuffix = () => (hasAttention() ? " · 需要关注" : hasRunning() ? " · 运行中" : "");
   const buttonLabel = () => {
     if (!available()) return "打开个人 Bot";
     const target = current();
-    if (inBotPanel()) return target ? `切换 Bot（当前 ${target.name}）` : "切换 Bot";
-    return target ? `进入 Bot ${target.name}` : "打开个人 Bot";
+    if (inBotPanel()) return target ? `切换 Bot（当前：${target.name}${statusSuffix()}）` : "切换 Bot";
+    return target ? `进入最近 Bot：${target.name}${statusSuffix()}` : "打开个人 Bot";
+  };
+  let pressTimer: number | undefined;
+  let clearLongPressTimer: number | undefined;
+  let longPressed = false;
+  let pressStartX = 0;
+  let pressStartY = 0;
+  const cancelPressTimer = () => {
+    if (pressTimer !== undefined) {
+      window.clearTimeout(pressTimer);
+      pressTimer = undefined;
+    }
+  };
+  const finishPress = () => {
+    cancelPressTimer();
+    if (longPressed) {
+      window.clearTimeout(clearLongPressTimer);
+      clearLongPressTimer = window.setTimeout(() => {
+        longPressed = false;
+      }, 400);
+    }
+  };
+  onCleanup(() => {
+    cancelPressTimer();
+    window.clearTimeout(clearLongPressTimer);
+  });
+  const handlePointerDown = (e: PointerEvent) => {
+    window.clearTimeout(clearLongPressTimer);
+    longPressed = false;
+    cancelPressTimer();
+    if (e.pointerType === "mouse") return;
+    pressStartX = e.clientX;
+    pressStartY = e.clientY;
+    pressTimer = window.setTimeout(() => {
+      pressTimer = undefined;
+      longPressed = true;
+      showToast(buttonLabel(), 2200);
+    }, 480);
+  };
+  const handlePointerMove = (e: PointerEvent) => {
+    if (pressTimer !== undefined && Math.hypot(e.clientX - pressStartX, e.clientY - pressStartY) > 10) {
+      cancelPressTimer();
+    }
+  };
+  const handleContextMenu = (e: MouseEvent) => {
+    if (longPressed || pressTimer !== undefined) {
+      cancelPressTimer();
+      e.preventDefault();
+      if (!longPressed) {
+        longPressed = true;
+        showToast(buttonLabel(), 2200);
+      }
+    }
   };
   const handleClick = () => {
+    if (longPressed) {
+      window.clearTimeout(clearLongPressTimer);
+      longPressed = false;
+      return;
+    }
     if (!available()) {
       if (outdatedHost()) notifyError("请升级目标机 Nova，再从版本提示另开网页创建 Bot。");
       return;
@@ -120,11 +178,16 @@ export function MobileBotSwitch() {
         aria-haspopup={inBotPanel() ? "dialog" : undefined}
         aria-expanded={inBotPanel() ? (switcherOpen() ? "true" : "false") : undefined}
         title={buttonLabel()}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishPress}
+        onPointerCancel={finishPress}
+        onContextMenu={handleContextMenu}
         onClick={handleClick}
       >
         <span class={["mobile-bot-avatar", { "is-empty": !current() }]} aria-hidden="true">
-          <Show when={current()} fallback={<IconChat size={14} />}>
-            {target => <>{Array.from(target().name)[0] || "B"}</>}
+          <Show when={current()} fallback={<IconChat size={15} />}>
+            {target => <>{Array.from(target().name.trim())[0] || "B"}</>}
           </Show>
           <Show when={hasAttention()}>
             <span class="mobile-bot-dot is-attention" aria-hidden="true" />
@@ -133,10 +196,6 @@ export function MobileBotSwitch() {
             <span class="mobile-bot-dot is-running" aria-hidden="true" />
           </Show>
         </span>
-        <span class="mobile-bot-name">{current()?.name || "Bot"}</span>
-        <Show when={inBotPanel()}>
-          <span class="mobile-bot-chevron" aria-hidden="true"><IconChevron size={12} open /></span>
-        </Show>
       </button>
 
       <Show when={switcherOpen()}>

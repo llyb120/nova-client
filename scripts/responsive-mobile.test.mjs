@@ -1346,18 +1346,27 @@ async function testPairedBot(page) {
   const draft = page.getByLabel("Bot 消息");
   await draft.fill("临时私人草稿");
   const topBotBtn = page.locator(".mobile-bar .mobile-bot-btn");
+  const expectTopBotIcon = async (botName, expectedPrefix = "切换 Bot（当前：") => {
+    assert.equal(await topBotBtn.locator(".mobile-bot-name").count(), 0, "top-left Bot button must be icon-only without name text");
+    assert.equal((await topBotBtn.innerText()).trim(), Array.from(botName)[0]);
+    const label = await topBotBtn.getAttribute("aria-label");
+    assert.ok(label?.startsWith(expectedPrefix + botName), `unexpected aria-label: ${label}`);
+    assert.equal(await topBotBtn.getAttribute("title"), label);
+    const box = await topBotBtn.boundingBox();
+    assert.ok(box && box.width >= 40 && box.height >= 40, `touch target must be >= 40x40, got ${box?.width}x${box?.height}`);
+  };
   const switchBotFromTop = async (botName) => {
     await topBotBtn.tap();
     await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: botName }).tap();
   };
-  assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "配对助手");
+  await expectTopBotIcon("配对助手");
   await switchBotFromTop("第二助手");
   await page.locator(".bot-history").getByText("第二段聊天").waitFor();
-  assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二助手");
+  await expectTopBotIcon("第二助手");
   assert.equal(await draft.inputValue(),"");
   await switchBotFromTop("配对助手");
   await page.locator(".bot-history").getByText("目标机历史").waitFor();
-  assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "配对助手");
+  await expectTopBotIcon("配对助手");
   assert.equal(await draft.inputValue(),"临时私人草稿");
   const rect = await page.locator(".bot-panel").boundingBox();
   assert.equal(rect.width, page.viewportSize().width);
@@ -1487,6 +1496,20 @@ async function testBotSidebarAndRecovery(page) {
   const menu = () => button("打开导航").tap();
   const dismissMenu = () => button("收起导航").tap({ position: { x: page.viewportSize().width - 10, y: 100 } });
   const topBotBtn = page.locator(".mobile-bar .mobile-bot-btn");
+  const expectTopBotIcon = async (botName, inPanel = true) => {
+    const prefix = inPanel ? `切换 Bot（当前：${botName}` : `进入最近 Bot：${botName}`;
+    await page.waitForFunction(
+      ([expectedGlyph, expectedPrefix]) => {
+        const el = document.querySelector(".mobile-bar .mobile-bot-btn");
+        return !!el
+          && !el.querySelector(".mobile-bot-name")
+          && el.innerText.trim() === expectedGlyph
+          && (el.getAttribute("aria-label") || "").startsWith(expectedPrefix)
+          && el.getAttribute("title") === el.getAttribute("aria-label");
+      },
+      [Array.from(botName)[0], prefix],
+    );
+  };
   const switchBotFromTop = async (botName) => {
     await topBotBtn.tap();
     await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: botName }).tap();
@@ -1534,7 +1557,7 @@ async function testBotSidebarAndRecovery(page) {
     await until(() => releaseOld);
     await switchBotFromTop("第二台位");
     await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
-    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二台位");
+    await expectTopBotIcon("第二台位", true);
     releaseOld();
     holdBotReply = undefined;
     const afterSwitch = actions("read").length;
@@ -1543,10 +1566,19 @@ async function testBotSidebarAndRecovery(page) {
     assert.equal(await chat.getByText("目标机独有对话", { exact: true }).count(), 0);
     assert.ok(actions("read").length - afterSwitch <= 3, "stable selection must reuse detail, not restart reads");
 
-    // Exiting Bot mode retains the last-used Bot at top-left; tapping top-left re-enters that same Bot directly.
+    // Exiting Bot mode retains the last-used Bot icon at top-left; long-press shows hint without opening, tap re-enters directly.
     await button("退出 Bot 模式").tap();
-    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二台位");
+    await expectTopBotIcon("第二台位", false);
     assert.equal(await page.locator('.mobile-bar button[aria-label="返回上一页"]').count(), 0);
+    await topBotBtn.evaluate(el => {
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", clientX: 20, clientY: 20 }));
+    });
+    await page.locator(".app-toast").filter({ hasText: "进入最近 Bot：第二台位" }).waitFor();
+    await topBotBtn.evaluate(el => {
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "touch", clientX: 20, clientY: 20 }));
+      el.click();
+    });
+    assert.equal(await panes.count(), 0, "long-press hint must not navigate into Bot session");
     await topBotBtn.tap();
     await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
     // System / browser Back exits Bot overlay cleanly back to the underlying session without dead-ends.
@@ -1554,13 +1586,40 @@ async function testBotSidebarAndRecovery(page) {
     await page.goBack();
     await panes.waitFor({ state: "hidden" });
     await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
-    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "第二台位");
+    await expectTopBotIcon("第二台位", false);
 
-    // Reloading the page restores the persisted last-used Bot ("第二台位") at top-left and 320px does not overflow.
+    // Reloading the page restores the persisted last-used Bot ("第二台位") icon at top-left; 320px keeps >=40x40 hit box, vertical centering and non-squeezed title.
     await page.setViewportSize({ width: 320, height: 780 });
     await page.reload();
-    await topBotBtn.filter({ hasText: "第二台位" }).waitFor();
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await expectTopBotIcon("第二台位", false);
+    const barMetrics = await page.evaluate(() => {
+      const bar = document.querySelector(".mobile-bar");
+      const botBtn = bar.querySelector(".mobile-bot-btn");
+      const avatar = botBtn.querySelector(".mobile-bot-avatar");
+      const navBtn = bar.querySelector('button[aria-label="打开导航"]');
+      const currentTitle = bar.querySelector(".mobile-current");
+      const titleStrong = currentTitle.querySelector("strong");
+      const barRect = bar.getBoundingClientRect();
+      const btnRect = botBtn.getBoundingClientRect();
+      const avatarRect = avatar.getBoundingClientRect();
+      const navRect = navBtn.getBoundingClientRect();
+      const currentRect = currentTitle.getBoundingClientRect();
+      return {
+        overflow: document.documentElement.scrollWidth > innerWidth,
+        btnWidth: btnRect.width,
+        btnHeight: btnRect.height,
+        centerDelta: Math.abs((avatarRect.top + avatarRect.height / 2) - (navRect.top + navRect.height / 2)),
+        barHeight: barRect.height,
+        currentWidth: currentRect.width,
+        titleWhiteSpace: getComputedStyle(titleStrong).whiteSpace,
+      };
+    });
+    assert.equal(barMetrics.overflow, false, "320px mobile bar must not overflow");
+    assert.ok(barMetrics.btnWidth >= 40 && barMetrics.btnHeight >= 40, `320px Bot hit area must stay >=40x40, got ${barMetrics.btnWidth}x${barMetrics.btnHeight}`);
+    assert.ok(barMetrics.centerDelta <= 1, `Bot icon must be vertically centered with mobile bar actions, delta=${barMetrics.centerDelta}`);
+    assert.ok(barMetrics.barHeight <= 60, `320px mobile bar must stay single-line without wrapping, height=${barMetrics.barHeight}`);
+    assert.ok(barMetrics.currentWidth >= 90, `320px session title must not be squeezed, width=${barMetrics.currentWidth}`);
+    assert.equal(barMetrics.titleWhiteSpace, "nowrap");
     await page.setViewportSize({ width: 390, height: 844 });
 
     const stopped = actions("read").length;
@@ -1570,7 +1629,7 @@ async function testBotSidebarAndRecovery(page) {
     assert.equal(actions("read").length, stopped, "closed panel must not poll details");
     await button("选择 电脑新 Bot").tap();
     await chat.getByText("电脑正文", { exact: true }).waitFor();
-    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "电脑新 Bot");
+    await expectTopBotIcon("电脑新 Bot", true);
 
     rejectedBotRead = "second-bot";
     await switchBotFromTop("第二台位");
@@ -1589,7 +1648,7 @@ async function testBotSidebarAndRecovery(page) {
     await page.getByLabel("Bot 名称", { exact: true }).fill("网页新 Bot");
     await panes.getByRole("button", { name: "创建", exact: true }).tap();
     await chat.getByText("网页新建正文", { exact: true }).waitFor();
-    assert.equal(await topBotBtn.locator(".mobile-bot-name").innerText(), "网页新 Bot");
+    await expectTopBotIcon("网页新 Bot", true);
     assert.equal(legacyBots.filter(b => b.name === "网页新 Bot").length, 1);
     await menu();
     await button("选择 网页新 Bot").waitFor();
