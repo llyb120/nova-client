@@ -1,4 +1,5 @@
 import { checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
+import { isDirectStop, stopIntent } from "./stopIntent";
 import { forbidsDelegation } from "./quickTurn";
 import { hostStore, type Summary } from "./hostStore";
 import { priorMatterContext } from "./matterContext";
@@ -17,11 +18,11 @@ import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccount
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { menuRevision, startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import {
-  excludesAntigravity, inferWorkCwd, resolveExecutorHint, resolveRequestedExecutor, resolveWorkExecutor,
+  excludesAntigravity, inferWorkCwd, requestsDifferentModel, resolveExecutorHint, resolveRequestedExecutor, resolveWorkExecutor,
   isReadOnlyToolItem, summarizeLyraModelsForPrompt,
   type ExecutorAmbiguity, type ExecutorInferenceContext,
 } from "./executorInference";
-import { failedQueueIds, queuedPrompts } from "../promptQueue";
+import { failedQueueIds, holdPromptQueue, queuedPrompts } from "../promptQueue";
 import {
   clearTerminalPromptQueue, holdTerminalPromptQueue, isTerminalPromptPendingStart,
   terminalQueueFailedIds, terminalQueuedPrompts,
@@ -432,7 +433,7 @@ function startProfile(
     if (fallbackExplicit.executor) inferred = fallbackExplicit.executor;
   }
   const hint = options?.executorHint?.trim();
-  if (hint && (!inferred || inferred.genericLyra)) {
+  if (hint && (!inferred || inferred.genericLyra) && !(previous && requestsDifferentModel(input))) {
     const hintExplicit = resolveExecutorHint(ctx, hint, inferredCwd);
     if (hintExplicit.ambiguity) return { ambiguity: hintExplicit.ambiguity };
     if (hintExplicit.executor && (!inferred || !hintExplicit.executor.genericLyra)) {
@@ -555,6 +556,7 @@ function acknowledge(bot: Bot, task: Task, customReply?: string) {
 // Only conversational decisions share a model turn. Each work session owns
 // its own launch, so a slow terminal or worktree never holds the Bot lock.
 const launches = new Map<string, Promise<boolean>>();
+const stoppingWorkers = new Set<string>();
 const launchingQueued = new Set<string>();
 const queuedImages = new Map<string, PromptImage[]>();
 const busy = new Set<string>();
@@ -574,7 +576,7 @@ const excerpt = (text?: string, max = 300) => text && !sensitive(text) ? publicT
 async function matterContext(bot: Bot, parent?: Task, source?: ThreadMeta) {
   if (parent) {
     return priorMatterContext(bot.tasks, parent, async request =>
-      bot.lines.find(l => l.id === request) ?? await storage.line(bot.id, request));
+      bot.lines.find(l => l.id === request) ?? await storage.line(bot.id, request), bot.lines);
   }
   if (!source) return "";
   // Only an explicitly selected, visible session can supply previous messages.
@@ -627,7 +629,10 @@ async function launchWorkSession(params: {
         profile,
         { text: workText, images, ...(useDisplayText ? { displayText: input } : {}) },
         { botId: id, requestId: request, ...(allowSubagents ? { allowSubagents: true } : {}) },
-        checkStopped,
+        () => {
+          checkStopped();
+          if (stoppingWorkers.has(request)) throw Error("创建期间已停止");
+        },
         { background: true },
       );
       if (threadId !== request) throw Error("会话登记未确认，请查看工作区");
@@ -666,6 +671,10 @@ async function launchWorkSession(params: {
       await edit(id, bot => {
         const t = bot.tasks.find(x => x.request === request);
         if (!t || t.phase !== "starting") return false;
+        if (stoppingWorkers.has(request) && rawMsg === "创建期间已停止") {
+          finish(bot, t, "cancelled", "已停止，未发送工作请求。");
+          return;
+        }
         if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
         if (observed?.report) applyReport(bot, t, observed.report);
         else if (observed?.running) {
@@ -879,6 +888,80 @@ export async function cancelQueuedTask(id: string, taskId: string) {
   await remote<boolean>({ kind: "cancel", id, revision: revisionOf(id), task: taskId });
 }
 
+// Only a host-resolved user command gets here. A model-supplied matter ID
+// must never grant permission to interrupt a session.
+async function stopOwnedWork(id: string, request: string, target: Task) {
+  const taskId = target.id;
+  const creation = launches.get(taskId);
+  const saved = await edit(id, bot => {
+    if (bot.pending !== request) return false;
+    delete bot.pending;
+    const task = bot.tasks.find(t => t.id === taskId && t.request === target.request);
+    if (!task || task.adopted || !unfinished(task) || (target.phase === "queued" && !queued(task))) {
+      line(bot, "assistant", "工作状态已经变化，未停止其他工作。");
+      return;
+    }
+    const entry = bot.lines.find(l => l.id === request);
+    if (entry) entry.topicTask = taskId;
+    if (queued(task)) {
+      delete task.queuedSpec;
+      finish(bot, task, "cancelled", "已取消等待，未启动工作会话。");
+    } else if (task.phase === "cancelling" || stoppingWorkers.has(taskId)) {
+      line(bot, "assistant", "已经请求停止，正在等待确认。");
+    } else if (creation) {
+      line(bot, "assistant", "正在停止创建中的工作。");
+    }
+  });
+  const task = saved?.tasks.find(t => t.id === taskId);
+  if (!task || task.adopted || !active(task) || task.phase === "cancelling" || stoppingWorkers.has(taskId) || target.phase === "queued") {
+    if (task?.phase === "cancelled") {
+      queuedImages.delete(taskId);
+      void advanceQueuedTasks(id);
+    }
+    return true;
+  }
+  const current = () => bots().find(b => b.id === id)?.tasks.find(t => t.id === taskId && t.request === target.request);
+  const interrupt = async () => {
+    if (creation) await creation;
+    const live = current();
+    if (!localBots() || !live || !active(live)) return;
+    try {
+      const found = await bounded(status(id, taskId, live.after), 1800, "无法核实会话状态");
+      const latest = current();
+      if (!localBots() || !latest || !active(latest) || latest.after !== live.after) return;
+      if (found?.report) {
+        await reconcile(id, live);
+        return;
+      }
+      if (!found?.running || live.terminal === "command") throw Error("未确认运行状态");
+      if (live.terminal) {
+        holdTerminalPromptQueue(taskId);
+        if (!await dispatchRemoteTerminalCancel(taskId)) throw Error("终端未连接");
+      } else {
+        holdPromptQueue(taskId);
+        await cancelTurn(undefined, false, taskId);
+      }
+      await reconcile(id, live);
+      await edit(id, bot => {
+        const t = bot.tasks.find(t => t.id === taskId);
+        if (!t || !active(t)) return false;
+        t.phase = "cancelling";
+        line(bot, "assistant", "已请求停止，正在等待工作会话确认。");
+      });
+    } catch {
+      await edit(id, bot => {
+        if (!bot.tasks.some(t => t.id === taskId && active(t))) return false;
+        line(bot, "assistant", "还不能确认工作已停止，请打开工作会话核对。", taskId);
+      });
+    }
+  };
+  stoppingWorkers.add(taskId);
+  const attempt = interrupt().finally(() => stoppingWorkers.delete(taskId));
+  if (creation) void attempt.catch(notifyError);
+  else await attempt;
+  return true;
+}
+
 async function dispatchSingleTask(
   id: string,
   request: string,
@@ -973,7 +1056,12 @@ async function dispatchSingleTask(
   const depContext = depState?.status === "ready" ? buildDependencyContext(latestBot, depState.resolvedDeps) : "";
   const combinedContext = [depContext, context].filter(Boolean).join("\n\n");
   const workText = workInput(input, decision.brief, decision.acceptance, background, combinedContext);
-  const shouldStopPrior = !shouldQueue && !waitForIds.length && decision.action === "continue" && !!parent && !KEEP_PRIOR_RUNNING_RE.test(input);
+  // A read-only follow-up can run beside the original work. A change of
+  // executor, an explicit restart or a narrower scope replaces its own step.
+  const replacesParent = !background || !!chosenExecutor || !!decision.executorHint ||
+    requestsDifferentModel(input) || /改用|重做|重来|重新跑|先停|先别|别动|只查|不要改|instead|replace|restart/i.test(input);
+  const shouldStopPrior = !shouldQueue && !waitForIds.length && decision.action === "continue" && !!parent &&
+    replacesParent && !KEEP_PRIOR_RUNNING_RE.test(input);
   const supersededTasks: Task[] = [];
   let queuedCreated = false;
   const saved = await edit(id, bot => {
@@ -1069,7 +1157,7 @@ async function dispatchSingleTask(
 
     if (shouldStopPrior) {
       for (const prior of bot.tasks) {
-        if (prior.id !== request && taskMatter(prior).id === matter.id && active(prior)) {
+        if (prior.id === parent?.id && prior.id !== request && active(prior)) {
           prior.phase = "cancelled";
           prior.completedAt = started;
           prior.supersededBy = request;
@@ -1713,6 +1801,26 @@ async function sendLocal(
     if (!bot?.lines.at(-1)?.configureWork || !(override || hasWorkTarget(bot))) return false;
   }
   const current = bots().find(b => b.id === id);
+  // Do not queue a request to stop a slow reply behind the very same reply.
+  if (!origin && current?.pending && !replyTo && !images.length && isDirectStop(input) &&
+      !/任务|工作|会话|等待|task|work/i.test(input) && !await storage.line(id, requestId)) {
+    const pending = current.pending;
+    const activeTurn = stopRequested.get(id);
+    const cancel = activeTurnCancels.get(id);
+    const saved = await edit(id, b => {
+      if (revision !== undefined) checkRevision(b, revision);
+      if (b.pending !== pending || b.inbox?.some(q => q.id === requestId)) return false;
+      delete b.pending;
+      line(b, "user", input, undefined, requestId);
+      line(b, "assistant", "已停止本轮回复。");
+    });
+    if (saved) {
+      if (activeTurn) activeTurn.stopped = true;
+      accepted?.(true);
+      if (cancel) await cancel();
+      return true;
+    }
+  }
   if (!origin && (busy.has(id) || current?.pending || current?.inbox?.length)) {
     if (await storage.line(id, requestId)) return false;
     const historical = replyTo?.kind === "message" ? await storage.line(id, replyTo.id) : null;
@@ -1795,6 +1903,17 @@ async function sendLocal(
     if (!route) throw new MissingTurn("没有找到这条消息的处理记录");
     const userLine = snapshot.lines.find(l => l.id === request);
     const reference = userLine?.replyTo;
+    const stop = !resume && stopIntent(snapshot, input, reference, route, request);
+    if (stop) {
+      if (stop.task) return await stopOwnedWork(id, request, stop.task);
+      await edit(id, bot => {
+        if (bot.pending !== request) return false;
+        delete bot.pending;
+        line(bot, "assistant", stop.reply);
+        if (stop.choices) bot.lines[bot.lines.length - 1].routeChoices = { request, candidates: stop.choices, stop: true };
+      });
+      return true;
+    }
     let extraPacket: Record<string, unknown> | undefined;
     if (!reference && !route.target && (route.named || route.matches.length || route.follows)) {
       extraPacket = { candidateSessions: routePacket(route) };
@@ -2086,7 +2205,7 @@ async function sendLocal(
         else finish(bot, task, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       } else if (bot.pending === request) {
         delete bot.pending;
-        line(bot, "assistant", stopped ? "已停止本轮回复。" : message.replace(/[。！!]+$/, "") + "。未派发工作。");
+        line(bot, "assistant", stopped ? "已停止本轮回复。" : message.replace(/(?:[。！!]+未派发工作)?[。！!]*$/, "") + "。未派发工作。");
         if (!stopped) bot.lines[bot.lines.length - 1].retryRequest = request;
       } else return false;
     });

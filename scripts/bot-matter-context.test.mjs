@@ -7,11 +7,11 @@ const matter = { id: "m", title: "整理配置" };
 const step = (id, extra = {}) => ({ id, request: id, title: "整理配置", matter, phase: "done", ...extra });
 const user = (id, text, extra = {}) => ({ id, role: "user", text, ...extra });
 
-function context(tasks, parent, lines, reads = []) {
+function context(tasks, parent, lines, reads = [], visible = []) {
   return priorMatterContext(tasks, parent, async id => {
     reads.push(id);
     return lines.find(l => l.id === id);
-  });
+  }, visible);
 }
 
 test("an independent worker receives the original goal and intervening corrections from its own matter", async () => {
@@ -89,4 +89,99 @@ test("archived requests use bounded distinct reads and latest corrections surviv
   const prompt = workInput("核实", undefined, undefined, false, "前".repeat(3600) + "\n\n" + result);
   assert.match(prompt, /t79 [^\n]*范围仅限 UI/);
   assert.match(prompt, /t78 [^\n]*范围仅限 UI/);
+});
+
+const question = (id, text, source, extra = {}) => ({
+  id, role: "assistant", text, askForm: { fields: [] }, askSource: source, ...extra,
+});
+const replyTo = id => ({ kind: "message", id, role: "assistant", snippet: "引用预览不应回传" });
+
+test("later workers get the goal and corrections behind an executor choice in a replaced intermediate step", async () => {
+  const root = step("root");
+  const chosen = step("account", { phase: "cancelled", supersededBy: "next", sourceNotes: "旧简报" });
+  const parent = step("next");
+  const lines = [
+    user("root", "核对交付报告"),
+    user("export", "导出两周的流水，保留重复交易"),
+    question("format", "按什么格式导出？", "export"),
+    user("csv", "CSV，按日期倒序", { replyTo: replyTo("format") }),
+    question("scope", "需要哪些字段？", "csv"),
+    user("fields", "只要金额和日期，不要姓名", { replyTo: replyTo("scope") }),
+    question("which", "本次派单使用哪个执行器？", "fields", { askPurpose: "executor", topicTask: "root" }),
+    user("account", "账号 B", { replyTo: replyTo("which"), topicTask: "account" }),
+    user("next", "保持上述范围，再核对一次"),
+  ];
+  const reads = [];
+  const result = await context([root, chosen, parent], parent, lines, reads, lines.slice(-3));
+  for (const row of lines) assert.ok(result.includes(row.text), row.text);
+  assert.match(result, /回答「本次派单使用哪个执行器？」：账号 B/);
+  assert.match(result, /原请求：导出两周的流水，保留重复交易/);
+  assert.doesNotMatch(result, /旧简报|引用预览/);
+  assert.equal(reads.length, 6);
+  assert.equal(new Set(reads).size, reads.length);
+});
+
+test("private clarification questions stay private while their user's own public words survive", async () => {
+  const parent = step("account", { sourceNotes: "私人问题回显" });
+  const lines = [
+    user("goal", "只读取配置", { privateContext: true }),
+    question("which", "按私人记录这是你的公司账号，要用哪个？", "goal"),
+    user("account", "B", { replyTo: replyTo("which") }),
+  ];
+  const result = await context([parent], parent, lines);
+  assert.match(result, /只读取配置/);
+  assert.match(result, /- B/);
+  assert.doesNotMatch(result, /私人|公司账号/);
+});
+
+test("clarification links cannot import another matter, a stopped step, a later step, or a private source", async () => {
+  const foreign = step("other", { matter: { id: "other-matter", title: matter.title } });
+  const stopped = step("stopped", { phase: "cancelled" });
+  const parent = step("account", { sourceNotes: "泄漏的派单摘要" });
+  const future = step("future");
+  const source = user("goal", "别的原请求");
+  const ask = question("which", "别的私有问题", "goal");
+  const choice = user("account", "账号 B", { replyTo: replyTo("which") });
+  for (const lines of [
+    [source, { ...ask, topicTask: foreign.id }, choice],
+    [{ ...source, task: foreign.id }, ask, choice],
+    [{ ...source, replyTo: { kind: "task", id: foreign.id } }, ask, choice],
+    [{ ...source, id: stopped.id }, { ...ask, askSource: stopped.id }, choice],
+    [{ ...source, id: future.id }, { ...ask, askSource: future.id }, choice],
+    [{ ...source, preference: true }, ask, choice],
+    [{ ...source, text: "password=hidden" }, ask, choice],
+    [source, ask, { ...choice, replyTo: { ...choice.replyTo, task: foreign.id } }],
+  ]) {
+    const result = await context([foreign, stopped, parent, future], parent, lines);
+    assert.match(result, /账号 B/);
+    assert.doesNotMatch(result, /别的|泄漏|password|引用预览/);
+  }
+});
+
+test("a long clarified answer retains its final scope restriction", async () => {
+  const parent = step("account");
+  const lines = [
+    user("goal", "核对收支"), question("scope", "核对哪些数据？", "goal"),
+    user("answer", "检查本地记录。" + "说明".repeat(220) + "不要联网。", { replyTo: replyTo("scope") }),
+    question("which", "使用哪个账号？", "answer"), user("account", "B", { replyTo: replyTo("which") }),
+  ];
+  const result = await context([parent], parent, lines);
+  assert.match(result, /检查本地记录。[^\n]*不要联网。/);
+});
+
+test("even a long paged-out clarification chain cannot exceed six archived reads or invent a root request", async () => {
+  const root = step("root");
+  const parent = step("account");
+  const lines = [user("root", "本事项最初的请求"), user("account", "账号 B", { replyTo: replyTo("q8") })];
+  for (let i = 0; i < 9; i++) {
+    lines.push(user("u" + i, "用户补充" + i, i ? { replyTo: replyTo("q" + (i - 1)) } : {}));
+    lines.push(question("q" + i, "问题" + i, "u" + i));
+  }
+  const reads = [];
+  const result = await context([root, parent], parent, lines, reads);
+  assert.equal(reads.length, 6);
+  assert.match(result, /本事项最初的请求/);
+  assert.match(result, /账号 B/);
+  assert.match(result, /用户补充8/);
+  assert.doesNotMatch(result, /原请求：用户补充/);
 });

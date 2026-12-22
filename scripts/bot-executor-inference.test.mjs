@@ -666,3 +666,16 @@ test("unmatched explicit executor_hint asks for clarification instead of silentl
   assert.match(summary[0], /Claude Sonnet 4\.6/);
   assert.match(summary[1], /梦嘉 \/ DeepSeek V4\.1 Flash 1214/);
 });
+
+test("a second opinion excludes the previous model and its variants before consulting project history", () => {
+  const previous={id:"a",target:{agentKind:"lyra",model:"openai/gpt-5.4/variant/high"}};
+  const cwd="/app";
+  const ctx=baseCtx({input:"用另一个模型再查一下",sessions:[
+    {id:"s1",cwd,agentKind:"lyra",model:"openai/gpt-5.4",updatedAt:300},
+    {id:"s2",cwd,agentKind:"lyra",model:"anthropic/claude-sonnet-4-6",updatedAt:100},
+  ]});
+  assert.equal(resolveWorkExecutor(ctx,cwd,previous).executor.model,"anthropic/claude-sonnet-4-6");
+  const only={...ctx,availableModels:[availableModels[2],{value:"openai/gpt-5.4/variant/low"}]};
+  assert.ok(resolveWorkExecutor(only,cwd,previous).ambiguity);
+  assert.equal(resolveWorkExecutor({...ctx,input:"不要换一个模型"},cwd,previous).executor.model,previous.target.model);
+});

@@ -1,4 +1,5 @@
 import { phases, stopped, taskMatter, type ChatLine, type Task } from "./conversation.ts";
+import { readClarification } from "./clarification.ts";
 import { publicText, sensitive } from "./privacy.ts";
 
 function excerpt(text: string | undefined, limit: number) {
@@ -12,6 +13,7 @@ function excerpt(text: string | undefined, limit: number) {
 
 export async function priorMatterContext(
   tasks: Task[], parent: Task, read: (request: string) => Promise<ChatLine | null | undefined>,
+  visible: ChatLine[] = [],
 ) {
   const matter = taskMatter(parent);
   // A queued step already exists at launch time. Only its selected parent
@@ -24,24 +26,71 @@ export async function priorMatterContext(
   // Keep the original goal as well as recent corrections even after paging.
   const requests = [...new Set(recent.map(t => t.request))].slice(0, 5);
   if (root && recent.includes(root) && !requests.includes(root.request)) requests.push(root.request);
-  const rows = await Promise.all(requests.map(read));
+  const allowed = new Set(recent.map(t => t.id));
+  const excluded = new Set(tasks.filter(t => !allowed.has(t.id)).map(t => t.request));
+  const cache = new Map<string, ChatLine | null | undefined>(visible.map(l => [l.id, l]));
+  let remaining = 6;
+  async function lookup(id: string) {
+    if (excluded.has(id)) return;
+    if (!cache.has(id)) {
+      const reserveRoot = root && allowed.has(root.id) && id !== root.request && !cache.has(root.request);
+      if (remaining <= (reserveRoot ? 1 : 0)) return;
+      remaining--;
+      cache.set(id, await read(id));
+    }
+    const l = cache.get(id);
+    if (l?.id === id && (!l.task || allowed.has(l.task)) && (!l.topicTask || allowed.has(l.topicTask))) return l;
+  }
   const seen = new Set<string>();
   const turns: string[] = [];
+  function addTurn(text: string, label = "", original = false) {
+    const entry = label + text;
+    if (!text || seen.has(entry)) return;
+    turns.push(original ? "原请求：" + entry : entry);
+    seen.add(entry);
+  }
   const results: string[] = [];
   const notes: string[] = [];
   let title = "";
-  for (const [i, request] of requests.entries()) {
+  for (const request of requests) {
     const task = recent.find(t => t.request === request)!;
-    const row = rows[i];
-    if (row?.id !== request || row.role !== "user" || row.preference ||
+    const row = await lookup(request);
+    if (row?.role !== "user" || row.preference ||
         (row.topicTask && row.topicTask !== task.id) || (row.task && row.task !== task.id)) continue;
     const text = excerpt(row.text, 420);
     if (!text) continue;
-    if (!seen.has(text)) turns.push(text);
-    seen.add(text);
+    let privateNotes = row.privateContext;
+    const reply = row.replyTo;
+    if (reply?.kind === "message" && reply.role === "assistant") {
+      // Only follow verified askForm -> askSource links. A quote snippet,
+      // assistant answer, or another matter's card is never a user request.
+      const readSource = async (id: string) => {
+        const l = await lookup(id);
+        if (!l || l.privateContext || l.preference || sensitive(l.text)) privateNotes = true;
+        const ref = l?.replyTo;
+        const owner = ref?.kind === "message" ? ref.task : ref?.id;
+        if (owner && !allowed.has(owner) && !(ref?.kind === "session" && owner === matter.id)) return;
+        // readClarification limits prior answers to 360 characters. Keep the
+        // end of a long answer, where the user may have narrowed the scope.
+        if (l?.role === "user" && l.text.length > 360 && !sensitive(l.text)) {
+          return { ...l, text: excerpt(l.text, 360) };
+        }
+        return l;
+      };
+      const ask = !reply.task || allowed.has(reply.task) ? await readSource(reply.id) : undefined;
+      const history = await readClarification(ask, readSource);
+      if (!ask || history?.clarification.incomplete) privateNotes = true;
+      if (history) {
+        const { question, answers } = history.clarification;
+        const answerLabel = (q: string) => q ? "回答「" + excerpt(q, 80) + "」：" : "";
+        addTurn(text, answerLabel(question));
+        if (history.original) addTurn(excerpt(cache.get(history.original.id)?.text, 420), "", true);
+        for (const answer of answers.reverse()) addTurn(answer.answer, answerLabel(answer.question));
+      } else addTurn(text);
+    } else addTurn(text);
     // Recalling memory marks even an ordinary user message privateContext.
     // The line itself is the user's input; generated notes may echo memory.
-    if (row.privateContext) continue;
+    if (privateNotes) continue;
     if (task === root) title = excerpt(matter.title, 100);
     // An executor switch can replace the session while its user's original
     // constraints still apply. Only forward results from surviving sessions.

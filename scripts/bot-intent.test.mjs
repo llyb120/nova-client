@@ -115,3 +115,55 @@ test("a mistaken matter ID cannot turn a refusal or a status inquiry into an exe
     assert.equal(resolve(text, again).action, "continue", text);
   }
 });
+
+test("a discussion can become a scoped investigation or implementation without a manual task selection", () => {
+  const discussion = {
+    tasks: [build],
+    lines: [
+      { id:"question", role:"user", text:"为什么导出后编码错乱？先不要发布" },
+      { id:"proposal", role:"assistant", text:"建议统一使用 UTF-8 并补回归测试" },
+      { id:"receipt", role:"assistant", task:"b", workUpdate:"done", text:"其他工作的结论" },
+    ],
+  };
+  const investigation = resolve("你用子agent查查", {action:"start",title:"核实原因"}, discussion);
+  assert.equal(investigation.action,"start");
+  assert.equal(investigation.background,true);
+  assert.match(investigation.brief,/导出后编码错乱.*先不要发布/);
+  assert.doesNotMatch(investigation.brief,/其他工作的结论|建议统一/);
+  const adoption = resolve("那就按方案做", {action:"start",title:"修复编码"}, discussion);
+  assert.match(adoption.brief,/先不要发布/);
+  assert.match(adoption.brief,/UTF-8/);
+  assert.equal(resolve("你用子agent查查", fresh, bot).threadId, login.id);
+  assert.equal(resolve("你用子agent查查", fresh, {tasks:[],lines:[]}).action, "chat");
+  for (const input of ["再查查","再看看","重新试试"]) {
+    assert.equal(resolve(input,{...again,matter_id:"m-b"},discussion).action,"chat");
+  }
+});
+
+test("conditions keep the latest prerequisite even if the model omits wait_for or names the root", () => {
+  const first = {...login,id:"m-a",phase:"done"};
+  const history = {...bot,tasks:[first,login,build]};
+  const input = "这个做完后，其余几个验证通过了也帮我合入";
+  for (const packet of [fresh,{...fresh, wait_for:[first.id]}]) {
+    const next = resolve(input,packet,history);
+    assert.equal(next.action, "start");
+    assert.deepEqual(next.waitFor, [login.id]);
+  }
+});
+
+test("only explicit human stop commands can interrupt focused work, never a negative or a question", async () => {
+  const { stopIntent } = await import("../src/bots/stopIntent.ts");
+  const stop = (text,source=bot,ref)=>stopIntent(source,text,ref,buildRouting(source,text));
+  for(const text of ["你先停止吧","算了先停一下","停止当前任务","请帮我取消这个工作","stop"]) {
+    assert.equal(stop(text).task.id, login.id,text);
+    assert.equal(resolve(text,again).action,"chat");
+  }
+  for(const text of ["别停止","不要停","先别改","为什么停止了？","修复停止任务的按钮"]) assert.equal(stop(text),undefined,text);
+  assert.equal(resolve("别停止",again).action,"chat");
+  assert.equal(stop("停止「排查构建失败」").task.id,build.id);
+  const changed = {...bot,lines:[...bot.lines,{id:"new",role:"user",text:"换个话题"}]};
+  assert.equal(stop("停一下",changed).choices.length,2);
+  assert.equal(stop("停一下",changed,{kind:"task",id:build.id}).task.id,build.id);
+  assert.equal(stop("停一下",{...bot,tasks:[{...login,phase:"done"},build]}).task,undefined);
+  assert.equal(stop("取消等待").task,undefined);
+});

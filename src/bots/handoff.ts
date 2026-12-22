@@ -2,6 +2,11 @@ import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
 import { active, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
 import { followUpOnly, referencedId, type RoutingContext } from "./routing.ts";
 
+// A short delegation can refer to a discussion that has no worker yet.
+// Bind it to a verified human turn instead of borrowing a recent matter.
+const investigateDiscussion = /^(?:(?:你|请|帮我|那就|麻烦)\s*)*(?:(?:用|让|叫|找|派)\s*(?:个|一个)?\s*(?:子\s*agent|subagent|子智能体|子代理)\s*)?(?:查查|查一下|看一看|看看|核实一下|调研一下|调查一下)(?:吧|呢)?[！!。\s]*$/i;
+const adoptPlan = /^(?:(?:好[的吧]?|可以|行|那就|就)[，,\s]*)*(?:这么做|按(?:你说的|刚才的|这个|上面的|这套)?(?:方案|建议|思路)?(?:来|做|实施|实现)|照这个做|开始做)[！!。\s]*$/;
+
 const retryStoppedIntent = /(?:重试|再试|重跑|重新跑|恢复|重启|继续刚才|接着刚才|\b(?:retry|resume|restart)\b)/i;
 
 export type NativeHandoff = { handoff: true; packet: Record<string, unknown> };
@@ -63,6 +68,9 @@ export function resolveHandoff(
   turnCtx?: HandoffTurnContext,
 ): Decision {
   const p = raw.packet;
+  const asksForEvidence = investigateDiscussion.test(input);
+  const adopts = adoptPlan.test(input);
+  const refersBack = !ref && !hasAttachments && (asksForEvidence || adopts);
   if (p?.action !== "start" && p?.action !== "continue") {
     return { action:"chat", title:"", reply:"没有收到完整的工作请求，未执行。" };
   }
@@ -83,10 +91,10 @@ export function resolveHandoff(
   const explicitWaitFor: string[] = [];
   for (const rawId of rawWaitIds.slice(0, 6)) {
     const direct = bot.tasks.find(t => t.id === rawId && t.id !== request);
-    const byMatter = !direct
-      ? allMatters.find(m => m.id === rawId)?.tasks.filter(t => t.id !== request).at(-1)
-      : undefined;
-    const resolvedTask = direct ?? byMatter;
+    // The first task and its matter normally share an ID. The ID exposed
+    // as matter_id refers to the latest step, even when the root is done.
+    const byMatter = allMatters.find(m => m.id === rawId)?.tasks.filter(t => t.id !== request).at(-1);
+    const resolvedTask = byMatter ?? direct;
     if (!resolvedTask) {
       return { action: "chat", title: "", reply: "没有找到要等待的前置任务，能说明一下要等哪一项吗？" };
     }
@@ -129,20 +137,20 @@ export function resolveHandoff(
         },
       }
     : route;
-  const action = rejectedStoppedContinue ? "start" : matchedMatter ? "continue" : p.action;
+  const action = rejectedStoppedContinue ? "start" : matchedMatter || (refersBack && route.previous) ? "continue" : p.action;
   // For a structured new goal the model has already compared the user's
   // request with the live matters. Mentioning a title or a prerequisite
   // cannot silently turn that into a replacement for the running worker.
   const independent = action === "start" && (rejectedStoppedContinue || explicitWaitFor.length > 0
     || [p.title, p.step_title, p.prompt].some(value => typeof value === "string" && value.trim()));
   const result = resolveBotDecision({ action, title: input.slice(0, 56) }, "", input, undefined, ref, effectiveRoute, true,
-    { independent, readOnly: p.delivery === "answer" });
+    { independent, readOnly: asksForEvidence || p.delivery === "answer" });
   if (result.action === "chat") return result;
   if (!explicitRefId && !standalone.test(input) && rawMatterId) {
     if (!candidateMatter) return unresolved();
     const contains = (taskId: string) => candidateMatter.tasks.some(t => t.id === taskId);
     if ((route.named && !route.matches.some(m => contains(m.id))) ||
-        (followUpOnly.test(input) && (!route.previous || !contains(route.previous.id)))) return unresolved();
+        ((followUpOnly.test(input) || refersBack) && (!route.previous || !contains(route.previous.id)))) return unresolved();
   }
   if (!ref && !hasAttachments && followUpOnly.test(input) && result.action === "start") {
     // A generated title or prompt cannot supply a missing human goal. The
@@ -273,6 +281,19 @@ export function resolveHandoff(
   const context = quotes(p.context, 6, allowLenient), acceptance = quotes(p.acceptance, 3, allowLenient);
   if (!context || !acceptance || context.join("\n").length > 1200 || acceptance.join("\n").length > 400) return ask();
 
+  const discussion: string[] = [];
+  if (refersBack && result.action === "start") {
+    const lastUser = bot.lines.findLast(l => l.role === "user" && l.id !== request && !l.preference);
+    const prior = scope.find(s => s.role === "user");
+    if (!prior || prior.text !== lastUser?.text.slice(0, 1800) || prior.text.length < 4 ||
+        investigateDiscussion.test(prior.text) || adoptPlan.test(prior.text)) return ask();
+    discussion.push("上轮用户原话：" + prior.text.slice(0, 500));
+    if (adopts) {
+      const suggestion = scope[0]?.role === "assistant" ? scope[0].text : undefined;
+      if (!suggestion && !p.prompt) return ask();
+      if (suggestion) discussion.push("用户采纳的前文方案：" + suggestion.slice(0, 480));
+    }
+  }
   const cleanTitle = cleanField(p.title, 56);
   const cleanStepTitle = cleanField(p.step_title, 56);
   const cleanPrompt = cleanField(p.prompt, 2400);
@@ -292,13 +313,14 @@ export function resolveHandoff(
   if (cleanReply) result.reply = cleanReply;
   if (cleanExecutorHint) result.executorHint = cleanExecutorHint;
 
-  if (result.action === "start" && !context.length && !acceptance.length && !cleanPrompt && !hasAttachments &&
+  if (result.action === "start" && !discussion.length && !context.length && !acceptance.length && !cleanPrompt && !hasAttachments &&
       (/^(?:做|就这么做|按方案来|行|好的?|可以|确认|do (?:it|that)|go ahead|ok(?:ay)?)[。！!. ]*$/i.test(input) ||
        /(?:[这那](?:两|几|个|些|份|组)(?:个|份)?(?:配置)?(?:文件|设置|需求|改动)|\b(?:those|these) (?:two |three )?(?:files|configs|changes)\b)/i.test(input)) &&
       !/[\w-]+\.[a-z][\w-]*/i.test(input)) return ask();
 
-  if (p.delivery === "answer") result.background = true;
+  if (p.delivery === "answer" || asksForEvidence) result.background = true;
   const briefParts = [
+    ...discussion,
     ...(cleanPrompt && cleanPrompt !== input.trim() ? [cleanPrompt] : []),
     ...context.filter(c => !cleanPrompt || !cleanPrompt.includes(c)),
   ];

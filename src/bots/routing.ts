@@ -7,7 +7,7 @@ const normalize = (text: string) => text.normalize("NFKC").trim().toLocaleLowerC
 const follow = /(?:继续|续聊|续做|补充|补上|补个|补一下|追加|更正|纠正|改为|改成|接着|顺便|再把|同一个|再查|再看|重查|重新查|再试|重试|再跑|重新跑)|\b(?:continue|follow up|add to (?:that|the same)|recheck|retry)\b/i;
 // Only a complete, object-less instruction can override a proposed new
 // goal. A cue such as “顺便” inside a longer request is evidence, not scope.
-export const followUpOnly = /^(?:(?:请|帮我|那就|麻烦|你)\s*)*(?:(?:用|改用|换成|使用)\s*[^，,。！？?\n]{1,32}做[，,]\s*)?(?:继续|接着|再试|重试|重做|重跑|(?:重新|再)(?:看|查|跑|做|试|检查|验证)|continue|retry|recheck)(?:一下|下|一次|一遍|吧|呢|刚才的)?[。！!\s]*$/i;
+export const followUpOnly = /^(?:(?:请|帮我|那就|麻烦|你)\s*)*(?:(?:用|改用|换成|使用)\s*[^，,。！？?\n]{1,32}做[，,]\s*)?(?:继续|接着|再试|重试|重做|重跑|(?:重新|再)(?:看看?|查查?|跑跑?|做做?|试试?|检查|验证|复核|复查)|continue|retry|recheck)(?:一下|下|一次|一遍|吧|呢|刚才的)?[。！!\s]*$/i;
 const contextual = /(?:刚才|刚刚|前面|刚说的|上一个|那项|那个|这项|这条|这个|上次)|\b(?:previous|that one|same session)\b/i;
 // Keep status requests observational even if the model mistakenly proposes
 // work. Only match an entire question, never a clause of a compound request.
@@ -137,7 +137,7 @@ export function pendingRouteChoice(bot: Pick<Bot, "lines">, request: string, tar
   if (index < 0) return;
   const original = earlier[index];
   const choice = earlier.slice(index + 1).findLast(l => l.role === "assistant" && l.routeChoices)?.routeChoices;
-  if (!choice || choice.request !== original.id || !choice.candidates.some(c => c.id === target.id && c.kind === target.kind)) return;
+  if (!choice || choice.stop || choice.request !== original.id || !choice.candidates.some(c => c.id === target.id && c.kind === target.kind)) return;
   return { text:original.text, needsFiles:!!choice.hasAttachments };
 }
 

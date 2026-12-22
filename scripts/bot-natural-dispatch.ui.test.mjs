@@ -41,6 +41,8 @@ try {
         };
         if(input==="持续运行登录检查") {
           call("bot_dispatch",{action:"start",title:"登录检查",step_title:"检查登录状态"});
+        } else if(input==="持续运行索引检查") {
+          call("bot_dispatch",{action:"start",title:"索引检查",step_title:"检查索引"});
         } else if(input==="用 Lyra 写一份说明") {
           call("bot_dispatch",{action:"start",title:"使用说明",step_title:"撰写文档"});
         } else if(input==="解释下两种模式的区别") {
@@ -206,6 +208,38 @@ try {
   assert.deepEqual(resumed.task.dependsOn,[resumed.prerequisite]);
   assert.equal(resumed.projected,undefined);
   assert.equal(resumed.pending,undefined);
+  const stop=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const state=()=>rt.bots().find(b=>b.id===id);
+    const pending=state().tasks.at(-1);
+    const send=(text,ref,key=crypto.randomUUID())=>rt.send(id,text,undefined,key,[],ref);
+    await send("取消等待");
+    const waitPhase=state().tasks.find(t=>t.id===pending.id)?.phase;
+    await send("持续运行索引检查");
+    const second=state().tasks.at(-1);
+    const count=state().tasks.length;
+    await send("换个话题");
+    await send("你先停止吧");
+    const choice=state().lines.at(-1).routeChoices;
+    if(!choice?.stop) throw Error(JSON.stringify(state().lines.at(-1)));
+    const candidate=choice.candidates.find(c=>c.id===second.id);
+    const key=crypto.randomUUID();
+    await send("你先停止吧",candidate,key);
+    await send("你先停止吧",candidate,key);
+    return {
+      waitPhase, choices:choice.candidates.map(c=>c.id), added:state().tasks.length-count,
+      primary:state().tasks.find(t=>t.id===window.loginCheck)?.phase,
+      second:state().tasks.find(t=>t.id===second.id)?.phase,
+      cancelled:window.calls.filter(c=>c.cmd==="cancel_turn" && c.threadId===second.id).length,
+    };
+  },id);
+  assert.equal(stop.waitPhase,"cancelled");
+  assert.equal(stop.choices.length,2);
+  assert.equal(stop.added,0);
+  assert.equal(stop.primary,"running");
+  assert.equal(stop.second,"cancelled");
+  assert.equal(stop.cancelled,1);
+  console.log("PASS natural stop handles queued, disambiguated and replayed requests without cancelling unrelated work");
   console.log("PASS executor choice retains read-only request, project and prerequisite without exposing host notes");
   console.log("PASS independent work with explicit model, conversational model answer, multi-round clarification and stale matter isolation");
   console.log("PASS Nova composer: advice/no dispatch + polite request/grounded worker prompt; paired Starlink host: new sessions grouped into one matter, attachment, replay, direct quick answer");

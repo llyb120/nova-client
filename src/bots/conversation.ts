@@ -5,6 +5,7 @@ import { capture, expire, recall, takeChanges, upsertMatterNote, type MatterNote
 export type { MatterNote } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
 import type { NativeHandoff } from "./handoff.ts";
+import { isDirectStop } from "./stopIntent.ts";
 import { followUpOnly, isProgressQuestion, type RouteChoice, type RoutingContext } from "./routing.ts";
 export { sensitive, publicText } from "./privacy.ts";
 export { remember, forget } from "./memory.ts";
@@ -77,7 +78,7 @@ export type ChatLine = {
   privateContext?: boolean;
   workUpdate?: WorkUpdate;
   topicTask?: string;
-  routeChoices?: { request: string; candidates: RouteChoice[]; hasAttachments?: boolean };
+  routeChoices?: { request: string; candidates: RouteChoice[]; hasAttachments?: boolean; stop?: boolean };
 };
 
 export const phases = {
@@ -602,7 +603,8 @@ export function parseAskForm(raw: unknown): AskForm | undefined {
 export const WAIT_FOR_COMPLETION_RE = /(?:(?:先)?(?:等|待)[^，,。；;？?\n]{0,48}?(?:完成|做完|结束|跑完|查完|写完|改完|修完|建完|打包完|编译完|构建完|执行完|处理完|统计完|扫描完|测试完|出结果|跑通|好了)(?!\s*(?:了\s*)?(?:吗|么|没|[？?]))|[^，,。；;？?\n]{1,36}(?:完成|做完|结束|跑完|查完|执行完|处理完|构建完|编译完|打包完)(?:了)?(?:之后|以后|后)\s*(?:再|就|然后|接着|帮我|请|给|直接|去|做|执行|开始|启动|继续|修|改|跑|发|写|看|查)|\b(?:wait\s+(?:for|until)\b[\s\S]{0,60}\b(?:finish(?:es|ed)?|complete(?:s|d)?|done|ends?)|(?:after|once)\b[\s\S]{0,48}\b(?:finish(?:es|ed)?|complete(?:s|d)?|is\s+done)\b))/i;
 export function hasWaitForCompletionIntent(input: string) {
   const trimmed = input.trim();
-  return !!trimmed && !isProgressQuestion(trimmed) && WAIT_FOR_COMPLETION_RE.test(trimmed);
+  return !!trimmed && !isProgressQuestion(trimmed) && (WAIT_FOR_COMPLETION_RE.test(trimmed) ||
+    /^(?:这[个项步]|它|上[个一步项]|前面那个|当前任务).{0,18}(?:做完|跑完|完成|结束|通过|出结果)(?:了)?(?:后|以后|之后)[，,、\s]+\S/.test(trimmed));
 }
 
 export const standalone = /^(?:(?:请|帮我|给我|那就|然后|请你)\s*)*(?:另(?:开|起|建|做)|另一个独立|独立(?=任务|工作|目标|处理|模拟|持续)|新目标|新(?:开|建|起)(?:一个|个)?[\s\S]{0,10}(?:任务|会话)|开(?:一个|个)?新的?(?:任务|会话)|单独(?:开|建|起|做)|(?:start|open|create)\s+(?:a\s+)?(?:separate|new)\s+(?:task|session)\b)/i;
@@ -615,7 +617,7 @@ const pureQuestionPrefix = /^(?:为啥|为何|为什么|怎么|如何|这是什�
 const reactionOnly = /^(?:算了|先停(?:一下|下)?|先别做了?|不用了|取消|停止|不对|你说呢|我没让你(?:做|改|执行).*)[，,。！!？?\s]*$/i;
 const directRequest = /^(?:请|帮我|麻烦|直接|实际|去|重新|再查|再跑|再试|只查|只改)/;
 const discussionOnly = (input: string, readOnly: boolean) => {
-  if (isProgressQuestion(input) || reactionOnly.test(input) || explicitRefusal.test(input)) return true;
+  if (isDirectStop(input) || /^(?:请|你)?(?:不要|别|不用)(?:停(?:止|下)?|取消)(?:任务|工作)?[了吧。！!\s]*$/.test(input) || isProgressQuestion(input) || reactionOnly.test(input) || explicitRefusal.test(input)) return true;
   const clauses = input.split(/[，,。；;！!？?\n]+/).map(s => s.trim()).filter(Boolean);
   // A prohibition by itself authorizes nothing, including a read-only probe.
   // Keep both clauses of a scope correction (“别改 A，只改 B”) in the task.
