@@ -57,7 +57,9 @@ try {
           push({type:"tool",kind,status:"completed",rawInput});
           push({type:"turn",stopReason:"bot_handoff"});
         };
-        if(input==="查查看我今天一共提交了多少代码") {
+        if(input==="查下排行榜重复的问题何时引入的") {
+          call("bot_dispatch",{action:"start",title:"追溯排行榜回归",delivery:"answer"});
+        } else if(input==="查查看我今天一共提交了多少代码") {
           call("bot_dispatch",{action:"start",title:"统计今日提交代码量",prompt:"持续运行，统计各仓库提交行数"});
         } else if(input==="涉及到git的操作，一般用deepseek-v4.1-flash-1214做") {
           call("bot_dispatch",{action:"continue",matter_id:window.gitTask,step_title:"换指定模型重跑提交统计",
@@ -520,6 +522,27 @@ try {
   assert.match(checked.stored.lines.find(l=>l.id===lag.notice).text,/原记录已核对/);
   assert.doesNotMatch(JSON.stringify(checked.stored.lines),/已中断|不属于旧任务/);
   assert.match(checked.stored.lines.at(-1).text,/默认显示预览[\s\S]*按版本记住选择[\s\S]*47 项测试通过[\s\S]*未实测/);
+  const trace = await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts"), id = crypto.randomUUID();
+    await rt.createBot("回归调查", id);
+    const api = window.__TAURI_INTERNALS__, base = api.invoke;
+    api.invoke = async (cmd, args) => {
+      const result = await base(cmd, args);
+      if (cmd === "bot_work_status" && args.botId === id && result?.report) {
+        result.report.answer = "结论：查询先给所有行编号。\n修复时间：12 月 20 日。\n时间线：11 月 3 日，提交 `ab12cd3` 引入了重复计数。\n限制：没有线上发布时间记录。";
+      }
+      return result;
+    };
+    return id;
+  });
+  await sendDesktop("查下排行榜重复的问题何时引入的");
+  const row = page.locator(`[data-bot-pane="${trace}"] .bot-msg-row`).filter({ hasText: "ab12cd3" });
+  const receipt = row.locator(".bot-assistant");
+  await receipt.waitFor({timeout:12000});
+  assert.match(await receipt.innerText(), /^11 月 3 日.*ab12cd3[\s\S]*没有线上发布时间记录/);
+  assert.doesNotMatch(await receipt.innerText(), /编号|12 月 20 日/);
+  assert.ok(await row.getByText("打开工作会话", {exact:false}).isVisible());
+  console.log("PASS a background receipt answers the timing question and links to the underlying work");
   console.log("PASS delayed terminal receipt and exact old-record repair without a resend or duplicate bubble");
   console.log("PASS terminal preset reuse sends a single steer to the active CLI");
   console.log("PASS same-session correction, replay protection and scoped executor choice across reload");
