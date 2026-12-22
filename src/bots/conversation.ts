@@ -88,7 +88,7 @@ export type ChatLine = {
 
 export const phases = {
   queued: "等待前置", starting: "派发中", running: "执行中", waiting: "待补充", cancelling: "取消中",
-  syncing: "结果待同步", done: "完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
+  syncing: "结果待同步", corrected: "项目已纠正", done: "完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
 };
 export type BrainMode = "lightweight" | "lyra" | "cli";
 export type BotBrainConfig = {
@@ -137,6 +137,8 @@ export type Task = {
   sourceNotes?: string;
   answeredBy?: string;
   project?: string;
+  /** Last human correction reviewed for this dispatch. Never retain its prompt. */
+  projectReview?: { request: string; at: number; scope?: string };
   lastReceipt?: WorkReceipt;
   /** Host-only source for dependent tasks. The chat bubble contains just the answer. */
   dependencyResult?: string;
@@ -182,7 +184,7 @@ export type Bot = BotSettings & MemoryBook & {
   stoppedNotices?: { id: string; matterId: string; title: string; phase: "cancelled" | "interrupted"; at: number }[];
 };
 export type WorkStatus = {
-  running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
+  running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string; cwd?: string;
   terminal?: TerminalMenuMode; attention?: string; roaming?: boolean; worktree?: boolean;
   report: { id: number; reason: string; answer: string; error?: string } | null;
 };
@@ -206,6 +208,13 @@ export const active = (task: Task) => ["starting", "running", "cancelling"].incl
 export const queued = (task: Task) => task.phase === "queued";
 export const unfinished = (task: Task) => active(task) || queued(task);
 export const stopped = (phase?: Task["phase"]) => phase === "cancelled" || phase === "interrupted";
+// Legacy idle timeouts are missing evidence, not proof of a worker abort.
+export const missingRecord = (stage?: WorkUpdate, text?: string) =>
+  stage === "interrupted" && !!text?.includes("未找到运行中的轮次或完成记录");
+export function workStatusLabel(task: Task) {
+  const last = task.updates?.at(-1);
+  return task.phase === "interrupted" && missingRecord(last?.stage, last?.text) ? "结果待核对" : phases[task.phase];
+}
 
 // Keep the transcript and remembered preferences. Do not resend old provider
 // context: the retired coordinator could have included unrelated work excerpts.
@@ -408,7 +417,7 @@ export function buildMattersDigest(
         ? (queuedTask ? "进行中（有等待步骤）" : "进行中")
         : queuedTask
           ? "等待前置"
-          : phases[latest.phase];
+          : workStatusLabel(latest);
     const latestStep = publicText(latest.stepTitle || latest.title).trim().slice(0, 60);
     return {
       matterId: matter.id,
@@ -426,7 +435,7 @@ export function buildMattersDigest(
       ...(waitingTask?.question && !sensitive(waitingTask.question)
         ? { pendingQuestion: publicText(waitingTask.question).trim().slice(0, 180) }
         : {}),
-      ...(latest.project ? { cwd: latest.project } : {}),
+      ...(latest.project && latest.projectReview?.request !== latest.request ? { cwd: latest.project } : {}),
     };
   });
 }
@@ -470,7 +479,7 @@ export function evaluateDependencies(bot: Pick<Bot, "tasks">, deps: readonly str
     seen.add(resolved.id);
     resolvedDeps.push(resolved);
     if (resolved.phase === "done") continue;
-    if (resolved.phase === "failed" || resolved.phase === "cancelled" || resolved.phase === "interrupted") {
+    if (resolved.phase === "failed" || resolved.phase === "cancelled" || resolved.phase === "interrupted" || resolved.phase === "corrected") {
       failed.push(resolved);
     } else {
       pending.push(resolved);

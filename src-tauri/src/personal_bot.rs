@@ -959,6 +959,18 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
     None
 }
 
+// Review only the first few human follow-ups to the latest dispatch. A later
+// unrelated conversation, worker output or pasted report is not a correction.
+fn project_followups(store: &crate::threads::ThreadStore, id: &str, expected: &str) -> Vec<Value> {
+    store
+        .user_followups(id, expected, 4)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(text, _)| text.len() <= 960 && !text.contains(['\n', '\r']))
+        .map(|(text, ts)| json!({"text": text.trim(), "at": ts}))
+        .collect()
+}
+
 #[tauri::command]
 pub fn bot_work_status(
     state: State<'_, AppState>,
@@ -966,9 +978,15 @@ pub fn bot_work_status(
     thread_id: String,
     after: u64,
     expected: Option<String>,
+    review_request: Option<String>,
 ) -> Value {
     let store = state.store.lock().unwrap();
-    let Some(thread) = store.get(&thread_id) else {
+    let row = if review_request.is_some() {
+        store.get_metadata(&thread_id)
+    } else {
+        store.get(&thread_id)
+    };
+    let Some(thread) = row else {
         return Value::Null;
     };
     let Some(binding) = thread
@@ -978,8 +996,25 @@ pub fn bot_work_status(
     else {
         return Value::Null;
     };
+    if let Some(request) = review_request {
+        if binding.adopted
+            || binding.requests.last() != Some(&request)
+            || thread.is_roaming_guest()
+            || thread.worktree.is_some()
+            || crate::is_running(&state, thread)
+        {
+            return Value::Null;
+        }
+        let prompts = if thread.terminal_config.is_none() {
+            project_followups(&store, &thread_id, expected.as_deref().unwrap_or_default())
+        } else {
+            vec![]
+        };
+        return json!({"cwd": thread.cwd, "prompts": prompts, "terminal": thread.terminal_config.is_some()});
+    }
     json!({
         "confirmed":binding.confirmed,
+        "cwd": thread.cwd,
         "reasoningEffort":thread.reasoning_effort,
         "running": crate::is_running(&state, thread),
         "cursor": thread.items.last().map(Item::id).unwrap_or_default(),
@@ -994,6 +1029,28 @@ pub fn bot_work_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn correction_evidence_is_bounded_and_excludes_worker_output() {
+        let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        thread.push_user("wrong project".into(), vec![]);
+        thread.push_user("request".into(), vec![]);
+        thread.items.push(Item::Thought { id: 3, text: "private".into(), ts: 0 });
+        thread.push_user("project B".into(), vec![]);
+        thread.push_user("multi\nline".into(), vec![]);
+        thread.push_user("x".repeat(1024), vec![]);
+        thread.push_user("continue".into(), vec![]);
+        thread.push_user("unrelated later request".into(), vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::threads::ThreadStore::load(dir.path().to_path_buf());
+        let id = thread.id.clone();
+        store.threads.push(thread);
+        assert!(project_followups(&store, &id, "other").is_empty());
+        let prompts = project_followups(&store, &id, "request");
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["text"], "project B");
+        assert_eq!(prompts[1]["text"], "continue");
+    }
+
     #[test]
     fn brain_receipts_are_bound_to_the_user_after_the_saved_cursor() {
         let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);

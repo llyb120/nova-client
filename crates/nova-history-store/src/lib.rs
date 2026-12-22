@@ -255,6 +255,21 @@ pub fn turns(db:&Connection,id:&str)->Result<Option<Vec<Value>>>{
     let values=read_payload(&tx,id,Some("turn"))?;tx.commit()?;Ok(Some(values))
 }
 
+/// Read only human text following the last matching dispatch. In particular,
+/// a background check must not hydrate entire cold sessions or attachments.
+pub fn user_followups(db: &Connection, id: &str, expected: &str, limit: usize) -> Result<Vec<(String, i64)>> {
+    let mut stmt = db.prepare(
+        "SELECT json_extract(payload,'$.text'),ts FROM events
+         WHERE thread_id=?1 AND kind='user' AND seq > (
+             SELECT seq FROM events WHERE thread_id=?1 AND kind='user'
+               AND trim(json_extract(payload,'$.text'),char(9,10,13,32))=?2
+             ORDER BY seq DESC LIMIT 1
+         ) ORDER BY seq LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![id, expected.trim(), i64::try_from(limit)?], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[derive(Clone,Debug,Serialize,Deserialize,Eq,PartialEq)]
 pub struct Cursor{pub before:i64,pub revision:String}
 #[derive(Debug,Serialize)]

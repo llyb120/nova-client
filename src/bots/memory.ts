@@ -8,8 +8,8 @@ export type Memory = Subject & {
   createdAt: number; updatedAt: number; expiresAt?: number;
 };
 
-// One book is part of one Bot's host SQLite record (personal-bots/history.sqlite). No project identifier, file
-// index or worker event is an input. Only the owner transaction can mutate it.
+// One book is part of one Bot's host SQLite record (personal-bots/history.sqlite).
+// Only the owner transaction can mutate it.
 export type MatterNote = {
   matterId: string;
   title: string;
@@ -136,6 +136,7 @@ export function recall(book: MemoryBook, input: string, selectedTitle = "", now 
   const scopeTokens = follow ? terms(scopeText) : tokens;
   const ranked: { score: number; m: Memory }[] = [];
   for (const m of book.memory) {
+    if (!book.remember && isProjectRule(m)) continue;
     if (m.expiresAt !== undefined && m.expiresAt <= now) continue;
     const operation = isOperationDefault(m);
     if (operation) {
@@ -150,7 +151,7 @@ export function recall(book: MemoryBook, input: string, selectedTitle = "", now 
     const key = search(m.key);
     const exact = key.length > 1 && q.includes(key);
     const global = !m.scope && (key === "称呼" || key === "回复语言" || key === "回复格式");
-    let score = exact ? 100 + key.length : operation ? 60 : global ? 18 : 0;
+    let score = exact ? 100 + key.length : operation || isProjectRule(m) ? 60 : global ? 18 : 0;
     if (!score) {
       const parts = terms(key);
       let hits = 0;
@@ -185,6 +186,9 @@ export function recall(book: MemoryBook, input: string, selectedTitle = "", now 
 const normalizedTopic = (query: string, key: string) =>
   (key.includes("截止") && /哪天|什么时候|多久/.test(query)) ||
   (key.includes("时间") && /几点|何时/.test(query));
+
+export const projectRuleKey = "功能所属项目";
+export const isProjectRule = (m: Memory) => m.key === projectRuleKey && !!m.scope;
 
 // Operation defaults share the editable, versioned Bot memory book, but
 // their scope describes work, not a substring of a project directory.
@@ -384,7 +388,7 @@ export function ingestExtractedMemories(
     if (!item || typeof item.key !== "string" || typeof item.value !== "string") continue;
     const key = sanitizeMemoryField(item.key, 32);
     const value = sanitizeMemoryField(item.value, 360);
-    if (!key || !value) continue;
+    if (!key || !value || key === projectRuleKey) continue;
     const rawScope = typeof item.scope === "string" ? sanitizeMemoryField(item.scope, 32) : "";
     const scope = rawScope && !GLOBAL_SCOPE_LITERALS.has(rawScope.toLowerCase()) ? rawScope : "";
     const rawKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
