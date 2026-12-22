@@ -35,6 +35,9 @@ export function initResponsiveLayout(): void {
     const viewport = window.visualViewport;
     if (viewport && viewport.scale !== 1) return;
     const height = Math.round(viewport?.height ?? window.innerHeight);
+    // The software keyboard can shrink only the visual viewport. In that
+    // case a max-height media query would still match the full screen.
+    root.toggleAttribute("data-short-viewport", mobile.matches && height > 0 && height <= 440);
     const heightChanged = height > 0 && root.style.getPropertyValue("--app-height") !== height + "px";
     if (height > 0) root.style.setProperty("--app-height", height + "px");
     root.style.setProperty("--app-top", Math.round(viewport?.offsetTop ?? 0) + "px");

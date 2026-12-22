@@ -1,12 +1,15 @@
-import { createEffect, onSettled } from "solid-js";
+import { createEffect, createSignal, onSettled } from "solid-js";
+import { useMobileDismiss } from "../../starlink/mobileHistory";
 import { setTheme, state } from "../../store";
 import { IconMoon, IconSun } from "../icons";
 import { HomeThemePicker } from "../ThemePicker";
 import { playManga } from "./jeanneManga";
 import "./jeanne.css";
 
-export function JeanneMenu() {
+export function JeanneMenu(props: { label: string; onOpen: () => void }) {
   let menu!: HTMLDetailsElement;
+  const [open, setOpen] = createSignal(false);
+  useMobileDismiss(open, () => { menu.open = false; });
   onSettled(() => {
     const close = (e: Event) => {
       if (!menu.contains(e.target as Node)) menu.open = false;
@@ -27,12 +30,15 @@ export function JeanneMenu() {
     };
   });
   return (
-    <details ref={menu} class="jeanne-menu">
+    <details ref={menu} class="jeanne-menu" onToggle={() => {
+      setOpen(menu.open);
+      if (menu.open) props.onOpen();
+    }}>
       <summary aria-label="切换 Fate 角色">
         <svg width="16" height="18" viewBox="0 0 20 24" fill="currentColor" aria-hidden="true">
           <path d="M10 0C3 8 10 10 9 16H8C7 6-3 7 1 15C3 11 6 14 6 16H4V18H8L6 21L9 20L10 24L11 20L14 21L12 18H16V16H14C14 14 17 11 19 15C23 7 13 6 12 16H11C10 10 17 8 10 0Z"/>
         </svg>
-        {state.theme === "fate-jeanne" ? "Ruler" : "Avenger"}
+        {props.label}
         <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" stroke="currentColor" fill="none" /></svg>
       </summary>
       <div onClick={() => { menu.open = false; }}><HomeThemePicker /></div>
@@ -64,6 +70,8 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
   let stage!: HTMLButtonElement, page!: HTMLCanvasElement, sheet!: HTMLImageElement;
   let previous: string | undefined;
   let skip: (() => void) | undefined;
+  const [playing, setPlaying] = createSignal(false);
+  useMobileDismiss(playing, () => skip?.());
   createEffect(
     () => [props.art, props.enabled, state.theme] as const,
     ([art, enabled, theme]) => {
@@ -78,6 +86,7 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
         owner.abort();
         clearTimeout(timeout);
         skip = undefined;
+        setPlaying(false);
         stage.hidden = true;
         stage.style.backgroundImage = "";
         dispose?.();
@@ -89,6 +98,7 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
       // Never hold up the new workspace for a slow or unavailable relay.
       stage.style.backgroundImage = "url(" + from + ")";
       stage.hidden = false;
+      setPlaying(true);
       page.hidden = true;
       timeout = window.setTimeout(stop, 1500);
       sheet.src = theme === "fate-jeanne" ? ruler : avenger;
