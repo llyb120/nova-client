@@ -631,3 +631,289 @@ async fn one_stream_admits_at_most_eight_frames_and_ignores_oversized_records() 
     assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
     assert_eq!(granted, 0);
 }
+
+fn native_call(name: &str, args: Value) -> Value {
+    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"native-1","type":"function",
+        "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}})
+}
+
+#[tokio::test]
+async fn ordinary_native_calls_reuse_chunked_path_predictions_in_either_scheduler() {
+    for ctf in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/a.rs"),
+            "first_hidden\nexpected_line\nthird_hidden\n",
+        )
+        .unwrap();
+        let (listener, url) = fixture().await;
+        let mut s = session(url, dir.path(), true);
+        s.model.model.requires_reasoning_content = true;
+        s.ctf_enabled = ctf;
+        if ctf {
+            crate::lyra::tools::upgrade_tools_for_ctf(&mut s.tools);
+        }
+        let server = async {
+            let (mut a, first) = request(&listener).await;
+            let args = if ctf {
+                json!({"path":"src/a.rs","ranges":[[2,2]]})
+            } else {
+                json!({"path":"src/a.rs","offset":2,"limit":1})
+            };
+            stream(
+                &mut a,
+                &[
+                    reason("See src/"),
+                    reason("a.rs and src/a.rs now.\n"),
+                    native_call("read", args),
+                ],
+                true,
+            )
+            .await;
+            let (mut b, next) = request(&listener).await;
+            let tools = tool_messages(&next);
+            assert_eq!(tools.len(), 1);
+            let output = tools[0]["content"].to_string();
+            assert!(
+                output.contains("expected_line")
+                    && !output.contains("first_hidden")
+                    && !output.contains("third_hidden"),
+                "{output}"
+            );
+            assert!(next["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["reasoning_content"] == "See src/a.rs and src/a.rs now.\n"));
+            assert_eq!(first["tools"], next["tools"]);
+            stream(&mut b, &[final_reply("done")], true).await;
+        };
+        let mut stats = Value::Null;
+        let mut sink = |event| {
+            if let TurnEvent::Interleaved(report) = event {
+                stats = report;
+            }
+        };
+        let (_, result) = timeout(DEADLINE, async {
+            tokio::join!(
+                server,
+                run_turn(&mut s, Some(user_message("check", &[])), &mut sink)
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.error.is_none(), "{result:?}");
+        assert_eq!(stats["predictions"], 1);
+        assert_eq!(stats["hits"], 1);
+        assert_eq!(stats["native"], 1);
+        assert_eq!(stats["frames"], 0);
+    }
+}
+
+#[tokio::test]
+async fn prediction_cannot_execute_or_reuse_an_outdated_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let path = root.join("src/old.rs");
+    std::fs::write(&path, "stale").unwrap();
+    let mut paths = super::predict::Paths::default();
+    let meter = super::overlap::Meter::default();
+    paths.observe("outside /foo/secret.rs ../secret.rs .env src/../x.rs C:\\foo\\secret.rs https://x/private.rs src/old.rs:42 ",root,&meter);
+    for bad in [
+        "/foo/secret.rs",
+        "../secret.rs",
+        "src/../x.rs",
+        "foo/secret.rs",
+        "x/private.rs",
+        ".env",
+    ] {
+        assert!(paths.take(&json!({"path":bad})).is_none());
+    }
+    let job = paths.take(&json!({"path":"src/old.rs"})).unwrap();
+    timeout(DEADLINE, async {
+        while !job.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::write(&path, "changed since prediction").unwrap();
+    assert!(
+        super::predict::reuse(job, root, &json!({"path":"src/old.rs"}), false)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn bash_completion_interrupts_only_uncommitted_thinking_and_delivers_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, url) = fixture().await;
+    let mut s = session(url, dir.path(), true);
+    let command = if cfg!(windows) {
+        "while (!(Test-Path ready.flag)) { Start-Sleep -Milliseconds 50 }; Write-Output 'diagnostic-42'; exit 1"
+    } else {
+        "while [ ! -f ready.flag ]; do sleep 0.05; done; echo diagnostic-42; exit 1"
+    };
+    let server = async {
+        let (mut a, _) = request(&listener).await;
+        stream(
+            &mut a,
+            &[native_call("bash", json!({"command":command,"timeout":12}))],
+            true,
+        )
+        .await;
+        let (mut b, second) = request(&listener).await;
+        assert!(tool_messages(&second)[0]["content"]
+            .to_string()
+            .contains("job_id="));
+        stream(&mut b, &[reason("uncommitted-segment\n")], false).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        std::fs::write(dir.path().join("ready.flag"), "ok").unwrap();
+        // Holding B open rules out delivery at normal end of generation.
+        let (mut c, next) = request(&listener).await;
+        let old = second["messages"].as_array().unwrap();
+        let all = next["messages"].as_array().unwrap();
+        assert_eq!(&all[..old.len()], old);
+        assert!(!next.to_string().contains("uncommitted-segment"));
+        assert_eq!(tool_messages(&next).len(), 1);
+        assert_eq!(all.len(), old.len() + 1);
+        let report = all.last().unwrap().to_string();
+        assert!(
+            report.contains("diagnostic-42") && report.contains("后台命令交付"),
+            "{report}"
+        );
+        stream(&mut c, &[final_reply("done")], true).await;
+    };
+    let mut stats = Value::Null;
+    let mut sink = |event| {
+        if let TurnEvent::Interleaved(report) = event {
+            stats = report;
+        }
+    };
+    let (_, result) = timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            server,
+            run_turn(&mut s, Some(user_message("build", &[])), &mut sink)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(stats["resumes"], 1);
+    assert_eq!(stats["background"], 1);
+    assert!(stats["discardedTokensEstimate"].as_u64().unwrap() > 0);
+    assert!(stats["overlapMs"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn slow_polaris_delivers_after_ack_without_cutting_off_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("entry.rs"),
+        "pub fn polaris_same_entry() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    let (listener, url) = fixture().await;
+    let mut s = session(url, dir.path(), true);
+    let server = async {
+        let (mut a, _) = request(&listener).await;
+        stream(&mut a,&[native_call("polaris",json!({"task":"分析同模型 polaris_same_entry 实现与调用","keywords":["polaris_same_entry"],"files":["entry.rs"]}))],true).await;
+        let (mut selector, query) = request(&listener).await;
+        assert!(query["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("你是 Polaris"));
+        let (mut b, second) = request(&listener).await;
+        assert!(tool_messages(&second)[0]["content"]
+            .to_string()
+            .contains("正在检索"));
+        let draft =
+            json!({"choices":[{"index":0,"delta":{"content":"working"},"finish_reason":null}]});
+        stream(&mut b, &[draft], false).await;
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        stream(
+            &mut selector,
+            &[final_reply(
+                r#"{"select":[{"file":"entry.rs","symbols":["polaris_same_entry"]}],"done":true}"#,
+            )],
+            true,
+        )
+        .await;
+        assert!(
+            timeout(Duration::from_millis(420), listener.accept())
+                .await
+                .is_err(),
+            "a visible answer must not be cut off"
+        );
+        let tail = format!("data: {}\n\ndata: [DONE]\n\n", final_reply("..."));
+        b.write_all(tail.as_bytes()).await.unwrap();
+        let (mut c, next) = request(&listener).await;
+        assert_eq!(tool_messages(&next).len(), 1);
+        let history = next["messages"].to_string();
+        assert!(
+            history.contains("working...")
+                && history.contains("后台 Polaris 交付")
+                && history.contains("-> i32 { 42 }"),
+            "{history}"
+        );
+        stream(&mut c, &[final_reply("done")], true).await;
+    };
+    let mut stats = Value::Null;
+    let mut sink = |event| {
+        if let TurnEvent::Interleaved(report) = event {
+            stats = report;
+        }
+    };
+    let (_, result) = timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            server,
+            run_turn(&mut s, Some(user_message("inspect", &[])), &mut sink)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(stats["resumes"], 0);
+    assert_eq!(stats["background"], 1);
+}
+
+#[test]
+fn restart_budget_limits_frequent_or_expensive_interruptions() {
+    let meter = super::overlap::Meter::default();
+    assert!(!meter.may_resume(300, false, 2));
+    assert!(meter.may_resume(300, false, 1));
+    meter.latency(Duration::from_secs(4));
+    assert!(!meter.may_resume(300, false, 1));
+    assert!(meter.may_resume(300, true, 1));
+    meter.interrupted(1000);
+    meter.interrupted(1000);
+    assert!(!meter.may_resume(49, true, 1));
+    meter.interrupted(1);
+    assert!(!meter.may_resume(1, true, 1));
+}
+
+#[test]
+fn search_receipts_cannot_satisfy_dependencies_or_authorize_writes() {
+    use super::background::Jobs;
+    let lookup = (
+        "p".to_owned(),
+        "polaris".to_owned(),
+        json!({"query":"test"}),
+    );
+    for (name, args, allowed) in [
+        ("read", json!({"path":"src/file.rs"}), true),
+        ("read", json!({"_after":["p"]}), false),
+        ("read", json!({"_final_if":"ok"}), false),
+        ("write", json!({}), false),
+        ("polaris", json!({}), false),
+    ] {
+        assert_eq!(
+            Jobs::independent(&[lookup.clone(), ("q".into(), name.into(), args)]),
+            allowed
+        );
+    }
+}

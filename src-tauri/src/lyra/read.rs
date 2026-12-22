@@ -45,18 +45,11 @@ pub(crate) fn interleaved_path_allowed(input: &str) -> bool {
         })
 }
 
-pub(crate) fn read_interleaved(
-    root: &Path,
-    input: &str,
-    offset: Option<usize>,
-    limit: Option<usize>,
-    ranges: Option<&[(usize, usize)]>,
-) -> Result<Vec<Value>, String> {
+fn open_scoped(root: &Path, input: &str) -> Result<cap_std::fs::File, String> {
     #[cfg(unix)]
     use cap_fs_ext::OpenOptionsSyncExt as _;
     use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
     use cap_std::fs::{Dir, OpenOptions};
-    use std::io::Read as _;
 
     if !interleaved_path_allowed(input) {
         return Err("交错读取仅限普通工作区相对路径。".into());
@@ -83,6 +76,54 @@ pub(crate) fn read_interleaved(
     if metadata.nlink() != 1 || metadata.dev() != device {
         return Err("交错读取不跟随硬链接或跨设备挂载。".into());
     }
+    Ok(file)
+}
+
+/// A prediction is private to one request and never enters history. Reopen with
+/// the same capability and recheck identity/version before rendering a real call.
+pub(crate) struct Prediction {
+    bytes: Vec<u8>,
+    version: (u64, u64, u64, std::time::SystemTime),
+}
+
+fn version(file: &cap_std::fs::File) -> Option<(u64, u64, u64, std::time::SystemTime)> {
+    use cap_fs_ext::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?.into_std()))
+}
+
+pub(crate) fn predict(root: &Path, input: &str) -> Option<Prediction> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let file = open_scoped(root, input).ok()?;
+    let stamp = version(&file)?;
+    if stamp.2 > LIMIT { return None; }
+    let mut bytes = Vec::with_capacity(stamp.2 as usize);
+    (&file).take(LIMIT+1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != stamp.2 || version(&file)? != stamp { return None; }
+    Some(Prediction { bytes, version: stamp })
+}
+
+impl Prediction {
+    pub(crate) fn render(self, root: &Path, input: &str, offset: Option<usize>, limit: Option<usize>,
+        ranges: Option<&[(usize,usize)]>) -> Option<Vec<Value>> {
+        let file = open_scoped(root, input).ok()?;
+        if version(&file)? != self.version || image_mime(Path::new(input)).is_some() { return None; }
+        decode(Path::new(input), self.bytes, true, offset, limit, ranges).ok()
+    }
+}
+
+pub(crate) fn read_interleaved(
+    root: &Path,
+    input: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    ranges: Option<&[(usize, usize)]>,
+) -> Result<Vec<Value>, String> {
+    use std::io::Read as _;
+    let deny = |_| "交错读取无法打开受限工作区文件。".to_string();
+    let file = open_scoped(root, input)?;
+    let metadata = file.metadata().map_err(deny)?;
     let too_big = || "交错读取上限为 4 MiB；请缩小输入或使用正常工具调用。".to_string();
     if metadata.len() > INTERLEAVED_MAX_BYTES {
         return Err(too_big());

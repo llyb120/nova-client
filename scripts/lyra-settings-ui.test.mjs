@@ -254,6 +254,7 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
       import { setState } from "./src/store";
       import { SettingsModal } from "./src/components/SettingsModal";
       import { PermissionCard } from "./src/components/PermissionCard";
+      import { InterleavedBadge } from "./src/components/InterleavedBadge";
       import "./src/app.css";
       // Use the actual form and save path; stub the settings backend at IPC.
       const saved = () => JSON.parse(localStorage.getItem("fixture-config") ?? JSON.stringify({
@@ -289,6 +290,8 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
         return <>
           <button onClick={() => setOpen(true)}>打开设置</button>
           <PermissionCard req={requested} /><PermissionCard req={ordinary} />
+          <span class="composer-run-stats"><InterleavedBadge running={false} cacheRate="82.4%"
+            stats={{predictions:3,hits:2,native:4,frames:0,background:1,resumes:1,overlapMs:1540,discardedTokensEstimate:21}} /></span>
           <Show when={open()}><SettingsModal onClose={() => setOpen(false)} /></Show>
         </>;
       }, document.getElementById("root")!);
@@ -318,6 +321,16 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
     const open = page.getByRole("button", {name: "打开设置"});
     const config = () => page.evaluate(() => JSON.parse(localStorage.getItem("fixture-config")));
     await page.goto(`http://127.0.0.1:${port}/${name}.html`, {waitUntil: "domcontentloaded"});
+    const inspectStats = async () => {
+      const badge = page.getByRole("button", {name:"查看交错推理统计"});
+      assert.match(await badge.innerText(), /1[.]5 s/);
+      await badge.click();
+      const panel=page.getByRole("dialog", {name:"交错推理统计"});
+      assert.deepEqual(await panel.locator("dd").allTextContents(), ["2 / 3", "4 次", "0 次", "1 次", "1 次", "约 1.5 s", "约 21 tokens", "82.4%"]);
+      assert.ok(await panel.evaluate(el=>el.getBoundingClientRect().right<=innerWidth && el.scrollWidth<=el.clientWidth+1));
+      await panel.getByRole("button",{name:"关闭统计"}).click();
+    };
+    await inspectStats();
     const marker = page.locator(".perm-card").filter({hasText:"交错推理工具（仅本次）"});
     const ordinary = page.locator(".perm-card").filter({hasText:"现有工具"});
     const rendered = await marker.locator("pre").textContent();
@@ -345,6 +358,7 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
     await page.setViewportSize({width:390,height:844});
     await page.reload({waitUntil:"domcontentloaded"});
     await open.waitFor();
+    await inspectStats();
     await openAdvanced();
     assert.equal(await toggle.isChecked(), true);
     const width = await page.locator(".settings-modal").evaluate(el => el.getBoundingClientRect().right);

@@ -394,7 +394,19 @@ interface RequestPricing {
 }
 
 /** 轮次结束标记：耗时 + token 用量 */
+export interface InterleavedStats {
+  predictions: number;
+  hits: number;
+  native: number;
+  frames: number;
+  background: number;
+  resumes: number;
+  overlapMs: number;
+  discardedTokensEstimate: number;
+}
+
 export interface TurnItem extends RequestPricing {
+  interleaved?: InterleavedStats;
   type: "turn";
   id: number;
   ts: number;
@@ -1068,6 +1080,7 @@ export interface UpdateProgress {
 
 /** 轮次进行中的实时累计用量（未落库；Turn 落定后由 TurnItem 接管展示） */
 export interface LiveUsage extends RequestPricing {
+  interleaved?: InterleavedStats;
   totalTokens?: number | null;
   inputTokens?: number | null;
   /** 最后一次模型请求实际携带的上下文；不同于当前轮次累计输入。 */

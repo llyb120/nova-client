@@ -1,10 +1,14 @@
 //! Codex 式 turn 循环：规范历史 → 上下文视图 → 流式请求 → 工具派发 → 追加结果，直到模型不再调用工具
-//! 且没有待消化的 steer。工具统一等本次模型输出结束后派发，同轮独立工具自动并发，
+//! 且没有待消化的 steer。工具由调度器统一交付，允许只读预取和实验性的交错请求，
 //! 同一文件的读写、会话状态和共享屏幕保留顺序。provider 失败最多重试 3 次（指数退避 +
 //! 抖动，总退避时长与原 5 次一致），上下文超限按出站预算有界恢复，只有实际腾出空间才继续。失败的 assistant 占位从不入史，重试无需回滚。
 
 pub(super) mod ctf;
 mod interleaved;
+mod overlap;
+mod predict;
+mod early;
+mod background;
 #[cfg(test)]
 mod interleaved_tests;
 
@@ -49,6 +53,7 @@ pub enum TurnEvent {
     /// Some 给出真实等待对象，None 清除同一条状态。
     Waiting(Option<&'static str>),
     MessageEnd { usage: Value },
+    Interleaved(Value),
     Retry { attempt: usize, error: String, context_recovery: bool },
     Compacted(Receipt),
     /// 高风险不可逆操作需要交互式确认（UI 弹确认卡片，经 `reply` 回传 `"once" | "session" | "reject"`）。
@@ -1585,6 +1590,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
     ui: Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
         let mut interleave = ui.as_ref().map(|_|interleaved::Turn::new());
+        let searches = background::Jobs::default();
+        if let Some(protocol) = &interleave {
+            protocol.meter.publish(ui.as_ref().unwrap());
+        }
         let mut evidence_view = s.ctf_enabled.then(ctf::EvidenceView::default);
         let mut guide = None;
         // An existing transcript (including one from the legacy scheduler)
@@ -1623,6 +1632,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let steered: Vec<Value> = s.steer.lock().unwrap().drain(..).collect();
             if !steered.is_empty() {
                 // New user intent invalidates even an already-approved queued frame.
+                searches.cancel();
                 interleave = None;
             }
             for message in steered {
@@ -1808,6 +1818,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 record_agent_handoff(s, &report);
             }
             let _ = deliver_finished_bash(s, on_event).await;
+            if searches.ready() { searches.deliver(s, false).await; }
             let base_messages = if let Some(view) = evidence_view.as_mut() {
                 let fresh = s.history.items().get(published..).unwrap_or_default();
                 let mut messages = s.context.prompt_view(s.history.items());
@@ -1865,9 +1876,14 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             {
                 let protocol = interleave.as_mut().unwrap();
                 if protocol.active.is_none() {
-                    protocol.start(s, wire_messages, effort.as_deref(), ui.as_ref().unwrap().clone());
+                    protocol.start(s, wire_messages, effort.as_deref(), ui.as_ref().unwrap().clone(), searches.pending());
                 }
-                match protocol.active.as_mut().unwrap().next(&s.cancelled, &s.steer).await {
+                match protocol.active.as_mut().unwrap().next(s, &searches).await {
+                    interleaved::Next::Refresh => {
+                        if let Some(active) = protocol.active.take() { active.stop().await; }
+                        protocol.meter.publish(ui.as_ref().unwrap());
+                        continue;
+                    }
                     interleaved::Next::Superseded => {
                         if let Some(active)=protocol.active.take(){active.stop().await;}
                         continue;
@@ -1878,7 +1894,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         marked = true;
                         (Ok(result), false)
                     }
-                    interleaved::Next::Native(result) => { protocol.active = None; (result,false) }
+                    interleaved::Next::Native(result, early) => {
+                        protocol.active = None;
+                        speculative = early;
+                        (result,false)
+                    }
                     interleaved::Next::Blocked(error) => {
                         if s.cancelled.load(Ordering::SeqCst) {return s.cancel();}
                         return TurnOutcome {error:Some(error), ..Default::default()};
@@ -1887,23 +1907,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             } else {
                 let http = s.http();
                 let model = output_recovery.as_ref().unwrap_or(&s.model);
-                let allowed_tools: HashSet<&'static str> = s.tools.iter().map(|t| t.name).collect();
-                let spec_cwd = s.cwd.clone();
-                let spec_shell = s.shell.clone();
-                let spec_archive = s.archive_dir.clone();
-                let spec_session_id = s.session_id.clone();
-                let spec_summarizer = s.summarizer.clone();
-                let spec_http = http.clone();
-                let spec_parent_cancel = s.cancelled.clone();
-                let spec_ctf = s.ctf_enabled;
-                let spec_owner = spec_archive
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let spec_browser_headless = crate::browser::is_headless_for(&spec_owner);
-                let mut speculative_open = !brain && output_recovery.is_none();
-                let mut barrier_seen = false;
-                let mut streamed_calls: Vec<(String, String, Value)> = Vec::new();
+                let mut start_native = early::starter(s, http.clone(), !brain && output_recovery.is_none(), None);
+                let mut paths = predict::Paths::default();
                 let actionable = Arc::new(AtomicBool::new(false));
                 let actionable_flag = actionable.clone();
                 let request = async { stream_chat(
@@ -1928,108 +1933,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         }
                         StreamEvent::ToolCallDone { id, name, arguments } => {
                             actionable_flag.store(true, Ordering::SeqCst);
-                            if !speculative_open || id.is_empty() || spec_parent_cancel.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            if spec_ctf {
-                                if tool_barrier(&name) {
-                                    barrier_seen = true;
-                                }
-                                let current_tuple = (id.clone(), name.clone(), arguments.clone());
-                                let conflicts_with_prior = barrier_seen
-                                    || streamed_calls.iter().any(|prior| {
-                                        tools_conflict_with_headless(
-                                            &spec_cwd,
-                                            prior,
-                                            &current_tuple,
-                                            spec_browser_headless,
-                                        )
-                                    });
-                                streamed_calls.push(current_tuple);
-                                let authorized = allowed_tools.contains(name.as_str())
-                                    && (matches!(name.as_str(), "read" | "polaris")
-                                        || screen_tool(&name)
-                                        || spec_shell.is_some());
-                                if conflicts_with_prior
-                                    || !authorized
-                                    || !is_speculative_readonly_for(&name, &arguments, true)
-                                {
-                                    return;
-                                }
-                                if speculative.runs.len() >= MAX_CONCURRENT_TOOLS
-                                    || speculative.runs.contains_key(&id)
-                                {
-                                    return;
-                                }
-                            } else {
-                                let authorized = allowed_tools.contains(name.as_str())
-                                    && (name == "read" || screen_tool(&name) || spec_shell.is_some());
-                                if !authorized || !is_speculative_readonly(&name, &arguments) {
-                                    speculative_open = false;
-                                    return;
-                                }
-                                if speculative.runs.len() >= 4 || speculative.runs.contains_key(&id) {
-                                    return;
-                                }
-                            }
-                            let call_cancel = Arc::new(AtomicBool::new(false));
-                            let run_cancel = call_cancel.clone();
-                            let cwd = spec_cwd.clone();
-                            let shell = spec_shell.clone();
-                            let archive_dir = spec_archive.clone();
-                            let session_id = spec_session_id.clone();
-                            let summarizer = spec_summarizer.clone();
-                            let client = spec_http.clone();
-                            let id_clone = id.clone();
-                            let handle = tokio::spawn(async move {
-                                let started = std::time::Instant::now();
-                                let mut clean_args = arguments;
-                                if let Some(obj) = clean_args.as_object_mut() {
-                                    obj.remove("_after");
-                                    obj.remove("_when");
-                                    obj.remove("_bind");
-                                    if spec_ctf {
-                                        obj.remove("_final_if");
-                                    }
-                                    obj.remove("_hostApprovedConfirmed");
-                                }
-                                let outcome = if spec_ctf && name == "polaris" {
-                                    let raw = match crate::lyra::polaris_agent::run(
-                                        &cwd,
-                                        &clean_args,
-                                        &summarizer,
-                                        &client,
-                                        &run_cancel,
-                                    )
-                                    .await
-                                    {
-                                        Ok(text) => text_outcome(text, false),
-                                        Err(error) => text_outcome(error, true),
-                                    };
-                                    crate::lyra::tools::govern(raw, &name, &id_clone, archive_dir.as_deref())
-                                } else {
-                                    let exec_fut = execute(
-                                        &cwd,
-                                        &name,
-                                        &clean_args,
-                                        shell.as_ref(),
-                                        archive_dir.as_deref(),
-                                        &id_clone,
-                                        Some(&run_cancel),
-                                        &session_id,
-                                        None,
-                                    );
-                                    if spec_ctf {
-                                        crate::lyra::tools::CTF_REFLEXIVE_SLICE
-                                            .scope((), exec_fut)
-                                            .await
-                                    } else {
-                                        exec_fut.await
-                                    }
-                                };
-                                (outcome, started.elapsed().as_millis() as u64)
-                            });
-                            speculative.runs.insert(id, SpeculativeRun { handle, cancel: call_cancel, scoped: false });
+                            start_native(id, name, arguments, &mut speculative, &mut paths);
                         }
                         _ => {}
                     },
@@ -2040,6 +1944,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     (request.await, false)
                 }
             };
+            if let Some(protocol) = &interleave {
+                protocol.meter.publish(ui.as_ref().unwrap());
+            }
             if let Ok(result) = &result {
                 if !result.usage.is_null() {
                     let mut usage = result.usage.clone();
@@ -2160,6 +2067,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 ));
             }
             if let Some(protocol) = interleave.as_mut() {
+                speculative.reconcile(&calls);
                 let mut this_batch = HashSet::new();
                 if calls.iter().any(|(_,name,args)| protocol.duplicate(name,args) ||
                     (marked && !this_batch.insert(normalized_call_signature(name,args)))) {
@@ -2215,6 +2123,12 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 }
                 on_event(TurnEvent::AnswerBoundary);
                 if !s.steer.lock().unwrap().is_empty() { continue; }
+                if searches.pending() {
+                    on_event(TurnEvent::Waiting(Some("等待 Polaris 检索")));
+                    searches.deliver(s, true).await;
+                    on_event(TurnEvent::Waiting(None));
+                    continue;
+                }
                 if await_task_results(s, on_event).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
                 if !stream_failed && text_chars > 0 {
@@ -2314,8 +2228,34 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 if let Some(active)=interleave.as_mut().and_then(|p|p.active.take()){active.stop().await;}
                 continue;
             }
-            let (mut results, pending_confirmation) =
-                run_tools_with_speculative(s, &calls, &mut speculative, on_event).await;
+            // A new write, duplicate lookup, or scope change cannot run on stale
+            // evidence while a yielded Polaris call is still outstanding.
+            if searches.pending() && calls.iter().any(|(_, name, _)| !matches!(name.as_str(), "read" | "context_budget")) {
+                speculative.abort_all();
+                for (id, name, args) in &calls {
+                    on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
+                    let unavailable = text_outcome("仍有先前检索结果待处理，本批未执行。请结合交付结果重新决定。", true);
+                    s.history.record(finish(id, name, unavailable, on_event));
+                }
+                if let Some(active) = interleave.as_mut().and_then(|p| p.active.take()) {
+                    active.stop().await;
+                }
+                searches.deliver(s, true).await;
+                continue;
+            }
+            let meter = interleave.as_ref().filter(|_| !marked && interleaved::supported(s)).map(|p| &p.meter);
+            let early_yield = meter.is_some() && calls.len() == 1 && calls[0].1 == "bash" && calls[0].2["detach"] != true
+                && calls[0].2.as_object().is_some_and(|args| args.keys().all(|k| !k.starts_with('_')));
+            let run = run_tools_with_speculative(s, &calls, &mut speculative, on_event, meter.map(|m| (&searches, m)));
+            let (mut results, pending_confirmation) = if early_yield {
+                crate::lyra::tools::EARLY_BASH_YIELD.scope((), run).await
+            } else { run.await };
+            if let Some(m) = meter {
+                if early_yield && results.iter().any(|r| r["details"]["jobId"].is_number()) {
+                    m.background();
+                }
+                m.publish(ui.as_ref().unwrap());
+            }
             speculative.abort_all();
             if marked {
                 if let Some(protocol) = interleave.as_mut() {
@@ -2397,7 +2337,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             let takeover = results.iter().any(desktop_taken_over);
             super::builtin_skill::attach(&s.tools, &base_messages, &mut results);
-            let final_commit_reply = if s.ctf_enabled
+            let final_commit_reply = if s.ctf_enabled && !searches.pending()
                 && !takeover
                 && pending_confirmation.is_none()
                 && trip_error.is_none()
@@ -2593,10 +2533,26 @@ struct SpeculativeRun {
 
 #[derive(Default)]
 struct SpeculativePool {
+    identities: HashMap<String, (String, Value)>,
     runs: HashMap<String, SpeculativeRun>,
 }
 
 impl SpeculativePool {
+    // A late delta can change parsed arguments. Never bind a completed
+    // prediction to a different call merely because the transport reused an ID.
+    fn reconcile(&mut self, calls: &[(String, String, Value)]) {
+        for (id, (name, args)) in self.identities.drain() {
+            let mut matches = calls.iter().filter(|(key, _, _)| key == &id);
+            if matches.next().is_some_and(|(_, n, a)| n == &name && a == &args) && matches.next().is_none() {
+                continue;
+            }
+            if let Some(run) = self.runs.remove(&id) {
+                run.cancel.store(true, Ordering::SeqCst);
+                run.handle.abort();
+            }
+        }
+    }
+
     fn take(&mut self, id: &str) -> Option<SpeculativeRun> {
         self.runs.remove(id)
     }
@@ -2937,7 +2893,7 @@ async fn run_tools(
     on_event: Sink<'_>,
 ) -> Vec<Value> {
     let mut empty = SpeculativePool::default();
-    run_tools_with_speculative(s, calls, &mut empty, on_event).await.0
+    run_tools_with_speculative(s, calls, &mut empty, on_event, None).await.0
 }
 
 // Shared leaf execution. This function has no scheduling, interpolation or
@@ -3123,7 +3079,10 @@ async fn run_tools_with_speculative(
     calls: &[(String, String, Value)],
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
+    experiment: Option<(&background::Jobs,&overlap::Meter)>,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>) {
+    let search = experiment.filter(|_| background::Jobs::independent(calls)
+        && s.tools.iter().any(|t|t.name=="polaris"));
     let deps: Vec<_> = calls
         .iter()
         .enumerate()
@@ -3334,6 +3293,7 @@ async fn run_tools_with_speculative(
                     Vec::new()
                 };
                 let spec_run = batch_speculative[i].take();
+                if let Some((_,m))=experiment.filter(|_|spec_run.is_some()) { m.native(); }
                 let tx = progress_tx.clone();
                 running.push(Box::pin(async move {
                     let progress = move |output: String| {
@@ -3345,6 +3305,8 @@ async fn run_tools_with_speculative(
                             spec.handle.abort();
                         }
                         text_outcome(CANCELLED_TEXT, true)
+                    } else if let Some((jobs,m)) = search.filter(|_| name=="polaris") {
+                        jobs.search(shared,id,&effective_args,spec_run,m).await
                     } else if let Some(SpeculativeRun { mut handle, cancel, scoped }) = spec_run {
                         let joined = tokio::select! {
                             res = &mut handle => Some(res),

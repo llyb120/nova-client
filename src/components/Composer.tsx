@@ -1,3 +1,4 @@
+import { InterleavedBadge } from "./InterleavedBadge";
 import { VegaHandoff } from "./VegaHandoff";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { isWebStarlinkMode } from "../starlink/env";
@@ -304,6 +305,15 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
       used: typeof used === "number" && Number.isFinite(used) && used >= 0 ? used : null,
       limit: typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : null,
     };
+  });
+  const interleavedUsage = createMemo(() => {
+    const last = running() ? view.liveUsage() : view.items().findLast(it => it.type === "turn");
+    if (!last || !("interleaved" in last) || !last.interleaved) return null;
+    const total = last.inputTokens, cached = last.cacheReadTokens;
+    const cacheRate = total != null && Number.isFinite(total) && total > 0 && cached != null && cached >= 0 && cached <= total
+      ? (cached * 100 / total).toFixed(1) + "%"
+      : undefined;
+    return { stats: last.interleaved, cacheRate };
   });
   const cacheUsage = createMemo(() => {
     let input = 0, read = 0, reported = false;
@@ -672,7 +682,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
   const [more, setMore] = createSignal(false);
   const canDelegate = () => !!threadId() && !isGuest();
   const historyCacheLabel = () => view.hasPartialHistory() ? "缓存命中率（已加载记录）" : "缓存命中率（当前会话累计）";
-  const hasUsage = () => running() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0;
+  const hasUsage = () => running() || interleavedUsage() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0;
   createEffect(() => [threadId(), isFocused(), isMobileViewport()], () => { setMore(false); });
   const options = () => (
     <>
@@ -699,6 +709,9 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
           <Show when={running()}>
             <span class="composer-run-dot" aria-hidden="true" />
             <span title={`本轮已运行 ${runElapsed()}`}>{runElapsed()}</span>
+          </Show>
+          <Show when={interleavedUsage()}>
+            {usage => <InterleavedBadge stats={usage().stats} running={running()} cacheRate={usage().cacheRate} />}
           </Show>
           <Show when={contextUsage()}>
             {usage => (

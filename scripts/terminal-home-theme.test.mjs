@@ -25,7 +25,8 @@ try {
   assert.match(home, /terminalMenuId:\s*terminalId/);
   assert.match(home, /await startNewSession\(profile,/);
   const session = await readFile('src/newSession.ts', 'utf8');
-  assert.match(session, /const preset = terminalMenu\(terminalMenuId\)/);
+  assert.match(session, /const basePreset = terminalMenu\(terminalMenuId\)/);
+  assert.match(session, /const preset = basePreset\.mode === "antigravity"[\s\S]*?: basePreset;/);
   assert.match(session, /return createTerminalThread\(cwd, preset,/);
   assert.match(home, /terminalMenuItems/);
   const settingsModal = await readFile('src/components/SettingsModal.tsx', 'utf8');

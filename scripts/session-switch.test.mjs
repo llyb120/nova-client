@@ -213,6 +213,31 @@ test("Composer 缓存命中率按当前会话累计，并随进行中用量更�
   } finally { dispose(); }
 });
 
+test("Composer 交错统计只展示进行中或最近一轮数据，切换会话不串用", () => {
+  const file = ts.createSourceFile("Composer.tsx", readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const component = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "Composer");
+  const declaration = component.body.statements.find(node => ts.isVariableStatement(node)
+    && node.declarationList.declarations.some(item => item.name.getText(file) === "interleavedUsage"));
+  const mount = new Function("createMemo", "state", "running", `${paneSetup}\n${js(declaration.getText(file))}; return interleavedUsage;`);
+  const [state, setState] = createStore({ running: false, items: [
+    { type: "turn", inputTokens: 100, cacheReadTokens: 50, interleaved: { hits: 2 } },
+    { type: "system" },
+  ], liveUsage: null });
+  let dispose;
+  const usage = createRoot(cleanup => { dispose = cleanup; return mount(createMemo, state, () => state.running); });
+  try {
+    assert.deepEqual(usage(), { stats: { hits: 2 }, cacheRate: "50.0%" });
+    setState(s => { s.running = true; }); flush();
+    assert.equal(usage(), null);
+    setState(s => { s.liveUsage = { interleaved: { hits: 0 } }; }); flush();
+    assert.deepEqual(usage(), { stats: { hits: 0 }, cacheRate: undefined });
+    setState(s => { s.running = false; s.items.push({ type: "turn" }); }); flush();
+    assert.equal(usage(), null);
+    setState(s => { s.items = []; }); flush();
+    assert.equal(usage(), null);
+  } finally { dispose(); }
+});
+
 test("Composer 缓存命中显示在速度之后，结束后仍显示会话累计", () => {
   const source = readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8");
   assert.match(source, /缓存命中率（当前会话累计）/);
@@ -228,7 +253,7 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
   assert.ok(stats);
   assert.ok(hasUsage);
   const code = transformSync(`const ${hasUsage.getText(file)}; const view = ${stats.getText(file)};`, { loader: "tsx", jsxFactory: "h", jsxFragment: "Fragment", target: "esnext" }).code;
-  const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", "historyCacheLabel", `${code}; return view;`);
+  const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", "historyCacheLabel", "interleavedUsage", "InterleavedBadge", `${code}; return view;`);
   const h = (tag, props, ...children) => typeof tag === "function" ? tag({ ...props, children }) : children.join("");
   const Show = ({ when, children, fallback }) => when ? children.map(child => typeof child === "function" ? child(() => when) : child).join("") : fallback ?? "";
   for (const running of [true, false]) for (const used of [null, 0, 128000]) for (const limit of [null, 1000000]) for (const cached of [false, true]) {
@@ -237,7 +262,7 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
     const context = `上下文 ${used ?? "—"}/${limit ?? "—"}`;
     for (const waiting of [false, true]) for (const total of [0, 120]) {
       const sessionUsage = { rawTokens: () => total, tokens: () => total, costText: () => " · $0.50", title: () => "会话用量" };
-      const text = render({ sessionUsage }, h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting ? "等待结果" : "", String, String, () => "缓存命中率（当前会话累计）");
+      const text = render({ sessionUsage }, h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting ? "等待结果" : "", String, String, () => "缓存命中率（当前会话累计）", () => null, () => "交错");
       const base = running ? `1:23·${context}·${waiting ? "等待结果" : "≈35 tok/s"}` : context;
       assert.equal(text, `${base}${cache ? "·50.0%" : running ? "·—%" : ""}${total ? "·120 tokens · $0.50" : ""}`);
     }

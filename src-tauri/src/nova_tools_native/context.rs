@@ -355,9 +355,11 @@ fn trace(label: &str, start: Instant) {
 }
 
 fn normalize_root(root: &Path) -> String {
-    let value = dunce::canonicalize(root)
-        .unwrap_or_else(|_| root.to_path_buf())
-        .to_string_lossy()
+    root_key(&dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+}
+
+fn root_key(root: &Path) -> String {
+    let value = root.to_string_lossy()
         .replace('\\', "/")
         .trim_start_matches("//?/")
         .to_string();
@@ -366,6 +368,29 @@ fn normalize_root(root: &Path) -> String {
     } else {
         value
     }
+}
+
+/// A hint only. Never initialize, refresh or wait for an index in a stream
+/// callback. Aliased roots, large snapshots and ambiguous names are misses.
+pub(crate) fn cached_function_file(root: &Path, name: &str) -> Option<String> {
+    let memo = MEMO.get()?;
+    let key = root_key(root);
+    let index = memo.try_lock().ok()?.get(&key)?.clone();
+    if index.files.capacity() > 8192 {
+        return None;
+    }
+    let mut remaining = 32_768usize;
+    let mut found = None;
+    for (path, entry) in &index.files {
+        remaining = remaining.checked_sub(entry.syms.len())?;
+        if entry.syms.iter().any(|s| s.name == name && matches!(s.kind.as_str(), "fn" | "method")) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(path.clone());
+        }
+    }
+    found
 }
 
 fn workspace_cache_key(root: &Path) -> String {
@@ -6615,6 +6640,21 @@ mod tests {
         SEARCH_INDEXES.get().unwrap().lock().unwrap().insert(key.clone(), stale);
         assert!(search_index_now(dir.path()).is_none(), "unverified cold snapshot must not serve stale content or underflow Instant");
         SEARCH_INDEXES.get().unwrap().lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn prediction_only_uses_a_unique_cached_function() {
+        let dir = tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let src = "export function buildReceipt() {}\n";
+        fs::write(root.join("a.ts"), src).unwrap();
+        assert_eq!(cached_function_file(&root, "buildReceipt"), None);
+        build_index(&root, None, 1, Some(&["a.ts".to_string()]));
+        assert_eq!(cached_function_file(&root, "buildReceipt").as_deref(), Some("a.ts"));
+        assert_eq!(cached_function_file(&root, "buildReceip"), None);
+        fs::write(root.join("b.ts"), src).unwrap();
+        build_index(&root, None, 1, Some(&["a.ts".to_string(), "b.ts".to_string()]));
+        assert_eq!(cached_function_file(&root, "buildReceipt"), None);
     }
 
     #[test]

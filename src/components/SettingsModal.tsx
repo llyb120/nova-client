@@ -3296,7 +3296,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   <span>启用</span>
                 </label>
                 <span class="field-hint">
-                  默认关闭。支持推理流的 Lyra 会话可提前请求当前可用的任一工具；工作区安全读取和预算查询可直接运行，其他请求须逐次确认。工具完成后仅用已确认的结果续推，不恢复模型内部思考。不支持的协议仍按原流程运行。保存后从下一轮普通 Lyra 请求生效。
+                  默认关闭。保存后从下一轮普通 Lyra 推理会话生效，支持 Chat Completions。可在思考时预读工作区源码，慢速检索和独立命令可转到后台，关键结果到达时自动续推。思考流中的显式工具请求除受限读取和预算查询外均须单次确认。点击输入框旁的「交错」查看本轮统计。
                 </span>
               </div>
               <div class="field">
