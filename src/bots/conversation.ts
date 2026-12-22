@@ -6,6 +6,9 @@ export type { MatterNote } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
 import type { NativeHandoff } from "./handoff.ts";
 import { isDirectStop } from "./stopIntent.ts";
+import { forbidsDelegation } from "./quickTurn.ts";
+import { replyText, workReply, workSummary } from "./workReply.ts";
+export { workSummary } from "./workReply.ts";
 import { followUpOnly, isProgressQuestion, type RouteChoice, type RoutingContext } from "./routing.ts";
 export { sensitive, publicText } from "./privacy.ts";
 export { remember, forget } from "./memory.ts";
@@ -70,6 +73,8 @@ export type ChatLine = {
   askPurpose?: "executor";
   historyMatches?: { id: string; title: string; snippet: string }[];
   chatModel?: string;
+  /** A host answer the native conversation did not see. */
+  answeredLocally?: boolean;
   configureWork?: boolean;
   retryRequest?: string;
   filesForwarded?: boolean;
@@ -83,7 +88,7 @@ export type ChatLine = {
 
 export const phases = {
   queued: "等待前置", starting: "派发中", running: "执行中", waiting: "待补充", cancelling: "取消中",
-  done: "完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
+  syncing: "结果待同步", done: "完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
 };
 export type BrainMode = "lightweight" | "lyra" | "cli";
 export type BotBrainConfig = {
@@ -541,7 +546,7 @@ export function appendInput(
 }
 
 export type Decision =
-  | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string }
+  | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string; needsAnswer?: true }
   | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice; waitFor?: string[] }
   | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string; waitFor?: string[] };
 
@@ -619,10 +624,11 @@ export const workWords = /(?:扫描|统计|搜索|查找|列出|查看|看看|�
 const shortApproval = /^(?:(?:好的?|行|可以|确认|同意|开始|去吧|来吧|干吧|就这么办|按这个来|按方案来|ok|okay|yes|go|do it|ship it)|(?:用|采用|使用|选(?:择)?|就用|按)[^？?]{1,40})[！!.。~ ]*$/i;
 const explicitRefusal = /(?:^|[，,。；;\s])(?:先(?:只)?(?:讨论|聊|分析|解释|说说|规划)|只(?:想|要|是)?(?:讨论|问|聊|解释|分析)|(?:先别|别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:做|动手|执行|实施|运行|派发|操作|重跑)|(?:do not|don't|don’t|no need to)\s+(?:run|do|implement|execute|change|write)|discuss only)/i;
 const noChanges = /(?:先别|别|不要|不用|暂不|不必|无需|先不)(?:真的|实际|开始|去|马上|立刻|再)?(?:动|实现|修改|改|写)|(?:先|只(?:想|要|是)?)看看/;
-const pureQuestionPrefix = /^(?:为啥|为何|为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
+const pureQuestionPrefix = /^(?:请问\s*)?(?:为啥|为何|为什么|怎么|如何|这是什么|有什么区别|能否解释|what is |why |how does )/i;
 const reactionOnly = /^(?:算了|先停(?:一下|下)?|先别做了?|不用了|取消|停止|不对|你说呢|我没让你(?:做|改|执行).*)[，,。！!？?\s]*$/i;
 const directRequest = /^(?:请|帮我|麻烦|直接|实际|去|重新|再查|再跑|再试|只查|只改)/;
-const discussionOnly = (input: string, readOnly: boolean) => {
+export const discussionOnly = (input: string, readOnly: boolean) => {
+  if (forbidsDelegation(input) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) return true;
   if (isDirectStop(input) || /^(?:请|你)?(?:不要|别|不用)(?:停(?:止|下)?|取消)(?:任务|工作)?[了吧。！!\s]*$/.test(input) || isProgressQuestion(input) || reactionOnly.test(input) || explicitRefusal.test(input)) return true;
   const clauses = input.split(/[，,。；;！!？?\n]+/).map(s => s.trim()).filter(Boolean);
   // A prohibition by itself authorizes nothing, including a read-only probe.
@@ -635,7 +641,10 @@ const discussionOnly = (input: string, readOnly: boolean) => {
   // A separate explicit instruction can require new evidence. For single
   // questions keep the backstop against dispatching casual discussion.
   if (clauses.slice(1).some(c => directRequest.test(c) && !/^(?:请问|请解释|帮我解释)/.test(c))) return false;
-  if (pureQuestionPrefix.test(input) && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
+  const asksWhy = /(?:这是为什么|怎么回事|什么原因|是为啥)[呢吗？?。 ]*$/.test(input)
+    && !/^(?:(?:请|麻烦|帮我|给我|你|再|去)\s*)*(?:查|排查|调查|看|检查|分析|验证|复现|确认|找|修)/.test(input);
+  if ((pureQuestionPrefix.test(input) || asksWhy)
+      && !/(?:并且?|然后|接着|之后|再|[，,])\s*(?:交付|实施|执行|实现|修复|修改|提交|部署)/.test(input)) return true;
   if (readOnly && /^(?:请|帮我)?(?:对比|比较|compare\b)/i.test(input) && !/[?？]$/.test(input)) return false;
   const discussion = /^(?:请|帮我|能否|可以)?(?:解释|对比|比较|讲讲|聊聊|说说|讨论|聊一下|explain\b|compare\b)/i.test(input) &&
     !/(?:并且?|然后|接着|之后|再|请|[，,])\s*(?:交付|实施|生成|写入|执行|实现|提交|导出|制作)|(?:and|then) (?:implement|deliver)\b/i.test(input);
@@ -736,8 +745,18 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
     return chat("请打开原工作会话停止任务；我不会替你中止运行。");
   }
   if (action === "chat" || action === "ask") return chat(reply || (form ? "请补充以下信息：" : "请说明想讨论或交付的内容。"), form);
-  if (route?.statusOnly || discussionOnly(input, !!native?.readOnly) || /^(?:请\s*)?(?:(?:先别|别|不要|先不|暂不|暂停)(?:再)?(?:继续|续聊|追加|补充)|(?:please\s+)?(?:do not|don't|don’t)\s+(?:continue|resume))/i.test(input)) {
-    return chat(reply || "这次没有派发工作。");
+  if (route?.statusOnly || discussionOnly(input, !!native?.readOnly)) {
+    if (reply && !native) return chat(reply);
+    // A delegation acknowledgement is a promise to act, never an answer.
+    // Ask the conversational model for prose without authorizing any work.
+    if (reactionOnly.test(input)) return chat(/^(?:不对|你说呢)/.test(input)
+      ? "我可能漏掉了你的重点。具体是哪一点？" : "好的，我先不继续操作。");
+    const fallback = forbidsDelegation(input) ? "我没另开会话。你想让我根据哪段现有信息来判断？"
+      : route?.statusOnly ? "你想看哪件事的进展？"
+      : /为什么|为啥|为何|什么原因|怎么回事|\bwhy\b/i.test(input)
+        ? "目前还不能确定原因。这个现象每次操作都会出现，还是偶尔才出现？"
+        : "我还没得到可靠的答复。你最想确认的是哪一点？";
+    return { action: "chat", title: "", needsAnswer: true, reply: fallback };
   }
   if (action !== "start" && action !== "continue") {
     return chat(reply || "没有派发工作。可以让我把这项工作交给一个 Nova 会话，或明确指定要追加的会话。");
@@ -799,8 +818,8 @@ export function workInput(input: string, brief?: string, acceptance?: string, ba
   const briefBlock = cleanBrief ? `\n\n任务简报（由 Bot 基于前文讨论整理，仅供执行参考）：\n${cleanBrief}` : "";
   const acceptBlock = cleanAcceptance ? `\n验收标准：${cleanAcceptance}` : "";
   return "用户本次任务（仅按原授权执行，保留所有审批）：\n" + input + briefBlock + acceptBlock + history +
-    (background ? "\n\n仅做只读调查。首行用「结论：」加一两句直接回答，包含关键数字、单位和未核实处，统计先说合计。空一行再给完整明细和依据。需要补充时只回复「待补充：具体问题」。" :
-    "\n\n请将细节和日志留在此工作会话。需要用户补充时请仅回复「待补充：具体问题」。结束时用两行简述「结果：一句话说明交付和重要限制」或「失败：原因」和「验证：通过情况或未验证项」，不含密钥或推理。");
+    (background ? "\n\n仅做只读调查。首行用「结论：」直接回答原问题。统计先说合计和单位，用「要点：」说明重要拆分、对比或口径，有例外用「限制：」说明。空一行再给完整明细和依据。需要补充时只回复「待补充：具体问题」。" :
+    "\n\n将日志和细节留在工作会话。需要用户补充时仅回复「待补充：具体问题」。末尾为用户写一段能独立读懂的交付说明，每项单独一行。「结果：」说明做成了什么，失败则用「失败：」说明原因。「要点：」说明使用方式或实际影响。「验证：」概括具体检查和结果，不列命令。有遗漏、未验证项或需要用户决定的事，用「限制：」说清楚。没有的项省略，不含密钥或推理。");
 }
 
 export function questionForm(options: string[] = []): AskForm {
@@ -853,28 +872,6 @@ export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string)
   workUpdate(bot, task, phase, phase === "done" ? text : task.title + " · " + phases[phase] + "\n" + text);
 }
 
-// Prefer the worker's own conclusion. For older workers extract reported totals
-// without adding up possibly overlapping rows or copying the whole report.
-export function workSummary(body: string, limit = 160) {
-  const lines = body.replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g, "").split(/\r?\n/)
-    .map(s => s.trim().replace(/^(?:#{1,6}|[-*])\s+/, "").replace(/\*\*/g, "")).filter(Boolean);
-  const prose = lines.filter(s => !s.startsWith("|"));
-  const label = /^(?:结论|结果|摘要|总结|summary|result)\s*[:：]\s*/i;
-  const lead = prose.findLast(s => label.test(s) && s.replace(label, ""))?.replace(label, "");
-  const total = prose.find(s => /^(?:合计|共计|总计|总共|total)/i.test(s) && /\d/.test(s));
-  const rows = lines.filter(s => s.startsWith("|") && !/^\|[\s:|-]+$/.test(s))
-    .map(s => s.slice(1).replace(/\|$/, "").split("|").map(c => c.trim()));
-  const sum = rows.find(row => /^(?:总计|合计|共计|total)$/i.test(row[0]));
-  const table = sum ? sum.map((c, i) => i && rows[0][i] ? rows[0][i] + " " + c : c).join(" ")
-    : rows.length > 1 && rows.length <= 3 ? rows.slice(1).map(r => r.join(" ")).join("，") : "";
-  const first = prose.find(s => !/[：:]$/.test(s) && !/^(?:明细|详情|报告|执行过程|详细结果)$/.test(s));
-  const main = lead || total || (sum && table) || first || table || "明细已整理在工作会话中。";
-  const risk = prose.find(s => !main.includes(s) && /^(?:风险|限制|阻塞|未核实|未完成|注意|失败|待确认|缺失|验证失败)[：:，\s]/.test(s));
-  const clip = (s: string, max: number) => s.length <= max ? s : s.slice(0, max - 1).trimEnd() + "…";
-  const warning = risk && limit >= 100 ? "\n" + clip(risk, 60) : "";
-  return clip(main, limit - warning.length) + warning;
-}
-
 export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus["report"]>) {
   if (report.id <= task.after) return;
   task.after = report.id;
@@ -908,7 +905,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     const errText = report.error ? publicText(report.error).trim().slice(0, 300) : "";
     const phase = failed ? "failed" : "done";
     const summaryLine = failed
-      ? "查询失败，" + workSummary(errText || failure || "请打开工作会话查看详情。", 120)
+      ? "查询失败，" + workSummary(errText || failure || "请打开工作会话查看详情。")
       : workSummary(body);
     if (!failed && body !== summaryLine) task.dependencyResult = body.slice(0, 2200);
     else delete task.dependencyResult;
@@ -942,19 +939,16 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       };
     }
   } else {
-    const plain = text.replace(/\*\*/g, "").replace(/^[ \t]*(?:[-*] |#{1,6} )?/gm, "");
-    const failure = plain.match(/^失败[：:][ \t]*(.+)/m)?.[1];
-    const failed = report.reason !== "end_turn" || !text || !!failure;
+    const details = workReply(stripLiveActionFence(text));
+    const failed = report.reason !== "end_turn" || !text || !!details.failure;
     const unconfirmed = !task.confirmed && report.reason === "error";
     const result = failed
-      ? failure || (report.error && publicText(report.error)) || (unconfirmed ? "执行器未确认模型或推理档，请查看工作会话。" : "执行未正常结束，请查看工作会话。")
-      : plain.match(/^结果[：:][ \t]*(.+)/m)?.[1] ?? workSummary(text);
-    const verification = report.reason !== "end_turn" ? "未完成" : plain.match(/^验证[：:][ \t]*(.+)/m)?.[1] ?? "未报告";
+      ? details.failure || (report.error && workSummary(publicText(report.error))) || (unconfirmed ? "执行器未确认模型或推理档，请查看工作会话。" : "执行未正常结束，请查看工作会话。")
+      : details.result;
+    const check = report.reason === "end_turn" ? details.verification : undefined;
     const phase = failed ? "failed" : "done";
-    const cleanResult = result.slice(0, 420);
-    // Long lists of commands often end with the only pass/fail statement.
-    const cleanVerification = verification.length <= 180 ? verification
-      : verification.slice(0, 100) + "…" + verification.slice(-79);
+    const cleanResult = replyText(result, undefined, details.risk);
+    const cleanVerification = check || (failed ? "未完成" : "未报告");
     task.lastReceipt = {
       taskId: task.id,
       title: task.title,
@@ -968,9 +962,6 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
       summary: `${phases[phase]}：${cleanResult}（验证：${cleanVerification}）`,
       nextStep: failed ? "排查失败原因或补充说明后重试" : undefined,
     });
-    const verdict = cleanVerification.length <= 60 ? cleanVerification
-      : cleanVerification.slice(0, 24) + "…" + cleanVerification.slice(-35);
-    const check = verdict === "未报告" || (failed && verdict === "未完成") ? "" : "\n验证：" + verdict;
-    finish(bot, task, phase, workSummary(cleanResult, 120) + check);
+    finish(bot, task, phase, replyText(result, check, details.risk));
   }
 }

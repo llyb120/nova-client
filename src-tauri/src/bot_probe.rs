@@ -149,8 +149,8 @@ impl Kind {
                     "title":{"type":"string","maxLength":80,"description":"简洁的事项总标题（不超过28字，如「排查 Vega 规划、验证与中断」；新建事项必填，续办可沿用原事项标题）。"},
                     "step_title":{"type":"string","maxLength":80,"description":"本次派发这一步的简洁标题（不超过28字，如「定位预审与重复复核」），用于右侧任务链进度节点。"},
                     "prompt":{"type":"string","maxLength":3200,"description":"工作会话的完整任务说明，包括原目标、最新补充、背景路径与约束、验收标准。"},
-                    "reply":{"type":"string","maxLength":600,"description":"一句话确认要做的事，省略步骤、寒暄和重复承诺。"},
-                    "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，简述改动和验证结果。只读调查用 answer，聊天只回结论，明细留在工作会话。"},
+                    "reply":{"type":"string","maxLength":600,"description":"用一两句话确认要交付什么和关键范围。用户刚纠正过的地方要明确回应，省略寒暄和执行步骤。"},
+                    "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，概括改动、实际影响、验证和限制。只读调查用 answer，聊天保留结论、关键数字和依据，明细留在工作会话。"},
                     "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
                     "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/CLI预设名/账号/Lyra普通模型（如 Codex、119 N哥、aj、llyb119、DeepSeek V4.1 Flash 1214 或完整 model ID）时填写；务必保留用户指定的具体预设名、账号名或模型名，不要泛化成「反重力」。"},
                     "wait_for":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":120},"description":"当用户要求「等某任务/前置步骤完成后再做这件事」时，填入前置事项的 matterId 或 latestTaskId（来自【当前事项列表】）。填写后系统会登记为等待步骤、不中止前置任务，并在所有前置任务成功完成后自动启动并带入前置结果。"}

@@ -37,7 +37,12 @@ try {
     const api=window.__TAURI_INTERNALS__, base=api.invoke;
     const brains=new Map();
     window.intentPrompts=[];
+    window.answerRetries=[];
     api.invoke=async(cmd,a={})=>{
+      if(cmd==="personal_bot_summarize" && a.input?.includes("滚动条")){
+        window.answerRetries.push(structuredClone(a));
+        return "打开会话后聊天区变窄，长消息会重新换行，滚动条长度也会变化。原来看的消息也跳走了吗？";
+      }
       if(cmd==="create_thread" && a.botBrain){
         const t={...await base(cmd,a),id:crypto.randomUUID(),botBrain:true,items:[]};
         brains.set(t.id,t);return structuredClone(t);
@@ -69,6 +74,10 @@ try {
           call("bot_dispatch",{action:"start",title:"前两个项目的缓存",step_title:"只统计前两项",delivery:"answer"});
         } else if(input==="持续运行登录检查") {
           call("bot_dispatch",{action:"start",title:"登录检查",step_title:"检查登录状态"});
+        } else if(input.includes("滚动条")) {
+          // Even a plausible, well-formed but wrong handoff is not an answer.
+          call("bot_dispatch",{action:"continue",matter_id:window.loginCheck,
+            prompt:"替换滚动组件",reply:"我去重写组件。",delivery:"report"});
         } else if(input==="持续运行索引检查") {
           call("bot_dispatch",{action:"start",title:"索引检查",step_title:"检查索引"});
         } else if(input==="用 Lyra 写一份说明") {
@@ -214,6 +223,26 @@ try {
   assert.equal(intent.explanation,"这是模式介绍。");
   for(const part of ["导出本周数据","CSV","UTF-8"]) assert.ok(intent.work.includes(part),part);
   assert.doesNotMatch(intent.work,/登录检查|使用说明/);
+  const why = "为何点击打开工作会话，bot的滚动条也会改变";
+  await sendDesktop(why,"打开会话后聊天区变窄，长消息会重新换行，滚动条长度也会变化。原来看的消息也跳走了吗？");
+  const discussion = await page.evaluate(async id => {
+    const current=(await import("/src/bots/runtime.ts")).bots().find(b=>b.id===id);
+    const login=current.tasks.find(t=>t.id===window.loginCheck);
+    return { retries:window.answerRetries, first:window.intentPrompts.at(-1).text,
+      question:current.lines.at(-2), phase:login.phase, request:login.request,
+      latest:current.tasks.at(-1).id };
+  }, id);
+  assert.match(discussion.first,/本轮答疑/);
+  assert.equal(discussion.question.text,why);
+  assert.equal(discussion.question.topicTask,undefined);
+  assert.equal(discussion.retries.length,1);
+  assert.match(discussion.retries[0].systemPrompt,/并排显示/);
+  assert.equal(JSON.parse(discussion.retries[0].input).input,why);
+  assert.doesNotMatch(discussion.retries[0].input,/重写组件|替换滚动组件|登录检查|导出本周数据/);
+  assert.equal(discussion.phase,"running");
+  assert.equal(discussion.request,intent.tasks[0].request);
+  assert.equal(discussion.latest,intent.tasks.at(-1).id);
+  console.log("PASS diagnostic question answered after mistaken handoff without opening or steering work");
   const resumed=await page.evaluate(async id=>{
     const rt=await import("/src/bots/runtime.ts");
     const state=()=>rt.bots().find(b=>b.id===id);
@@ -237,6 +266,10 @@ try {
   assert.deepEqual(resumed.task.dependsOn,[resumed.prerequisite]);
   assert.equal(resumed.projected,undefined);
   assert.equal(resumed.pending,undefined);
+  const nextPrompt = await page.evaluate(() => window.intentPrompts.find(p =>
+    p.input === "等登录检查完成后只查日志，不要改代码")?.text);
+  assert.match(nextPrompt,/原来看的消息也跳走了吗/);
+  assert.doesNotMatch(nextPrompt,/我去重写组件/);
   const stop=await page.evaluate(async id=>{
     const rt=await import("/src/bots/runtime.ts");
     const state=()=>rt.bots().find(b=>b.id===id);
@@ -430,7 +463,64 @@ try {
   assert.equal(cli.sent.length,1,JSON.stringify(cli.last));
   assert.equal(cli.sent[0].steer,true);
   assert.match(cli.sent[0].text,/只看前两个项目/);
+  assert.match(cli.last.text,/只统计前两项.*已追加到原工作会话/);
   assert.deepEqual(cli.calls.filter(c=>c.botLink || c.cmd==="cancel_turn"),[]);
+  // CLI state and transcript are separate IPC snapshots. Simulate a five-minute
+  // job finishing between reads, alongside an old unconfirmed receipt.
+  const lag=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const id=crypto.randomUUID(),current=crypto.randomUUID(),legacy=crypto.randomUUID(),notice=crypto.randomUUID();
+    await rt.createBot("同步结果",id);
+    const {lines,...body}=structuredClone(rt.bots().find(b=>b.id===id));
+    const expected=body.revision++,now=Date.now();
+    const text="旧任务 · 已中断\n未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。";
+    const job=(key,phase,title)=>({id:key,request:key,title,phase,terminal:"antigravity",
+      target:{agentKind:"lyra",model:"cli-test"},after:0,started:now-300000,linked:true,
+      dispatchedText:"请核对"+title,matter:{id:key,title}});
+    body.tasks.push({...job(legacy,"interrupted","旧任务"),completedAt:now-20000,updates:[{at:now-20000,stage:"interrupted",text}]},
+      job(current,"running","预览切换"));
+    body.stoppedNotices=[{id:legacy,matterId:legacy,title:"旧任务",phase:"interrupted",at:now-20000}];
+    await window.nativeBotStore({kind:"commit",id,expected,body,changes:[],wake:true,append:[
+      {id:legacy,role:"user",text:"请核对旧任务",topicTask:legacy},
+      {id:notice,role:"assistant",task:legacy,text,workUpdate:"interrupted"},
+      {id:current,role:"user",text:"请核对预览切换",topicTask:current,attachmentCount:1},
+    ]});
+    const api=window.__TAURI_INTERNALS__,base=api.invoke;
+    window.finishPreview=false;
+    window.previewBot=()=>rt.bots().find(b=>b.id===id);
+    api.invoke=async(cmd,args={})=>{
+      if([current,legacy].includes(args.threadId)) {
+        if(cmd==="bot_work_status")return {cursor:0,target:{agentKind:"lyra",model:"cli-test"},terminal:"antigravity"};
+        if(cmd==="get_terminal_cli_state")return {phase:"idle"};
+        if(cmd==="get_agy_terminal_turns")return args.threadId===legacy
+          ? [{prompt:"请核对旧任务",response:"结果：原记录已核对。\n验证：测试通过。",model:"cli-test"},
+             {prompt:"另一个手动任务",response:"结果：不属于旧任务"}]
+          : [{prompt:"请核对预览切换 [Image #1]",model:"cli-test",response:window.finishPreview
+            ? "结果：交付卡片默认显示预览。\n要点：可切回原文，并按版本记住选择。\n验证：构建和 47 项测试通过。\n限制：桌面长文滚动未实测。" : ""}];
+      }
+      return base(cmd,args);
+    };
+    rt.select(id);
+    return {id,current,legacy,notice,from:window.calls.length};
+  });
+  await page.waitForFunction(()=>window.previewBot().tasks[1].phase==="syncing" && window.previewBot().tasks[0].phase==="done");
+  await tracker.locator(".bot-matter-row").filter({hasText:"预览切换"}).click();
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"结果待同步");
+  assert.equal(await tracker.locator(".bot-track-events li.is-current").count(),0);
+  await page.evaluate(()=>{window.finishPreview=true;});
+  await page.waitForFunction(()=>window.previewBot().tasks[1].phase==="done");
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"已完成");
+  const checked=await page.evaluate(async({id,from})=>({
+    stored:(await window.nativeBotStore({kind:"read",id})).bot,
+    writes:window.calls.slice(from).filter(c=>c.botLink || ["send_prompt","cancel_turn","claim_bot_input"].includes(c.cmd)),
+  }),lag);
+  assert.deepEqual(checked.writes,[]);
+  assert.equal(checked.stored.stoppedNotices.length,0);
+  assert.equal(checked.stored.lines.length,4);
+  assert.match(checked.stored.lines.find(l=>l.id===lag.notice).text,/原记录已核对/);
+  assert.doesNotMatch(JSON.stringify(checked.stored.lines),/已中断|不属于旧任务/);
+  assert.match(checked.stored.lines.at(-1).text,/默认显示预览[\s\S]*按版本记住选择[\s\S]*47 项测试通过[\s\S]*未实测/);
+  console.log("PASS delayed terminal receipt and exact old-record repair without a resend or duplicate bubble");
   console.log("PASS terminal preset reuse sends a single steer to the active CLI");
   console.log("PASS same-session correction, replay protection and scoped executor choice across reload");
   console.log("PASS open matter reflects manual cancellation and a new attempt without reopening");
