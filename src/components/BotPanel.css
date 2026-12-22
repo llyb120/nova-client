@@ -391,7 +391,7 @@
   max-height: 25vh;
 }
 
-.bot-panel button {
+:where(.bot-panel) button {
   flex: none;
   padding: 5px 10px;
   color: var(--text-dim);
@@ -406,17 +406,17 @@
   transition: background 0.13s ease, color 0.13s ease, border-color 0.13s ease, opacity 0.13s ease, transform 0.1s ease;
 }
 
-.bot-panel button:focus-visible {
+:where(.bot-panel) button:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 48%, transparent);
   outline-offset: 1px;
 }
 
-.bot-panel button svg {
+:where(.bot-panel) button svg {
   vertical-align: middle;
   display: block;
 }
 
-.bot-panel button:hover:not(:disabled) {
+:where(.bot-panel button:hover:not(:disabled)) {
   background: var(--bg-hover);
   color: var(--text);
 }
@@ -468,7 +468,7 @@
 
 .bot-panel button:disabled {
   cursor: default;
-  opacity: 0.4;
+  opacity: 0.48;
 }
 
 .bot-panel small {
@@ -1521,6 +1521,9 @@
 }
 
 .bot-panel .bot-empty-suggestions button {
+  flex: 0 1 auto;
+  max-width: 100%;
+  white-space: normal;
   padding: 6px 13px;
   border-radius: 999px;
   font-size: 12.5px;
@@ -1881,7 +1884,10 @@
   justify-content: flex-end;
 }
 
-.bot-approval-btn {
+.bot-panel .bot-approval-btn {
+  flex: 0 1 auto;
+  max-width: 100%;
+  white-space: normal;
   padding: 5px 12px;
   border-radius: 8px;
   font-size: 12px;
@@ -1891,25 +1897,39 @@
   color: var(--text);
 }
 
-.bot-approval-btn.allow {
+.bot-panel .bot-approval-btn.allow {
   background: var(--accent);
   color: var(--on-accent, #ffffff);
   border-color: transparent;
 }
 
-.bot-approval-btn.allow:hover:not(:disabled) {
+.bot-panel .bot-approval-btn.allow:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 88%, var(--text) 12%);
   color: var(--on-accent, #ffffff);
 }
 
-.bot-approval-btn.reject {
+.bot-panel .bot-approval-btn.reject {
   color: var(--red, #e05252);
   border-color: color-mix(in srgb, var(--red, #e05252) 35%, transparent);
 }
 
-.bot-approval-btn.reject:hover:not(:disabled) {
+.bot-panel .bot-approval-btn.reject:hover:not(:disabled) {
   background: color-mix(in srgb, var(--red, #e05252) 12%, transparent);
   color: var(--red, #e05252);
+}
+
+.bot-panel .bot-inline-action {
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 550;
+  padding: 2px 6px;
+}
+
+.bot-msg-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 /* Reply quote banner inside composer */
@@ -1942,6 +1962,8 @@
 .bot-ask-form {
   margin-top: 10px;
   padding: 12px 13px;
+  min-width: 0;
+  max-width: 100%;
   border-radius: 13px;
   border: 1px solid var(--border-light);
   background: var(--bg-panel);
@@ -1949,18 +1971,22 @@
   flex-direction: column;
   gap: 10px;
   white-space: normal;
+  overflow: hidden;
 }
 
 .bot-ask-form-title {
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .bot-ask-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bot-ask-label {
@@ -1978,24 +2004,42 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
-.bot-ask-chip {
-  padding: 5px 12px;
-  border-radius: 999px;
+.bot-panel .bot-ask-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 11px;
+  border-radius: 10px;
   border: 1px solid var(--border-light);
   background: var(--bg-input);
   color: var(--text-dim);
   font-size: 12.5px;
-  line-height: 1.4;
+  line-height: 1.45;
   text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
-.bot-ask-chip.selected {
+.bot-panel .bot-ask-chip:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-light));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-input));
+  color: var(--text);
+}
+
+.bot-panel .bot-ask-chip.selected {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 15%, transparent);
   color: var(--accent);
   font-weight: 600;
+}
+
+.bot-panel .bot-ask-chip.selected:disabled {
+  opacity: 0.85;
 }
 
 .bot-ask-actions {
@@ -2009,10 +2053,12 @@
 }
 
 /* History Match Cards */
-.bot-history-hit {
+.bot-panel .bot-history-hit {
   display: grid;
   gap: 3px;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   margin-top: 7px;
   padding: 9px 11px;
   border: 1px solid color-mix(in srgb, var(--border-light) 90%, transparent);
@@ -2020,10 +2066,11 @@
   background: var(--bg-panel);
   color: var(--text);
   text-align: start;
+  white-space: normal;
   overflow-wrap: anywhere;
   cursor: pointer;
 }
-.bot-history-hit:hover {
+.bot-panel .bot-history-hit:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
   background: color-mix(in srgb, var(--accent) 6%, var(--bg-panel));
 }
@@ -2045,15 +2092,20 @@
   align-items: stretch;
   gap: 6px;
   margin-top: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
-.bot-route-options button {
+.bot-panel .bot-route-options button {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   text-align: left;
+  white-space: normal;
   overflow-wrap: anywhere;
   background: var(--bg-panel);
   border: 1px solid var(--border-light);
@@ -2064,26 +2116,26 @@
   color: var(--text);
 }
 
-.bot-route-options button::after {
+.bot-panel .bot-route-options button::after {
   content: "→";
   flex: 0 0 auto;
   color: var(--text-muted);
   font-size: 12px;
 }
 
-.bot-route-options button:hover:not(:disabled) {
+.bot-panel .bot-route-options button:hover:not(:disabled) {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
 }
 
-.bot-route-options button.is-chosen {
+.bot-panel .bot-route-options button.is-chosen {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-panel));
   color: var(--accent);
   font-weight: 550;
 }
 
-.bot-route-options button.is-chosen::after {
+.bot-panel .bot-route-options button.is-chosen::after {
   content: "✓";
   color: var(--accent);
 }
@@ -2104,7 +2156,7 @@
   padding: 8px 24px 18px;
 }
 
-.bot-scroll-bottom {
+.bot-panel .bot-scroll-bottom {
   position: absolute;
   left: 50%;
   top: -34px;
@@ -2124,7 +2176,7 @@
   cursor: pointer;
 }
 
-.bot-scroll-bottom:hover {
+.bot-panel .bot-scroll-bottom:hover:not(:disabled) {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
 }

@@ -549,6 +549,7 @@ try {
     const expected = current.revision;
     body.revision = expected + 1;
     const msgId = crypto.randomUUID();
+    const askId = crypto.randomUUID();
     const md = [
       "以下为本机 nova 与 vega 相关目录统计：",
       "",
@@ -557,13 +558,32 @@ try {
       "| [D:\\code\\nova-client-jev-ab-92a5740](file:///D:/code/nova-client-jev-ab-92a5740) | nova | 1248 | 这是用于联调验证和排查样式问题的工作目录副本 |",
       "| [D:\\code\\nova-client-lyra-removal-review](file:///D:/code/nova-client-lyra-removal-review) | nova | 986 | 长期保留用于对比历史提交与重构差异 |",
     ].join("\n");
+    const askForm = {
+      title: "git 查询改用 dsv4.1f 1214",
+      submitLabel: "发送回答",
+      fields: [{
+        id: "answer",
+        label: "你的回答",
+        kind: "radio",
+        required: true,
+        defaultValue: "",
+        options: [
+          { label: "只是记住这条偏好，暂时不重跑", value: "只是记住这条偏好，暂时不重跑" },
+          { label: "现在用它重跑 vega 与 nova 未提交统计", value: "现在用它重跑 vega 与 nova 未提交统计" },
+          { label: "以后凡是 git 查询都默认用它，且先给我确认再执行", value: "以后凡是 git 查询都默认用它，且先给我确认再执行" },
+        ],
+      }],
+    };
     await window.nativeBotStore({
       kind: "commit",
       id: secondId,
       expected,
       body,
       changes: [],
-      append: [{ id: msgId, role: "assistant", text: md, at: Date.now() }],
+      append: [
+        { id: msgId, role: "assistant", text: md, at: Date.now() },
+        { id: askId, role: "assistant", text: "要怎么处理这个偏好变更？", askForm, at: Date.now() + 1 },
+      ],
       wake: false,
     });
     rt.select(secondId);
@@ -576,6 +596,15 @@ try {
     const table = bubble?.querySelector("table");
     const firstBodyRow = table?.querySelector("tbody tr");
     const fileBtn = table?.querySelector("button.md-file-ref");
+    const askRow = document.querySelector(`[data-line-id="${askId}"]`);
+    const askCard = askRow?.querySelector(".bot-ask-form");
+    const askChips = Array.from(askCard?.querySelectorAll(".bot-ask-chip") ?? []);
+    const askCardRect = askCard?.getBoundingClientRect();
+    const askChipOverflows = askChips.some(chip => {
+      const r = chip.getBoundingClientRect();
+      return !askCardRect || r.right > askCardRect.right - 1;
+    });
+    const askChipBorder = askChips[0] ? getComputedStyle(askChips[0]).borderTopStyle : "";
     return {
       histScrollWidth: hist?.scrollWidth ?? 0,
       histClientWidth: hist?.clientWidth ?? 0,
@@ -587,6 +616,9 @@ try {
       rowHeight: firstBodyRow?.getBoundingClientRect().height ?? 0,
       fileBtnWidth: fileBtn?.getBoundingClientRect().width ?? 0,
       fileBtnHeight: fileBtn?.getBoundingClientRect().height ?? 0,
+      askChipCount: askChips.length,
+      askChipOverflows,
+      askChipBorder,
     };
   }, switchCheck.secondId);
   assert.ok(
@@ -612,6 +644,10 @@ try {
   assert.ok(
     layoutCheck.fileBtnWidth > 0 && layoutCheck.fileBtnWidth <= 190 && layoutCheck.fileBtnHeight < 36,
     `md-file-ref inside table cell must render as compact bounded chip: ${JSON.stringify(layoutCheck)}`,
+  );
+  assert.ok(
+    layoutCheck.askChipCount >= 4 && !layoutCheck.askChipOverflows && layoutCheck.askChipBorder === "solid",
+    `ask form chips must wrap inside the card with solid pill borders: ${JSON.stringify(layoutCheck)}`,
   );
   if (process.env.BOT_LAYOUT_SCREENSHOT) {
     await page.locator(".bot-panel").screenshot({ path: process.env.BOT_LAYOUT_SCREENSHOT });
