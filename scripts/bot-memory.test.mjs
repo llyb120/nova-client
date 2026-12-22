@@ -178,3 +178,13 @@ test("v2 memory supports 360-char values and safe async extracted memory ingesti
   assert.ok(!b.memory.some(m => m.key === "令牌"));
   assert.ok(!b.memory.some(m => m.key === "偏好"));
 });
+
+test("explicit remember commands capture Antigravity preset and account preferences naturally", () => {
+  const b = fresh(false);
+  assert.equal(submit(b, "记住：反重力用 119 N哥"), null);
+  assert.equal(submit(b, "记住：反重力账号用 llyb119"), null);
+  assert.equal(submit(b, "记住 [nova-client] 默认用 aj"), null);
+  assert.equal(b.memory.find(m => m.key === "反重力偏好")?.value, "反重力用 119 N哥");
+  assert.equal(b.memory.find(m => m.key === "反重力账号")?.value, "反重力账号用 llyb119");
+  assert.equal(b.memory.find(m => m.scope === "nova-client" && m.key === "默认执行器")?.value, "用 aj");
+});

@@ -270,7 +270,8 @@
 }
 .mobile-current small, .mobile-host small { display: block; font-size: 11px; color: var(--text-muted); }
 .mobile-current i { margin-right: 5px; }
-.mobile-host { width: 100%; justify-content: flex-start; gap: 10px; text-align: left; padding: 14px; }
+.mobile-host { width: 100%; justify-content: flex-start; gap: 14px; text-align: left; padding: 12px 14px; }
+.mobile-host > .starlink-dot { margin-inline: 5.5px; }
 .mobile-host small { margin-top: 4px; }
 .mobile-scrim { position: absolute; inset: 0; background: #0007; z-index: 60; border-radius: 0; }
 :root[data-mobile] .app-left-shell { display: none; }
@@ -296,11 +297,67 @@
 :root[data-mobile] :is(.app-left-shell > .sidebar-shell, .sidebar-rail, .sidebar-rail-group) {
   display: flex; flex: none; flex-direction: column; width: 100%; height: auto; border: none; background: transparent;
 }
-:root[data-mobile] .sidebar-rail .rail-btn {
-  display: flex; gap: 14px; width: 100%; height: 46px; justify-content: flex-start; padding: 0 14px;
+:root[data-mobile] .sidebar-rail .bot-rail {
+  flex: none;
+  min-height: 0;
+  overflow: visible;
 }
-:root[data-mobile] .sidebar-rail .rail-btn::after { content: attr(aria-label); font-size: 14px; }
-:root[data-mobile] .sidebar-rail-divider { width: 92%; }
+:root[data-mobile] .sidebar-rail .rail-btn {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  height: 46px;
+  justify-content: flex-start;
+  padding: 0 32px 0 14px;
+  font-size: 14px;
+  font-weight: 400;
+  text-align: left;
+}
+:root[data-mobile] .sidebar-rail .rail-btn > :is(svg, .bot-rail-glyph, .spinner) {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+:root[data-mobile] .sidebar-rail .bot-rail .bot-rail-glyph {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+}
+:root[data-mobile] .sidebar-rail .rail-btn::after {
+  content: attr(aria-label);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.3;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-mobile] .sidebar-rail .rail-btn[data-mobile-label]::after {
+  content: attr(data-mobile-label);
+}
+:root[data-mobile] .sidebar-rail .rail-btn.active::after {
+  font-weight: 500;
+}
+:root[data-mobile] .sidebar-rail .rail-btn :is(.sidebar-rail-dot, .bot-rail-running-dot) {
+  top: 50%;
+  bottom: auto;
+  right: 14px;
+  width: 7px;
+  height: 7px;
+  transform: translateY(-50%);
+  box-shadow: none;
+}
+:root[data-mobile] .sidebar-rail .rail-btn .sidebar-rail-count {
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+}
+:root[data-mobile] .sidebar-rail-divider { width: calc(100% - 28px); }
 :root[data-mobile] .global-right-dock {
   position: absolute; inset: 0; z-index: 48; width: 100% !important; max-width: 100%; min-width: 0;
   background: var(--bg); padding-bottom: env(safe-area-inset-bottom);

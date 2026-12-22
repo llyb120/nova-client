@@ -61,3 +61,67 @@ test("CLI brain ignores interleaved manual turns, even when they contain a plaus
   assert.equal(matchingTerminalTurn(turns,1,prompt),2);
   assert.equal(matchingTerminalTurn(turns,3,prompt),-1);
 });
+
+test("manual stop in CLI work session (Esc / Stop / turnCancelled) immediately reports cancelled", () => {
+  // Backend CLI watcher logged "Cancelling in-progress response" -> live.turnCancelled = true
+  const backendCancelled = projectTerminal(
+    { running: false, report: null },
+    [{ ...turn, response: "" }],
+    { phase: "idle", coordinatorBusy: false, hasSwarm: false, turnCancelled: true },
+    "running",
+    task({ phase: "running" }),
+    input,
+    false,
+  );
+  assert.equal(backendCancelled.running, false);
+  assert.equal(backendCancelled.report?.reason, "cancelled");
+
+  // Even if partial assistant text or stale pending ask existed before Esc, backend turnCancelled wins
+  const cancelledMidTurn = projectTerminal(
+    { running: false, report: null },
+    [{ ...turn, response: "先看一下代码", asks: [{ status: "pending" }] }],
+    { phase: "idle", coordinatorBusy: false, hasSwarm: false, turnCancelled: true },
+    "running",
+    task({ phase: "running" }),
+    input,
+    false,
+  );
+  assert.equal(cancelledMidTurn.report?.reason, "cancelled");
+
+  // Frontend manual cancel signal (tab.lastCancelAt >= task.started) with empty answer reports cancelled
+  const manualEsc = projectTerminal(
+    { running: false, report: null },
+    [{ ...turn, response: "" }],
+    { phase: "idle", coordinatorBusy: false, hasSwarm: false },
+    "running",
+    task({ phase: "running" }),
+    input,
+    true,
+  );
+  assert.equal(manualEsc.report?.reason, "cancelled");
+
+  // Pressing Esc AFTER a turn already produced a complete answer must still report end_turn
+  const escAfterAnswer = projectTerminal(
+    { running: false, report: null },
+    [turn],
+    { phase: "idle", coordinatorBusy: false, hasSwarm: false },
+    "running",
+    task({ phase: "running" }),
+    input,
+    true,
+  );
+  assert.equal(escAfterAnswer.report?.reason, "end_turn");
+
+  // While auto-send is still starting, manual cancel must not prematurely settle before prompt starts
+  const stillStarting = projectTerminal(
+    { running: false, report: null },
+    [],
+    { phase: "idle", coordinatorBusy: false, hasSwarm: false },
+    "starting",
+    task({ phase: "starting" }),
+    input,
+    true,
+  );
+  assert.equal(stillStarting.report, null);
+  assert.equal(stillStarting.running, true);
+});

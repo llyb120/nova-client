@@ -1,6 +1,8 @@
 import type { Bot, Decision, ReplyTarget } from "./conversation.ts";
-import { resolveBotDecision, publicText, sensitive, standalone, workMatters, workWords } from "./conversation.ts";
+import { isStoppedMatter, resolveBotDecision, publicText, sensitive, standalone, workMatters, workWords } from "./conversation.ts";
 import { referencedId, type RoutingContext } from "./routing.ts";
+
+const retryStoppedIntent = /(?:重试|再试|重跑|重新跑|恢复|重启|继续刚才|接着刚才|\b(?:retry|resume|restart)\b)/i;
 
 export type NativeHandoff = { handoff: true; packet: Record<string, unknown> };
 type Source = { text: string; role: "user" | "assistant" };
@@ -28,8 +30,11 @@ function sources(bot: Bot, current: string, task?: string): Source[] {
     }
     const owner = line.role === "assistant" ? bot.lines[i-1] : line;
     const ownerTopic = owner?.task ?? owner?.topicTask ?? referencedId(owner?.replyTo);
-    if (!owner || owner.role !== "user" || owner.preference || owner.privateContext ||
-        line.preference || line.privateContext || line.workUpdate || line.task ||
+    const blockedPrivate = line.role === "assistant"
+      ? (!!owner?.privateContext || !!line.privateContext)
+      : false;
+    if (!owner || owner.role !== "user" || owner.preference ||
+        line.preference || blockedPrivate || line.workUpdate || line.task ||
         (ownerTopic && ownerTopic !== task) || (topic && topic !== task) ||
         sensitive(line.text) || publicText(line.text) !== line.text.trim()) continue;
     result.push({text: line.text.slice(0, 1800), role: line.role});
@@ -69,13 +74,23 @@ export function resolveHandoff(
 
   // Check if the model explicitly linked this dispatch to an existing matter in this Bot.
   const rawMatterId = typeof p.matter_id === "string" ? p.matter_id.trim() : "";
-  const matchedMatter = rawMatterId && !standalone.test(input)
+  const candidateMatter = rawMatterId && !standalone.test(input)
     ? workMatters(bot.tasks).find(m => m.id === rawMatterId || m.tasks.some(t => t.id === rawMatterId))
     : undefined;
+  const explicitRefId = referencedId(ref);
+  const candidateStopped = !!candidateMatter && isStoppedMatter(candidateMatter.tasks);
+  const explicitlyTargetsStopped = !!candidateMatter && (
+    (!!explicitRefId && (candidateMatter.id === explicitRefId || candidateMatter.tasks.some(t => t.id === explicitRefId)))
+    || route.matches.some(m => candidateMatter.id === m.id || candidateMatter.tasks.some(t => t.id === m.id))
+    || retryStoppedIntent.test(input)
+  );
+  // Never silently attach a new request onto a manually cancelled or interrupted matter.
+  const rejectedStoppedContinue = candidateStopped && !explicitlyTargetsStopped;
+  const matchedMatter = candidateMatter && !rejectedStoppedContinue ? candidateMatter : undefined;
 
   // If the user didn't explicitly pick a different reference and the model named a valid matter,
   // route cleanly into that matter's latest task (a brand-new session will still be spawned!).
-  const effectiveRoute: RoutingContext = matchedMatter && !referencedId(ref)
+  const effectiveRoute: RoutingContext = matchedMatter && !explicitRefId
     ? {
         ...route,
         target: {
@@ -86,12 +101,16 @@ export function resolveHandoff(
         },
       }
     : route;
-  const action = matchedMatter && !standalone.test(input) && !referencedId(ref) ? "continue" : p.action;
+  const noActiveContinueTarget = hasDotFields && !matchedMatter && !explicitRefId
+    && !route.target && !route.previous && !route.matches.length && !route.named && !route.follows && !route.choices.length;
+  const action = rejectedStoppedContinue || (p.action === "continue" && noActiveContinueTarget)
+    ? "start"
+    : matchedMatter && !standalone.test(input) && !explicitRefId ? "continue" : p.action;
 
   const result = resolveBotDecision({ action, title: input.slice(0, 56) }, "", input, undefined, ref, effectiveRoute, !!p.action);
   if (result.action === "chat") return result;
 
-  if (result.action === "continue" && matchedMatter && !referencedId(ref)) {
+  if (result.action === "continue" && matchedMatter && !explicitRefId) {
     result.matterId = matchedMatter.id;
   }
 
@@ -105,7 +124,11 @@ export function resolveHandoff(
   const textsLower = texts.map(s => s.toLowerCase());
   const ask = (): Decision => ({action:"chat",title:"",reply:"我没能确定你指的是哪一项。能给我一个关键词吗？"});
   const forbidden = bot.lines
-    .filter(l => l.preference || l.privateContext || l.workUpdate || (l.task && l.task !== (result.action === "continue" ? result.threadId : undefined)) || (l.topicTask && l.topicTask !== (result.action === "continue" ? result.threadId : undefined)))
+    .filter((l, i) => l.preference
+      || (l.role === "assistant" && (l.privateContext || bot.lines[i - 1]?.privateContext))
+      || l.workUpdate
+      || (l.task && l.task !== (result.action === "continue" ? result.threadId : undefined))
+      || (l.topicTask && l.topicTask !== (result.action === "continue" ? result.threadId : undefined)))
     .map(l => l.text);
 
   const quotes = (v: unknown, n: number, lenient = false): string[] | undefined => {
@@ -155,9 +178,12 @@ export function resolveHandoff(
   const cleanReply = cleanField(p.reply, 500);
   const cleanExecutorHint = cleanField(p.executor_hint, 80);
 
-  if (result.action === "start" && cleanTitle) {
-    if (hasDotFields || textsLower.some(s => s.includes(cleanTitle.toLowerCase()))) {
-      result.title = cleanTitle;
+  if (result.action === "start") {
+    const staleStoppedTitle = rejectedStoppedContinue && candidateMatter
+      && cleanTitle?.toLowerCase() === publicText(candidateMatter.title).trim().toLowerCase();
+    const preferredTitle = staleStoppedTitle ? (cleanStepTitle || input.slice(0, 56)) : cleanTitle;
+    if (preferredTitle && (hasDotFields || textsLower.some(s => s.includes(preferredTitle.toLowerCase())))) {
+      result.title = preferredTitle;
     }
   }
   if (cleanStepTitle) result.stepTitle = cleanStepTitle;

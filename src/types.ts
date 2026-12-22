@@ -158,6 +158,7 @@ export interface TerminalCliRuntimeState {
   coordinatorBusy: boolean;
   hasSwarm: boolean;
   modelLabel?: string | null;
+  turnCancelled?: boolean;
 }
 
 export interface AgyProcessLocation {

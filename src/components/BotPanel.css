@@ -757,6 +757,11 @@
   font-weight: 700;
 }
 
+.bot-matter-thumb.is-cancelled {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: color-mix(in srgb, var(--text) 52%, transparent);
+}
+
 .bot-thumb-spinner {
   width: 15px;
   height: 15px;
@@ -851,6 +856,10 @@
 .bot-matter-status.is-error {
   color: var(--red, #d94c4c);
   font-weight: 600;
+}
+
+.bot-matter-status.is-cancelled {
+  color: color-mix(in srgb, var(--text) 56%, transparent);
 }
 
 .bot-sidebar-empty {
@@ -953,6 +962,10 @@
 .bot-goal-status.is-error {
   color: var(--red, #d94c4c);
   font-weight: 600;
+}
+
+.bot-goal-status.is-cancelled {
+  color: color-mix(in srgb, var(--text) 58%, transparent);
 }
 
 .bot-panel .bot-goal-summary {
@@ -1093,6 +1106,11 @@
   content: "!";
   font-size: 10px;
   font-weight: 800;
+}
+
+.bot-track-events li.is-cancelled .bot-track-marker {
+  background: color-mix(in srgb, var(--text) 18%, var(--bg-panel));
+  color: color-mix(in srgb, var(--text) 68%, transparent);
 }
 
 .bot-track-events li.is-current .bot-track-marker {

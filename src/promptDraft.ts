@@ -30,6 +30,15 @@ export const peekSessionDraft = (threadId: string | null): SessionDraft | null =
 export const hasAutoSendTerminalDraft = (threadId: string): boolean =>
   Boolean(sessionDrafts.get(terminalDraftKey(threadId))?.autoSend);
 
+export function cancelAutoSendTerminalDraft(threadId: string): boolean {
+  const key = terminalDraftKey(threadId);
+  const draft = sessionDrafts.get(key);
+  if (!draft?.autoSend) return false;
+  delete draft.autoSend;
+  notifyDraftChange();
+  return true;
+}
+
 export function listAutoSendTerminalDraftThreadIds(): string[] {
   const out: string[] = [];
   for (const [key, draft] of sessionDrafts) {

@@ -146,6 +146,24 @@ function terminalGroup() {
   const peekTabs = () => latestTabs;
   return { tabs, setTabs, peekTabs, activeId, setActiveId };
 }
+const terminalCancelListeners = new Set<(threadId: string) => void>();
+export function onTerminalCancelSent(listener: (threadId: string) => void): () => void {
+  terminalCancelListeners.add(listener);
+  return () => {
+    terminalCancelListeners.delete(listener);
+  };
+}
+function notifyTerminalCancelSent(threadId: string | null | undefined) {
+  if (!threadId) return;
+  for (const listener of terminalCancelListeners) {
+    try {
+      listener(threadId);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 export type TerminalGroup = ReturnType<typeof terminalGroup>;
 const groups = new Map<string, TerminalGroup>();
 export function getTerminalGroup(key: string): TerminalGroup {
@@ -732,10 +750,12 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     lastOutputAt: 0,
     lastResizeAt: 0,
     lastCancelAt: 0,
+    lastInterruptAt: 0,
     lastControlReplyAt: 0,
     writeErrorSeq: 0,
     markCancelSent() {
       tab.lastCancelAt = Date.now();
+      notifyTerminalCancelSent(tab.threadId);
     },
     getInputDiagnostics() {
       return {
@@ -1056,9 +1076,16 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       return;
     }
     const kind = classifyTerminalOutboundBytes(data);
-    if (kind === "bareEsc") tab.lastCancelAt = Date.now();
+    if (kind === "bareEsc") {
+      tab.lastCancelAt = Date.now();
+      notifyTerminalCancelSent(tab.threadId);
+    }
     else if (kind === "controlReply") tab.lastControlReplyAt = Date.now();
     else if (kind === "userText") lastUserDataCompGen = compGen;
+    if (data.length === 1 && data[0] === 0x03) {
+      tab.lastInterruptAt = Date.now();
+      notifyTerminalCancelSent(tab.threadId);
+    }
     tab.queuedInput += data.length;
     // Serialize IPC to retain keystroke/paste order even when the native writer blocks.
     tab.input = tab.input.then(async () => {
@@ -1628,11 +1655,11 @@ export function sendTerminalCancel(tab: TerminalTab): boolean {
   if (tab.disposed || tab.status() !== "running" || tab.terminal.options.disableStdin) {
     return false;
   }
+  tab.markCancelSent?.();
   if (tab.cliKind === "devin") {
     void sendTerminalKeySteps(tab, buildDevinCancelSteps());
     return true;
   }
-  tab.markCancelSent?.();
   tab.sendBytes(new Uint8Array([0x1b]));
   return true;
 }

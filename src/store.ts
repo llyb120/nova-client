@@ -2430,7 +2430,7 @@ export async function createTerminalThread(
     mode: "antigravity",
     bypassPermissions: preset.bypassPermissions !== false,
     model: (preset.model ?? "").trim(),
-    agyAccountId: preset.agyAccountId,
+    agyAccountId: preset.agyAccountId?.trim() || undefined,
     unlockRegion: preset.unlockRegion === true ? true : undefined,
     initCommand: "",
     shell: "",

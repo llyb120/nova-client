@@ -80,14 +80,15 @@ export function BotRail() {
           class={["rail-btn", "bot-rail-avatar", { active: openBotIds().includes(bot.id) && !collapsed() }]}
           title={bot.name + (openBotIds().includes(bot.id) ? "（点击关闭分屏）" : "（点击打开分屏）")}
           aria-label={"选择 " + bot.name}
+          data-mobile-label={bot.name}
           onClick={() => toggleBotPane(bot.id)}
         >
-          <span>{Array.from(bot.name)[0]}</span>
+          <span class="bot-rail-glyph" aria-hidden="true">{Array.from(bot.name)[0]}</span>
           <Show when={botNeedsAttention(bot.id)}>
-            <span class="sidebar-rail-dot" />
+            <span class="sidebar-rail-dot" aria-hidden="true" />
           </Show>
           <Show when={!botNeedsAttention(bot.id) && botHasRunning(bot.id)}>
-            <span class="bot-rail-running-dot" />
+            <span class="bot-rail-running-dot" aria-hidden="true" />
           </Show>
         </button>
       }</For>
@@ -96,7 +97,9 @@ export function BotRail() {
       </Show>
       <Show when={indexNotice()}>
         <button type="button" class="rail-btn" title={indexNotice()} aria-label="重读 Bot 列表"
-          onClick={e => { e.stopPropagation(); void refreshDirectory(); }}>↻</button>
+          onClick={e => { e.stopPropagation(); void refreshDirectory(); }}>
+          <span class="bot-rail-glyph" aria-hidden="true">↻</span>
+        </button>
       </Show>
     </div>
   </Show>;
@@ -662,7 +665,7 @@ function taskSummaryText(task: Task): string {
   return phases[task.phase];
 }
 
-type MatterStatusKind = "running" | "attention" | "done" | "error";
+type MatterStatusKind = "running" | "attention" | "done" | "cancelled" | "error";
 
 function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: MatterStatusKind } {
   const hasOpenAsk = openQuestions(bot).some(q => tasks.some(t => t.id === q.topicTask));
@@ -679,7 +682,7 @@ function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: M
     return { label: phases[latest.phase], kind: "error" };
   }
   if (latest.phase === "cancelled") {
-    return { label: "已取消", kind: "done" };
+    return { label: "已取消", kind: "cancelled" };
   }
   return { label: "已完成", kind: "done" };
 }
@@ -734,7 +737,7 @@ function DotRightSidebar(props: {
       const st = resolveMatterStatus(props.bot, m.tasks);
       if (filter() === "active" && st.kind !== "running") return false;
       if (filter() === "waiting" && st.kind !== "attention") return false;
-      if (filter() === "done" && st.kind !== "done" && st.kind !== "error") return false;
+      if (filter() === "done" && st.kind !== "done" && st.kind !== "cancelled" && st.kind !== "error") return false;
       if (q) {
         const hay = [m.title, ...m.tasks.map(t => `${t.stepTitle || ""} ${t.title} ${t.lastReceipt?.result || ""}`)].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
@@ -901,6 +904,7 @@ function DotRightSidebar(props: {
                 || waiting().includes(step.id)
                 || state.permissions.some(p => p.threadId === step.id);
               const isError = () => step.phase === "failed" || step.phase === "interrupted";
+              const isCancelled = () => step.phase === "cancelled";
               const stepHeading = () => {
                 const raw = (step.stepTitle || step.title || "").trim();
                 if (raw && raw !== matter.title) return raw;
@@ -918,11 +922,15 @@ function DotRightSidebar(props: {
                     "is-current": isRunning(),
                     "is-attention": !isRunning() && isAttention(),
                     "is-error": !isRunning() && isError(),
+                    "is-cancelled": !isRunning() && isCancelled(),
                   }}
                 >
                   <span class="bot-track-marker">
-                    <Show when={!isRunning() && !isError() && !isAttention()}>
+                    <Show when={!isRunning() && !isError() && !isAttention() && !isCancelled()}>
                       <IconCheck size={10} />
+                    </Show>
+                    <Show when={!isRunning() && isCancelled()}>
+                      <IconX size={9} />
                     </Show>
                   </span>
                   <div class="bot-track-node-head">
@@ -1116,6 +1124,7 @@ function DotRightSidebar(props: {
                             <Show when={st().kind === "running"}><span class="bot-thumb-spinner" /></Show>
                             <Show when={st().kind === "attention"}><span class="bot-thumb-alert">!</span></Show>
                             <Show when={st().kind === "done"}><IconCheck size={14} /></Show>
+                            <Show when={st().kind === "cancelled"}><IconX size={13} /></Show>
                             <Show when={st().kind === "error"}><span class="bot-thumb-alert">!</span></Show>
                             <Show when={matter.tasks.length > 1}>
                               <span class="bot-thumb-count">{matter.tasks.length}</span>

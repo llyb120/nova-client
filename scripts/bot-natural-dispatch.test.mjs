@@ -285,3 +285,112 @@ test("Dot-style delegate_work groups same-requirement follow-ups by matter_id an
   assert.equal(historyCwdCheck.action, "start");
   assert.equal(historyCwdCheck.cwd, "D:\\code\\vega");
 });
+
+test("stopped/cancelled matters are excluded from active digest, implicit focus, and forced continue chains", async () => {
+  const { buildMattersDigest, finish, newBot } = await import("../src/bots/conversation.ts");
+  const bot = newBot({ name: "法克滤", remember: true });
+  const wrongTask = {
+    ...own("t-wrong", "Nova 事项：关联任务进度 + Dot 式布局"),
+    request: "t-wrong",
+    started: 1000,
+    phase: "running",
+    after: 0,
+    matter: { id: "t-wrong", title: "Nova 事项：关联任务进度 + Dot 式布局" },
+    target: { agentKind: "lyra", model: "gemini-4-neon-xhigh" },
+  };
+  bot.tasks.push(wrongTask);
+  bot.selected = wrongTask.id;
+  bot.lines.push(line("user", "你说呢", { id: "t-wrong", topicTask: "t-wrong" }));
+
+  // User manually stops the wrong task
+  finish(bot, wrongTask, "cancelled", "已停止。验证未完成。");
+  assert.equal(wrongTask.phase, "cancelled");
+  assert.equal(bot.selected, undefined, "stopping the selected task must clear sticky bot.selected");
+  assert.equal(bot.stoppedNotices?.length, 1);
+  assert.equal(bot.stoppedNotices?.[0]?.matterId, "t-wrong");
+
+  // Default digest excludes cancelled/interrupted matters so the brain won't keep listing them
+  assert.deepEqual(buildMattersDigest(bot), []);
+  // Explicitly requesting stopped or naming that matterId still includes it when needed
+  assert.equal(buildMattersDigest(bot, 12, { includeStopped: true }).length, 1);
+  assert.equal(buildMattersDigest(bot, 12, { includeMatterIds: new Set(["t-wrong"]) }).length, 1);
+
+  // User moves on to report a different bug: routing must drop the cancelled task from implicit focus & choices
+  const nextInput = "手动取消任务后 bot的事项没有更新";
+  const nextRoute = buildRouting(bot, nextInput);
+  assert.equal(nextRoute.previous, undefined);
+  assert.equal(nextRoute.target, undefined);
+  assert.deepEqual(nextRoute.choices, []);
+  assert.equal(nextRoute.uniqueWork, undefined);
+
+  // Even if a stubborn LLM still tries to continue the stopped matter_id, resolveHandoff blocks chaining
+  // and cleanly starts a new independent matter with the new step_title (never reusing the stopped title).
+  const redirected = resolveHandoff(
+    {
+      handoff: true,
+      packet: {
+        action: "continue",
+        matter_id: "t-wrong",
+        title: "Nova 事项：关联任务进度 + Dot 式布局",
+        step_title: "修复取消任务后事项状态不更新",
+        prompt: "排查手动取消任务后 Bot 事项未更新的链路并修复",
+        reply: "收到，我新开会话专门修取消后事项不更新的问题。",
+      },
+    },
+    { ...bot, lines: [...bot.lines, line("user", nextInput, { id: "req-next" })] },
+    "req-next",
+    nextInput,
+    undefined,
+    nextRoute,
+  );
+  assert.equal(redirected.action, "start");
+  assert.equal(redirected.title, "修复取消任务后事项状态不更新");
+  assert.equal(redirected.matterId, undefined);
+
+  // Explicit status check ("好了吗？") or explicit retry ("重试") CAN still target the stopped task
+  assert.equal(buildRouting(bot, "好了吗？").target?.id, "t-wrong");
+  assert.equal(buildRouting(bot, "重试").target?.id, "t-wrong");
+  const explicitRetry = resolveHandoff(
+    {
+      handoff: true,
+      packet: {
+        action: "continue",
+        matter_id: "t-wrong",
+        step_title: "重试任务",
+        prompt: "重新执行该事项",
+      },
+    },
+    { ...bot, lines: [...bot.lines, line("user", "重试", { id: "req-retry" })] },
+    "req-retry",
+    "重试",
+    undefined,
+    buildRouting(bot, "重试"),
+  );
+  assert.equal(explicitRetry.action, "continue");
+  assert.equal(explicitRetry.matterId, "t-wrong");
+
+  // User message marked privateContext (due to recalling a non-secret memory like "Nova") must NOT be forbidden
+  const memLines = [
+    line("user", "看看 Nova 客户端目录", { privateContext: true }),
+    line("assistant", "你叫小禾，这是私有回复", { privateContext: true }),
+    line("user", "重新看", { id: "req-mem" }),
+  ];
+  const allowedUserQuote = resolveHandoff(
+    { handoff: true, packet: { action: "start", context: ["看看 Nova 客户端目录"] } },
+    { tasks: [], lines: memLines },
+    "req-mem",
+    "重新看",
+    undefined,
+    buildRouting({ tasks: [], lines: memLines.slice(0, -1) }, "重新看"),
+  );
+  assert.equal(allowedUserQuote.action, "start");
+  const blockedAssistantQuote = resolveHandoff(
+    { handoff: true, packet: { action: "start", context: ["你叫小禾"] } },
+    { tasks: [], lines: memLines },
+    "req-mem",
+    "重新看",
+    undefined,
+    buildRouting({ tasks: [], lines: memLines.slice(0, -1) }, "重新看"),
+  );
+  assert.equal(blockedAssistantQuote.action, "chat");
+});

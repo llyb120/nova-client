@@ -260,6 +260,75 @@ try {
   assert.equal(cancelCheck.nextMatterId, cancelCheck.activeMatterId, "follow-up should stay in the same matter");
   assert.ok(cancelCheck.cancelledCount >= 1, "cancel_turn must be invoked to stop the superseded running session");
 
+  // Manual cancel in work session immediately updates Bot matter and removes the cancelled task from
+  // subsequent brain prompts (active matters digest & selected focus), delivering only a one-time notice.
+  const manualStopCheck = await page.evaluate(async (secondId) => {
+    const rt = await import("/src/bots/runtime.ts");
+    const api = window.__TAURI_INTERNALS__, base = api.invoke;
+    const brains = new Map();
+    const brainPrompts = [];
+    api.invoke = async (cmd, a = {}) => {
+      if (cmd === "create_thread" && a.botBrain) {
+        const t = await base(cmd, a);
+        brains.set(t.id, t);
+        return structuredClone(t);
+      }
+      if (cmd === "get_thread" && brains.has(a.threadId)) return structuredClone(brains.get(a.threadId));
+      if (cmd === "send_prompt" && brains.has(a.threadId)) {
+        const t = brains.get(a.threadId);
+        const input = a.text.split("【用户消息】\n").at(-1);
+        const push = item => t.items.push({ id: t.items.length + 1, ...item });
+        push({ type: "user", text: a.text });
+        brainPrompts.push(a.text);
+        if (input === "持续运行一个不对的任务") {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "start", title: "错误打开的任务", step_title: "执行错误任务", reply: "已派发。" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else {
+          push({ type: "assistant", text: "好的，我们聊新的。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        }
+        return;
+      }
+      return base(cmd, a);
+    };
+    try {
+      rt.select(secondId);
+      await new Promise(r => setTimeout(r, 80));
+      const rev = rt.bots().find(b => b.id === secondId).revision;
+      await rt.saveBot({
+        name: "二号机",
+        remember: false,
+        profile: { cwd: "/synthetic", freshScratch: false, roam: null, quote: "", agentKind: "lyra", model: "test/worker", mode: "build", reasoningEffort: "" },
+      }, secondId, rev);
+      const reqWrong = crypto.randomUUID();
+      await rt.send(secondId, "持续运行一个不对的任务", undefined, reqWrong);
+      await new Promise(r => setTimeout(r, 120));
+      const phaseBeforeCancel = rt.bots().find(b => b.id === secondId)?.tasks.find(t => t.id === reqWrong)?.phase;
+      // User manually cancels the running work session directly
+      await api.invoke("cancel_turn", { threadId: reqWrong });
+      // User immediately sends an unrelated message to the Bot
+      await rt.send(secondId, "换个话题聊聊", undefined, crypto.randomUUID());
+      const afterFirst = rt.bots().find(b => b.id === secondId);
+      const phaseAfterCancel = afterFirst?.tasks.find(t => t.id === reqWrong)?.phase;
+      const selectedAfterCancel = afterFirst?.selected;
+      const firstBrainPrompt = brainPrompts.at(-1) || "";
+      // User sends another unrelated message
+      await rt.send(secondId, "再聊一句", undefined, crypto.randomUUID());
+      const secondBrainPrompt = brainPrompts.at(-1) || "";
+      return { phaseBeforeCancel, phaseAfterCancel, selectedAfterCancel, firstBrainPrompt, secondBrainPrompt };
+    } finally {
+      api.invoke = base;
+    }
+  }, switchCheck.secondId);
+  assert.ok(["starting", "running"].includes(manualStopCheck.phaseBeforeCancel), `expected active before cancel, got ${manualStopCheck.phaseBeforeCancel}`);
+  assert.equal(manualStopCheck.phaseAfterCancel, "cancelled", "manual cancel must immediately update Bot task to cancelled before next brain turn");
+  assert.equal(manualStopCheck.selectedAfterCancel, undefined, "manual cancel must clear sticky selected task");
+  assert.doesNotMatch(manualStopCheck.firstBrainPrompt, /【当前事项列表/, "cancelled task must not be listed in active matters digest");
+  assert.doesNotMatch(manualStopCheck.firstBrainPrompt, /【用户最近讨论的工作/, "cancelled task must not stay sticky as recent work focus");
+  assert.match(manualStopCheck.firstBrainPrompt, /【任务状态变更（重要）】[\s\S]*错误打开的任务/, "existing brain receives one-time notice that the task was stopped");
+  assert.doesNotMatch(manualStopCheck.secondBrainPrompt, /错误打开的任务/, "subsequent turns must completely forget the manually stopped wrong task");
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
+  console.log("PASS manual stop updates Bot matter immediately and stops listing cancelled task on subsequent turns");
 } finally {store.close();await browser?.close();await server.close();}

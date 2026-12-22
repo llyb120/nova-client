@@ -243,6 +243,20 @@ export function capture(book: MemoryBook, input: string, source: string): { loca
     if (name) { key = "称呼"; value = name[1]; }
     const favorite = content.match(/^我(?:最)?喜欢的(.{1,16}?)是(.+)$/);
     if (favorite) { key = favorite[1] + "偏好"; value = favorite[2]; kind = "preference"; }
+    if (!key && !/(?:回复我|回答我|回复|回答)$/.test(content)) {
+      const execPref = content.match(/^(?:(?:以后|今后|长期|平时|一直|默认|统一|主要)\s*)*(?:(反重力\s*账号|反重力(?:\s*cli)?|antigravity(?:\s*cli)?|agy(?:\s*cli)?|codex(?:\s*cli)?|devin(?:\s*cli)?|默认执行器|执行器|账号|模型)\s*)?(?:默认|优先|统一|主要)?(?:用|使用|改用|走)\s*(.+)$/i);
+      if (execPref) {
+        const subject = execPref[1]?.trim() || "";
+        const target = execPref[2].trim();
+        if (target) {
+          key = subject
+            ? (/反重力|antigravity|agy/i.test(subject) ? (/账号/.test(subject) ? "反重力账号" : "反重力偏好") : `${subject}偏好`)
+            : "默认执行器";
+          value = subject ? `${subject}用 ${target}` : `用 ${target}`;
+          kind = "preference";
+        }
+      }
+    }
   }
   if (!key) {
     const pref = content.replace(/^(?:请)?(?:以后|今后|长期|始终)?(?:请)?/, "");

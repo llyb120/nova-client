@@ -33,6 +33,8 @@ function taskChoice(task: Task): RouteChoice {
 }
 
 const genericShortInput = /^(?:看看|看下|查一下|查下|再查下|查查|实现|修复|修改|测试|处理|确认|好的?|可以|行|继续|补充|追加|开始|结束|完成|什么|怎么|为什么|帮我|请)$/;
+const retryIntent = /(?:重试|再试|重跑|重新跑|恢复|重启|继续刚才|接着刚才|\b(?:retry|resume|restart)\b)/i;
+const isStoppedPhase = (phase?: Task["phase"]) => phase === "cancelled" || phase === "interrupted";
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function keywordMatchesTitle(title: string, query: string): boolean {
@@ -58,6 +60,7 @@ export function buildRouting(
     latest.set(key(t), taskChoice(t));
   }
   const own = [...latest.values()];
+  const activeOwn = own.filter(t => !(t.kind === "task" && isStoppedPhase(t.phase)));
   const byId = new Map(steps.map(t => [t.id, latest.get(key(t))!]));
   const named = sessionNameInInput(input);
   const comparable = normalize(input);
@@ -67,14 +70,20 @@ export function buildRouting(
   });
   if (named) matches = [...new Map([...matches, ...namedMatches].map(t => [t.id, t])).values()];
   // A more recent human turn with no work topic also overrides old focus.
+  // A manually stopped/interrupted task drops implicit conversational focus unless
+  // the user explicitly asks about status or asks to retry/resume it.
   const human = latestVisibleHumanTurn(bot) ?? bot.lastHumanTurn;
   const visibleId = human?.task;
-  const previous = visibleId ? byId.get(visibleId) : undefined;
+  const rawPrevious = visibleId ? byId.get(visibleId) : undefined;
   const statusOnly = isProgressQuestion(input);
+  const wantsRetry = retryIntent.test(input);
+  const previous = rawPrevious && (!(rawPrevious.kind === "task" && isStoppedPhase(rawPrevious.phase)) || statusOnly || wantsRetry)
+    ? rawPrevious
+    : undefined;
   const follows = follow.test(input) || (contextual.test(input) && /(?:修|改|测|看|查|跑|调|处理|做|用)/.test(input));
-  // Short distinctive keyword replies (e.g. "lyra" for "Bot · 看看lyra怎么实现的") match matching titles directly.
+  // Short distinctive keyword replies (e.g. "lyra" for "Bot · 看看lyra怎么实现的") match active/completed titles directly.
   if (!named && !statusOnly && !matches.length && !follows && !contextual.test(input) && !genericShortInput.test(comparable)) {
-    matches = own.filter(t => keywordMatchesTitle(normalize(t.title), comparable));
+    matches = activeOwn.filter(t => keywordMatchesTitle(normalize(t.title), comparable));
   }
   // Answers are grounded in an outstanding user question, not their first
   // word. A preference like "用…" must not resurrect an unrelated old task.
@@ -90,9 +99,9 @@ export function buildRouting(
     : matches.length || named ? undefined
     : related && previous ? previous
     : undefined;
-  const choices = (matches.length ? matches : named ? [] : own.slice().reverse()).slice(0, 6);
+  const choices = (matches.length ? matches : named ? [] : activeOwn.slice().reverse()).slice(0, 6);
   return { follows, shortAnswer, statusOnly, named, matches, target, previous, choices,
-    uniqueWork: !human && own.length === 1 ? own[0] : undefined };
+    uniqueWork: !human && activeOwn.length === 1 ? activeOwn[0] : undefined };
 }
 
 export type RoutingContext = ReturnType<typeof buildRouting>;

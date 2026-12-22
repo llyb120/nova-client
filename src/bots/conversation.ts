@@ -61,6 +61,7 @@ export type ChatLine = {
   id: string;
   role: Role;
   text: string;
+  at?: number;
   task?: string;
   replyTo?: ReplyTarget;
   askForm?: AskForm;
@@ -97,7 +98,7 @@ export type WorkReceipt = {
 };
 export type Task = {
   id: string; title: string; stepTitle?: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
-  terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; attention?: string;
+  terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; agyAccountId?: string; attention?: string;
   request: string; after: number; started: number; completedAt?: number; linked: boolean; approval?: boolean;
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   matter?: { id: string; title: string };
@@ -142,6 +143,8 @@ export type Bot = BotSettings & MemoryBook & {
   matterNotes?: Record<string, MatterNote>;
   /** Internal routing only: keep the latest human focus when older lines page out. */
   lastHumanTurn?: { id: string; task?: string };
+  /** One-time notices for tasks manually stopped/interrupted, consumed on next brain turn. */
+  stoppedNotices?: { id: string; matterId: string; title: string; phase: "cancelled" | "interrupted"; at: number }[];
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string;
@@ -158,13 +161,14 @@ export function hasWorkTarget(bot: Pick<BotSettings, "profile" | "worker">) {
 }
 
 export function line(bot: Bot, role: Role, text: string, task?: string, id = uuid(), replyTo?: ReplyTarget) {
-  const entry: ChatLine = replyTo ? { id, role, text, task, replyTo } : { id, role, text, task };
+  const entry: ChatLine = replyTo ? { id, role, text, at: Date.now(), task, replyTo } : { id, role, text, at: Date.now(), task };
   bot.lines.push(entry);
   return entry.id;
 }
 
 export const selectedTask = (bot: Pick<Bot, "tasks" | "selected">) => bot.tasks.find(t => t.id === bot.selected);
 export const active = (task: Task) => ["starting", "running", "cancelling"].includes(task.phase);
+export const stopped = (phase?: Task["phase"]) => phase === "cancelled" || phase === "interrupted";
 
 // Keep the transcript and remembered preferences. Do not resend old provider
 // context: the retired coordinator could have included unrelated work excerpts.
@@ -228,10 +232,33 @@ export type MatterDigestItem = {
   cwd?: string;
 };
 
+export type MatterDigestOptions = {
+  includeStopped?: boolean;
+  includeMatterIds?: ReadonlySet<string>;
+};
+
+export function isStoppedMatter(tasks: Task[]) {
+  if (!tasks.length) return false;
+  if (tasks.some(active)) return false;
+  if (tasks.some(t => t.phase === "waiting" && !t.answeredBy)) return false;
+  return stopped(tasks.at(-1)!.phase);
+}
+
 /** Compact, secret-free summary of active & recent matters for the Bot brain so it can
- *  answer progress questions accurately and group related follow-ups into one task chain. */
-export function buildMattersDigest(bot: Pick<Bot, "tasks">, max = 12): MatterDigestItem[] {
-  return workMatters(bot.tasks).slice(0, max).map(matter => {
+ *  answer progress questions accurately and group related follow-ups into one task chain.
+ *  Manually cancelled / interrupted matters are excluded by default so stopped or mistaken
+ *  tasks do not keep resurfacing when the user moves on to another topic. */
+export function buildMattersDigest(
+  bot: Pick<Bot, "tasks">,
+  max = 12,
+  options?: MatterDigestOptions,
+): MatterDigestItem[] {
+  const includeStopped = !!options?.includeStopped;
+  const includeIds = options?.includeMatterIds;
+  const matters = workMatters(bot.tasks).filter(matter =>
+    includeStopped || includeIds?.has(matter.id) || !isStoppedMatter(matter.tasks),
+  );
+  return matters.slice(0, max).map(matter => {
     const latest = matter.tasks.at(-1)!;
     const isRunning = matter.tasks.some(active);
     const waitingTask = [...matter.tasks].reverse().find(t => t.phase === "waiting" && !t.answeredBy);
@@ -296,14 +323,18 @@ export function appendInput(
   // An explicit focus (including no matching work) scopes the model packet.
   // An older matter note is not evidence of what this attempt has done.
   const scoped = options && "focus" in options;
+  const stoppedMatterIds = new Set(
+    workMatters(bot.tasks).filter(m => isStoppedMatter(m.tasks)).map(m => m.id),
+  );
   const activeNotes = !scoped && bot.matterNotes
     ? Object.values(bot.matterNotes)
+        .filter(n => !stoppedMatterIds.has(n.matterId))
         .sort((a, b) => b.updatedAt - a.updatedAt)
         .slice(0, 4)
         .map(n => ({ title: n.title, summary: n.summary, decisions: n.decisions.slice(-4), nextStep: n.nextStep }))
     : undefined;
   const recentReceipts = bot.tasks
-    .filter(t => t.lastReceipt && (!scoped || (selected?.id === t.id && t.lastReceipt.phase === t.phase)))
+    .filter(t => t.lastReceipt && (!scoped ? !stopped(t.phase) : (selected?.id === t.id && t.lastReceipt.phase === t.phase)))
     .sort((a, b) => (b.lastReceipt!.at - a.lastReceipt!.at))
     .slice(0, 3)
     .map(t => ({
@@ -599,7 +630,25 @@ export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string
 export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string) {
   delete task.attention;
   task.phase = phase;
-  if (["done", "failed", "cancelled", "interrupted"].includes(phase)) task.completedAt = Date.now();
+  const now = Date.now();
+  if (["done", "failed", "cancelled", "interrupted"].includes(phase)) task.completedAt = now;
+  if (phase === "cancelled" || phase === "interrupted") {
+    const matter = taskMatter(task);
+    if (bot.selected) {
+      const sel = bot.tasks.find(t => t.id === bot.selected);
+      if (bot.selected === task.id || (sel && taskMatter(sel).id === matter.id)) {
+        delete bot.selected;
+      }
+    }
+    const existing = (bot.stoppedNotices ?? []).filter(n => n.matterId !== matter.id);
+    bot.stoppedNotices = [...existing.slice(-2), {
+      id: task.id,
+      matterId: matter.id,
+      title: publicText(matter.title).trim().slice(0, 60),
+      phase,
+      at: now,
+    }];
+  }
   if (phase === "waiting") task.question = publicText(text).slice(0, 360);
   else delete task.question;
   workUpdate(bot, task, phase, task.title + " · " + phases[phase] + "\n" + text);

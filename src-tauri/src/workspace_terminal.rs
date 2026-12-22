@@ -562,6 +562,7 @@ struct AgySessionState {
     coordinator_busy: bool,
     has_swarm: bool,
     model_label: Option<String>,
+    turn_cancelled: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -571,6 +572,7 @@ struct AgyLiveStateUpdate {
     coordinator_busy: Option<bool>,
     has_swarm: Option<bool>,
     model_label: Option<String>,
+    turn_cancelled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -586,6 +588,8 @@ pub struct TerminalCliRuntimeState {
     pub has_swarm: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_cancelled: bool,
 }
 
 // If the origin was reclaimed (or is a legacy CLI), only an unambiguous replacement is safe.
@@ -750,12 +754,20 @@ impl TerminalManager {
         let next_model_label = update
             .model_label
             .or_else(|| prev.as_ref().and_then(|s| s.model_label.clone()));
+        let next_turn_cancelled = if phase.is_running() {
+            false
+        } else {
+            update
+                .turn_cancelled
+                .unwrap_or_else(|| prev.as_ref().is_some_and(|s| s.turn_cancelled))
+        };
         let changed = prev.as_ref().map(|s| s.phase) != Some(phase)
             || prev.as_ref().and_then(|s| s.task_count) != next_task_count
             || prev.as_ref().and_then(|s| s.subagent_count) != next_subagent_count
             || prev.as_ref().map(|s| s.coordinator_busy) != Some(next_coordinator_busy)
             || prev.as_ref().map(|s| s.has_swarm) != Some(next_has_swarm)
-            || prev.as_ref().and_then(|s| s.model_label.as_deref()) != next_model_label.as_deref();
+            || prev.as_ref().and_then(|s| s.model_label.as_deref()) != next_model_label.as_deref()
+            || prev.as_ref().map(|s| s.turn_cancelled) != Some(next_turn_cancelled);
         let started_at = if phase.is_running() {
             prev.and_then(|s| s.started_at)
                 .or_else(|| Some(crate::threads::now_ms()))
@@ -772,6 +784,7 @@ impl TerminalManager {
             coordinator_busy: next_coordinator_busy,
             has_swarm: next_has_swarm,
             model_label: next_model_label,
+            turn_cancelled: next_turn_cancelled,
         };
         states.insert(session_id.to_string(), next_state.clone());
         let now_running = states
@@ -840,6 +853,9 @@ impl TerminalManager {
             if let Some(ref model) = next.model_label {
                 payload["modelLabel"] = serde_json::json!(model);
             }
+            if next.turn_cancelled {
+                payload["turnCancelled"] = serde_json::json!(true);
+            }
             let _ = app.emit(EV_TERMINAL_AGY_STATE, payload);
         }
         if was_running != now_running {
@@ -847,6 +863,8 @@ impl TerminalManager {
                 None
             } else if phase == AgyAgentPhase::Error {
                 Some("error")
+            } else if next.turn_cancelled {
+                Some("cancelled")
             } else {
                 Some("end_turn")
             };
@@ -1704,7 +1722,7 @@ fn observe_agy_log_context(text: &str, ctx: &mut AgyWatcherContext) {
         if line.contains("streamGenerateContent") && line.contains("ResponseID:") {
             ctx.turn_errored = false;
         }
-        if line.contains("agent executor error:") {
+        if line.contains("agent executor error:") || line.contains("SendUserMessage failed:") {
             ctx.active_ask_from_log = false;
             ctx.turn_errored = true;
         }
@@ -1898,7 +1916,7 @@ fn extract_agy_log_phase_signal(text: &str, seen_any_phase: bool) -> Option<AgyA
             seen = true;
             next_phase = Some(AgyAgentPhase::Idle);
         }
-        if line.contains("agent executor error:") {
+        if line.contains("agent executor error:") || line.contains("SendUserMessage failed:") {
             seen = true;
             next_phase = Some(AgyAgentPhase::Error);
         }
@@ -4882,6 +4900,7 @@ struct DevinWireDelta {
     title: Option<String>,
     turns_changed: bool,
     turn_stopped: bool,
+    turn_cancelled: bool,
     session_reset: bool,
 }
 
@@ -5022,6 +5041,11 @@ impl DevinWireTracker {
             self.settle_pending_asks_cancelled(&mut delta);
             self.set_phase(next_phase, &mut delta);
             delta.turn_stopped = true;
+            delta.turn_cancelled = err_msg.is_none_or(|m| m.trim().is_empty())
+                && matches!(
+                    cause.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                    Some("cancelled" | "canceled" | "interrupted")
+                );
             return delta;
         }
 
@@ -5818,6 +5842,7 @@ fn spawn_devin_session_watcher(
                                         let mut batch_phase: Option<AgyAgentPhase> = None;
                                         let mut batch_model_changed = false;
                                         let mut batch_turns_changed = false;
+                                        let mut batch_turn_cancelled: Option<bool> = None;
                                         for line in text.lines() {
                                             let delta = wire_tracker.ingest_line(line);
                                             if delta.session_reset {
@@ -5883,8 +5908,10 @@ fn spawn_devin_session_watcher(
                                                 batch_phase = Some(phase);
                                                 if phase.is_running() {
                                                     saw_prompt = true;
+                                                    batch_turn_cancelled = Some(false);
                                                 } else if saw_prompt {
                                                     turn_completed = true;
+                                                    batch_turn_cancelled = Some(delta.turn_cancelled);
                                                 }
                                             }
                                             if delta.model_changed {
@@ -5905,6 +5932,7 @@ fn spawn_devin_session_watcher(
                                                 AgyLiveStateUpdate {
                                                     coordinator_busy: Some(phase.is_running()),
                                                     model_label: wire_tracker.model_label.clone(),
+                                                    turn_cancelled: batch_turn_cancelled,
                                                     ..Default::default()
                                                 },
                                             );
@@ -6434,6 +6462,7 @@ fn spawn_agy_session_watcher(
                                                 AgyLiveStateUpdate {
                                                     coordinator_busy: Some(coordinator_busy),
                                                     has_swarm: last_has_swarm.then_some(true),
+                                                    turn_cancelled: Some(watcher_ctx.turn_cancelled),
                                                     ..Default::default()
                                                 },
                                             );
@@ -6463,6 +6492,7 @@ fn spawn_agy_session_watcher(
                                                                 coordinator_busy: Some(coordinator_busy),
                                                                 has_swarm: last_has_swarm.then_some(true),
                                                                 model_label: snap.model_label.clone(),
+                                                                turn_cancelled: Some(watcher_ctx.turn_cancelled),
                                                             },
                                                         );
                                                     }
@@ -6545,6 +6575,7 @@ fn spawn_agy_session_watcher(
                                 coordinator_busy: Some(coordinator_busy),
                                 has_swarm: last_has_swarm.then_some(true),
                                 model_label: snap.model_label.clone(),
+                                turn_cancelled: Some(watcher_ctx.turn_cancelled),
                             },
                         );
                     }
@@ -6601,6 +6632,7 @@ fn spawn_agy_session_watcher(
                         coordinator_busy: Some(false),
                         has_swarm: last_has_swarm.then_some(true),
                         model_label: last_state_snap.as_ref().and_then(|s| s.model_label.clone()),
+                        turn_cancelled: Some(watcher_ctx.turn_cancelled),
                     },
                 );
             }
@@ -6726,6 +6758,7 @@ fn spawn_agy_session_watcher(
                                                 coordinator_busy: Some(coordinator_busy),
                                                 has_swarm: last_has_swarm.then_some(true),
                                                 model_label: snap.model_label.clone(),
+                                                turn_cancelled: Some(watcher_ctx.turn_cancelled),
                                             },
                                         );
                                     }
@@ -9161,6 +9194,7 @@ pub fn get_terminal_cli_state(
             coordinator_busy: s.coordinator_busy,
             has_swarm: s.has_swarm,
             model_label: s.model_label.clone(),
+            turn_cancelled: s.turn_cancelled && s.phase == AgyAgentPhase::Idle,
         });
     }
     let matching: Vec<&AgySessionState> = states
@@ -9182,6 +9216,7 @@ pub fn get_terminal_cli_state(
     let mut coordinator_busy = false;
     let mut has_swarm = false;
     let mut model_label = None;
+    let mut any_turn_cancelled = false;
     for s in matching {
         if let Some(c) = s.task_count {
             saw_task = true;
@@ -9193,10 +9228,12 @@ pub fn get_terminal_cli_state(
         }
         coordinator_busy |= s.coordinator_busy;
         has_swarm |= s.has_swarm;
+        any_turn_cancelled |= s.turn_cancelled;
         if model_label.is_none() && s.model_label.is_some() {
             model_label = s.model_label.clone();
         }
     }
+    let is_idle = phase.as_deref() == Some("idle");
     Some(TerminalCliRuntimeState {
         phase,
         task_count: saw_task.then_some(task_total),
@@ -9204,6 +9241,7 @@ pub fn get_terminal_cli_state(
         coordinator_busy,
         has_swarm,
         model_label,
+        turn_cancelled: any_turn_cancelled && is_idle,
     })
 }
 
@@ -13011,6 +13049,40 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             has_pending_ask_in_turns: true,
             ..Default::default()
         };
+        // Verify TerminalManager propagates turn_cancelled on Idle and clears it on next Working turn.
+        let mgr = TerminalManager::default();
+        let (_, _, _, running_state) = mgr.set_session_agy_state(
+            "pty-1",
+            "thread-1",
+            TerminalCliKind::Antigravity,
+            AgyAgentPhase::Working,
+            AgyLiveStateUpdate {
+                coordinator_busy: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(!running_state.turn_cancelled);
+        let (was_running, now_running, changed, idle_cancelled) = mgr.set_session_agy_state(
+            "pty-1",
+            "thread-1",
+            TerminalCliKind::Antigravity,
+            AgyAgentPhase::Idle,
+            AgyLiveStateUpdate {
+                coordinator_busy: Some(false),
+                turn_cancelled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(was_running && !now_running && changed);
+        assert!(idle_cancelled.turn_cancelled);
+        let (_, _, _, resumed_working) = mgr.set_session_agy_state(
+            "pty-1",
+            "thread-1",
+            TerminalCliKind::Antigravity,
+            AgyAgentPhase::Working,
+            AgyLiveStateUpdate::default(),
+        );
+        assert!(!resumed_working.turn_cancelled);
         assert_eq!(
             resolve_agy_effective_state(&artifact_done, cancelled_with_stale_ask),
             Some((AgyAgentPhase::Idle, false))

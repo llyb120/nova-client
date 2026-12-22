@@ -2178,12 +2178,18 @@ async fn create_terminal_thread(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if cfg.mode == settings::TerminalMenuMode::Antigravity {
+            let agy_account_id = cfg
+                .agy_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             threads::TerminalSessionConfig {
                 menu_item_id,
                 mode: settings::TerminalMenuMode::Antigravity,
                 bypass_permissions: cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
-                agy_account_id: cfg.agy_account_id,
+                agy_account_id,
                 codex_account_id: None,
                 unlock_region: cfg.unlock_region,
                 init_command: String::new(),
@@ -2191,13 +2197,19 @@ async fn create_terminal_thread(
                 args: Vec::new(),
             }
         } else if cfg.mode == settings::TerminalMenuMode::Codex {
+            let codex_account_id = cfg
+                .codex_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             threads::TerminalSessionConfig {
                 menu_item_id,
                 mode: settings::TerminalMenuMode::Codex,
                 bypass_permissions: cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
                 agy_account_id: None,
-                codex_account_id: cfg.codex_account_id,
+                codex_account_id,
                 unlock_region: false,
                 init_command: String::new(),
                 shell: String::new(),

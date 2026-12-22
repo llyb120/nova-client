@@ -731,13 +731,29 @@ pub fn validate_preset(
     } else {
         cfg.model.trim() == preset.model.trim()
     };
+    let preset_agy = preset
+        .agy_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_agy = cfg
+        .agy_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let agy_account_ok = !is_agy
-        || preset.agy_account_id == cfg.agy_account_id
-        || (preset.agy_account_id.is_none()
-            && cfg
-                .agy_account_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty() && id.len() <= 128));
+        || preset_agy == cfg_agy
+        || (preset_agy.is_none() && cfg_agy.is_some_and(|id| id.len() <= 128));
+    let preset_codex = preset
+        .codex_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_codex = cfg
+        .codex_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if settings.simple_mode
         || cfg.mode != preset.mode
         || if cfg.mode.is_command() {
@@ -750,7 +766,7 @@ pub fn validate_preset(
                 || !model_ok
                 || (is_agy && (!agy_account_ok || cfg.unlock_region != preset.unlock_region))
                 || (cfg.mode == crate::settings::TerminalMenuMode::Codex
-                    && cfg.codex_account_id != preset.codex_account_id)
+                    && cfg_codex != preset_codex)
         }
     {
         return Err("终端设置已变化，请重新选择".into());
@@ -1375,6 +1391,13 @@ mod tests {
             ..Default::default()
         };
         validate_preset(&settings, Some(&flex_ok)).unwrap();
+
+        // Blank string agy_account_id on flexible preset normalizes cleanly to None
+        let flex_blank = TerminalSessionConfig {
+            agy_account_id: Some("   ".into()),
+            ..flex_ok.clone()
+        };
+        validate_preset(&settings, Some(&flex_blank)).unwrap();
 
         // Flexible preset rejects unsafe model override
         let flex_bad_model = TerminalSessionConfig {

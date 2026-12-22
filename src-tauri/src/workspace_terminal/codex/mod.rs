@@ -992,6 +992,7 @@ struct Tracker {
     live_asks: Vec<LiveAskEntry>,
     active_subagents: HashSet<String>,
     active_commands: HashSet<String>,
+    turn_cancelled: bool,
     step_counter: u64,
 }
 
@@ -1596,12 +1597,18 @@ impl Tracker {
             }
             match method {
                 "turn/started" => {
+                    self.turn_cancelled = false;
                     next_phase = Some(AgyAgentPhase::Working);
                 }
                 "turn/completed" => {
                     self.active_subagents.clear();
                     self.active_commands.clear();
-                    let failed = p["turn"]["status"] == "failed";
+                    let status = p["turn"]["status"].as_str().unwrap_or("");
+                    let failed = status == "failed";
+                    self.turn_cancelled = matches!(
+                        status.trim().to_ascii_lowercase().as_str(),
+                        "interrupted" | "cancelled" | "canceled"
+                    );
                     if let Some(turn) = self.turns.last_mut() {
                         settle_inflight_process_items(turn, if failed { "failed" } else { "completed" });
                         update.turns_changed = true;
@@ -1942,6 +1949,7 @@ impl Observer {
                         coordinator_busy: Some(phase.is_running()),
                         has_swarm: None,
                         model_label: tracker.model.clone(),
+                        turn_cancelled: Some(tracker.turn_cancelled),
                     },
                 );
             }

@@ -128,7 +128,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "将所有实际工作（查代码/查文件/排查原因/写代码/修Bug/跑测试/执行命令/调研/导出等）派单到新开的独立工作会话执行。单独调用。若属于已有事项的延续、补充、修复、复查、换执行器或回答追问，填 action=\"continue\" 和对应 matter_id 归入同一任务链；只有全新独立需求才用 action=\"start\"。请给出简洁的 title、step_title、清晰的 prompt 和一句自然简短的 reply 回执。只读调查直接回传完整答案用 delivery=\"answer\"。",
+            Self::Delegate => "将明确的实际工作（查代码/查文件/排查原因/写代码/修Bug/跑测试/执行命令/调研/导出等）派单到新开的独立工作会话执行。单独调用。若用户意图含糊请先 ask_user 不要盲目派单。仅当属于【当前事项列表】中某个未作废事项的同一具体目标时才填 action=\"continue\" 和对应 matter_id；新 Bug、新需求或上一项已被用户停止/取消时一律用 action=\"start\" 新建独立事项。请给出简洁的 title、step_title、清晰的 prompt 和一句自然简短的 reply 回执。只读调查直接回传完整答案用 delivery=\"answer\"。",
         }
     }
     fn schema(self) -> Value {
@@ -141,15 +141,15 @@ impl Kind {
             }
             Self::Delegate => {
                 json!({"type":"object","properties":{
-                    "action":{"type":"string","enum":["start","continue"],"description":"全新的独立需求用 start；属于已有事项的补充、修复、复查、推进、换执行器或回答追问必须用 continue 并带上 matter_id 归入同一任务链。"},
-                    "matter_id":{"type":"string","maxLength":120,"description":"归入已有事项时填入【当前事项列表】中对应的 matterId；新建事项留空。"},
+                    "action":{"type":"string","enum":["start","continue"],"description":"全新的独立需求、独立 Bug，或旧任务已被用户停止/取消时一律用 start；仅当属于【当前事项列表】中同一具体目标的补充、复查、推进、换执行器或回答追问时才用 continue 并带上 matter_id。"},
+                    "matter_id":{"type":"string","maxLength":120,"description":"归入【当前事项列表】中已有同一目标事项时填入对应 matterId；新建事项留空，不要填入已被用户停止/取消的旧事项 ID。"},
                     "title":{"type":"string","maxLength":80,"description":"简洁的事项总标题（不超过28字，如「排查 Vega 规划、验证与中断」；新建事项必填，续办可沿用原事项标题）。"},
                     "step_title":{"type":"string","maxLength":80,"description":"本次派发这一步的简洁标题（不超过28字，如「定位预审与重复复核」），用于右侧任务链进度节点。"},
                     "prompt":{"type":"string","maxLength":3200,"description":"发给新工作会话的完整、自包含任务说明（目标、从历史会话查到的背景路径与约束、验收标准）。"},
                     "reply":{"type":"string","maxLength":600,"description":"立刻发给用户的一句自然简短回执，说明准备怎么查或怎么改。"},
                     "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，交付改动和验证结果。仅做只读调查并把完整答案发回聊天时用 answer。"},
                     "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
-                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/模型/CLI（如 Codex、反重力、Claude）时填写。"}
+                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/预设名/账号/模型（如 Codex、反重力、119 N哥、aj、llyb119）时填写；务必保留用户指定的具体预设名或账号名，不要泛化成「反重力」。"}
                 },"required":["action"],"additionalProperties":false})
             }
             Self::GitHead => {

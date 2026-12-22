@@ -8,6 +8,7 @@ import {
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import {
+  cancelAutoSendTerminalDraft,
   hasAutoSendTerminalDraft,
   listAutoSendTerminalDraftThreadIds,
   onSessionDraftChange,
@@ -159,6 +160,7 @@ export function setTerminalQueueViewBusy(
 export function holdTerminalPromptQueue(threadId: string | null | undefined): void {
   if (!threadId) return;
   clearTerminalPromptDispatched(threadId);
+  cancelAutoSendTerminalDraft(threadId);
   setTerminalQueueHeldThreadIds((ids) => {
     if (ids.has(threadId)) return ids;
     const next = new Set(ids);

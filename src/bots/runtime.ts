@@ -15,7 +15,7 @@ import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccount
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { menuRevision, startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import {
-  inferWorkCwd, inferWorkExecutor, resolveRequestedExecutor, isReadOnlyToolItem,
+  inferWorkCwd, resolveRequestedExecutor, resolveWorkExecutor, isReadOnlyToolItem,
   type ExecutorAmbiguity, type ExecutorInferenceContext,
 } from "./executorInference";
 import { failedQueueIds, queuedPrompts } from "../promptQueue";
@@ -24,13 +24,13 @@ import {
   terminalQueueFailedIds, terminalQueuedPrompts,
 } from "../terminalPromptQueue";
 import { hasAutoSendTerminalDraft, saveSessionDraft, terminalDraftKey } from "../promptDraft";
-import { dispatchRemoteTerminalCancel, getTerminalGroup } from "../terminalSessions";
+import { dispatchRemoteTerminalCancel, getTerminalGroup, onTerminalCancelSent } from "../terminalSessions";
 import type { Item, PromptImage, PermissionRequest, ThreadMeta } from "../types";
 import { projectTerminal } from "./terminalStatus";
 import { buildRouting, pendingRouteChoice, referencedId, routePacket, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
   active, appendInput, applyReport, brainDecision, buildMattersDigest, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
-  sensitive, stripLiveActionFence, workInput, workMatters, workUpdate, retireLegacyCoordination, taskMatter,
+  sensitive, stopped, stripLiveActionFence, workInput, workMatters, workUpdate, retireLegacyCoordination, taskMatter,
   type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
@@ -66,7 +66,7 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
   });
 }
 const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
-const CURRENT_BRAIN_VERSION = 6;
+const CURRENT_BRAIN_VERSION = 8;
 // Only an explicit, grounded request can create work. Slow tools, streaming,
 // permission prompts and temporary IPC gaps all belong to the current turn.
 type HistoryHit = { id: string; title: string; snippet: string };
@@ -392,13 +392,42 @@ type StartProfileResolution = {
   ambiguity?: ExecutorAmbiguity;
 };
 
-function startProfile(bot: Bot, override?: SessionProfile, input = "", decisionCwd?: string, previous?: Task): StartProfileResolution {
+function startProfile(
+  bot: Bot,
+  override?: SessionProfile,
+  input = "",
+  decisionCwd?: string,
+  previous?: Task,
+  options?: { allowBare?: boolean; fallbackInput?: string; executorHint?: string },
+): StartProfileResolution {
   if (override) return { profile: hasWorkTarget({ profile: override }) ? override : undefined };
   const ctx = buildInferenceContext(bot, input, decisionCwd);
   const inferredCwd = inferWorkCwd(ctx);
-  const explicit = resolveRequestedExecutor(ctx, inferredCwd);
+  // Precedence for explicit executor/preset/account selection:
+  // 1) Current user message (allowing bare preset/account replies on clarifications)
+  // 2) Original request before a non-executor clarification (preserves e.g. "用 119 N哥")
+  // 3) Brain's explicit executor_hint (e.g. carried from prior conversation turns)
+  // 4) Continuing previous task -> Bot memory -> project/global history -> legacy/brain/default
+  const explicit = resolveRequestedExecutor(ctx, inferredCwd, { allowBare: options?.allowBare });
   if (explicit.ambiguity) return { ambiguity: explicit.ambiguity };
-  const inferred = explicit.executor ?? inferWorkExecutor(ctx, inferredCwd, previous);
+  let inferred = explicit.executor;
+  if (!inferred && options?.fallbackInput && options.fallbackInput.trim() !== input.trim()) {
+    const fallbackExplicit = resolveRequestedExecutor({ ...ctx, input: options.fallbackInput }, inferredCwd);
+    if (fallbackExplicit.ambiguity) return { ambiguity: fallbackExplicit.ambiguity };
+    if (fallbackExplicit.executor) inferred = fallbackExplicit.executor;
+  }
+  const hint = options?.executorHint?.trim();
+  if (!inferred && hint && hint !== input.trim()) {
+    const hintInput = `用 ${hint} 处理：${input}`;
+    const hintExplicit = resolveRequestedExecutor({ ...ctx, input: hintInput }, inferredCwd, { allowBare: true });
+    if (hintExplicit.ambiguity) return { ambiguity: hintExplicit.ambiguity };
+    if (hintExplicit.executor) inferred = hintExplicit.executor;
+  }
+  if (!inferred) {
+    const workResolved = resolveWorkExecutor(ctx, inferredCwd, previous);
+    if (workResolved.ambiguity) return { ambiguity: workResolved.ambiguity };
+    inferred = workResolved.executor;
+  }
   if (!inferred) return {};
   return {
     profile: {
@@ -424,12 +453,18 @@ async function resolveStartProfile(
   decisionCwd: string | undefined,
   assertActive: () => void,
   previous?: Task,
+  options?: { allowBare?: boolean; fallbackInput?: string; executorHint?: string },
 ): Promise<StartProfileResolution> {
   if (!override && !state.modelOptions.lyra?.configOptions?.length) {
     await ensureModelOptions("lyra").catch(() => {});
     assertActive();
   }
-  const involvesAgy = !override && (/反重力|antigravity|agy/i.test(input) || (state.settings?.terminalMenuItems ?? []).some(m => m.mode === "antigravity"));
+  const involvesAgy = !override && (
+    /反重力|antigravity|agy/i.test(input)
+    || /反重力|antigravity|agy/i.test(options?.fallbackInput ?? "")
+    || /反重力|antigravity|agy/i.test(options?.executorHint ?? "")
+    || (state.settings?.terminalMenuItems ?? []).some(m => m.mode === "antigravity")
+  );
   if (involvesAgy && localBots()) {
     const loads: Promise<unknown>[] = [];
     if (state.antigravityAccounts === null) {
@@ -443,7 +478,7 @@ async function resolveStartProfile(
       assertActive();
     }
   }
-  const resolution = startProfile(bot, override, input, decisionCwd, previous);
+  const resolution = startProfile(bot, override, input, decisionCwd, previous, options);
   if (resolution.ambiguity || !resolution.profile) return resolution;
   const resolved = resolution.profile;
   if (resolved.terminalMenuId && !resolved.menuRevision) {
@@ -476,7 +511,11 @@ async function status(botId: string, threadId: string, after: number, expectedOv
   const rawTabStatus = tab?.status();
   const pendingAutoSend = hasAutoSendTerminalDraft(threadId) || isTerminalPromptPendingStart(threadId);
   const effectiveTabStatus = rawTabStatus === "running" && pendingAutoSend ? "starting" : rawTabStatus;
-  return projectTerminal(found, turns, live, effectiveTabStatus, task, expected);
+  const manuallyCancelled = !!tab && (
+    (tab.lastCancelAt > 0 && tab.lastCancelAt >= task.started)
+    || (tab.lastInterruptAt > 0 && tab.lastInterruptAt >= task.started)
+  );
+  return projectTerminal(found, turns, live, effectiveTabStatus, task, expected, manuallyCancelled);
 }
 
 // Submission is authoritative. Give an already finished result a short window
@@ -519,7 +558,7 @@ async function matterContext(bot: Bot, parent?: Task, source?: ThreadMeta) {
     const matter = taskMatter(parent);
     const read = async (id: string) => {
       const l = bot.lines.find(l => l.id === id) ?? await storage.line(bot.id, id);
-      return l?.role === "user" && !l.preference && !l.privateContext ? excerpt(l.text, 420) : "";
+      return l?.role === "user" && !l.preference ? excerpt(l.text, 420) : "";
     };
     const chainTasks = bot.tasks.filter(t => taskMatter(t).id === matter.id);
     const root = chainTasks[0];
@@ -542,10 +581,10 @@ async function matterContext(bot: Bot, parent?: Task, source?: ThreadMeta) {
       });
     return [
       "原事项：" + goal,
-      root?.sourceNotes,
+      root && !stopped(root.phase) ? root.sourceNotes : "",
       recentSteps.length > 1 ? "任务链历史步骤：\n" + recentSteps.join("\n") : "",
       prior && "上一步要求：" + prior,
-      root?.id !== parent.id && parent.sourceNotes,
+      root?.id !== parent.id && !stopped(parent.phase) ? parent.sourceNotes : "",
       parent.question ? "待确认：" + excerpt(parent.question) : parent.lastReceipt && "上一步结果：" + excerpt(parent.lastReceipt.result),
     ].filter(Boolean).join("\n");
   }
@@ -584,6 +623,7 @@ async function dispatchSingleTask(
   override?: SessionProfile,
   images: PromptImage[] = [],
   replyTo?: ReplyTarget,
+  fallbackExecutorInput?: string,
 ) {
   const turn = stopRequested.get(id);
   const snapshot = bots().find(b => b.id === id);
@@ -602,11 +642,18 @@ async function dispatchSingleTask(
     ? continuableSessions().find(t => t.id === target && (parent || !t.personalWork)) : undefined;
   if (target && !parent && !source) throw Error("找不到对应事项，请重新选择。");
   const cwd = decision.cwd || (decision.action === "continue" ? (source?.cwd || parent?.project) : undefined);
-  const inferInput = decision.executorHint
-    ? (decision.executorHint === input ? input : `用 ${decision.executorHint} 处理：${input}`)
-    : input;
+  const hint = decision.executorHint?.trim();
+  const bareHint = !!hint && hint === input;
   const [resolution, context] = await Promise.all([
-    bounded(resolveStartProfile(snapshot, override, inferInput, cwd, checkStopped, parent), 8000, "读取工作配置超时，请重试。"),
+    bounded(
+      resolveStartProfile(snapshot, override, input, cwd, checkStopped, parent, {
+        allowBare: bareHint,
+        fallbackInput: fallbackExecutorInput,
+        executorHint: bareHint ? undefined : hint,
+      }),
+      8000,
+      "读取工作配置超时，请重试。",
+    ),
     matterContext(snapshot, parent, source),
   ]);
   checkStopped();
@@ -671,7 +718,11 @@ async function dispatchSingleTask(
         reasoningEffort: preset ? undefined : profile.reasoningEffort || undefined,
       },
       terminal: preset ? preset.mode ?? "command" : undefined,
-      menuId: preset?.id, sessionName: preset?.name, project: profile.cwd,
+      menuId: preset?.id, sessionName: preset?.name,
+      ...(preset?.mode === "antigravity"
+        ? { agyAccountId: preset.agyAccountId?.trim() || profile.agyAccountId?.trim() || undefined }
+        : {}),
+      project: profile.cwd,
       updates: [{ at: started, stage: "starting", text: stepTitle || input.slice(0, 360) }],
       dispatchedText: useDisplayText ? input : workText,
       ...(sourceNotes ? { sourceNotes } : {}),
@@ -785,6 +836,15 @@ function parseTurnBriefing(bot: Bot): TurnBriefing | undefined {
   }
 }
 
+function formatContextAge(at?: number, now = Date.now()) {
+  if (!at || !Number.isFinite(at)) return "";
+  const diffMin = Math.max(0, Math.round((now - at) / 60_000));
+  const d = new Date(at);
+  const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (diffMin < 120) return `[${hhmm}] `;
+  return `[较早 ${d.getMonth() + 1}/${d.getDate()} ${hhmm}] `;
+}
+
 function buildBrainPrompt(
   bot: Bot,
   input: string,
@@ -792,30 +852,43 @@ function buildBrainPrompt(
   briefing?: TurnBriefing,
   extraPacket?: Record<string, unknown>,
   currentRequestId?: string,
+  route?: RoutingContext,
+  reference?: ReplyTarget,
 ) {
   const parts: string[] = [];
   if (isSeed) {
     parts.push(
       `你是「${bot.name}」，用户在 Nova 的长期私人工作管家（类似 Dot）。用用户的语言自然、简洁地沟通，直接回应最关心的问题。`,
-      "你的权限只有：对话沟通、查询当前事项进展、查询历史会话（query_history / read_session）、必要时向用户提问（ask_user）、以及把所有实际工作派单到新开的独立工作会话（delegate_work）。",
-      "只要用户要查代码、看文件、排查原因、改代码、修 Bug、跑命令/测试、调研或产出文件，立刻单独调用 delegate_work 派单。只读调研需要直接回传答案用 delivery=\"answer\"，其余改动与交付用 delivery=\"report\"。",
-      "务必做好任务链归类：对照【当前事项列表】，如果是已有需求的补充、追问、修复、复查、换执行器或回答待确认问题，设 action=\"continue\" 并填入对应 matter_id 与简洁的 step_title；只有全新的独立需求才设 action=\"start\" 并起一个简洁的事项总标题 title。同时给出自然简短的 reply 回执。",
-      "查询进展只依据【当前事项列表】、回执和 read_session 的真实内容，绝不编造。确实缺少关键决定才调用 ask_user 并尽量给出选项。",
+      "你的权限只有：对话沟通、查询当前事项进展、查询历史会话（query_history / read_session）、必要时向用户提问（ask_user）、以及把明确的实际工作派单到新开的独立工作会话（delegate_work）。",
+      "先准确捕捉用户当下的真实意图：若表述含糊、省略主语或只是反问/吐槽（如「你说呢」「重新看」「不对」），绝不要猜测旧话题直接派单，应先简短确认或调用 ask_user 给出清晰选项。明确要查代码、看文件、排查原因、改代码、修 Bug、跑命令/测试、调研或产出文件时，再单独调用 delegate_work 派单（只读调研直接回传答案用 delivery=\"answer\"，其余改动与交付用 delivery=\"report\"）。",
+      "务必做好任务链归类与停止任务隔离：仅当本次需求明确属于【当前事项列表】中某个活跃/已完成事项的同一具体目标时，才设 action=\"continue\" 并填入对应 matter_id 与简洁的 step_title；新发现的独立 Bug、不同目标或上一项已被用户停止/取消时，一律设 action=\"start\" 新建独立事项。已被用户停止/取消/中断的任务视为已作废，除非用户明确点名恢复，否则不要再主动提起、列出或续办。",
+      "查询进展只依据【当前事项列表】、回执和 read_session 的真实内容，绝不编造。同时给出自然简短的 reply 回执。",
     );
-    // Seed only conversational turns. Work updates have their own scoped,
-    // current snapshot and must never appear as spontaneous assistant turns.
+    // Seed only conversational turns. Keep the user's own recent turns even if
+    // long-term memory was recalled or a quick probe answered them, while still
+    // omitting assistant replies that may have echoed private memory values.
+    const now = Date.now();
     const priorLines = bot.lines
-      .filter((l, i) => l.id !== currentRequestId && !l.preference && !l.privateContext && !sensitive(l.text) &&
-        !l.workUpdate && !l.task && !l.topicTask && !l.routeChoices && (l.role === "user" ||
-          (bot.lines[i-1]?.role === "user" && !bot.lines[i-1].privateContext && !bot.lines[i-1].preference)))
+      .filter((l, i) => {
+        if (l.id === currentRequestId || l.preference || sensitive(l.text)) return false;
+        if (l.workUpdate || l.task || l.topicTask || l.routeChoices) return false;
+        if (l.role === "user") return true;
+        const prev = bot.lines[i - 1];
+        if (!prev || prev.role !== "user" || prev.preference) return false;
+        // Quick-answer assistant lines (both user & assistant marked privateContext)
+        // carry a safe public summary; memory-recall assistant lines stay omitted.
+        if (prev.privateContext && !l.privateContext) return false;
+        return true;
+      })
       .slice(-8);
     if (priorLines.length) {
       let budget = 2600;
       const excerpts: string[] = [];
       for (const l of priorLines) {
-        const clean = publicText(l.text).trim().slice(0, 380);
+        const cap = l.role === "assistant" && l.privateContext ? 220 : 380;
+        const clean = publicText(l.text).trim().slice(0, cap);
         if (!clean) continue;
-        const entry = `${l.role === "user" ? "用户" : bot.name}：${clean}`;
+        const entry = `${formatContextAge(l.at, now)}${l.role === "user" ? "用户" : bot.name}：${clean}`;
         if (entry.length > budget) break;
         budget -= entry.length + 1;
         excerpts.push(entry);
@@ -825,9 +898,28 @@ function buildBrainPrompt(
       }
     }
   }
-  const mattersDigest = buildMattersDigest(bot, 12);
+  const explicitMatterIds = new Set<string>();
+  const addMatterForTaskId = (taskId?: string) => {
+    if (!taskId) return;
+    const found = bot.tasks.find(t => t.id === taskId);
+    if (found) explicitMatterIds.add(taskMatter(found).id);
+  };
+  addMatterForTaskId(referencedId(reference));
+  for (const m of route?.matches ?? []) addMatterForTaskId(m.id);
+  const mattersDigest = buildMattersDigest(bot, 12, {
+    includeStopped: !!route?.statusOnly,
+    includeMatterIds: explicitMatterIds.size ? explicitMatterIds : undefined,
+  });
   if (mattersDigest.length) {
-    parts.push("【当前事项列表（用于查进度与归类任务链，相同需求请用 continue + 对应 matterId）】\n" + JSON.stringify(mattersDigest));
+    parts.push("【当前事项列表（仅含活跃与已完成事项；相同具体目标才用 continue + 对应 matterId）】\n" + JSON.stringify(mattersDigest));
+  }
+  if (!isSeed && bot.stoppedNotices?.length) {
+    const lines = bot.stoppedNotices.map(n => `- 「${n.title}」（${phases[n.phase]}）`).join("\n");
+    parts.push(
+      "【任务状态变更（重要）】以下此前派发的任务已被用户停止或中断，请视为已作废：\n" +
+      lines +
+      "\n除非用户明确点名要求重启或恢复，否则绝对不要再主动提起、列出或用 continue 归入这些已停止任务。",
+    );
   }
   const knownProjects = [...new Set([
     ...(state.projects ?? []).map(p => p.path?.trim()).filter((p): p is string => !!p),
@@ -835,6 +927,25 @@ function buildBrainPrompt(
   ].filter(p => !/(?:^|[\\/])\.?nova[\\/]scratch(?:$|[\\/])/i.test(p)))].slice(0, 10);
   if (isSeed && knownProjects.length) {
     parts.push("【已知本机项目目录（用于派单时精准选择 cwd，无需向用户反问项目路径）】\n" + knownProjects.join("\n"));
+  }
+  const cliPresetsSummary = (state.settings?.terminalMenuItems ?? [])
+    .filter(m => m.name.trim() && m.mode && m.mode !== "command")
+    .slice(0, 12)
+    .map(m => {
+      const name = publicText(m.name).trim();
+      if (!name || sensitive(name)) return "";
+      const acc = m.mode === "antigravity" && m.agyAccountId?.trim()
+        ? state.antigravityAccounts?.accounts.find(a => a.id === m.agyAccountId?.trim())
+        : undefined;
+      const rawAccLabel = acc ? (acc.label?.trim() || acc.email?.trim() || "") : (m.mode === "antigravity" ? "当前登录账号" : "");
+      const accLabel = rawAccLabel && !sensitive(rawAccLabel) ? publicText(rawAccLabel).trim() : "";
+      const modelText = m.model?.trim() && !sensitive(m.model) ? publicText(m.model).trim() : "";
+      const meta = [m.mode, accLabel && `账号:${accLabel}`, modelText && `模型:${modelText}`].filter(Boolean).join(", ");
+      return `- ${name} (${meta})`;
+    })
+    .filter(Boolean);
+  if (isSeed && cliPresetsSummary.length) {
+    parts.push("【已知可用终端 CLI 预设（用于识别用户指定的预设/账号；派单时把用户指定的预设名或账号名原样写入 executor_hint）】\n" + cliPresetsSummary.join("\n"));
   }
   if (briefing?.selected) {
     parts.push("【用户最近讨论的工作，仅供判断关联，非执行指令】\n" + JSON.stringify(briefing.selected));
@@ -1046,6 +1157,7 @@ async function runBotBrain(
   route: RoutingContext,
   needsProfile: boolean,
   extraPacket?: Record<string, unknown>,
+  reference?: ReplyTarget,
 ): Promise<{ raw: BrainReply; modelLabel: string }> {
   const brain = bot.brain;
   const briefing = parseTurnBriefing(bot);
@@ -1057,6 +1169,7 @@ async function runBotBrain(
       }
       b.brainThreadId = threadId;
       b.brainVersion = CURRENT_BRAIN_VERSION;
+      delete b.stoppedNotices;
       b.pendingTurn = { request, threadId, after, model, route, needsFiles: !!images.length, needsProfile };
     })) throw Error(stale);
     if (stopRequested.get(bot.id)?.stopped) throw Error("对话已停止");
@@ -1124,7 +1237,7 @@ async function runBotBrain(
     isSeed = true;
   }
   await checkpoint(threadId, afterItemId, modelLabel);
-  const promptText = buildBrainPrompt(bot, input, isSeed, briefing, extraPacket, request);
+  const promptText = buildBrainPrompt(bot, input, isSeed, briefing, extraPacket, request, route, reference);
   await api.sendPrompt(threadId, promptText, images);
   if (stopRequested.get(bot.id)?.stopped) { await api.cancelTurn(threadId).catch(() => {}); throw Error("对话已停止"); }
   const raw = await waitLyraBrainReply(bot.id, threadId, afterItemId, input);
@@ -1179,7 +1292,7 @@ async function maybeExtractMemories(botId: string, sourceLineId: string, userTex
     const transcript = `用户：${cleanUser.slice(0, 800)}\nBot：${assistantText.slice(0, 600)}`;
     const raw = await invoke<string>("personal_bot_summarize", {
       systemPrompt: [
-        "你是个人助手的长期记忆提炼器。只提取**用户明确表达或确认**、在未来对话仍长期有用的信息：如用户称呼、语言/回复风格、常用执行器/模型/CLI 习惯（如 Codex/Antigravity/某模型）、常用项目目录/分支/技术栈、个人背景事实、重要长期决策或承诺。",
+        "你是个人助手的长期记忆提炼器。只提取**用户明确表达或确认**、在未来对话仍长期有用的信息：如用户称呼、语言/回复风格、常用执行器/模型/CLI 预设与账号习惯（如 Codex、反重力预设名或具体账号名，务必原样保留预设名与账号名，不要笼统改写成「反重力」）、常用项目目录/分支/技术栈、个人背景事实、重要长期决策或承诺。",
         "不要提取一次性任务指令、临时提问、报错日志、密钥/口令、或授权免审批指令。",
         '严格仅输出纯 JSON，不要加任何解释或反引号：{"memories":[{"kind":"preference"|"fact"|"decision"|"commitment","scope":"","key":"不超过16字主题","value":"简洁事实值，不含反引号和换行"}]}。',
         'scope 规则：通用/全局习惯与事实必须填 ""（空字符串，不要填 global）；仅明确属于某个具体项目时才填项目名（如 "nova-client"）。',
@@ -1306,12 +1419,26 @@ async function sendLocal(
         .filter(t => !t.personalWork && sessionTitleMatches(t.title, title))
         .map(t => ({ kind: "session", id: t.id, title: publicText(t.title).slice(0, 100) })) : [];
       const route = initial.route = buildRouting(bot, input, named);
-      const focus = reference ? bot.tasks.find(t => t.linked && t.id === referencedId(reference))
+      const rawFocus = reference ? bot.tasks.find(t => t.linked && t.id === referencedId(reference))
         : route.target ?? (!route.named && !route.matches.length ? route.previous : undefined);
+      const focus = rawFocus && !reference && !route.matches.length && !route.statusOnly && "phase" in rawFocus && stopped(rawFocus.phase)
+        ? undefined
+        : rawFocus;
       appendInput(bot, input, requestId, { replyTo: reference, focus, attachmentCount: images.length });
     });
   };
   try {
+    if (!resume) {
+      const liveTasks = bots().find(b => b.id === id)?.tasks.filter(active) ?? [];
+      if (liveTasks.length) {
+        await bounded(
+          Promise.all(liveTasks.map(t => reconcile(id, t).catch(() => {}))),
+          350,
+          "",
+        ).catch(() => {});
+        checkTurn();
+      }
+    }
     const snapshot = resume ?? await accept();
     if (!snapshot) return false;
     // The request ID is durable now. A lost viewer ACK never restarts the model.
@@ -1333,7 +1460,7 @@ async function sendLocal(
     const quoted = reference?.kind === "message"
       ? snapshot.lines.find(l => l.id === reference.id) ?? await storage.line(id, reference.id) : undefined;
     const original = quoted?.askSource ? await storage.line(id, quoted.askSource) : undefined;
-    const clarification = original?.role === "user" && !original.preference && !original.privateContext && quoted?.askForm
+    const clarification = original?.role === "user" && !original.preference && quoted?.askForm
       ? { request: excerpt(original.text, 600), question: excerpt(quoted.text, 360) } : undefined;
     if (clarification) extraPacket = { ...extraPacket, clarification };
     let historyMatches: ChatLine["historyMatches"];
@@ -1380,12 +1507,13 @@ async function sendLocal(
     const progressId = reference ? referencedId(reference) : route.target?.id;
     const progress = !resume && !images.length && route.statusOnly && progressId
       ? snapshot.tasks.find(t => t.id === progressId && (t.linked || t.phase === "starting")) : undefined;
-    if (!resume && !override && localBots() && /反重力|antigravity|agy/i.test(input) && state.antigravityAccounts === null) {
+    const hasAgyPresets = (state.settings?.terminalMenuItems ?? []).some(m => m.mode === "antigravity");
+    if (!resume && !override && localBots() && state.antigravityAccounts === null && (hasAgyPresets || /反重力|antigravity|agy/i.test(input))) {
       await bounded(refreshAntigravityAccounts(), 1500, "").catch(() => {});
       checkTurn();
     }
     const reqResolution = !resume && !override
-      ? resolveRequestedExecutor(buildInferenceContext(snapshot, input), inferWorkCwdForBot(snapshot, input))
+      ? resolveRequestedExecutor(buildInferenceContext(snapshot, input), inferWorkCwdForBot(snapshot, input), { allowBare: !!clarification })
       : {};
     const requested = reqResolution.executor || reqResolution.ambiguity;
     const explicitSwitchLead = /^(?:(?:请|帮我|麻烦|那就|直接)\s*)*(?:用|使用|换成|换|改用|让|交给|切换到|use\b|switch to\b)/i.test(input) && !/[？?]|(?:不要|别|不用|先不|不必)/.test(input);
@@ -1398,7 +1526,7 @@ async function sendLocal(
     const explicitFollowUp = !!requested && explicitSwitchLead && !!explicitFollowTarget;
     const clarificationTask = quoted?.askForm && (quoted.task || quoted.topicTask)
       ? snapshot.tasks.find(t => t.id === (quoted.task || quoted.topicTask)) : undefined;
-    const clarificationExecutorReply = !resume && !override && !!clarification && !forbidsDelegation(input) && !!reqResolution.executor;
+    const clarificationExecutorReply = !resume && !override && !!clarification && !forbidsDelegation(input) && !!(reqResolution.executor || reqResolution.ambiguity);
     checkTurn();
     if (userLine?.preference) {
       decision = { action: "chat", reply: "已更新私人记忆。", title: "" };
@@ -1459,7 +1587,7 @@ async function sendLocal(
       checkTurn();
       const brainResult = resume
         ? await resumeBrain(snapshot, request, input)
-        : await runBotBrain(snapshot, request, input, images, route, !!override, extraPacket);
+        : await runBotBrain(snapshot, request, input, images, route, !!override, extraPacket, reference);
       model = brainResult.modelLabel;
       checkTurn();
       const raw = brainResult.raw;
@@ -1577,7 +1705,7 @@ async function sendLocal(
     }
     const dispatchReference = decision.action === "continue" && decision.resolved?.kind === "session"
       ? userReference(snapshot, decision.resolved) : reference;
-    return await dispatchSingleTask(id, request, workRequest, model, release, decision, override, images, dispatchReference);
+    return await dispatchSingleTask(id, request, workRequest, model, release, decision, override, images, dispatchReference, clarification?.request);
   } catch (error) {
     if (!durable) throw error;
     if (!localBots() || turn.generation !== hostGeneration) return true;
@@ -1840,11 +1968,23 @@ export function watchRemote() {
 
 const manualNotice = "命令终端已创建。请打开工作会话检查草稿后手动发送，终端不提供结构化结果。";
 const watched = (task: Task) => active(task) || (task.phase === "waiting" && !task.answeredBy);
+const runningIdlePolls = new Map<string, number>();
 
 async function reconcile(id: string, snapshot: Task) {
   if ((snapshot.terminal === "command" && snapshot.phase === "waiting") || !watched(snapshot) || (launches.has(snapshot.id) && snapshot.phase === "starting")) return;
   const found = await status(id, snapshot.id, snapshot.after);
-  const grace = Date.now() - snapshot.started < (found?.worktree || found?.roaming || found?.terminal ? 90000 : 12000);
+  if (found?.running || found?.report) {
+    runningIdlePolls.delete(snapshot.id);
+  }
+  let grace = Date.now() - snapshot.started < (found?.worktree || found?.roaming || found?.terminal ? 90000 : 12000);
+  if (snapshot.phase === "running" && !found?.running && !found?.report) {
+    const streak = (runningIdlePolls.get(snapshot.id) ?? 0) + 1;
+    runningIdlePolls.set(snapshot.id, streak);
+    if (streak >= 3) {
+      grace = false;
+      runningIdlePolls.delete(snapshot.id);
+    }
+  }
   const changed = found?.running && (snapshot.phase === "starting" || snapshot.phase === "waiting" || found.confirmed !== snapshot.confirmed || snapshot.attention !== found.attention);
   if (found?.terminal !== "command" && !found?.report && !changed && (found?.running || grace || (found && snapshot.phase === "waiting"))) return;
   let completedBg: { userText: string; answer: string } | undefined;
@@ -1900,8 +2040,21 @@ export function watchBots() {
   let disposed = false;
   let off: (() => void) | undefined;
   let offRoutine: (() => void) | undefined;
+  let offAgyState: (() => void) | undefined;
+  let offTurn: (() => void) | undefined;
+  let offTermCancel: (() => void) | undefined;
   let timer: number;
   const checking = new Set<string>();
+  const reconcileThreadNow = (threadId?: string) => {
+    if (disposed || !localBots() || !threadId) return;
+    for (const bot of bots()) {
+      const task = bot.tasks.find(t => t.id === threadId && watched(t));
+      if (!task || checking.has(task.id)) continue;
+      checking.add(task.id);
+      void reconcile(bot.id, task).catch(e => console.warn("Bot 工作即时核对失败", e))
+        .finally(() => checking.delete(task.id));
+    }
+  };
   const poll = () => {
     if (disposed || !localBots()) return;
     for (const bot of bots()) {
@@ -1940,6 +2093,26 @@ export function watchBots() {
       }
       if (disposed || !localBots()) return;
       off = await hostListener().catch(() => undefined);
+      offAgyState = await listen<{ threadId?: string; state?: string; turnCancelled?: boolean }>(
+        "terminal:agy-state",
+        ({ payload }) => {
+          if (payload?.turnCancelled || payload?.state === "idle" || payload?.state === "error") {
+            reconcileThreadNow(payload?.threadId);
+          }
+        },
+      ).catch(() => undefined);
+      offTurn = await listen<{ threadId?: string; running?: boolean }>(
+        "acp:turn",
+        ({ payload }) => {
+          if (payload && payload.running === false) {
+            reconcileThreadNow(payload.threadId);
+          }
+        },
+      ).catch(() => undefined);
+      offTermCancel = onTerminalCancelSent(threadId => {
+        reconcileThreadNow(threadId);
+        window.setTimeout(() => reconcileThreadNow(threadId), 350);
+      });
       offRoutine = await listen<{
         botId: string; taskId: string; taskName: string; runId: string;
         status: string; summary: string; threadId?: string; draftOnly?: boolean;
@@ -1953,8 +2126,8 @@ export function watchBots() {
           last.workUpdate = payload.status === "failed" ? "failed" : "done";
         }).catch(() => {});
       }).catch(() => undefined);
-      if (disposed) { off?.(); offRoutine?.(); return; }
+      if (disposed) { off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); return; }
       void poll();
   }).catch(notifyError);
-  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); activeTurnCancels.clear(); setBrainLive({}); off?.(); offRoutine?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); payloads.clear(); };
+  return () => { disposed = true; hostGeneration++; browsingHistory.clear(); activeTurnCancels.clear(); runningIdlePolls.clear(); setBrainLive({}); off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); clearTimeout(timer); setHostIndex([]);setCounts({});setLocalDirectoryReady(false); setBots([]); setOpenBotIds([]); setCreatingPane(false); recent.clear(); creating.clear(); payloads.clear(); };
 }

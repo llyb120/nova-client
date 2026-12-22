@@ -70,10 +70,11 @@ export async function startNewSession(
     }
     assertActive?.(); // Checking a terminal preset can be asynchronous.
     const basePreset = terminalMenu(terminalMenuId)!;
+    const pinnedAgyAccount = basePreset.agyAccountId?.trim() || undefined;
     const preset = basePreset.mode === "antigravity"
       ? {
           ...basePreset,
-          ...(!basePreset.agyAccountId && seed.agyAccountId?.trim() ? { agyAccountId: seed.agyAccountId.trim() } : {}),
+          agyAccountId: pinnedAgyAccount ?? (seed.agyAccountId?.trim() || undefined),
           ...(!basePreset.model?.trim() && seed.model?.trim() ? { model: seed.model.trim() } : {}),
         }
       : basePreset;

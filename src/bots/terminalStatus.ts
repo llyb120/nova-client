@@ -22,6 +22,7 @@ export function matchingTerminalTurn(turns: AgyTurn[], after: number, expected?:
 export function projectTerminal(
   receipt: WorkStatus, turns: AgyTurn[], live: TerminalCliRuntimeState | null,
   tab: string | undefined, task: Pick<Task, "after" | "phase">, expected?: string,
+  manuallyCancelled = false,
 ): WorkStatus {
   const result = { ...receipt, cursor: turns.length };
   result.report = null;
@@ -36,17 +37,22 @@ export function projectTerminal(
   // A newer manual turn owns the current phase, approvals and cancellation.
   // Only the matched turn can supply this task's answer.
   const answer = turn?.response?.trim() || turn?.responses?.at(-1)?.text.trim();
+  const userCancelled = tab !== "starting" && !busy && (
+    ((phase === "idle" || tab === "exited") && (task.phase === "cancelling" || !!live?.turnCancelled))
+    || (manuallyCancelled && !answer && (phase === "idle" || tab === "exited" || (phase == null && tab === "running")))
+  );
   if (turn && !last) {
     result.running = false;
     result.report = { id: index + 1, reason: answer ? "end_turn" : "aborted", answer: answer?.slice(0, 2400) ?? "" };
+  } else if (userCancelled) {
+    result.running = false;
+    result.report = { id: Math.max(task.after + 1, index + 1), answer: "", reason: "cancelled" };
   } else if (pending || phase === "reviewing") {
     result.attention = "需在会话确认";
     result.running = true;
   } else if (phase === "error" || tab === "error") {
     result.running = false;
     result.report = { id: task.after + 1, answer: "失败：终端启动或执行出错，请查看工作会话。", reason: "error" };
-  } else if (task.phase === "cancelling" && !busy && (phase === "idle" || tab === "exited")) {
-    result.report = { id: task.after + 1, answer: "", reason: "cancelled" };
   } else if (answer && phase === "idle" && !busy) {
     result.report = { id: index + 1, reason: "end_turn", answer: answer.slice(0, 2400) };
   } else if (tab === "exited") {

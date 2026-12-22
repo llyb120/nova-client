@@ -6,6 +6,7 @@ import {
   inferWorkExecutor,
   isReadOnlyToolItem,
   resolveRequestedExecutor,
+  resolveWorkExecutor,
 } from "../src/bots/executorInference.ts";
 
 const cliItems = [
@@ -277,4 +278,219 @@ test("Antigravity CLI resolves account/model from recent habits and asks user wh
   }), project);
   assert.equal(missingPreset.executor, undefined);
   assert.equal(missingPreset.ambiguity?.kind, "antigravity_missing");
+});
+
+test("Antigravity preset & account mentions in input, memory, clarification, and continuation never silently pick the wrong account", () => {
+  const accounts = [
+    { id: "acc-119", label: "llyb119", email: "llyb119@gmail.com" },
+    { id: "acc-120", label: "llyb120", email: "llyb120@gmail.com" },
+    { id: "acc-aj", label: "allisonzhao123", email: "allisonzhao123@gmail.com" },
+    { id: "acc-bin", label: "bin045454", email: "bin045454@gmail.com" },
+  ];
+  const presets = [
+    { id: "p-119n", name: "119 N哥", mode: "antigravity", agyAccountId: "acc-119", model: "gemini-4-neon-high", command: "", shell: "", args: [] },
+    { id: "p-120n", name: "120 N哥", mode: "antigravity", agyAccountId: "acc-120", model: "gemini-4-neon-xhigh", command: "", shell: "", args: [] },
+    { id: "p-120h", name: "120 H哥", mode: "antigravity", agyAccountId: "acc-120", model: "gemini-helium-high", command: "", shell: "", args: [] },
+    { id: "p-aj", name: "aj", mode: "antigravity", agyAccountId: "acc-aj", model: "gemini-4-neon-xhigh", command: "", shell: "", args: [] },
+  ];
+  const agyModels = [
+    { value: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+    { value: "gemini-4-neon-xhigh", name: "Gemini Neon (XHigh)" },
+    { value: "gemini-helium-high", name: "Gemini Helium (High)" },
+  ];
+  const project = "D:\\code\\nova-client-master";
+  const sessionsWith120Habit = [
+    { id: "s-1", cwd: project, updatedAt: 5000, terminalThread: true, terminalConfig: { mode: "antigravity", menuItemId: "p-120n", agyAccountId: "acc-120", model: "gemini-4-neon-xhigh" } },
+    { id: "s-2", cwd: project, updatedAt: 4000, terminalThread: true, terminalConfig: { mode: "antigravity", menuItemId: "p-120n", agyAccountId: "acc-120", model: "gemini-4-neon-xhigh" } },
+  ];
+
+  // 1. Memory naming a later preset ("aj" / "120 N哥") must NOT be hijacked by presets[0] ("119 N哥") via generic "反重力" alias
+  const memAj = resolveWorkExecutor(baseCtx({
+    input: "帮我查一下路由代码",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+    memory: [
+      { key: "反重力偏好", scope: "", kind: "preference", value: "反重力用 aj", source: "u1", version: 1, createdAt: 1, updatedAt: 500 },
+    ],
+  }), project);
+  assert.equal(memAj.ambiguity, undefined);
+  assert.equal(memAj.executor?.terminalMenuId, "p-aj");
+  assert.equal(memAj.executor?.reason, "memory");
+
+  // 2. Memory naming an account shared by multiple presets (llyb120 -> 120 N哥 + 120 H哥) narrows by model or project habit, never falls outside llyb120
+  const mem120Model = resolveWorkExecutor(baseCtx({
+    input: "帮我查一下构建脚本",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+    memory: [
+      { key: "反重力账号", scope: "", kind: "preference", value: "反重力用 llyb120，模型用 gemini-helium-high", source: "u2", version: 1, createdAt: 1, updatedAt: 600 },
+    ],
+  }), project);
+  assert.equal(mem120Model.executor?.terminalMenuId, "p-120h");
+
+  // 3. Direct account mention WITHOUT saying "反重力" (e.g. "用 llyb119 查", "这次用 allisonzhao123", "用119N哥查")
+  const byAccNoAgy = resolveRequestedExecutor(baseCtx({
+    input: "用 llyb119 帮我查一下日志",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+  }), project);
+  assert.equal(byAccNoAgy.executor?.terminalMenuId, "p-119n");
+
+  const byCompactPreset = resolveRequestedExecutor(baseCtx({
+    input: "这次用119N哥",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+  }), project);
+  assert.equal(byCompactPreset.executor?.terminalMenuId, "p-119n");
+
+  const byAjNoVerb = resolveRequestedExecutor(baseCtx({
+    input: "这次用 aj",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+  }), project);
+  assert.equal(byAjNoVerb.executor?.terminalMenuId, "p-aj");
+
+  // Negation must NOT trigger a preset switch
+  const negated = resolveRequestedExecutor(baseCtx({
+    input: "不要用 119 N哥",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+  }), project);
+  assert.equal(negated.executor, undefined);
+
+  // 4. Bare reply to a clarification card ("aj" or "llyb119") resolves immediately when allowBare=true
+  const barePreset = resolveRequestedExecutor(baseCtx({
+    input: "119 N哥",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+  }), project, { allowBare: true });
+  assert.equal(barePreset.executor?.terminalMenuId, "p-119n");
+
+  const bareAccount = resolveRequestedExecutor(baseCtx({
+    input: "allisonzhao123",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+  }), project, { allowBare: true });
+  assert.equal(bareAccount.executor?.terminalMenuId, "p-aj");
+
+  // 5. Explicit account NOT bound to any pinned preset (bin045454):
+  //    a) Without any flexible preset -> must NOT silently launch 120 N哥; returns antigravity_account_unbound
+  const unbound = resolveRequestedExecutor(baseCtx({
+    input: "用 bin045454 账号帮我查一下",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+  }), project);
+  assert.equal(unbound.executor, undefined);
+  assert.equal(unbound.ambiguity?.kind, "antigravity_account_unbound");
+  assert.match(unbound.ambiguity?.question ?? "", /bin045454/);
+  assert.equal(unbound.ambiguity?.options.length, 4);
+
+  //    b) Also in Bot memory -> surfaces unbound ambiguity instead of silently falling back to 120 N哥
+  const unboundMem = resolveWorkExecutor(baseCtx({
+    input: "帮我查一下代码",
+    terminalMenuItems: presets,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+    memory: [
+      { key: "反重力账号", scope: "", kind: "preference", value: "反重力账号用 bin045454", source: "u3", version: 1, createdAt: 1, updatedAt: 700 },
+    ],
+  }), project);
+  assert.equal(unboundMem.executor, undefined);
+  assert.equal(unboundMem.ambiguity?.kind, "antigravity_account_unbound");
+
+  //    c) When a flexible preset (blank agyAccountId) DOES exist alongside pinned presets -> picks flexible preset + bin045454!
+  const withFlex = [
+    ...presets,
+    { id: "p-flex", name: "反重力通用", mode: "antigravity", model: "", command: "", shell: "", args: [] },
+  ];
+  const flexResolved = resolveRequestedExecutor(baseCtx({
+    input: "用反重力 bin045454 查一下",
+    terminalMenuItems: withFlex,
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: sessionsWith120Habit,
+  }), project);
+  assert.equal(flexResolved.ambiguity, undefined);
+  assert.equal(flexResolved.executor?.terminalMenuId, "p-flex");
+  assert.equal(flexResolved.executor?.agyAccountId, "acc-bin");
+
+  //    d) Memory with a single flexible preset preserves agyAccountId
+  const flexMem = resolveWorkExecutor(baseCtx({
+    input: "帮我查一下单测",
+    terminalMenuItems: [
+      { id: "p-flex", name: "反重力通用", mode: "antigravity", model: "", command: "", shell: "", args: [] },
+    ],
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    memory: [
+      { key: "反重力账号", scope: "", kind: "preference", value: "反重力用 bin045454", source: "u4", version: 1, createdAt: 1, updatedAt: 800 },
+    ],
+  }), project);
+  assert.equal(flexMem.executor?.terminalMenuId, "p-flex");
+  assert.equal(flexMem.executor?.agyAccountId, "acc-bin");
+  assert.equal(flexMem.executor?.reason, "memory");
+
+  //    e) Single pinned preset with conflicting explicit account -> must NOT silently launch wrong pinned account
+  const singlePinnedConflict = resolveRequestedExecutor(baseCtx({
+    input: "用反重力 llyb119 查一下",
+    terminalMenuItems: [presets[1]], // only 120 N哥 (acc-120)
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+  }), project);
+  assert.equal(singlePinnedConflict.executor, undefined);
+  assert.equal(singlePinnedConflict.ambiguity?.kind, "antigravity_account_unbound");
+
+  // 6. Continuing a previous task on a flexible Antigravity preset preserves agyAccountId & model
+  const continued = inferWorkExecutor(baseCtx({
+    input: "顺便跑下测试",
+    terminalMenuItems: [
+      { id: "p-flex", name: "反重力通用", mode: "antigravity", model: "", command: "", shell: "", args: [] },
+    ],
+    antigravityAccounts: accounts,
+    antigravityModels: agyModels,
+    sessions: [
+      { id: "prev-1", cwd: project, updatedAt: 1000, terminalThread: true, terminalConfig: { mode: "antigravity", menuItemId: "p-flex", agyAccountId: "acc-bin", model: "gemini-helium-high" } },
+    ],
+  }), project, {
+    id: "prev-1",
+    terminal: "antigravity",
+    menuId: "p-flex",
+    agyAccountId: "acc-bin",
+    target: { agentKind: "lyra", model: "gemini-helium-high" },
+  });
+  assert.equal(continued?.terminalMenuId, "p-flex");
+  assert.equal(continued?.agyAccountId, "acc-bin");
+  assert.equal(continued?.model, "gemini-helium-high");
+
+  // 7. Flexible preset with activeAntigravityAccountId and no history uses active account cleanly
+  const activeFallback = resolveRequestedExecutor(baseCtx({
+    input: "用反重力查一下",
+    terminalMenuItems: [
+      { id: "p-flex", name: "反重力通用", mode: "antigravity", model: "", command: "", shell: "", args: [] },
+    ],
+    antigravityAccounts: accounts,
+    activeAntigravityAccountId: "acc-119",
+    antigravityModels: agyModels,
+    sessions: [],
+  }), project);
+  assert.equal(activeFallback.ambiguity, undefined);
+  assert.equal(activeFallback.executor?.terminalMenuId, "p-flex");
+  assert.equal(activeFallback.executor?.agyAccountId, "acc-119");
 });
