@@ -131,8 +131,9 @@ test("CLI evidence is prompt-bound, separate from a late worker reply", () => {
   task.after = 1;
   const turns = [{ prompt: task.dispatchedText }, { prompt: task.dispatchedText, response: "项目错误" },
     { prompt: "项目选错了，是 Harbor", promptTimestamp: 2345, response: "结果：手动轮的输出" }];
-  assert.deepEqual(terminalFollowups(task, turns), [{ text: turns[2].prompt, at: 2345 }]);
-  assert.deepEqual(terminalFollowups(task, turns.slice(0, 1)), []);
+  const inputs = turns.map((t, i) => ({ index: i + 1, text: t.prompt, timestamp: t.promptTimestamp }));
+  assert.deepEqual(terminalFollowups(task, inputs), [{ text: turns[2].prompt, at: 2345 }]);
+  assert.deepEqual(terminalFollowups(task, inputs.slice(0, 1)), []);
   applyProjectCorrection(bot, task, corrected, subject);
   assert.equal(missingTerminalReceipt(task), true);
   turns[1].response = "结果：原请求完成";

@@ -3,7 +3,7 @@ import { isScratchLikePath, namedProjects, normPath } from "./executorInference.
 import { projectRuleKey, remember } from "./memory.ts";
 import { publicText, sensitive } from "./privacy.ts";
 import { matchingTerminalTurn } from "./terminalStatus.ts";
-import type { AgyTurn } from "../types";
+import type { AgyUserPrompt } from "../types";
 
 export type Followup = { text: string; at: number };
 export type ReviewEvidence = { cwd: string; terminal: boolean; prompts: Followup[] };
@@ -15,12 +15,12 @@ export function reviewable(task: Task) {
     && ["interrupted", "syncing", "corrected", "done", "failed", "cancelled"].includes(task.phase);
 }
 
-export function terminalFollowups(task: Task, turns: AgyTurn[]): Followup[] {
+export function terminalFollowups(task: Task, prompts: AgyUserPrompt[]): Followup[] {
   // A consumed receipt moves the cursor one beyond the submitted turn.
   const consumed = !!task.lastReceipt || task.phase === "cancelled";
-  const index = matchingTerminalTurn(turns, consumed ? Math.max(0, task.after - 1) : task.after, task.dispatchedText);
+  const index = matchingTerminalTurn(prompts, consumed ? Math.max(0, task.after - 1) : task.after, task.dispatchedText);
   if (index < 0) return [];
-  return turns.slice(index + 1, index + 5).map(t => ({ text: t.prompt.trim(), at: t.promptTimestamp }));
+  return prompts.slice(index + 1, index + 5).map(t => ({ text: t.text.trim(), at: t.timestamp }));
 }
 
 const safe = (s: string) => s.length <= 320 && !/[\r\n<>\u0060]/.test(s) && !sensitive(s) && publicText(s) === s;

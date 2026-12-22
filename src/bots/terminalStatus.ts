@@ -1,18 +1,18 @@
 import { TERMINAL_ATTACHMENT_SEPARATOR } from "../agyTerminalPrompt.ts";
-import type { AgyTurn, TerminalCliRuntimeState } from "../types";
+import type { AgyTurn, AgyUserPrompt, TerminalCliRuntimeState } from "../types";
 import { missingRecord, type Task, type WorkStatus } from "./conversation.ts";
 
 // Match the text actually sent to the PTY (sanitize_terminal_prompt_text),
 // including the form recorded after a native paste or a fallback file upload.
 const normalize = (s: string) => s.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").replace(/\s+/g, " ").trim();
 
-export function matchingTerminalTurn(turns: AgyTurn[], after: number, expected?: string) {
+export function matchingTerminalTurn(turns: readonly (AgyTurn | AgyUserPrompt)[], after: number, expected?: string) {
   // An ordinary CLI send can prepend the session brief and append a list
   // of file paths. Never compare against the assistant output or tool logs.
   const goal = expected && normalize(expected);
   return turns.findIndex((t, i) => {
     if (i < after || !goal) return false;
-    const text = t.prompt.replace(/\r\n?/g, "\n").trim();
+    const text = ("prompt" in t ? t.prompt : t.text).replace(/\r\n?/g, "\n").trim();
     const matches = (payload: string) => {
       const prompt = normalize(payload);
       if (prompt.endsWith(goal)) return true;

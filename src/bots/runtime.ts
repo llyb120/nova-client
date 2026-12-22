@@ -2841,9 +2841,9 @@ async function reviewProject(bot: Bot, task: Task, current: () => boolean) {
     botId: bot.id, threadId: task.id, after: task.after, expected: task.dispatchedText, reviewRequest: task.request,
   });
   if (!current() || !evidence?.prompts || evidence.terminal !== !!task.terminal) return;
-  if (task.terminal) evidence.prompts = terminalFollowups(task, await api.getAgyTerminalTurns(task.id));
+  if (task.terminal) evidence.prompts = terminalFollowups(task, await api.getAgyTerminalPrompts(task.id));
   if (!current() || !evidence.prompts.length) return;
-  const projects = state.projects.map(p => p.path);
+  const projects = state.projects.filter(p => !p.worktree).map(p => p.path);
   const correction = projectCorrection(task, evidence, projects);
   if (!correction) return;
   const title = task.matter?.title || task.title;
@@ -2860,7 +2860,7 @@ async function reviewProject(bot: Bot, task: Task, current: () => boolean) {
     const t = b.tasks.find(t => t.id === task.id);
     if (!current() || !b.remember || b.pending || b.inbox?.length || !t || t.request !== task.request ||
         t.phase !== task.phase || t.after !== task.after || t.project !== task.project ||
-        !state.projects.some(p => p.path === correction.path)) return false;
+        !state.projects.some(p => !p.worktree && p.path === correction.path)) return false;
     if (!applyProjectCorrection(b, t, correction, scope)) return false;
   });
 }

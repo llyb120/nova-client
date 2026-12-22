@@ -34,7 +34,7 @@ try {
     api.invoke = async (cmd, a = {}) => {
       if (cmd === "plugin:event|listen" && a.event === "acp:turn") turnListeners.push(a.handler);
       if (cmd === "list_projects") return [{ path: "/code/atlas" }, { path: "/code/harbor" }];
-      if (cmd === "bot_work_status" && a.reviewRequest) {
+      if (cmd === "bot_work_status" && a.reviewRequest && a.reviewRequest === sessionStorage.getItem("review-task")) {
         window.reviews.push(a.reviewRequest);
         if (!sessionStorage.getItem("review-ready")) return { cwd: "/code/atlas", terminal: false, prompts: [] };
         return { cwd: "/code/atlas", terminal: false, prompts: [{ text: "项目选错了，应该是 Harbor", at: 12345 }] };
@@ -67,6 +67,7 @@ try {
   const { id, key, notice } = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts");
     const id = crypto.randomUUID(), key = crypto.randomUUID(), notice = crypto.randomUUID();
+    sessionStorage.setItem("review-task", key);
     await rt.createBot("事项助手", id);
     const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === id));
     const expected = body.revision++, now = Date.now(), title = "交付版本卡片预览";
@@ -118,7 +119,16 @@ try {
     return window.calls.filter(c => c.botLink).map(c => c.cwd);
   }, id);
   assert.deepEqual(work, ["/code/harbor"]);
-  console.log("Bot project review: visible alert, local correction, restart and actual dispatch passed");
+  await page.locator(".bot-tracker:visible button").filter({ hasText: "记忆" }).first().click();
+  const card = page.locator(".bot-memory-card:visible").filter({ hasText: "工作会话纠正" });
+  assert.match(await card.innerText(), /交付版本/);
+  await card.getByText("删除").click();
+  await card.waitFor({ state: "detached" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => window.reviews.length >= 1);
+  assert.equal((await store.run({ kind: "read", id })).bot.memory.length, 0);
+  assert.equal(await page.evaluate(() => window.calls.some(c => c.cmd === "personal_bot_summarize")), false);
+  console.log("Bot project review: visible alert, local correction, restart, actual dispatch and deletion passed");
 } finally {
   await browser?.close();
   store.close();
