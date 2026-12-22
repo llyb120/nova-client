@@ -1,4 +1,4 @@
-import type { Bot, ReplyTarget, Task } from "./conversation.ts";
+import type { Bot, ChatLine, ReplyTarget, Task } from "./conversation.ts";
 import { publicText } from "./privacy.ts";
 import { referencedId, type RoutingContext, type RouteChoice } from "./routing.ts";
 
@@ -11,7 +11,10 @@ export function isDirectStop(input: string) {
 }
 
 type Stop = { task: Task } | { task?: undefined; reply: string; choices?: RouteChoice[] };
-export function stopIntent(bot: Pick<Bot, "tasks"> & Partial<Pick<Bot, "lines">>, input: string, ref: ReplyTarget | undefined, route: RoutingContext, request?: string): Stop | undefined {
+export function stopIntent(
+  bot: Pick<Bot, "tasks"> & Partial<Pick<Bot, "lines">>, input: string,
+  ref: ReplyTarget | undefined, route: RoutingContext, request?: string, quoted?: ChatLine | null,
+): Stop | undefined {
   const named = input.match(/^(?:(?:麻烦|请|帮我|你|先)\s*)*(?:停止|停掉|取消)\s*(?:任务|工作)?\s*[「“《"]([^」”》"]{1,100})[」”》"](?:吧)?[。！!\s]*$/);
   if (!named && !isDirectStop(input)) {
     // Accept an exact typed choice as well as a click. Only the immediately
@@ -28,6 +31,13 @@ export function stopIntent(bot: Pick<Bot, "tasks"> & Partial<Pick<Bot, "lines">>
     const task = bot.tasks.find(t => t.id === matches[0].id);
     return task && isCandidate(task) ? {task} : {reply:"该步骤已结束。"};
   }
+  // “取消” on a question declines that choice. The question's topic
+  // identifies context only and cannot authorize stopping a worker.
+  if (ref?.kind === "message") {
+    const source = quoted?.id === ref.id ? quoted : bot.lines?.find(l => l.id === ref.id);
+    if (source?.askForm) return { reply: "已取消这次选择，原有工作不受影响。" };
+    if (!source) return { reply: "找不到引用的消息，未停止工作。" };
+  }
   const candidates = bot.tasks.filter(isCandidate);
   const pick = (list: Task[]): Stop => ({
     reply: "你想停止哪一项？",
@@ -35,7 +45,7 @@ export function stopIntent(bot: Pick<Bot, "tasks"> & Partial<Pick<Bot, "lines">>
       kind: "task", id: t.id, title: publicText(t.stepTitle || t.title).slice(0, 100), phase: t.phase,
     })),
   });
-  const id = ref ? referencedId(ref) : route.previous?.id;
+  const id = ref ? referencedId(ref) : route.exactHumanTaskId;
   const target = id && bot.tasks.find(t => t.id === id);
   if (named) {
     const matches = candidates.filter(t => [t.title, t.stepTitle, t.matter?.title].includes(named[1]));
@@ -47,7 +57,7 @@ export function stopIntent(bot: Pick<Bot, "tasks"> & Partial<Pick<Bot, "lines">>
     if (input.includes("等待") && target.phase !== "queued") return { reply: "这项工作没有在等待前置任务。" };
     return { task: target };
   }
-  if (ref || target) return { reply: "这项工作目前没有可停止的步骤。" };
+  if (ref || id) return { reply: "这项工作目前没有可停止的步骤。" };
   const available = input.includes("等待") ? candidates.filter(t => t.phase === "queued") : candidates;
   if (!available.length) return { reply: "当前没有可停止的工作。" };
   // An intervening change of subject breaks focus, even with one live worker.

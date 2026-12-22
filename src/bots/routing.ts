@@ -112,6 +112,8 @@ export function buildRouting(
     : undefined;
   const choices = (matches.length ? matches : named ? [] : activeOwn.slice().reverse()).slice(0, 6);
   return { follows, shortAnswer, statusOnly, named, matches, target, previous, choices,
+    // previous is grouped by matter, whereas a stop applies to one exact step.
+    exactHumanTaskId: visibleId,
     uniqueWork: !human && activeOwn.length === 1 ? activeOwn[0] : undefined };
 }
 

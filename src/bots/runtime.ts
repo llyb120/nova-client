@@ -1903,12 +1903,15 @@ async function sendLocal(
     if (!route) throw new MissingTurn("没有找到这条消息的处理记录");
     const userLine = snapshot.lines.find(l => l.id === request);
     const reference = userLine?.replyTo;
-    const stop = !resume && stopIntent(snapshot, input, reference, route, request);
+    const quoted = reference?.kind === "message"
+      ? snapshot.lines.find(l => l.id === reference.id) ?? await storage.line(id, reference.id) : undefined;
+    const stop = !resume && stopIntent(snapshot, input, reference, route, request, quoted);
     if (stop) {
       if (stop.task) return await stopOwnedWork(id, request, stop.task);
       await edit(id, bot => {
         if (bot.pending !== request) return false;
         delete bot.pending;
+        delete bot.pendingExecutor;
         line(bot, "assistant", stop.reply);
         if (stop.choices) bot.lines[bot.lines.length - 1].routeChoices = { request, candidates: stop.choices, stop: true };
       });
@@ -1918,8 +1921,6 @@ async function sendLocal(
     if (!reference && !route.target && (route.named || route.matches.length || route.follows)) {
       extraPacket = { candidateSessions: routePacket(route) };
     }
-    const quoted = reference?.kind === "message"
-      ? snapshot.lines.find(l => l.id === reference.id) ?? await storage.line(id, reference.id) : undefined;
     if (quoted?.role === "assistant" && !quoted.askForm && !quoted.privateContext && !quoted.preference) {
       const index = snapshot.lines.findIndex(l => l.id === quoted.id);
       const owner = snapshot.lines[index - 1];

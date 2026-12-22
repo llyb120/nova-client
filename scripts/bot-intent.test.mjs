@@ -167,3 +167,30 @@ test("only explicit human stop commands can interrupt focused work, never a nega
   assert.equal(stop("停一下",{...bot,tasks:[{...login,phase:"done"},build]}).task,undefined);
   assert.equal(stop("取消等待").task,undefined);
 });
+
+test("stopping the selected step never redirects to a parallel sibling in the same matter", async () => {
+  const {stopIntent} = await import("../src/bots/stopIntent.ts");
+  const sibling = {...build, matter:login.matter};
+  const text = "停止当前任务";
+  for(const paged of [true,false]){
+    const selected = {id:"request",role:"user",topicTask:login.id,text:"它的进度呢",replyTo:{kind:"task",id:login.id}};
+    const source = {tasks:[login,sibling], lines:paged?[]:[selected], lastHumanTurn:{id:selected.id, task:login.id}};
+    assert.equal(stopIntent(source,text,undefined,buildRouting(source,text)).task.id,login.id);
+    source.tasks[0]={...login,phase:"done"};
+    assert.equal(stopIntent(source,text,undefined,buildRouting(source,text)).task,undefined);
+  }
+});
+
+test("cancelling a form declines only that choice, including typed options and archived questions", async () => {
+  const { stopIntent } = await import("../src/bots/stopIntent.ts");
+  const { clarificationReference } = await import("../src/bots/routing.ts");
+  const ask = {id:"ask",role:"assistant",askSource:"a",topicTask:login.id,text:"是否发送构建报告？",
+    askForm:{fields:[{options:[{label:"取消",value:"取消"}]}]}};
+  const view={...bot,lines:[...bot.lines,ask]};
+  const ref={...clarificationReference(view,"取消"),task:login.id};
+  for(const source of [bot,view]){
+    const stop = stopIntent(source,"取消",ref,buildRouting(source,"取消"),"now",source===bot?ask:undefined);
+    assert.equal(stop.task,undefined);
+    assert.match(stop.reply,/选择/);
+  }
+});
