@@ -185,6 +185,8 @@ render(()=><Fixture/>,document.getElementById('root')!);
   };
   const dark = await sample('ink-dark', '#141821', '#e06c75');
   const light = await sample('ink-light', '#eff3f9', '#c23d46');
+  const jeanne = await sample('fate-jeanne', '#fafaff', '#c23d46');
+  const alter = await sample('fate-jeanne-alter', '#150f1c', '#ff8299');
   const saber = await sample('fate-saber', '#f7f9ff', '#c23d46');
   const kiritsugu = await sample('fate-kiritsugu', '#121316', '#ff8299');
   const archer = await sample('fate-archer', '#151014', '#ff8299');
@@ -194,7 +196,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
   const restored = await sample('ink-dark', '#141821', '#e06c75');
   assert.deepEqual(restored.pixels, dark.pixels);
   assert.equal(await page.evaluate(() => window.homeTest.created.length), 1);
-  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,saber,kiritsugu,archer,gilgamesh,assassin,lancer,restored},null,2));
+  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,saber,jeanne,alter,kiritsugu,archer,gilgamesh,assassin,lancer,restored},null,2));
   record('Ink and Fate terminal pixels match their palettes, with indexed and truecolor preserved on switch and restore');
 
   const stable = await page.evaluate(async () => {

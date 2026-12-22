@@ -4,9 +4,10 @@ import { lazyTheme, themeModule } from "../../themeAssets";
 import { createEffect, createMemo, createSignal, For, Loading, Show, onSettled } from "solid-js";
 import { state } from "../../store";
 import { HomeThemePicker } from "../ThemePicker";
-import { fateScene } from "./chapters";
+import { fateScene, type FateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import "./home.css";
+import { JeanneBattle, JeanneMenu, JeanneSwitch } from "./Jeanne";
 
 const KiritsuguHome = lazyTheme("KiritsuguHome", () => import("./kiritsugu/KiritsuguHome"));
 
@@ -14,6 +15,8 @@ const loadOrnament = themeModule("ornament", () => import("./ornament"));
 const loadArcher = themeModule("archer", () => import("./archer"));
 const loadLancer = themeModule("lancerHome", () => import("./lancerHome"));
 const loadSaber = themeModule("saber", () => import("./saber"));
+
+const isJeanne = (scene: FateScene) => scene.key === "jeanne" || scene.key === "jeanne-alter";
 
 export default function FateHome(props: { hasRecent: boolean }) {
   const [gallery, setGallery] = createSignal(false);
@@ -61,7 +64,7 @@ export default function FateHome(props: { hasRecent: boolean }) {
     () => [entry(), staticGallery() && gallery() ? "off" : mode(), artRevision()] as const,
     ([scene, setting]) => {
       if (scene.key !== "lancer") introduced = false;
-      if (scene.key === "kiritsugu") return;
+      if (scene.key === "kiritsugu" || isJeanne(scene)) return;
       const animation = animate(canvas, false, setting, async (ctx, signal) => {
         if (scene.key === "gilgamesh" || scene.key === "assassin") {
           const { ornament } = await loadOrnament();
@@ -138,11 +141,14 @@ export default function FateHome(props: { hasRecent: boolean }) {
       <Show when={entry().key === "kiritsugu"}>
         <Loading><KiritsuguHome cover={entry().art} enabled={mode() === "on"} /></Loading>
       </Show>
+      <Show when={isJeanne(entry())}>
+        <JeanneBattle enabled={mode() === "on" && !gallery()} art={entry().art} />
+      </Show>
       <div class="fate-controls">
         <Show when={entry().key === "kiritsugu"}>
           <span class="kiri-brand">Fate<i>/</i>Zero</span>
         </Show>
-        <HomeThemePicker />
+        <Show when={isJeanne(entry())} fallback={<HomeThemePicker />}><JeanneMenu /></Show>
         <button
           type="button"
           class="fate-motion"
@@ -176,6 +182,7 @@ export default function FateHome(props: { hasRecent: boolean }) {
             <path d="M1 6V1h5m4 0h5v5m0 4v5h-5m-4 0H1v-5" />
           </svg>
         </button>
+        <Show when={isJeanne(entry())}><JeanneSwitch /></Show>
       </div>
       <div ref={poem} class="fate-poem">
         <div class="fate-kicker">Fate/stay night</div>

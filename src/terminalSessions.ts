@@ -518,6 +518,16 @@ export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
     background: "#121316", foreground: "#e9e9ea", cursor: "#f4f4f5", cursorAccent: "#121316",
     selectionBackground: "#464951", selectionInactiveBackground: "#303137",
   },
+  "fate-jeanne": {
+    ...BASE_TERMINAL_THEMES["ink-light"],
+    background: "#fafaff", foreground: "#232e50", cursor: "#354e87", cursorAccent: "#ffffff",
+    selectionBackground: "#d1dff8", selectionInactiveBackground: "#e6ebf5",
+  },
+  "fate-jeanne-alter": {
+    ...BASE_TERMINAL_THEMES["kid-dark"],
+    background: "#150f1c", foreground: "#f8eef8", cursor: "#ff8cab", cursorAccent: "#150f1c",
+    selectionBackground: "#672744", selectionInactiveBackground: "#382337",
+  },
   "fate-saber": {
     ...BASE_TERMINAL_THEMES["ink-light"],
     background: "#f7f9ff", foreground: "#142e54", cursor: "#164d96", cursorAccent: "#ffffff",
@@ -579,6 +589,8 @@ const TERMINAL_MIN_CONTRAST: Record<TerminalThemeMode, number> = {
   "nyanko-dark": 3,
   "kid-dark": 3,
   "haibara-light": 4.5,
+  "fate-jeanne": 4.5,
+  "fate-jeanne-alter": 4.5,
   "fate-saber": 4.5,
   "fate-kiritsugu": 4.5,
   "fate-archer": 4.5,

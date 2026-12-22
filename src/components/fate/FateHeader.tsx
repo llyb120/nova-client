@@ -1,9 +1,11 @@
 import { createEffect, createMemo } from "solid-js";
 import { createThreadViewAccessor, state } from "../../store";
-import { fateScene } from "./chapters";
+import { fateScene, type FateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import { drawHeader } from "./banner";
 import "./chat.css";
+
+const portrait = (scene: FateScene) => "portrait" in scene ? scene.portrait : scene.art;
 
 export default function FateHeader(props: { threadId?: string; title?: string }) {
   const mode = useMode();
@@ -26,7 +28,7 @@ export default function FateHeader(props: { threadId?: string; title?: string })
     () => [entry(), mode()] as const,
     ([scene, setting]) => {
       const scope = canvas.closest<HTMLElement>(".chat-primary")!;
-      scope.style.setProperty("--fate-face", "url(" + scene.art + ")");
+      scope.style.setProperty("--fate-face", "url(" + portrait(scene) + ")");
       scope.style.setProperty("--fate-pos", scene.face);
       // The comic uses the first plate for the banner and avatar. Never run the
       // golden Servant particles (or the home film clock) behind a conversation.
@@ -65,8 +67,8 @@ export default function FateHeader(props: { threadId?: string; title?: string })
     <div
       class="fate-banner"
       style={{
-        "background-image": entry().key === "kiritsugu" ? undefined : "url(" + entry().art + ")",
-        "background-position": "70% " + entry().byline + "%",
+        "background-image": entry().key === "kiritsugu" ? undefined : "url(" + portrait(entry()) + ")",
+        "background-position": ("portrait" in entry() ? "100% " : "70% ") + entry().byline + "%",
       }}
     >
       <canvas ref={canvas} aria-hidden="true" />

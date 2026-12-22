@@ -52,6 +52,20 @@ const chapters = ([
 
 // 固定角色与 Saber 的五幕独立，首页、会话页和回复头像共用同一个场景。
 const fixedScenes = {
+  "fate-jeanne": {
+    key: "jeanne", role: "Ruler", name: "贞德", latin: "Jeanne d’Arc",
+    art: new URL("../../assets/fate/jeanne/day.webp", import.meta.url).href,
+    portrait: new URL("../../assets/fate/jeanne/prayer.webp", import.meta.url).href,
+    crop: 50, byline: 19, face: "52% 5%",
+    alt: "贞德高举圣旗，金色穹顶将黑贞德压退至断崖", poem: "吾主在此",
+  },
+  "fate-jeanne-alter": {
+    key: "jeanne-alter", role: "Avenger", name: "黑贞德", latin: "Jeanne d’Arc Alter",
+    art: new URL("../../assets/fate/jeanne/night.webp", import.meta.url).href,
+    portrait: new URL("../../assets/fate/jeanne/wrath.webp", import.meta.url).href,
+    crop: 50, byline: 13, face: "38% 0%",
+    alt: "黑贞德立于血月之下，黑枪撕裂穹顶，贞德跪地撑住圣旗", poem: "咆哮吧，吾之愤怒",
+  },
   "fate-kiritsugu": {
     key: "kiritsugu", role: "Master", name: "卫宫切嗣", latin: "Emiya Kiritsugu",
     art: new URL("../../assets/fate/kiritsugu/killer.webp", import.meta.url).href,
