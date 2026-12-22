@@ -1,7 +1,7 @@
 import { newBrowserUuid as uuid } from "../browserUuid.ts";
 import { matchesAgyModel } from "../agyModel.ts";
 import type { SessionProfile } from "../newSession";
-import type { TerminalMenuMode, ModelTarget, Item } from "../types";
+import type { TerminalMenuMode, ModelTarget, ModelOptions, Item } from "../types";
 import { capture, expire, recall, takeChanges, upsertMatterNote, type MatterNote, type MemoryBook } from "./memory.ts";
 export type { MatterNote } from "./memory.ts";
 import { sensitive, publicText } from "./privacy.ts";
@@ -959,7 +959,7 @@ export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string)
   workUpdate(bot, task, phase, phase === "done" ? text : task.title + " · " + phases[phase] + "\n" + text);
 }
 
-export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus["report"]>) {
+export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus["report"]>, cliModels?: ModelOptions | null) {
   if (report.id <= task.after) return;
   task.after = report.id;
   const text = publicText(report.answer);
@@ -969,7 +969,7 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     return;
   }
   if (task.terminal && task.target.model && task.confirmed && task.confirmed !== task.target.model &&
-      !(task.terminal === "antigravity" && matchesAgyModel(task.target.model, task.confirmed)) &&
+      !(task.terminal === "antigravity" && matchesAgyModel(task.target.model, task.confirmed, cliModels)) &&
       report.reason === "end_turn") {
     finish(bot, task, "failed", "终端回报的模型名与请求不一致，请打开工作会话核对型号或别名。未自动重试。");
     return;

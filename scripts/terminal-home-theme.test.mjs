@@ -243,7 +243,8 @@ render(()=><Fixture/>,document.getElementById('root')!);
     };
     const models = [
       { value:'gemini-4-helium-high', name:'Gemini 4 Helium (High)' },
-      { value:'gemini-4-neon-xhigh', name:'Gemini 4 Neon (XHigh)' },
+      // The model ID can be unrelated to its searchable display name.
+      { value:'lab/opaque:77@rev2', name:'Gemini 4 Neon (XHigh)' },
     ];
     window.modelSwitches = [];
     let modelLabel = models[0].name;
@@ -284,7 +285,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
     const meta = state.threads.find(t => t.id === 'agy');
     return [window.modelSwitches,window.homeTest.active().id,meta.agyConversationId,meta.terminalConfig.model,
       meta.terminalConfig.agyAccountId,window.homeTest.closed];
-  }), [[['agy',sid,'gemini-4-neon-xhigh'],['agy',sid,'gemini-4-helium-high']],sid,'original','gemini-4-neon-xhigh','acct',[]]);
+  }), [[['agy',sid,'lab/opaque:77@rev2'],['agy',sid,'gemini-4-helium-high']],sid,'original','lab/opaque:77@rev2','acct',[]]);
   assert.deepEqual(errors, []);
   record('Antigravity model picker keeps PTY, conversation, account and draft, and rejects unconfirmed changes');
 } catch(error) {

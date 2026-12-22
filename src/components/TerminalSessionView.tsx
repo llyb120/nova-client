@@ -80,7 +80,7 @@ import {
 import { isFateTheme, isSteinsTheme } from "../themes";
 import type { AgyAskBlock, AgySwarmState, AgyTurn, PromptImage } from "../types";
 import { terminalCliLabel } from "../utils";
-import { matchesAgyModel } from "../agyModel";
+import { agyModelFromLabel } from "../agyModel";
 import { setWorkspaceLayout, workspaceLayout } from "../workspaceLayout";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { SearchSelect } from "./SearchSelect";
@@ -1781,7 +1781,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   const activeModelId = () => {
     const label = agyLiveModelLabel();
     if (!label) return agyModel() || "default";
-    return modelChoices("antigravity").find(m => m.name === label || matchesAgyModel(m.value, label))?.value || label;
+    return agyModelFromLabel(label, state.modelOptions.antigravity) || label;
   };
   const pickAgyModel = async (model: string) => {
     const thread = props.threadId;

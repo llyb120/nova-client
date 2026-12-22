@@ -8899,6 +8899,22 @@ async fn write_prompt_locked(
     Ok(())
 }
 
+fn agy_model_choices<'a>(catalog: &'a serde_json::Value, key: &str) -> Vec<(&'a str, &'a str)> {
+    catalog["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["id"] == key)
+        .flat_map(|entry| entry["options"].as_array().into_iter().flatten())
+        .filter_map(|item| {
+            Some((
+                item["value"].as_str()?,
+                item["name"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect()
+}
+
 /// A model change is a CLI control command, never a user turn. The same PTY,
 /// account and conversation remain bound, including across a later --resume.
 #[tauri::command]
@@ -8933,6 +8949,9 @@ pub async fn switch_agy_terminal_model(
             return Err("仅支持直接启动的反重力 CLI 会话".into());
         }
     }
+    let catalog = state.antigravity.get_model_options().unwrap_or_default();
+    let options = agy_model_choices(&catalog, "model");
+    let levels = agy_model_choices(&catalog, "thought_level");
     let confirmed = || -> Result<Option<String>, String> {
         if session.is_closed() {
             return Err("原终端已关闭，未继续发送".into());
@@ -8946,7 +8965,7 @@ pub async fn switch_agy_terminal_model(
         Ok(live
             .model_label
             .as_ref()
-            .filter(|name| agy_model::matches(&model, name))
+            .filter(|name| agy_model::matches(&model, name, &options, &levels))
             .cloned())
     };
     let mut label = confirmed()?;

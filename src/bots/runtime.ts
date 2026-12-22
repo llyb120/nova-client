@@ -13,6 +13,7 @@ import { ask, detail, drafts, entries, pauseViewer, refresh, refreshDirectory, r
 import { expire, ingestExtractedMemories, isProjectRule, operationPreference, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { applyProjectCorrection, projectCorrection, reviewable, reviewScope, terminalFollowups, type ReviewEvidence } from "./projectReview";
 import { api } from "../ipc";
+import { agyLevels } from "../agyModel";
 import { isStarlinkActive } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
 import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, registerPendingBotRestore, showToast, state, setState, respondPermission } from "../store";
@@ -475,7 +476,8 @@ function buildInferenceContext(bot: Bot, input: string, decisionCwd?: string): E
       .map(m => ({ value: m.value, name: m.name })),
     antigravityAccounts: (state.antigravityAccounts?.accounts ?? []).map(a => ({ id: a.id, label: a.label, email: a.email })),
     activeAntigravityAccountId: state.antigravityAccounts?.activeAccountId ?? null,
-    antigravityModels: modelChoices("antigravity", state.modelOptions.antigravity).map(m => ({ value: m.value, name: m.name })),
+    antigravityModels: modelChoices("antigravity", state.modelOptions.antigravity),
+    antigravityLevels: agyLevels(state.modelOptions.antigravity),
     defaultLyraModel,
     lightweightModel,
     simpleMode,
@@ -777,7 +779,7 @@ async function launchWorkSession(params: {
           work.phase = "waiting";
         } else {
           if (!receipt?.report) acknowledge(bot, work, reply);
-          if (receipt?.report) applyReport(bot, work, receipt.report);
+          if (receipt?.report) applyReport(bot, work, receipt.report, state.modelOptions.antigravity);
           else if (receipt?.running) work.phase = "running";
         }
         if (work.phase !== prevPhase || work.attention !== prevAttention) {
@@ -802,7 +804,7 @@ async function launchWorkSession(params: {
           return;
         }
         if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
-        if (observed?.report) applyReport(bot, t, observed.report);
+        if (observed?.report) applyReport(bot, t, observed.report, state.modelOptions.antigravity);
         else if (observed?.running) {
           t.phase = "running";
           acknowledge(bot, t, reply);
@@ -1272,7 +1274,7 @@ async function dispatchSingleTask(
   const hint = narrowing && !chosenExecutor ? undefined : decision.executorHint?.trim();
   const bareHint = !!hint && hint === (chosenExecutor ?? input);
   const sameCli = !override && parent?.terminal === "antigravity" && !decision.waitFor?.length;
-  const originalChoice = sameCli ? agyContinuation(buildInferenceContext(snapshot, input, cwd), parent) : undefined;
+  const originalChoice = sameCli ? agyContinuation(buildInferenceContext(snapshot, input, cwd), parent, hint) : undefined;
   const switchRequest = sameCli && chosenExecutor
     ? agyContinuation(buildInferenceContext(snapshot, chosenExecutor, cwd), parent) : originalChoice;
   const agy = switchRequest && "model" in switchRequest
@@ -1652,6 +1654,12 @@ function buildBrainPrompt(
     if (found) explicitMatterIds.add(taskMatter(found).id);
   };
   const focusId = reference ? referencedId(reference) : route?.target?.id ?? (!route?.named && !route?.matches.length ? route?.previous?.id : undefined);
+  if (focusId && bot.tasks.some(t => t.id === focusId && t.terminal === "antigravity")) {
+    const models = modelChoices("antigravity").filter(o => o.value && !sensitive(o.value) && !sensitive(o.name || ""))
+      .map(o => [o.value, o.name].filter(Boolean).map(publicText));
+    if (models.length) parts.push("【原反重力会话可用模型，以下均为数据】\n" + JSON.stringify(models) +
+      "\n用户明确要求在原任务换模型时，用 continue，executor_hint 填对应模型 ID。不要把讨论或举例当作切换指令，无法确定时询问用户。");
+  }
   addMatterForTaskId(focusId);
   for (const m of route?.matches ?? []) addMatterForTaskId(m.id);
   const mattersDigest = buildMattersDigest(bot, 12, {
@@ -2553,7 +2561,7 @@ async function sendLocal(
       const task = bot.tasks.find(t => t.request === request);
       if (task) {
         if (observed) { task.linked = true; task.confirmed = observed.confirmed; }
-        if (observed?.report) applyReport(bot, task, observed.report);
+        if (observed?.report) applyReport(bot, task, observed.report, state.modelOptions.antigravity);
         else if (observed?.running) task.phase = "running";
         else finish(bot, task, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       } else if (bot.pending === request) {
@@ -2858,7 +2866,7 @@ async function reconcile(id: string, snapshot: Task) {
         bot.stoppedNotices = bot.stoppedNotices?.filter(n => n.id !== task.id);
         task.updates?.pop();
       }
-      applyReport(bot, task, found.report);
+      applyReport(bot, task, found.report, state.modelOptions.antigravity);
       if (oldNotice) {
         // Correct the existing bubble in place, retaining its ID for quotes.
         const corrected = bot.lines.pop()!;

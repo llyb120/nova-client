@@ -59,7 +59,8 @@ export async function switchAgyModel(threadId: string, model: string) {
   try {
     const label = await api.switchAgyTerminalModel(threadId, sessionId, model);
     if (tab.disposed || tab.id !== sessionId || tab.status() !== "running" ||
-        getTerminalGroup("thread:" + threadId).tabs()[0] !== tab || !label || !matchesAgyModel(model, label)) {
+        getTerminalGroup("thread:" + threadId).tabs()[0] !== tab || !label ||
+        !matchesAgyModel(model, label, state.modelOptions?.antigravity)) {
       throw Error("未确认原终端的模型，未继续发送。");
     }
     setState(s => {

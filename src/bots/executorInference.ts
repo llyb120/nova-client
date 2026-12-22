@@ -1,4 +1,5 @@
 import type { BotBrainConfig, Task } from "./conversation.ts";
+import { agyAliases, agyKey, sameAgyLevel, type AgyChoice } from "../agyModel.ts";
 import { isOperationDefault, isProjectRule, matchesOperation, type Memory } from "./memory.ts";
 import { narrowsScope } from "./routing.ts";
 import { publicText, sensitive } from "./privacy.ts";
@@ -46,7 +47,8 @@ export type ExecutorInferenceContext = {
   availableModels: readonly { value: string; name?: string }[];
   antigravityAccounts?: readonly AntigravityAccountSummary[];
   activeAntigravityAccountId?: string | null;
-  antigravityModels?: readonly { value: string; name?: string }[];
+  antigravityModels?: readonly AgyChoice[];
+  antigravityLevels?: readonly AgyChoice[];
   defaultLyraModel?: string;
   lightweightModel?: string;
   simpleMode?: boolean;
@@ -844,7 +846,7 @@ export type AgyContinuation = { model: string; only: boolean } | { ambiguity: Ex
 
 // Resolve model aliases only inside an identified Antigravity session. A
 // mention in a question, a different account or a new goal isn't a switch.
-export function agyContinuation(ctx: ExecutorInferenceContext, task: Task): AgyContinuation | undefined {
+export function agyContinuation(ctx: ExecutorInferenceContext, task: Task, executorHint?: string): AgyContinuation | undefined {
   if (task.terminal !== "antigravity" || ctx.simpleMode) return;
   const text = ctx.input.trim();
   if (!text || /[？?]|新(?:开|任务|会话)|新建(?:任务|会话)|另(?:开|起)|为什么|为何|能否|能不能|对比|区别|比较|重跑|重做|从头|重启|restart/i.test(text)) return;
@@ -854,41 +856,47 @@ export function agyContinuation(ctx: ExecutorInferenceContext, task: Task): AgyC
   const named = findMatchingPresetsByName(text, presets, { requireCue: true, ignoreGenericAgy: true });
   if (named.some(p => p.id !== task.menuId && (!account || p.agyAccountId !== account)) ||
       findMatchingAccounts(text, ctx.antigravityAccounts ?? [], true).some(a => a.id !== account)) return;
-  const values = new Map((ctx.antigravityModels ?? []).map(m => [m.value, m.name]));
-  for (const p of presets) if (p.model && !values.has(p.model)) values.set(p.model, undefined);
-  const effort = /-(minimal|low|medium|high|xhigh|max|ultra)$/i;
-  const tier = (current?.model || task.target.model).match(effort)?.[1]
-    ?? task.confirmed?.match(/\b(minimal|low|medium|high|xhigh|max|ultra)\)?$/i)?.[1].toLowerCase();
-  const cue = /(?:切换(?:模型)?(?:到|成|为)?|切到|切回|换(?:模型)?(?:成|到|用|回|为)?|改用|改成|使用|用|switch to|use)\s*(?:模型)?\s*$/i;
-  const hits: { model: string; only: boolean; length: number }[] = [];
-  for (const [model, name] of values) {
-    if (!/^[a-z0-9][a-z0-9._-]{0,119}$/i.test(model)) continue;
-    const family = model.replace(effort, "").replace(/^gemini-\d+(?:\.\d+)?-/i, "");
-    const level = model.match(effort)?.[1];
-    const tokens = [model, name, ...named.filter(p => p.model === model).map(p => p.name)];
-    if (family.length >= 4) {
-      tokens.push(family);
-      if (level) tokens.push(family + " " + level, family + "-" + level);
+  const levels = ctx.antigravityLevels ?? [];
+  const catalog = new Map(ctx.antigravityModels?.map(m => [m.value, m]));
+  if (!catalog.size) {
+    for (const p of presets) {
+      if (p.model && (!p.agyAccountId || p.agyAccountId === account)) catalog.set(p.model, { value: p.model });
     }
-    for (const token of new Set(tokens)) {
-      if (!token) continue;
+  }
+  const modelId = current?.model || task.target.model;
+  const active = { value: modelId, name: catalog.get(modelId)?.name || task.confirmed };
+  const cue = /(?:切换(?:模型)?(?:到|成|为)?|切到|切回|换(?:模型)?(?:成|到|用|回|为)?|改用|改成|使用|用|switch to|use)\s*(?:模型)?\s*$/i;
+  const lower = text.toLowerCase();
+  const hits: { model: string; only: boolean; length: number; exact: boolean }[] = [];
+  for (const [model, option] of catalog) {
+    if (!model) continue;
+    const tokens = agyAliases(option, levels);
+    for (const preset of named) if (preset.model === model) tokens.add(preset.name);
+    // A structured hint can disambiguate the intent of an unusual phrasing.
+    // It cannot introduce a model that the user did not actually mention.
+    const hinted = executorHint && [model, option.name].some(s => s && agyKey(s) === agyKey(executorHint));
+    for (const token of tokens) {
+      if (!lower.includes(token.toLowerCase())) continue;
       for (const m of findAllTokenMatches(text, token)) {
         const before = text.slice(0, m.index), after = text.slice(m.index + m.length);
         const lead = before.replace(cue, "").trim();
         if (/(?:不要|不用|别|禁止|不要再|不|don't|do not)$/i.test(lead)) continue;
-        if (isNegatedAt(text, m.index) || (!cue.test(before) && !/^\s*(?:继续|接着|续聊|continue\b)/i.test(after))) continue;
-        if (token === family && /^[ -]+(?:minimal|low|medium|high|xhigh|max|ultra)\b/i.test(after)) continue;
+        if (isNegatedAt(text, m.index) || (!hinted && !cue.test(before) && !/^\s*(?:继续|接着|续聊|continue\b)/i.test(after))) continue;
+        // Do not treat the prefix of an unknown multi-word model as a match.
+        if (!hinted && cue.test(before) && /^\s+(?!continue\b|to\b|and\b)[a-z0-9]/i.test(after)) continue;
         const only = /^(?:(?:请|帮我|那就|现在|这次|把模型|模型|直接|当前会话|原会话|please)\s*)*$/i.test(lead) &&
           /^\s*(?:模型)?(?:吧|就行)?[。！! ]*$/.test(after);
-        hits.push({ model, only, length: token.length });
+        hits.push({ model, only, length: token.length, exact: token === model });
       }
     }
   }
   if (!hits.length) return;
   const longest = Math.max(...hits.map(h => h.length));
-  const choices = [...new Map(hits.filter(h => h.length === longest).map(h => [h.model, h])).values()];
-  const matching = choices.filter(h => h.model.match(effort)?.[1] === tier);
-  const choice = choices.length === 1 ? choices[0] : matching.length === 1 ? matching[0] : undefined;
+  const best = hits.filter(h => h.length === longest);
+  const exact = best.filter(h => h.exact);
+  const choices = [...new Map((exact.length ? exact : best).map(h => [h.model, h])).values()];
+  const aligned = sameAgyLevel(choices.map(h => catalog.get(h.model)!), active, levels);
+  const choice = choices.length === 1 ? choices[0] : choices.find(h => h.model === aligned);
   if (choice) return { model: choice.model, only: choice.only };
   return { only: choices.every(c => c.only), ambiguity: {
     kind: "executor_unmatched", question: "在原会话里切换到哪个模型和强度？",
