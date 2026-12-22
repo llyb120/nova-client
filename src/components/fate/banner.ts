@@ -15,7 +15,7 @@ export function drawHeader(
   const burst = Math.min(1, p * 7) * Math.min(1, (1 - p) * 2.35);
   const level = 0.55 + burst * 0.45;
   const lance = scene === "lancer";
-  const red = scene === "archer";
+  const red = scene === "archer" || scene === "jeanne-alter";
   const moon = scene === "assassin";
   const t = clock;
   c.save();

@@ -2,7 +2,7 @@ import { createMemo, For, Show } from "solid-js";
 import { selectThemeSeries, setTheme, state } from "../store";
 import { canAccessTheme, getThemeMeta, seriesForTheme, visibleThemeSeries } from "../themes";
 import {
-  IconBlueprint, IconCheck, IconKidHat, IconNyankoCat, IconOldSword, IconPrism, IconStarlight, IconTwinSwords,
+  IconBlueprint, IconCheck, IconKidHat, IconMoon, IconSun, IconNyankoCat, IconOldSword, IconPrism, IconStarlight, IconTwinSwords,
 } from "./icons";
 import "./ThemePicker.css";
 import "./fate/palette.css";
@@ -85,6 +85,7 @@ export function HomeThemePicker() {
             const meta = getThemeMeta(id);
             const Icon = id === "fate-gilgamesh" ? CrownIcon : id === "fate-lancer" ? LanceIcon
               : id === "fate-kiritsugu" ? MasterIcon
+              : id === "fate-jeanne" ? IconSun : id === "fate-jeanne-alter" ? IconMoon
               : meta.mode === "dark" ? IconStarlight : id === "rainbow" ? IconPrism : IconBlueprint;
             return (
               <button type="button" title={meta.title} data-choice={id}

@@ -324,7 +324,87 @@ try {
   await page.locator('.fate-gallery').waitFor();
   await page.keyboard.press('Escape');
   await input.waitFor();
-  assert.equal(await picker.count(), 6);
+  assert.equal(await picker.count(), 8);
+  // Both outcomes are persistent themes. Only an actual duel needs the cels.
+  {
+    const duel = page.locator('.jeanne-battle');
+    const sun = page.getByRole('button',{name:'贞德 · 亮色',exact:true});
+    const moon = page.getByRole('button',{name:'黑贞德 · 暗色',exact:true});
+    const checkSpread = async atlas => {
+      const canvas = page.locator(`.jeanne-battle:has(img[src$="${atlas}"]) .jeanne-page`);
+      await canvas.waitFor();
+      // Seek the live clock. Both the invocation and the losing side's
+      // reaction must have distinct, full-colour drawings before the fade.
+      const [call, recoil] = await canvas.evaluate(async el => {
+        const [clock] = el.parentElement.getAnimations();
+        const sample = document.createElement('canvas');
+        sample.width = 32;
+        sample.height = 20;
+        const ctx = sample.getContext('2d');
+        const frames = [];
+        clock.pause();
+        for (const t of [1170, 3300]) {
+          clock.currentTime = t;
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          ctx.drawImage(el, 0, 0, 32, 20);
+          const data = ctx.getImageData(0, 0, 32, 20).data;
+          const colors = [];
+          for (let i=0; i<data.length; i+=4) {
+            const [r,g,b] = data.subarray(i,i+3);
+            if (Math.max(r,g,b)-Math.min(r,g,b) > 26) colors.push(r,g,b);
+          }
+          frames.push(colors);
+        }
+        clock.play();
+        return frames;
+      });
+      assert.ok(call.length > 300 && recoil.length > 300);
+      assert.notDeepEqual(call, recoil);
+    };
+    const checkPhase = async (id, mode) => {
+      await theme(id);
+      await painting.evaluate(el=>el.decode());
+      assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),mode);
+      assert.equal(await page.evaluate(()=>localStorage.getItem('fd:theme')),id);
+      assert.equal(await (mode==='light'?sun:moon).getAttribute('aria-pressed'),'true');
+    };
+    await input.fill('双旗之下');
+    await page.getByRole('button',{name:'Ruler · 贞德'}).click();
+    await checkPhase('fate-jeanne','light');
+    assert.ok(!fateArt.has('night.webp') && !fateArt.has('ruler.webp') && !fateArt.has('avenger.webp'));
+    await shot('jeanne-light');
+    await moon.click();
+    await checkPhase('fate-jeanne-alter','dark');
+    await checkSpread('avenger.webp');
+    assert.ok(!fateArt.has('ruler.webp'));
+    await page.keyboard.press('Escape');
+    await duel.waitFor({state:'hidden'});
+    assert.equal(await input.inputValue(),'双旗之下');
+    await input.fill('');
+    await shot('jeanne-dark');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.locator('.fate-home[data-motion="off"]').waitFor();
+    await sun.click();
+    await checkPhase('fate-jeanne','light');
+    assert.ok(await duel.isHidden() && !fateArt.has('ruler.webp'));
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await page.locator('.fate-home[data-motion="on"]').waitFor();
+    await moon.click();
+    await duel.click();
+    await sun.click();
+    await checkSpread('ruler.webp');
+    await duel.waitFor({state:'hidden'});
+    assert.equal(await duel.locator('img').getAttribute('src'),null);
+    assert.equal(await duel.evaluate(el=>el.getAnimations({subtree:true}).length),0);
+    assert.equal(await duel.locator('canvas').evaluate(el=>el.width),0);
+    await page.evaluate(()=>window.test.setHome(false));
+    await page.getByText('Ruler  ⁄  贞德').waitFor();
+    await checkContrast(['.fate-banner strong','.ht-user-bubble','.ht-assistant','.chat-foot .composer-input']);
+    await page.evaluate(()=>window.test.setHome(true));
+    await sun.waitFor();
+    assert.ok(await duel.isHidden());
+    await page.locator('.jeanne-menu summary').click();
+  }
   await page.getByRole('button', {name: 'Archer · 无限剑制'}).click();
   await theme('fate-archer');
   await page.locator('.fate-cloth:not([hidden])').waitFor();
@@ -791,10 +871,15 @@ try {
   await page.locator('.kiri-page .zoomed').waitFor();
   await readComic.click();
   assert.ok(!fateArt.has('moon.webp') && !fateArt.has('promise.webp'), 'Moonlight is opt-in');
-  await page.locator('.kiri-tools button[title="月下的约定"]').click();
+  // The slider may be clamped to its new range before the two image requests start.
+  await Promise.all([
+    page.waitForRequest('**/kiritsugu/moon.webp'),
+    page.waitForRequest('**/kiritsugu/promise.webp'),
+    page.locator('.kiri-tools button[title="月下的约定"]').click(),
+  ]);
   await page.waitForFunction(()=>{
     const el=document.querySelector('.kiri-seek');
-    return +el.max < 13 && el.valueAsNumber > 0 && el.valueAsNumber < 13;
+    return +el.max < 13 && el.valueAsNumber > 0 && el.valueAsNumber < 12;
   });
   assert.ok(fateArt.has('moon.webp') && fateArt.has('promise.webp'));
   await shot('kiritsugu-moon');
