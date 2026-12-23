@@ -147,3 +147,14 @@ assert.match(render({ user, body: [thought, tool] }, { 'process-2': true }), /da
 assert.match(render(live, { 'process-2': true }, { running: true }), /TOOL DETAIL/);
 // 运行中含 assistant/system 条目时 HtmlProcess 的 lines memo 不能对非 process 段抛错
 assert.match(render({ user, body: [thought, assistant] }, {}, { running: true }), /final answer/);
+// CLI 已回答提问卡片（beforeConclusion）必须渲染在折叠过程之后、本轮最终结论之前，待回答/尾部状态条（extra）在结论之后
+const orderedHtml = render(group, {}, {
+  beforeConclusion: '[ASK_BEFORE_CONCLUSION]',
+  extra: '[EXTRA_AFTER_CONCLUSION]',
+});
+const foldPos = orderedHtml.indexOf('已处理');
+const beforePos = orderedHtml.indexOf('[ASK_BEFORE_CONCLUSION]');
+const answerPos = orderedHtml.indexOf('final answer');
+const extraPos = orderedHtml.indexOf('[EXTRA_AFTER_CONCLUSION]');
+assert(foldPos >= 0 && beforePos > foldPos && answerPos > beforePos && extraPos > answerPos,
+  'beforeConclusion must render between process fold and conclusion so post-ask CLI replies stay visible at the bottom');

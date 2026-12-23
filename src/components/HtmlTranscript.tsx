@@ -43,6 +43,7 @@ interface HtmlTranscriptProps {
   loadItems?: (ids: number[]) => Promise<void>;
   historyPager?: { busy: boolean; failed: boolean; load: () => void };
   onBrowseDetail?: () => void;
+  renderTurnBeforeConclusion?: (group: Group, index: number) => JSX.Element;
   renderTurnExtras?: (group: Group, index: number) => JSX.Element;
   ref?: (handle: HtmlTranscriptHandle) => void;
 }
@@ -896,6 +897,11 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const hasGroup = createMemo(() => !!rowGroup());
     // Instantiate extra slots once per mounted row so props.groups snapshot updates don't
     // tear down and remount interactive CLI ask cards or bottom pending bars on every push.
+    const beforeConclusion = createMemo(() => {
+      const render = props.renderTurnBeforeConclusion;
+      if (!render || !hasGroup()) return undefined;
+      return untrack(() => render(rowGroup()!, rowProps.index));
+    });
     const extra = createMemo(() => {
       const render = props.renderTurnExtras;
       if (!render || !hasGroup()) return undefined;
@@ -908,6 +914,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           preview={props.preview} threadId={props.threadId} loadItems={loadRowItems}
           onHistoryLoadSettled={notifyGate}
           onReturnToCurrent={props.onReturnToCurrent}
+          beforeConclusion={beforeConclusion()}
           extra={extra()}
           onBrowseDetail={() => { if (keepBottom) return; keepBottom = false; props.onBrowseDetail?.(); schedule(); }} />
       </Show>

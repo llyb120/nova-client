@@ -1019,6 +1019,9 @@
   gap: 10px;
   margin-top: 8px;
 }
+.cli-turn-asks-before {
+  margin-bottom: 4px;
+}
 .terminal-composer-attach.terminal-pip-toggle.active {
   background: var(--accent-dim);
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);

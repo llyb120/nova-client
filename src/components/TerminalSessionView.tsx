@@ -22,7 +22,7 @@ import {
   type TerminalKeyStep,
   type TerminalSendAttachments,
 } from "../agyTerminalPrompt";
-import { cliTurnsToGroups } from "../cliTurnsAdapter";
+import { cliTurnsToGroups, partitionCliTurnAsks } from "../cliTurnsAdapter";
 import { api } from "../ipc";
 import {
   prepareTerminalPromptWithDelegateBrief,
@@ -1156,15 +1156,19 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     }
   };
 
-  const handleSubmitAsk = (ask: AgyAskBlock, submissions: AgyAskSubmissionItem[]) =>
-    isCodexSession()
+  const handleSubmitAsk = (ask: AgyAskBlock, submissions: AgyAskSubmissionItem[]) => {
+    enableBottomFollow();
+    return isCodexSession()
       ? sendCodexAskAction(ask, () => api.submitCodexTerminalAsk(props.threadId, ask.id, submissions))
       : sendAskSteps(ask, buildAgyAskKeySteps(ask.questions, submissions));
+  };
 
-  const handleSkipAsk = (ask: AgyAskBlock) =>
-    isCodexSession()
+  const handleSkipAsk = (ask: AgyAskBlock) => {
+    enableBottomFollow();
+    return isCodexSession()
       ? sendCodexAskAction(ask, () => api.skipCodexTerminalAsk(props.threadId, ask.id))
       : sendAskSteps(ask, buildAgyAskSkipSteps(ask.questions.length));
+  };
 
   const handleFocusTerminal = () => {
     if (isCliSession()) {
@@ -1652,17 +1656,28 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       : [];
   });
 
-  // 轮次、进度或回复实际变化时保持吸底跟随（仅同一会话内内容变化触发，切换会话或阶段转 idle 不重复强写 scrollTop）。
+  // 轮次、进度、提问卡片状态或回复实际变化时保持吸底跟随（仅同一会话内内容变化触发，切换会话或阶段转 idle 不重复强写 scrollTop）。
   createEffect(() => {
     const tid = props.threadId;
     const groups = cliGroups();
+    const turns = displayedTurns();
+    const lastTurn = turns[turns.length - 1];
+    const asksSig = (lastTurn?.asks ?? []).map((a) => `${a.id}:${a.status}`).join(",");
     const last = groups[groups.length - 1];
     const lastBody = last?.body[last.body.length - 1];
     const lastTextLen = lastBody && "text" in lastBody ? (lastBody as { text: string }).text.length : 0;
-    return [tid, groups.length, last?.body.length ?? 0, last?.turn?.id ?? -1, lastTextLen] as const;
+    return [tid, groups.length, last?.body.length ?? 0, last?.turn?.id ?? -1, lastTextLen, asksSig] as const;
   }, (next, prev) => {
     if (!prev || prev[0] !== next[0] || prev[1] === 0) return;
-    if (next[1] === prev[1] && next[2] === prev[2] && next[3] === prev[3] && next[4] === prev[4]) return;
+    if (
+      next[1] === prev[1] &&
+      next[2] === prev[2] &&
+      next[3] === prev[3] &&
+      next[4] === prev[4] &&
+      next[5] === prev[5]
+    ) {
+      return;
+    }
     scheduleBottomPin();
   });
 
@@ -1883,11 +1898,39 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                   }}
                   onBrowseDetail={cancelBottomFollow}
                   emptyHint={`在下方输入任务，${cliDisplayName()} 将在 ${cwdDisplay()} 中工作。`}
+                  renderTurnBeforeConclusion={(_group, idx) => {
+                    const beforeAsks = () => partitionCliTurnAsks(displayedTurns()[idx]).beforeConclusion;
+                    return (
+                      <Show when={beforeAsks().length > 0}>
+                        <div class="cli-turn-extras cli-turn-asks-before">
+                          <div class="terminal-agy-asks">
+                            <For each={beforeAsks()} keyed={(ask) => ask.id}>
+                              {(ask) => (
+                                <TerminalAgyAskCard
+                                  ask={ask()}
+                                  cliLabel={cliDisplayName()}
+                                  interactive={false}
+                                  submitting={threadScopedAskId(submittingAskKey()) === ask().id}
+                                  touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask().id}
+                                  terminalReady={terminalReady()}
+                                  agyPhase={agyPhase()}
+                                  onSubmit={handleSubmitAsk}
+                                  onSkip={handleSkipAsk}
+                                  onFocusTerminal={handleFocusTerminal}
+                                />
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+                    );
+                  }}
                   renderTurnExtras={(_group, idx) => {
                     const turn = () => displayedTurns()[idx];
                     const isLast = () => idx === displayedTurns().length - 1;
-                    const asks = () => turn()?.asks ?? [];
-                    const hasPendingAsk = () => asks().some((a) => a.status === "pending");
+                    const allAsks = () => turn()?.asks ?? [];
+                    const afterAsks = () => partitionCliTurnAsks(turn()).afterConclusion;
+                    const hasPendingAsk = () => allAsks().some((a) => a.status === "pending");
                     const showPendingStrip = () =>
                       !isMobileViewport() && !hasPendingAsk() &&
                       isLast() &&
@@ -1899,11 +1942,11 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                       agyPhase() === "error" &&
                       !(turn()?.responses?.length || turn()?.response);
                     return (
-                      <Show when={asks().length > 0 || showPendingStrip() || showErrorNote()}>
+                      <Show when={afterAsks().length > 0 || showPendingStrip() || showErrorNote()}>
                         <div class="cli-turn-extras">
-                          <Show when={asks().length > 0}>
+                          <Show when={afterAsks().length > 0}>
                             <div class="terminal-agy-asks">
-                              <For each={asks()} keyed={(ask) => ask.id}>
+                              <For each={afterAsks()} keyed={(ask) => ask.id}>
                                 {(ask) => (
                                   <TerminalAgyAskCard
                                     ask={ask()}

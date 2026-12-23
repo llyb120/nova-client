@@ -448,13 +448,13 @@ export function buildAgyAskKeySteps(
         }
       } else {
         if (optionCount < 9) {
-          steps.push({ kind: "bytes", bytes: digitBytes(optionCount + 1), delayAfterMs: 130 });
+          steps.push({ kind: "bytes", bytes: digitBytes(optionCount + 1), delayAfterMs: 150 });
         } else {
           pushMoveSteps(steps, 0, optionCount);
-          steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 130 });
+          steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 150 });
         }
-        steps.push({ kind: "text", text: custom, delayAfterMs: 80 });
-        steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 90 });
+        steps.push({ kind: "text", text: custom, delayAfterMs: 100 });
+        steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 150 });
       }
       continue;
     }
@@ -472,13 +472,13 @@ export function buildAgyAskKeySteps(
     }
     if (custom) {
       if (optionCount < 9) {
-        steps.push({ kind: "bytes", bytes: digitBytes(optionCount + 1), delayAfterMs: 130 });
+        steps.push({ kind: "bytes", bytes: digitBytes(optionCount + 1), delayAfterMs: 150 });
       } else {
         pushMoveSteps(steps, cursor, optionCount);
-        steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 130 });
+        steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 150 });
       }
-      steps.push({ kind: "text", text: custom, delayAfterMs: 80 });
-      steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 90 });
+      steps.push({ kind: "text", text: custom, delayAfterMs: 100 });
+      steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 150 });
     } else {
       steps.push({ kind: "bytes", bytes: KEY_ENTER, delayAfterMs: 90 });
     }

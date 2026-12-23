@@ -34,6 +34,7 @@ export function TerminalAgyAskCard(props: {
   onFocusTerminal?: () => void;
 }) {
   const cliLabel = () => props.cliLabel ?? "反重力 CLI";
+  let questionsRef: HTMLDivElement | undefined;
   const [selected, setSelected] = createSignal<number[][]>(
     untrack(() => props.ask.questions.map(() => [])),
   );
@@ -53,11 +54,11 @@ export function TerminalAgyAskCard(props: {
   const controlsDisabled = () =>
     !props.interactive || props.submitting || props.touchedInTerminal;
 
+  const hasQuestionAnswer = (idx: number) =>
+    (selected()[idx]?.length ?? 0) > 0 || (customs()[idx]?.trim().length ?? 0) > 0;
+
   const canSubmit = () =>
-    props.ask.questions.some(
-      (_, idx) =>
-        (selected()[idx]?.length ?? 0) > 0 || (customs()[idx]?.trim().length ?? 0) > 0,
-    );
+    props.ask.questions.some((_, idx) => hasQuestionAnswer(idx));
 
   const selectOption = (qIdx: number, optIdx: number, multiple: boolean) => {
     if (controlsDisabled()) return;
@@ -74,10 +75,43 @@ export function TerminalAgyAskCard(props: {
   };
 
   const updateCustom = (qIdx: number, value: string, multiple: boolean) => {
+    if (controlsDisabled()) return;
     setCustoms((prev) => prev.map((val, idx) => (idx === qIdx ? value : val)));
     if (!multiple && value.trim()) {
       setSelected((prev) => prev.map((arr, idx) => (idx === qIdx ? [] : arr)));
     }
+  };
+
+  const focusQuestionAt = (targetIdx: number): boolean => {
+    const blocks = questionsRef?.querySelectorAll<HTMLElement>(".terminal-agy-ask-qblock");
+    const block = blocks?.[targetIdx];
+    if (!block) return false;
+    const target =
+      block.querySelector<HTMLElement>(
+        ".terminal-agy-ask-option:not(:disabled), .terminal-agy-ask-custom:not(:disabled)",
+      ) ?? null;
+    if (!target) return false;
+    target.focus();
+    target.scrollIntoView?.({ block: "nearest" });
+    return true;
+  };
+
+  const handleCustomKeyDown = (qIdx: number, e: KeyboardEvent) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) {
+      return;
+    }
+    e.preventDefault();
+    if (controlsDisabled() || !hasQuestionAnswer(qIdx)) {
+      return;
+    }
+    const total = totalQuestions();
+    for (let nextIdx = qIdx + 1; nextIdx < total; nextIdx++) {
+      if (!hasQuestionAnswer(nextIdx)) {
+        focusQuestionAt(nextIdx);
+        return;
+      }
+    }
+    submitAnswers();
   };
 
   const submitAnswers = () => {
@@ -205,7 +239,7 @@ export function TerminalAgyAskCard(props: {
         </div>
       }
     >
-      <div class="terminal-agy-ask-card is-pending" role="region" aria-label={`${cliLabel()} 提问`}>
+      <div class="terminal-agy-ask-card is-pending" data-editing="" role="region" aria-label={`${cliLabel()} 提问`}>
         <div class="terminal-agy-ask-head">
           <span class="terminal-agy-ask-title-wrap">
             <span class="terminal-agy-ask-dot" aria-hidden="true" />
@@ -236,7 +270,7 @@ export function TerminalAgyAskCard(props: {
           )}
         </Show>
 
-        <div class="terminal-agy-ask-questions">
+        <div ref={questionsRef} class="terminal-agy-ask-questions">
           <For each={props.ask.questions}>
             {(q, qIdx) => {
               const selectedList = () => selected()[qIdx()] ?? [];
@@ -301,18 +335,7 @@ export function TerminalAgyAskCard(props: {
                     onInput={(e) =>
                       updateCustom(qIdx(), e.currentTarget.value, q.isMultiSelect)
                     }
-                    onKeyDown={(e) => {
-                      if (
-                        totalQuestions() === 1 &&
-                        e.key === "Enter" &&
-                        !e.shiftKey &&
-                        !e.isComposing &&
-                        e.keyCode !== 229
-                      ) {
-                        e.preventDefault();
-                        submitAnswers();
-                      }
-                    }}
+                    onKeyDown={(e) => handleCustomKeyDown(qIdx(), e)}
                   />
                 </div>
               );

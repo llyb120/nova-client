@@ -20,7 +20,7 @@ const requireStub = (id) => {
   throw new Error(`Unexpected import: ${id}`);
 };
 new Function("exports", "module", "require", js)(mod.exports, mod, requireStub);
-const { cliTurnsToGroups } = mod.exports;
+const { cliTurnsToGroups, partitionCliTurnAsks } = mod.exports;
 
 test("cliTurnsToGroups converts finished turn with process items, tokens, and image URIs", () => {
   const groups = cliTurnsToGroups(
@@ -177,4 +177,57 @@ test("cliTurnsToGroups preserves Group identity for unchanged turns and reuses a
   assert.equal(next[0], first[0], "historical turn 0 must keep exact object reference");
   assert.equal(next[1], first[1], "historical turn 1 must keep exact object reference");
   assert.notEqual(next[2], undefined);
+});
+
+test("partitionCliTurnAsks keeps answered multi-question card above post-ask conclusion while keeping pending or later asks at bottom", () => {
+  const pendingAsk = {
+    id: "8",
+    stepIndex: 8,
+    status: "pending",
+    questions: [
+      { question: "传参方式？", options: ["CLI 参数", "配置文件"], isMultiSelect: false },
+      { question: "目录位置？", options: ["仅创建在 ~/.nova/skills/sql-picker"], isMultiSelect: false },
+      { question: "提取策略？", options: ["(Recommended) 查 CLS refer 字段"], isMultiSelect: false },
+    ],
+  };
+
+  // 1. Pending ask stays at the bottom (afterConclusion).
+  const whilePending = partitionCliTurnAsks({
+    asks: [pendingAsk],
+    responses: [],
+  });
+  assert.equal(whilePending.beforeConclusion.length, 0);
+  assert.deepEqual(whilePending.afterConclusion.map((a) => a.id), ["8"]);
+
+  // 2. First question answered manually + remaining questions answered, followed by CLI conclusion at step 14:
+  //    resolved ask must sit in beforeConclusion so step 14 response renders below the answered card.
+  const answeredAsk = {
+    ...pendingAsk,
+    status: "answered",
+    questions: [
+      { ...pendingAsk.questions[0], answers: ["看看skill的规范是用什么"] },
+      { ...pendingAsk.questions[1], answers: ["仅创建在 ~/.nova/skills/sql-picker"] },
+      { ...pendingAsk.questions[2], answers: ["(Recommended) 查 CLS refer 字段"] },
+    ],
+  };
+  const afterReply = partitionCliTurnAsks({
+    asks: [answeredAsk],
+    responses: [
+      {
+        stepIndex: 14,
+        text: "你希望参数用哪种方式：\n1. CLI 参数 + 可选 config.json（推荐）\n2. 纯 CLI 参数",
+      },
+    ],
+  });
+  assert.deepEqual(afterReply.beforeConclusion.map((a) => a.id), ["8"]);
+  assert.equal(afterReply.afterConclusion.length, 0);
+
+  // 3. Multi-ask turn: earlier answered ask (step 4) precedes response (step 6), while a later cancelled/pending ask (step 9) stays after it.
+  const laterCancelled = { ...pendingAsk, id: "9", stepIndex: 9, status: "cancelled" };
+  const multiAsk = partitionCliTurnAsks({
+    asks: [{ ...answeredAsk, id: "4", stepIndex: 4 }, laterCancelled],
+    responses: [{ stepIndex: 6, text: "阶段说明" }],
+  });
+  assert.deepEqual(multiAsk.beforeConclusion.map((a) => a.id), ["4"]);
+  assert.deepEqual(multiAsk.afterConclusion.map((a) => a.id), ["9"]);
 });

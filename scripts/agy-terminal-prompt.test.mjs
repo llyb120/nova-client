@@ -216,9 +216,9 @@ test("buildAgyAskKeySteps encodes single-select, multi-select, write-in, >9 opti
     [{ selectedIndices: [], customText: "custom\nline" }],
   );
   assert.deepEqual(summarizeSteps(singleCustomSmall), [
-    { kind: "bytes", bytes: [0x33], delayAfterMs: 130 },
-    { kind: "text", text: "custom\nline", delayAfterMs: 80 },
-    { kind: "bytes", bytes: [0x0d], delayAfterMs: 90 },
+    { kind: "bytes", bytes: [0x33], delayAfterMs: 150 },
+    { kind: "text", text: "custom\nline", delayAfterMs: 100 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
   ]);
 
   // Single-select write-in (>=9 options): optionCount Downs + Enter, text, Enter.
@@ -229,9 +229,9 @@ test("buildAgyAskKeySteps encodes single-select, multi-select, write-in, >9 opti
   );
   assert.deepEqual(summarizeSteps(singleCustomLarge), [
     ...Array.from({ length: 9 }, () => ({ kind: "bytes", bytes: [0x1b, 0x5b, 0x42], delayAfterMs: 25 })),
-    { kind: "bytes", bytes: [0x0d], delayAfterMs: 130 },
-    { kind: "text", text: "other", delayAfterMs: 80 },
-    { kind: "bytes", bytes: [0x0d], delayAfterMs: 90 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
+    { kind: "text", text: "other", delayAfterMs: 100 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
   ]);
 
   // Multi-select (<9): toggles selected indices in order then Enter.
@@ -257,9 +257,9 @@ test("buildAgyAskKeySteps encodes single-select, multi-select, write-in, >9 opti
     // Move from cursor=9 to write-in at index 11 (2 Downs), Enter, text, Enter
     { kind: "bytes", bytes: [0x1b, 0x5b, 0x42], delayAfterMs: 25 },
     { kind: "bytes", bytes: [0x1b, 0x5b, 0x42], delayAfterMs: 25 },
-    { kind: "bytes", bytes: [0x0d], delayAfterMs: 130 },
-    { kind: "text", text: "extra", delayAfterMs: 80 },
-    { kind: "bytes", bytes: [0x0d], delayAfterMs: 90 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
+    { kind: "text", text: "extra", delayAfterMs: 100 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
   ]);
 
   // Mixed multi-question (single + skipped + multi with custom).
@@ -279,9 +279,50 @@ test("buildAgyAskKeySteps encodes single-select, multi-select, write-in, >9 opti
     { kind: "bytes", bytes: [0x31], delayAfterMs: 85 },
     { kind: "bytes", bytes: [0x1b], delayAfterMs: 90 },
     { kind: "bytes", bytes: [0x32], delayAfterMs: 45 },
-    { kind: "bytes", bytes: [0x33], delayAfterMs: 130 },
-    { kind: "text", text: "more", delayAfterMs: 80 },
-    { kind: "bytes", bytes: [0x0d], delayAfterMs: 90 },
+    { kind: "bytes", bytes: [0x33], delayAfterMs: 150 },
+    { kind: "text", text: "more", delayAfterMs: 100 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
+  ]);
+
+  // First question manual custom input followed by subsequent option selections / skips.
+  const firstCustomThenOptions = buildAgyAskKeySteps(
+    [
+      { options: ["CLI 参数", "配置文件"], isMultiSelect: false },
+      { options: ["仅创建在 ~/.nova/skills/sql-picker", "同步到仓库"], isMultiSelect: false },
+      { options: ["(Recommended) 查 CLS refer 字段", "精确匹配"], isMultiSelect: false },
+    ],
+    [
+      { selectedIndices: [], customText: "  看看skill的规范是用什么  " },
+      { selectedIndices: [0], customText: "" },
+      { selectedIndices: [0], customText: "" },
+    ],
+  );
+  assert.deepEqual(summarizeSteps(firstCustomThenOptions), [
+    { kind: "bytes", bytes: [0x33], delayAfterMs: 150 },
+    { kind: "text", text: "看看skill的规范是用什么", delayAfterMs: 100 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
+    { kind: "bytes", bytes: [0x31], delayAfterMs: 85 },
+    { kind: "bytes", bytes: [0x31], delayAfterMs: 85 },
+  ]);
+
+  const firstCustomOnlyRestSkipped = buildAgyAskKeySteps(
+    [
+      { options: ["Opt1", "Opt2"], isMultiSelect: false },
+      { options: ["Q2A", "Q2B"], isMultiSelect: false },
+      { options: ["Q3A", "Q3B"], isMultiSelect: false },
+    ],
+    [
+      { selectedIndices: [], customText: "自定义第一题" },
+      { selectedIndices: [], customText: "", skipped: true },
+      { selectedIndices: [1], customText: "" },
+    ],
+  );
+  assert.deepEqual(summarizeSteps(firstCustomOnlyRestSkipped), [
+    { kind: "bytes", bytes: [0x33], delayAfterMs: 150 },
+    { kind: "text", text: "自定义第一题", delayAfterMs: 100 },
+    { kind: "bytes", bytes: [0x0d], delayAfterMs: 150 },
+    { kind: "bytes", bytes: [0x1b], delayAfterMs: 90 },
+    { kind: "bytes", bytes: [0x32], delayAfterMs: 85 },
   ]);
 
   // Skip steps use ESC with >= 80ms delay between steps.

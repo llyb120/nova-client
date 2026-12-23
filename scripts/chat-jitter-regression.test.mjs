@@ -184,6 +184,11 @@ render(() => {
                 lastScrollTop = top;
               }}
               onBrowseDetail={() => setStick(false)}
+              renderTurnBeforeConclusion={(_group, idx) => (
+                <Show when={mode() === "cli" && idx === groups().length - 1}>
+                  <div class="cli-turn-extras cli-turn-asks-before" data-slot-rev={cliSlotRev()}>before-ask</div>
+                </Show>
+              )}
               renderTurnExtras={(_group, idx) => (
                 <Show when={mode() === "cli" && idx === groups().length - 1}>
                   <div class="cli-turn-extras" data-extra-rev={cliSlotRev()}>after-extra</div>
@@ -535,9 +540,9 @@ try {
   assert.equal(pullBacks.length, 0, `Downward wheel after session switch triggered scrollTop writes: ${JSON.stringify(pullBacks)}`);
   assert.ok(wheelAfterSwitch.stats.top >= afterReconcile.top - 0.01, `Downward wheel after session switch moved backward: ${afterReconcile.top} -> ${wheelAfterSwitch.stats.top}`);
 
-  // 9. CLI worldline: extra slot must keep DOM identity across props.groups updates,
-  //    unchanged-height updates while wheeling down to bottom must not force redundant
-  //    scrollTop writes, and row height changes must never trigger ResizeObserver loops.
+  // 9. CLI worldline: extra slots (beforeConclusion / extra) must keep DOM identity across
+  //    props.groups updates, unchanged-height updates while wheeling down to bottom must not
+  //    force redundant scrollTop writes, and row height changes must never trigger ResizeObserver loops.
   await page.evaluate(() => {
     window.__jitter.setMode('cli');
     window.__jitter.switchThread('t3-cli', 22);
@@ -546,7 +551,8 @@ try {
   await page.evaluate(() => {
     const host = document.querySelector('.html-transcript');
     host.scrollTop = Math.max(0, host.scrollHeight - host.clientHeight - 360);
-    window.__cliExtraEl = document.querySelector('.cli-turn-extras');
+    window.__cliBeforeEl = document.querySelector('.cli-turn-asks-before');
+    window.__cliExtraEl = document.querySelector('.cli-turn-extras:not(.cli-turn-asks-before)');
     window.__switchEvents.length = 0;
   });
   await settle();
@@ -562,12 +568,14 @@ try {
   }
   await settle();
   const cliBottom = await page.evaluate(() => ({
-    sameExtra: !!window.__cliExtraEl && document.querySelector('.cli-turn-extras') === window.__cliExtraEl,
+    sameBefore: !!window.__cliBeforeEl && document.querySelector('.cli-turn-asks-before') === window.__cliBeforeEl,
+    sameExtra: !!window.__cliExtraEl && document.querySelector('.cli-turn-extras:not(.cli-turn-asks-before)') === window.__cliExtraEl,
     sets: window.__switchEvents.filter(e => e.type === 'set'),
     scrolls: window.__switchEvents.filter(e => e.type === 'scroll'),
     stats: window.__jitter.stats(),
     roLoops: window.__roLoopErrors.slice(),
   }));
+  assert.equal(cliBottom.sameBefore, true, 'CLI renderTurnBeforeConclusion tore down DOM during group updates');
   assert.equal(cliBottom.sameExtra, true, 'CLI renderTurnExtras tore down DOM during group updates');
   assert.equal(cliBottom.sets.length, 0, `Unchanged-height CLI updates at bottom triggered redundant scrollTop writes: ${JSON.stringify(cliBottom.sets)}`);
   for (let i = 1; i < cliBottom.scrolls.length; i++) {

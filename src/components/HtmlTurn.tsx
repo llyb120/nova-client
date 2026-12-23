@@ -30,6 +30,7 @@ type HtmlTurnProps = {
   onReturnToCurrent: () => void;
   loadItems?: (ids: number[]) => Promise<void>;
   onHistoryLoadSettled?: () => void;
+  beforeConclusion?: JSX.Element;
   extra?: JSX.Element;
 };
 type DetailProps = {
@@ -126,6 +127,7 @@ export function HtmlTurn(props: HtmlTurnProps) {
           <HtmlProcess items={body().process} live={active()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
         </div>
       </Show>
+      {props.beforeConclusion}
       <HtmlItems items={body().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
       {props.extra}
     </Show>

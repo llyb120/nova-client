@@ -1729,8 +1729,21 @@ export async function sendTerminalKeySteps(
       if (!ready()) return false;
       const delayMs = step.delayAfterMs ?? 0;
       if (delayMs > 0 && i < steps.length - 1) {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, delayMs));
-        if (!ready()) return false;
+        const needsSettle =
+          tab.lastOutputAt > 0 &&
+          ((step.kind === "text" && step.text.length > 0) || delayMs >= 140);
+        if (needsSettle) {
+          const settled = await waitForTerminalIdleSettle(tab, {
+            minDelayMs: delayMs,
+            quietMs: 55,
+            maxWaitMs: Math.max(450, delayMs),
+            isCancelled: () => !ready(),
+          });
+          if (!settled || !ready()) return false;
+        } else {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, delayMs));
+          if (!ready()) return false;
+        }
       }
     }
     return ready();

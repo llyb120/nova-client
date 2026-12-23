@@ -6,6 +6,7 @@ import {
 import type { Group } from "./components/TurnGroup";
 import type { AgyAgentPhase } from "./components/TerminalAgyConversation";
 import type {
+  AgyAskBlock,
   AgyProcessItem,
   AgyTurn,
   AssistantItem,
@@ -358,4 +359,42 @@ export function cliTurnsToGroups(
     return built;
   });
   return allReused ? prev : result;
+}
+
+/**
+ * 按时间序切分同一轮内的 `ask_question` 卡片：
+ * - 已完成（已回答 / 已取消）且不晚于本轮最新回复步骤的卡片归入 `beforeConclusion`，
+ *   保证用户作答后 CLI 继续生成的结论始终展示在提问卡片下方，避免被卡片遮挡在底部之上；
+ * - 仍待回答（`pending`）或晚于最后一条回复步骤触发的卡片归入 `afterConclusion`，固定在轮次最底部。
+ */
+export function partitionCliTurnAsks(
+  turn: Pick<AgyTurn, "asks" | "responses" | "response"> | undefined,
+): {
+  beforeConclusion: AgyAskBlock[];
+  afterConclusion: AgyAskBlock[];
+} {
+  const asks = turn?.asks ?? [];
+  if (asks.length === 0) {
+    return { beforeConclusion: [], afterConclusion: [] };
+  }
+  const nonEmptyResponses = (turn?.responses ?? []).filter((r) => !!r.text?.trim());
+  const maxResponseStep =
+    nonEmptyResponses.length > 0
+      ? nonEmptyResponses.reduce((max, r) => (r.stepIndex > max ? r.stepIndex : max), -Infinity)
+      : turn?.response?.trim()
+        ? Infinity
+        : null;
+  const beforeConclusion: AgyAskBlock[] = [];
+  const afterConclusion: AgyAskBlock[] = [];
+  for (const ask of asks) {
+    if (
+      ask.status !== "pending" &&
+      (maxResponseStep === null || ask.stepIndex <= maxResponseStep)
+    ) {
+      beforeConclusion.push(ask);
+    } else {
+      afterConclusion.push(ask);
+    }
+  }
+  return { beforeConclusion, afterConclusion };
 }
