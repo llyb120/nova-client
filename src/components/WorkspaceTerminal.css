@@ -65,11 +65,11 @@
   color-scheme:dark;
 }
 :root[data-theme="fate-jeanne"] .workspace-terminal-surface {
-  --term-bg:#fcfbf7; --term-surface-bg:rgba(252, 251, 247, 0.94); --term-fg:#28354a; --term-ime-bg:#eeeae0;
+  --term-bg:#f4f6f9; --term-surface-bg:rgba(244, 246, 249, 0.94); --term-fg:#293951; --term-ime-bg:#e5ebf3;
   color-scheme:light;
 }
 :root[data-theme="fate-jeanne-alter"] .workspace-terminal-surface {
-  --term-bg:#0c0d12; --term-surface-bg:rgba(12, 13, 18, 0.94); --term-fg:#edeef6; --term-ime-bg:#262936;
+  --term-bg:#1b1b23; --term-surface-bg:rgba(27, 27, 35, 0.94); --term-fg:#e1dfe6; --term-ime-bg:#36313e;
   color-scheme:dark;
 }
 :root[data-theme="fate-saber"] .workspace-terminal-surface {

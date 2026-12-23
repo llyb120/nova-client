@@ -1895,6 +1895,9 @@ async function testMobileFate(browser) {
     await page.locator('.fate-home[data-scene="jeanne-alter"]').waitFor();
     for (const [width, height] of [[844, 390], [320, 568]]) {
       await page.setViewportSize({ width, height });
+      // The Starlink resize handler applies visualViewport.height on the next frame.
+      // Hit-test only once the composer has moved into the new viewport.
+      await page.waitForFunction(h => document.documentElement.style.getPropertyValue("--app-height") === h + "px", height);
       await checkHome();
     }
     await page.locator(".jeanne-menu summary").tap();
