@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
-import { checkJeanneBattle } from './jeanne-battle.mjs';
+import { checkJeanneBattle, checkJeanneWind } from './jeanne-battle.mjs';
 
 const name = `theme-series-${process.pid}`;
 const output = process.env.TEST_OUTPUT_DIR;
@@ -345,6 +345,11 @@ try {
     const choice = page.getByRole('button',{name:'Ruler/Avenger',exact:true});
     await choice.click();
     await checkPhase('fate-jeanne','light');
+    await checkJeanneWind(page);
+    await page.locator('.fate-expand').click();
+    assert.equal(await page.locator('.jeanne-wind.ready').count(), 0);
+    await page.keyboard.press('Escape');
+    await page.locator('.jeanne-wind.ready').waitFor();
     assert.ok(!fateArt.has('night.webp') && !fateArt.has('ruler.webp') && !fateArt.has('avenger.webp'));
     await shot('jeanne-light');
     await moon.click();
@@ -353,6 +358,7 @@ try {
     assert.ok(!fateArt.has('ruler.webp'));
     await page.keyboard.press('Escape');
     await duel.waitFor({state:'hidden'});
+    await checkJeanneWind(page);
     assert.equal(await input.inputValue(),'双旗之下');
     await input.fill('');
     await shot('jeanne-dark');
@@ -372,6 +378,7 @@ try {
     await sun.click();
     await checkPhase('fate-jeanne','light');
     assert.ok(await duel.isHidden() && !fateArt.has('ruler.webp'));
+    assert.equal(await page.locator('.jeanne-wind.ready').count(), 0);
     await page.emulateMedia({reducedMotion:'no-preference'});
     await page.locator('.fate-home[data-motion="on"]').waitFor();
     await moon.click();
@@ -379,6 +386,7 @@ try {
     await sun.click();
     await checkJeanneBattle(page, 'ruler');
     await duel.waitFor({state:'hidden'});
+    await page.locator('.jeanne-wind.ready').waitFor();
     assert.equal(await duel.locator('img').getAttribute('src'),null);
     assert.equal(await duel.evaluate(el=>el.getAnimations({subtree:true}).length),0);
     assert.equal(await duel.locator('canvas').evaluate(el=>el.width),0);
