@@ -247,6 +247,52 @@ try {
   await page.waitForFunction(async () => !!(await import("/src/store.ts")).state.currentId);
   await layoutSettled();
   assert.ok(Math.abs((await getPos()).gap) < 2, "following the latest message should survive opening a tab");
+
+  // Already in split mode: opening a different task (which commits bot.selected) must keep keyed DOM nodes
+  // and never shift Bot's own scrollbar, whether scrolled up or pinned at the bottom.
+  const latestTaskId = await page.evaluate(async () => (await import("/src/store.ts")).state.currentId);
+  assert.notEqual(latestTaskId, first.id);
+  await openLink.evaluate(b => b.scrollIntoView({ block: "center" }));
+  await layoutSettled();
+  const beforeSplitScrolled = await getPos();
+  await openLink.evaluate(b => { window.__botOpenBtnRef = b; });
+  await openLink.click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, first.id);
+  await layoutSettled();
+  const afterSplitScrolled = await getPos();
+  const preservedBtn = await openLink.evaluate(b => b === window.__botOpenBtnRef);
+  assert.equal(preservedBtn, true, "selecting another task must not tear down message row DOM nodes");
+  assert.ok(
+    Math.abs(afterSplitScrolled.top - beforeSplitScrolled.top) <= 1 && Math.abs(afterSplitScrolled.offset - beforeSplitScrolled.offset) <= 1,
+    "split-mode work switch shifted scrolled Bot history " + JSON.stringify({ beforeSplitScrolled, afterSplitScrolled }),
+  );
+  await page.getByRole("button", { name: "回到底部" }).click();
+  await layoutSettled();
+  const beforeSplitBottom = await getPos();
+  await tracker.getByRole("button", { name: "打开最新工作会话" }).click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, latestTaskId);
+  await layoutSettled();
+  const afterSplitBottom = await getPos();
+  assert.ok(
+    Math.abs(afterSplitBottom.gap) < 2 && Math.abs(afterSplitBottom.top - beforeSplitBottom.top) <= 1,
+    "split-mode work switch at bottom shifted Bot history " + JSON.stringify({ beforeSplitBottom, afterSplitBottom }),
+  );
+
+  // Full-stage at bottom: switching bot.selected while opening another task must never clamp scrollTop to 0
+  // or trigger older() pagination.
+  await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
+  await layoutSettled();
+  const rowsBeforeFullSelect = await history.locator("[data-line-id]").count();
+  await tracker.getByRole("button", { name: "全部事项" }).click();
+  await tracker.locator(".bot-track-row").nth(1).click();
+  await tracker.locator(".bot-open-work").first().click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, first.id);
+  await layoutSettled();
+  const afterFullSelect = await getPos();
+  const rowsAfterFullSelect = await history.locator("[data-line-id]").count();
+  assert.ok(Math.abs(afterFullSelect.gap) < 2, "full-stage bottom open shifted off bottom " + JSON.stringify(afterFullSelect));
+  assert.equal(rowsAfterFullSelect, rowsBeforeFullSelect, "opening a different task must not falsely trigger older() history pagination");
+
   await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
   console.log("PASS work tab opens on the clicked line, round trips and preserves bottom following");
 

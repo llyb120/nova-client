@@ -657,14 +657,18 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     return Promise.allSettled(tasks).then(() => {});
   };
 
+  let turnsThreadId = untrack(() => props.threadId);
   createEffect(
     () => [props.threadId, cliConversationId(), isCliSession()] as const,
     ([tid, , cli]) => {
+      const switched = tid !== turnsThreadId;
+      turnsThreadId = tid;
       if (!cli) {
         setAgyTurns([]);
         setTurnsLoadedThreadId(null);
         return;
       }
+      if (switched) setAgyTurns([]);
       refreshCliTurns(tid);
     },
   );
@@ -1899,21 +1903,21 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                         <div class="cli-turn-extras">
                           <Show when={asks().length > 0}>
                             <div class="terminal-agy-asks">
-                              <For each={asks()}>
+                              <For each={asks()} keyed={(ask) => ask.id}>
                                 {(ask) => (
                                   <TerminalAgyAskCard
-                                    ask={ask}
+                                    ask={ask()}
                                     cliLabel={cliDisplayName()}
                                     interactive={
                                       (isAgySession() || isCodexSession()) &&
-                                      ask.status === "pending" &&
-                                      activePendingAsk()?.id === ask.id &&
+                                      ask().status === "pending" &&
+                                      activePendingAsk()?.id === ask().id &&
                                       terminalReady() &&
                                       agyPhase() !== "idle" &&
                                       agyPhase() !== "error"
                                     }
-                                    submitting={threadScopedAskId(submittingAskKey()) === ask.id}
-                                    touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask.id}
+                                    submitting={threadScopedAskId(submittingAskKey()) === ask().id}
+                                    touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask().id}
                                     terminalReady={terminalReady()}
                                     agyPhase={agyPhase()}
                                     onSubmit={handleSubmitAsk}

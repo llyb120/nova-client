@@ -69,6 +69,7 @@ const [groups, setGroups] = createSignal(mkGroups(20));
 const [running, setRunning] = createSignal(false);
 const [stick, setStick] = createSignal(true);
 const [showPanel, setShowPanel] = createSignal(false);
+const [cliSlotRev, setCliSlotRev] = createSignal(0);
 let handle;
 let lastScrollTop = 0;
 let userScrollEvents = 0;
@@ -76,6 +77,22 @@ let userScrollEvents = 0;
 window.__jitter = {
   setMode,
   setShowPanel,
+  bumpCliSlotRev() { setCliSlotRev(v => v + 1); },
+  pushFoldedToolToLast() {
+    setGroups(prev => {
+      const next = prev.slice();
+      const last = next[next.length - 1];
+      const nextId = 90000 + last.body.length;
+      next[next.length - 1] = {
+        ...last,
+        body: [
+          { type: 'tool', id: nextId, ts: Date.now(), toolCallId: 'tool-' + nextId, title: 'step ' + nextId, kind: 'read', status: 'completed', content: [], locations: [] },
+          ...last.body,
+        ],
+      };
+      return next;
+    });
+  },
   resetUserScrollCount() { userScrollEvents = 0; },
   userScrollCount() { return userScrollEvents; },
   switchThread(nextId, count = 24) {
@@ -167,6 +184,11 @@ render(() => {
                 lastScrollTop = top;
               }}
               onBrowseDetail={() => setStick(false)}
+              renderTurnExtras={(_group, idx) => (
+                <Show when={mode() === "cli" && idx === groups().length - 1}>
+                  <div class="cli-turn-extras" data-extra-rev={cliSlotRev()}>after-extra</div>
+                </Show>
+              )}
             />
           </div>
           <footer class="chat-foot">
@@ -253,6 +275,10 @@ try {
   page.on('pageerror', e => errors.push(e.message));
   await page.addInitScript(() => {
     window.__TAURI_INTERNALS__ = { invoke: async () => null, transformCallback: () => 0, convertFileSrc: (p) => p };
+    window.__roLoopErrors = [];
+    window.addEventListener('error', (ev) => {
+      if (String(ev.message).includes('ResizeObserver')) window.__roLoopErrors.push(ev.message);
+    });
   });
   await page.route('**/*', route => new URL(route.request().url()).origin === `http://127.0.0.1:${port}` ? route.continue() : route.abort());
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
@@ -509,8 +535,49 @@ try {
   assert.equal(pullBacks.length, 0, `Downward wheel after session switch triggered scrollTop writes: ${JSON.stringify(pullBacks)}`);
   assert.ok(wheelAfterSwitch.stats.top >= afterReconcile.top - 0.01, `Downward wheel after session switch moved backward: ${afterReconcile.top} -> ${wheelAfterSwitch.stats.top}`);
 
+  // 9. CLI worldline: extra slot must keep DOM identity across props.groups updates,
+  //    unchanged-height updates while wheeling down to bottom must not force redundant
+  //    scrollTop writes, and row height changes must never trigger ResizeObserver loops.
+  await page.evaluate(() => {
+    window.__jitter.setMode('cli');
+    window.__jitter.switchThread('t3-cli', 22);
+  });
+  await settle();
+  await page.evaluate(() => {
+    const host = document.querySelector('.html-transcript');
+    host.scrollTop = Math.max(0, host.scrollHeight - host.clientHeight - 360);
+    window.__cliExtraEl = document.querySelector('.cli-turn-extras');
+    window.__switchEvents.length = 0;
+  });
+  await settle();
+  await page.mouse.move(560, 320);
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(25);
+    await page.evaluate(() => {
+      window.__jitter.pushFoldedToolToLast();
+      window.__jitter.bumpCliSlotRev();
+    });
+    await page.waitForTimeout(25);
+  }
+  await settle();
+  const cliBottom = await page.evaluate(() => ({
+    sameExtra: !!window.__cliExtraEl && document.querySelector('.cli-turn-extras') === window.__cliExtraEl,
+    sets: window.__switchEvents.filter(e => e.type === 'set'),
+    scrolls: window.__switchEvents.filter(e => e.type === 'scroll'),
+    stats: window.__jitter.stats(),
+    roLoops: window.__roLoopErrors.slice(),
+  }));
+  assert.equal(cliBottom.sameExtra, true, 'CLI renderTurnExtras tore down DOM during group updates');
+  assert.equal(cliBottom.sets.length, 0, `Unchanged-height CLI updates at bottom triggered redundant scrollTop writes: ${JSON.stringify(cliBottom.sets)}`);
+  for (let i = 1; i < cliBottom.scrolls.length; i++) {
+    assert.ok(cliBottom.scrolls[i].top >= cliBottom.scrolls[i - 1].top - 0.01, `CLI bottom wheel reversed scrollTop: ${cliBottom.scrolls[i - 1].top} -> ${cliBottom.scrolls[i].top}`);
+  }
+  assert.equal(cliBottom.stats.isAtBottom, true, 'CLI bottom wheel did not land at bottom');
+  assert.deepEqual(cliBottom.roLoops, [], `ResizeObserver loop errors occurred: ${JSON.stringify(cliBottom.roLoops)}`);
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity & zero RO loops)');
 } finally {
   await browser.close();
   server.close();

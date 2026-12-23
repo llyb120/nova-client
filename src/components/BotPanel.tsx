@@ -1143,16 +1143,16 @@ function DotRightSidebar(props: {
 
           <Show when={matterPermissions().length > 0}>
             <div class="bot-matter-attention-box">
-              <For each={matterPermissions()}>{p =>
+              <For each={matterPermissions()} keyed={p => p.requestKey}>{p =>
                 <div class="bot-matter-perm-item">
-                  <strong>需要审批 · {p.toolCall?.title || "执行操作"}</strong>
+                  <strong>需要审批 · {p().toolCall?.title || "执行操作"}</strong>
                   <div class="bot-row bot-approval-actions">
-                    <For each={p.options}>{opt =>
+                    <For each={p().options} keyed={opt => opt.optionId}>{opt =>
                       <button
                         type="button"
-                        class={["bot-approval-btn", opt.kind.startsWith("allow") ? "allow" : opt.kind.startsWith("reject") ? "reject" : ""]}
-                        onClick={() => void respondBotApproval(props.bot.id, p.requestKey, opt.optionId).catch(notifyError)}
-                      >{opt.name}</button>
+                        class={["bot-approval-btn", opt().kind.startsWith("allow") ? "allow" : opt().kind.startsWith("reject") ? "reject" : ""]}
+                        onClick={() => void respondBotApproval(props.bot.id, p().requestKey, opt().optionId).catch(notifyError)}
+                      >{opt().name}</button>
                     }</For>
                   </div>
                 </div>
@@ -1162,16 +1162,16 @@ function DotRightSidebar(props: {
 
           <Show when={matterQuestions().length > 0}>
             <div class="bot-matter-attention-box">
-              <For each={matterQuestions()}>{q =>
+              <For each={matterQuestions()} keyed={q => q.id}>{q =>
                 <button
                   type="button"
                   class="bot-matter-ask-cta"
                   onClick={() => props.onReply({
-                    kind: "message", id: q.id, role: q.role, snippet: q.text.slice(0, 100), task: q.topicTask,
+                    kind: "message", id: q().id, role: q().role, snippet: q().text.slice(0, 100), task: q().topicTask,
                   })}
                 >
                   <span class="bot-attention-tag">需要关注</span>
-                  <strong>{q.text}</strong>
+                  <strong>{q().text}</strong>
                   <small>点击在左侧回复 →</small>
                 </button>
               }</For>
@@ -1199,31 +1199,35 @@ function DotRightSidebar(props: {
             </li>
 
             {/* One crisp milestone per dispatched or waiting step in the task chain */}
-            <For each={visibleSteps()}>{step => {
-              const isRunning = () => active(step);
-              const isQueued = () => queued(step);
-              const showClock = () => isQueued() || step.phase === "syncing" || step.phase === "corrected";
+            <For each={visibleSteps()} keyed={step => `${step.id}:${step.started}`}>{step => {
+              const isRunning = () => active(step());
+              const isQueued = () => queued(step());
+              const showClock = () => isQueued() || step().phase === "syncing" || step().phase === "corrected";
               const isAttention = () =>
-                (step.phase === "waiting" && !step.answeredBy)
-                || !!step.approval
-                || waiting().includes(step.id)
-                || state.permissions.some(p => p.threadId === step.id);
-              const isError = () => step.phase === "failed" || step.phase === "interrupted";
-              const isCancelled = () => step.phase === "cancelled";
+                (step().phase === "waiting" && !step().answeredBy)
+                || !!step().approval
+                || waiting().includes(step().id)
+                || state.permissions.some(p => p.threadId === step().id);
+              const isError = () => step().phase === "failed" || step().phase === "interrupted";
+              const isCancelled = () => step().phase === "cancelled";
               const stepHeading = () => {
-                const raw = (step.stepTitle || step.title || "").trim();
+                const s = step();
+                const raw = (s.stepTitle || s.title || "").trim();
                 if (raw && raw !== matter().title) return raw;
-                if (orderedSteps().length === 1) return isRunning() ? "正在独立会话中执行" : workStatusLabel(step);
-                return raw || workStatusLabel(step);
+                if (orderedSteps().length === 1) return isRunning() ? "正在独立会话中执行" : workStatusLabel(s);
+                return raw || workStatusLabel(s);
               };
               const detailText = () => {
-                const text = taskSummaryText(step);
+                const text = taskSummaryText(step());
                 return text && text !== stepHeading() ? text.slice(0, 260) : "";
               };
-              const stepTime = () => Math.max(
-                taskActivityTime(step),
-                step.linked ? (threadUpdatedAt().get(step.id) ?? 0) : 0,
-              );
+              const stepTime = () => {
+                const s = step();
+                return Math.max(
+                  taskActivityTime(s),
+                  s.linked ? (threadUpdatedAt().get(s.id) ?? 0) : 0,
+                );
+              };
               return (
                 <li
                   class={{
@@ -1255,21 +1259,21 @@ function DotRightSidebar(props: {
                     <time datetime={new Date(stepTime()).toISOString()}>
                       {formatTimelineTime(stepTime())}
                     </time>
-                    <Show when={requestedModel(step)}>
-                      <span class="bot-track-model-tag">{requestedModel(step)}</span>
+                    <Show when={requestedModel(step())}>
+                      <span class="bot-track-model-tag">{requestedModel(step())}</span>
                     </Show>
                     <Show when={isQueued()}>
                       <button
                         type="button"
                         class="bot-cancel-wait"
-                        onClick={() => void cancelQueuedTask(props.bot.id, step.id).catch(notifyError)}
+                        onClick={() => void cancelQueuedTask(props.bot.id, step().id).catch(notifyError)}
                       >取消等待</button>
                     </Show>
-                    <Show when={step.linked}>
+                    <Show when={step().linked}>
                       <button
                         type="button"
                         class="bot-open-work"
-                        onClick={() => openTask(step)}
+                        onClick={() => openTask(step())}
                       >打开工作会话 ↗</button>
                     </Show>
                   </div>
@@ -1377,13 +1381,13 @@ function DotRightSidebar(props: {
                 {/* Active incoming / queued Bot turns */}
                 <Show when={incoming().length > 0}>
                   <section class="bot-incoming" aria-label="已收到的消息">
-                    <For each={incoming()}>{item =>
+                    <For each={incoming()} keyed={item => item.id}>{item =>
                       <div class="bot-incoming-card">
                         <div class="bot-incoming-body">
-                          <strong>{item.text}</strong>
-                          <small>{item.id === props.bot.pending ? getBotLive(props.bot.id)?.phase || "已收到，正在处理" : "已收到，等待处理"}</small>
+                          <strong>{item().text}</strong>
+                          <small>{item().id === props.bot.pending ? getBotLive(props.bot.id)?.phase || "已收到，正在处理" : "已收到，等待处理"}</small>
                         </div>
-                        <Show when={item.id === props.bot.pending}>
+                        <Show when={item().id === props.bot.pending}>
                           <button type="button" aria-label="停止处理当前消息" onClick={() => void stopBotTurn(props.bot.id).catch(notifyError)}>停止</button>
                         </Show>
                       </div>
@@ -1395,26 +1399,28 @@ function DotRightSidebar(props: {
                 <Show when={standaloneQuestions().length > 0}>
                   <div class="bot-date-group">
                     <div class="bot-date-heading">待你确认</div>
-                    <For each={standaloneQuestions()}>{q =>
+                    <For each={standaloneQuestions()} keyed={q => q.id}>{q =>
                       <button
                         type="button"
                         class="bot-matter-row bot-track-row is-standalone-ask"
                         data-work-status="attention"
                         onClick={() => props.onReply({
-                          kind: "message", id: q.id, role: q.role, snippet: q.text.slice(0, 100), task: q.topicTask,
+                          kind: "message", id: q().id, role: q().role, snippet: q().text.slice(0, 100), task: q().topicTask,
                         })}
                       >
                         <span class="bot-matter-thumb is-attention" aria-hidden="true">!</span>
                         <div class="bot-matter-info">
                           <div class="bot-matter-top">
-                            <strong class="bot-matter-title">{q.text}</strong>
-                            <Show when={q.at && formatMatterTime(q.at)}>
-                              <time
-                                class="bot-matter-time"
-                                datetime={new Date(q.at!).toISOString()}
-                                title={formatMatterFullTime(q.at!)}
-                              >{formatMatterTime(q.at!)}</time>
-                            </Show>
+                            <strong class="bot-matter-title">{q().text}</strong>
+                            <Show when={q().at}>{at =>
+                              <Show when={formatMatterTime(at())}>{label =>
+                                <time
+                                  class="bot-matter-time"
+                                  datetime={new Date(at()).toISOString()}
+                                  title={formatMatterFullTime(at())}
+                                >{label()}</time>
+                              }</Show>
+                            }</Show>
                           </div>
                           <div class="bot-matter-sub">
                             <span class="bot-matter-status is-attention">需要关注</span>
@@ -1427,7 +1433,7 @@ function DotRightSidebar(props: {
                 </Show>
 
                 {/* Date-grouped Matters List (今天 / 昨天 / 更早) */}
-                <For each={groupedMatters()} fallback={
+                <For each={groupedMatters()} keyed={group => group.label} fallback={
                   <Show when={incoming().length === 0 && standaloneQuestions().length === 0}>
                     <div class="bot-sidebar-empty">
                       <strong>{matters().length > 0 ? "没有匹配的事项" : "暂无事项"}</strong>
@@ -1436,21 +1442,22 @@ function DotRightSidebar(props: {
                   </Show>
                 }>{group =>
                   <section class="bot-date-group">
-                    <div class="bot-date-heading">{group.label}</div>
-                    <For each={group.items}>{item => {
-                      const { matter, latestAt } = item;
-                      const st = () => resolveMatterStatus(props.bot, matter.tasks);
-                      const latest = () => latestMatterTask(matter.tasks, threadUpdatedAt());
+                    <div class="bot-date-heading">{group().label}</div>
+                    <For each={group().items} keyed={item => item.matter.id}>{item => {
+                      const matter = () => item().matter;
+                      const latestAt = () => item().latestAt;
+                      const st = () => resolveMatterStatus(props.bot, matter().tasks);
+                      const latest = () => latestMatterTask(matter().tasks, threadUpdatedAt());
                       const summary = () => taskSummaryText(latest());
-                      const timeText = () => formatMatterTime(latestAt);
-                      const fullTimeText = () => formatMatterFullTime(latestAt);
+                      const timeText = () => formatMatterTime(latestAt());
+                      const fullTimeText = () => formatMatterFullTime(latestAt());
                       return (
                         <button
                           type="button"
                           class="bot-matter-row bot-track-row"
-                          data-matter-id={matter.id}
+                          data-matter-id={matter().id}
                           data-work-status={st().kind}
-                          onClick={() => props.onSelectMatter(matter.id)}
+                          onClick={() => props.onSelectMatter(matter().id)}
                         >
                           <span class={["bot-matter-thumb", "is-" + st().kind]} aria-hidden="true">
                             <Show when={st().kind === "running"}><span class="bot-thumb-spinner" /></Show>
@@ -1459,17 +1466,17 @@ function DotRightSidebar(props: {
                             <Show when={st().kind === "corrected"}><IconFolder size={18} /></Show>
                             <Show when={st().kind === "done"}><IconCheck size={14} /></Show>
                             <Show when={st().kind === "cancelled"}><IconX size={13} /></Show>
-                            <Show when={matter.tasks.length > 1}>
-                              <span class="bot-thumb-count">{matter.tasks.length}</span>
+                            <Show when={matter().tasks.length > 1}>
+                              <span class="bot-thumb-count">{matter().tasks.length}</span>
                             </Show>
                           </span>
                           <div class="bot-matter-info">
                             <div class="bot-matter-top">
-                              <strong class="bot-matter-title">{matter.title}</strong>
+                              <strong class="bot-matter-title">{matter().title}</strong>
                               <Show when={timeText()}>
                                 <time
                                   class="bot-matter-time"
-                                  datetime={new Date(latestAt).toISOString()}
+                                  datetime={new Date(latestAt()).toISOString()}
                                   title={fullTimeText()}
                                 >{timeText()}</time>
                               </Show>
@@ -1723,12 +1730,13 @@ function Conversation(props: {
   let bottomClientHeight = -1;
   // Opening a work tab can shrink the chat from full stage to a narrow
   // column. Anchor a message (or the actual link inside a long message)
-  // rather than a pixel count in the old layout. Selection can rebuild
-  // the rows while the tab opens, so never hold a DOM node across the await.
-  let reading: { line: string; offset: number; width: number; link?: string } | undefined;
-  const rememberReading = (link?: HTMLElement) => {
-    reading = undefined;
-    if (stick || !history.clientHeight) return;
+  // rather than a pixel count in the old layout. Keep stable keyed rows so
+  // selection updates never tear down DOM nodes or clamp scrollTop.
+  type ReadingAnchor = { line: string; offset: number; width: number; link?: string };
+  let reading: ReadingAnchor | undefined;
+  let clickedAnchor: ReadingAnchor | undefined;
+  const captureAnchor = (link?: HTMLElement): ReadingAnchor | undefined => {
+    if (!history?.clientHeight) return;
     const top = history.getBoundingClientRect().top;
     let row = link?.closest<HTMLElement>("[data-line-id]");
     if (!row) {
@@ -1744,10 +1752,21 @@ function Conversation(props: {
       row = children[lo] as HTMLElement | undefined;
     }
     const line = row?.dataset.lineId;
-    if (line && row) reading = {
+    if (!line || !row) return;
+    return {
       line, width: history.clientWidth, offset: (link ?? row).getBoundingClientRect().top - top,
       link: link?.dataset.openThread,
     };
+  };
+  const rememberReading = (link?: HTMLElement) => {
+    reading = undefined;
+    clickedAnchor = undefined;
+    if (!history?.clientHeight) return;
+    if (stick) {
+      if (link) clickedAnchor = captureAnchor(link);
+      return;
+    }
+    reading = captureAnchor(link);
   };
   const restoreReading = () => {
     if (!reading || !history.clientHeight) return;
@@ -1765,8 +1784,9 @@ function Conversation(props: {
     const target = reading.link ? row.querySelector(`[data-open-thread="${CSS.escape(reading.link)}"]`) ?? row : row;
     const delta = target.getBoundingClientRect().top - history.getBoundingClientRect().top - reading.offset;
     if (Math.abs(delta) > 0.5) {
+      const before = history.scrollTop;
       history.scrollTop += delta;
-      expectedScrollTop = history.scrollTop;
+      if (history.scrollTop !== before) expectedScrollTop = history.scrollTop;
     }
     lastScrollTop = history.scrollTop;
     lastScrollHeight = history.scrollHeight;
@@ -1782,25 +1802,26 @@ function Conversation(props: {
     if (force) {
       stick = true;
       reading = undefined;
+      clickedAnchor = undefined;
       setScrolledUp(false);
     }
     if (max <= 0) {
       bottomTop = 0;
       bottomScrollHeight = sh;
       bottomClientHeight = ch;
-      if (history.scrollTop !== lastScrollTop) expectedScrollTop = lastScrollTop = history.scrollTop;
+      lastScrollTop = history.scrollTop;
       lastScrollHeight = sh;
       lastClientHeight = ch;
       return;
     }
     if (bottomTop >= 0 && Math.abs(history.scrollTop - bottomTop) <= 0.01 && sh === bottomScrollHeight && ch === bottomClientHeight) {
-      if (history.scrollTop !== lastScrollTop) expectedScrollTop = lastScrollTop = history.scrollTop;
+      lastScrollTop = history.scrollTop;
       lastScrollHeight = sh;
       lastClientHeight = ch;
       return;
     }
     if (!force && max - history.scrollTop <= 2) {
-      if (history.scrollTop !== lastScrollTop) expectedScrollTop = lastScrollTop = history.scrollTop;
+      lastScrollTop = history.scrollTop;
       lastScrollHeight = sh;
       lastClientHeight = ch;
       return;
@@ -1813,13 +1834,16 @@ function Conversation(props: {
     bottomClientHeight = ch;
     lastScrollHeight = sh;
     lastClientHeight = ch;
-    if (after !== before || after !== lastScrollTop) expectedScrollTop = lastScrollTop = after;
+    if (after !== before) expectedScrollTop = after;
+    lastScrollTop = after;
   };
   onSettled(() => {
     const saved = scrollPositions.get(id);
     if (saved !== undefined && !stick) {
+      const before = history.scrollTop;
       history.scrollTop = saved;
-      expectedScrollTop = lastScrollTop = history.scrollTop;
+      if (history.scrollTop !== before) expectedScrollTop = history.scrollTop;
+      lastScrollTop = history.scrollTop;
       lastScrollHeight = history.scrollHeight;
       lastClientHeight = history.clientHeight;
       rememberReading();
@@ -1827,7 +1851,11 @@ function Conversation(props: {
       scrollToBottom(true);
     }
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY < 0) stick = false;
+      if (e.deltaY < 0 && stick) {
+        stick = false;
+        clickedAnchor = undefined;
+        if (!reading) reading = captureAnchor();
+      }
     };
     history.addEventListener("wheel", onWheel, { passive: true });
     const ro = new ResizeObserver(() => {
@@ -1835,6 +1863,28 @@ function Conversation(props: {
       const sh = history.scrollHeight;
       const ch = history.clientHeight;
       if (stick) {
+        const pending = clickedAnchor;
+        if (pending && history.clientWidth !== pending.width) {
+          clickedAnchor = undefined;
+          const row = historyInner.querySelector<HTMLElement>(`[data-line-id="${CSS.escape(pending.line)}"]`);
+          const target = row && (pending.link ? row.querySelector<HTMLElement>(`[data-open-thread="${CSS.escape(pending.link)}"]`) ?? row : row);
+          if (sh !== lastScrollHeight || ch !== lastClientHeight) {
+            bottomTop = -1;
+            scrollToBottom(true);
+          }
+          if (target) {
+            const hr = history.getBoundingClientRect();
+            const tr = target.getBoundingClientRect();
+            if (tr.top < hr.top + 8 || tr.bottom > hr.bottom - 8) {
+              stick = false;
+              reading = pending;
+              restoreReading();
+              const max = Math.max(0, history.scrollHeight - history.clientHeight);
+              setScrolledUp(max - history.scrollTop >= 120);
+            }
+          }
+          return;
+        }
         if (sh !== lastScrollHeight || ch !== lastClientHeight) {
           bottomTop = -1;
           scrollToBottom(true);
@@ -1863,8 +1913,8 @@ function Conversation(props: {
   const moreLines = () => !!(startAt() || (desktop ? localUnread(id) : unreadLines()));
   createEffect(
     () => [props.bot.lines.length, props.bot.lines.at(-1)?.id, props.bot.pending, props.bot.inbox?.length, live()?.preview?.length, live()?.phase, live()?.tools?.length] as const,
-    (_next, prev) => {
-      if (prev === undefined) return;
+    (next, prev) => {
+      if (prev === undefined || next.every((v, i) => v === prev[i])) return;
       if (stick) requestAnimationFrame(() => scrollToBottom());
     },
   );
@@ -1967,35 +2017,42 @@ function Conversation(props: {
           </div>
         </Show>
         <Show when={moreLines()}><button class="bot-load-more" onClick={() => void older().catch(notifyError)}>显示更早的消息</button></Show>
-        <For each={rows()}>{(l, idx) => {
-          const prevSameRole = () => idx() > 0 && rows()[idx() - 1]?.role === l.role;
-          const linkedTask = createMemo(() => l.task ? props.bot.tasks.find(t => t.id === l.task) : undefined);
+        <For each={rows()} keyed={l => l.id}>{(l, idx) => {
+          const prevSameRole = () => idx() > 0 && rows()[idx() - 1]?.role === l().role;
+          const linkedTask = createMemo(() => {
+            const tid = l().task;
+            return tid ? props.bot.tasks.find(t => t.id === tid) : undefined;
+          });
           // Consecutive updates for one session share the last row's controls.
           const footerTask = () => {
+            const cur = l();
             const next = rows()[idx() + 1];
-            if (l.workUpdate && next?.role === "assistant" && next.task === l.task) return;
+            if (cur.workUpdate && next?.role === "assistant" && next.task === cur.task) return;
             return linkedTask();
           };
-          const notice = createMemo(() => workNotice(l, linkedTask()));
+          const notice = createMemo(() => workNotice(l(), linkedTask()), {
+            equals: (a, b) =>
+              a === b || (!!a && !!b && a.kind === b.kind && a.label === b.label && a.title === b.title && a.body === b.body),
+          });
           const noticeTitle = () => {
             const title = notice()?.title, task = footerTask();
             return task && taskMatter(task).title === title ? "" : title;
           };
-          const previews = () => sentImagePreviews.get(l.id) ?? [];
+          const previews = () => sentImagePreviews.get(l().id) ?? [];
           return (
             <div
               class={[
                 "bot-msg-row",
-                "bot-msg-row-" + l.role,
+                "bot-msg-row-" + l().role,
                 {
                   "is-grouped": prevSameRole(),
-                  "bot-show-actions": replyMenu() === l.id,
-                  "is-latest-assistant": l.role === "assistant" && idx() === rows().length - 1,
+                  "bot-show-actions": replyMenu() === l().id,
+                  "is-latest-assistant": l().role === "assistant" && idx() === rows().length - 1,
                 },
               ]}
-              data-line-id={l.id}
+              data-line-id={l().id}
             >
-              <Show when={l.role === "user"}>
+              <Show when={l().role === "user"}>
                 <div class="bot-user-stack">
                   <Show when={previews().length > 0}>
                     <div class="bot-user-images">
@@ -2011,52 +2068,55 @@ function Conversation(props: {
                         class="bot-msg-action bot-reply-btn"
                         aria-label="回复"
                         title="引用回复此消息"
-                        onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
+                        onClick={() => {
+                          const cur = l();
+                          pickReply({ kind: "message", id: cur.id, role: cur.role, snippet: cur.text.slice(0, 120), task: cur.task ?? cur.topicTask });
+                        }}
                       ><ReplyIcon /></button>
                     </div>
                     <article
                       tabindex={0}
-                      onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l.id); } if (e.key === "Escape") setReplyMenu(""); }}
-                      class={["bot-user", { "bot-show-actions": replyMenu() === l.id }]}
-                      onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
-                      onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }}
+                      onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l().id); } if (e.key === "Escape") setReplyMenu(""); }}
+                      class={["bot-user", { "bot-show-actions": replyMenu() === l().id }]}
+                      onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l().id); }}
+                      onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l().id ? "" : l().id); }}
                     >
-                      <Show when={l.replyTo}>{ref =>
+                      <Show when={l().replyTo}>{ref =>
                         <div class="bot-quote-ref">
                           {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
                             ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
                         </div>
                       }</Show>
-                      <div class="bot-msg-body">{l.text}</div>
-                      <Show when={!!l.attachmentCount && previews().length === 0}>
-                        <div class="bot-attach-pill">📎 {l.attachmentCount} 个附件</div>
+                      <div class="bot-msg-body">{l().text}</div>
+                      <Show when={!!l().attachmentCount && previews().length === 0}>
+                        <div class="bot-attach-pill">📎 {l().attachmentCount} 个附件</div>
                       </Show>
                     </article>
                   </div>
                 </div>
               </Show>
 
-              <Show when={l.role === "assistant"}>
+              <Show when={l().role === "assistant"}>
                 <div class="bot-assistant-bubble-line">
                   <article
                     tabindex={0}
-                    onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l.id); } if (e.key === "Escape") setReplyMenu(""); }}
+                    onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l().id); } if (e.key === "Escape") setReplyMenu(""); }}
                     class={["bot-assistant", {
-                      "bot-show-actions": replyMenu() === l.id,
-                      "bot-work-update": !!l.workUpdate,
-                      "bot-dispatch": l.workUpdate === "dispatch",
+                      "bot-show-actions": replyMenu() === l().id,
+                      "bot-work-update": !!l().workUpdate,
+                      "bot-dispatch": l().workUpdate === "dispatch",
                     }]}
                     data-work-status={notice()?.kind}
-                    onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l.id); }}
-                    onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l.id ? "" : l.id); }}
+                    onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l().id); }}
+                    onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l().id ? "" : l().id); }}
                   >
-                    <Show when={l.replyTo}>{ref =>
+                    <Show when={l().replyTo}>{ref =>
                       <div class="bot-quote-ref">
                         {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
                           ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
                       </div>
                     }</Show>
-                    <Show when={l.workUpdate === "dispatch"}><IconClock size={14} class="bot-dispatch-icon" /></Show>
+                    <Show when={l().workUpdate === "dispatch"}><IconClock size={14} class="bot-dispatch-icon" /></Show>
                     <Show when={notice()}>{n =>
                       <div class="bot-notice-heading">
                         <span class="bot-notice-badge">
@@ -2069,8 +2129,8 @@ function Conversation(props: {
                         <Show when={noticeTitle()}>{title => <strong>{title()}</strong>}</Show>
                       </div>
                     }</Show>
-                    <div class="bot-msg-body"><Markdown text={notice()?.body ?? l.text} botReply /></div>
-                    <Show when={!!l.retryRequest && props.bot.lines.find(item => item.id === l.retryRequest && item.role === "user")}>{original =>
+                    <div class="bot-msg-body"><Markdown text={notice()?.body ?? l().text} botReply /></div>
+                    <Show when={!!l().retryRequest && props.bot.lines.find(item => item.id === l().retryRequest && item.role === "user")}>{original =>
                       <div class="bot-msg-footer">
                         <button class="bot-link" disabled={!!draft() || !!replyTo() || submitting()}
                           onClick={() => {
@@ -2080,49 +2140,50 @@ function Conversation(props: {
                           }}>重新填入原消息</button>
                       </div>
                     }</Show>
-                    <Show when={l.routeChoices}>{choice => {
-                      const st = () => routeChoiceResolution(l.id);
+                    <Show when={l().routeChoices}>{choice => {
+                      const st = () => routeChoiceResolution(l().id);
                       const busyNow = () => submitting() || (!desktop && !readyToWrite(id));
                       return (
                         <div class="bot-route-options" aria-label="选择要追加的工作">
-                          <For each={choice().candidates}>{target =>
+                          <For each={choice().candidates} keyed={target => target.id}>{target =>
                             <button
                               type="button"
-                              class={{ "is-chosen": st().chosenId === target.id }}
+                              class={{ "is-chosen": st().chosenId === target().id }}
                               disabled={st().answered || busyNow()}
-                              onClick={() => void chooseRouteOption(choice(), target)}
-                            >{target.title}</button>
+                              onClick={() => void chooseRouteOption(choice(), target())}
+                            >{target().title}</button>
                           }</For>
                         </div>
                       );
                     }}</Show>
-                    <For each={l.historyMatches}>{match =>
-                      <button type="button" class="bot-history-hit" data-open-thread={match.id} onClick={e => {
+                    <For each={l().historyMatches} keyed={match => match.id}>{match =>
+                      <button type="button" class="bot-history-hit" data-open-thread={match().id} onClick={e => {
                         rememberReading(e.currentTarget);
-                        void activateTab(match.id, { exactThread: true })
+                        void activateTab(match().id, { exactThread: true })
                           .then(() => {
                             if (matchMedia("(max-width: 720px)").matches || isMobileViewport()) setCollapsed(true);
                           })
                           .catch(notifyError);
                       }}>
-                        <strong>{match.title} ↗</strong>
-                        <Show when={match.snippet}><small>{match.snippet}</small></Show>
+                        <strong>{match().title} ↗</strong>
+                        <Show when={match().snippet}><small>{match().snippet}</small></Show>
                       </button>
                     }</For>
-                    <Show when={l.askForm}>{form =>
+                    <Show when={l().askForm}>{form =>
                       <AskFormCard
                         form={form()}
                         disabled={submitting()}
-                        alreadySubmitted={!!props.bot.tasks.find(t => t.id === l.task)?.answeredBy ||
-                          props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l.id) ||
-                          props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l.id)}
+                        alreadySubmitted={!!props.bot.tasks.find(t => t.id === l().task)?.answeredBy ||
+                          props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l().id) ||
+                          props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l().id)}
                         onSubmit={async text => {
+                          const cur = l();
                           if (!await send(id, text, undefined, uuid(), [], {
                             kind: "message",
-                            id: l.id,
-                            role: l.role,
-                            snippet: l.text.slice(0, 100),
-                            task: l.task ?? l.topicTask,
+                            id: cur.id,
+                            role: cur.role,
+                            snippet: cur.text.slice(0, 100),
+                            task: cur.task ?? cur.topicTask,
                           }, () => {})) throw Error("本次回答未发送，请重试。");
                         }}
                       />
@@ -2134,16 +2195,19 @@ function Conversation(props: {
                       class="bot-msg-action bot-reply-btn"
                       aria-label="回复"
                       title="引用回复此消息"
-                      onClick={() => pickReply({ kind: "message", id: l.id, role: l.role, snippet: l.text.slice(0, 120), task: l.task ?? l.topicTask })}
+                      onClick={() => {
+                        const cur = l();
+                        pickReply({ kind: "message", id: cur.id, role: cur.role, snippet: cur.text.slice(0, 120), task: cur.task ?? cur.topicTask });
+                      }}
                     ><ReplyIcon /></button>
                     <button
                       type="button"
-                      class={["bot-msg-action", { "is-copied": copiedId() === l.id }]}
+                      class={["bot-msg-action", { "is-copied": copiedId() === l().id }]}
                       aria-label="复制"
-                      title={copiedId() === l.id ? "已复制" : "复制消息内容"}
-                      onClick={() => copyMessage(l.id, l.text)}
+                      title={copiedId() === l().id ? "已复制" : "复制消息内容"}
+                      onClick={() => copyMessage(l().id, l().text)}
                     >
-                      <Show when={copiedId() === l.id} fallback={<CopyIcon />}>
+                      <Show when={copiedId() === l().id} fallback={<CopyIcon />}>
                         <CheckIcon />
                       </Show>
                     </button>
@@ -2180,9 +2244,9 @@ function Conversation(props: {
             </div>
           );
         }}</For>
-        <For each={props.bot.inbox ?? []}>{item =>
-          <article class="bot-user bot-enqueued" data-line-id={item.id}>
-            <div class="bot-msg-body">{item.text}</div><small>已收到</small>
+        <For each={props.bot.inbox ?? []} keyed={item => item.id}>{item =>
+          <article class="bot-user bot-enqueued" data-line-id={item().id}>
+            <div class="bot-msg-body">{item().text}</div><small>已收到</small>
           </article>
         }</For>
         <Show when={props.bot.pending}>
@@ -2202,34 +2266,40 @@ function Conversation(props: {
     <Show when={requests().length > 0 || props.bot.tasks.some(t => t.linked && waiting().includes(t.id) && !requests().some(p => p.threadId === t.id))}>
       <div class="bot-requests-wrap">
         <div class="bot-requests">
-          <For each={requests()}>{p =>
+          <For each={requests()} keyed={p => p.requestKey}>{p =>
             <div class="bot-inline-approval">
-              <Show when={!p.questions} fallback={<PermissionCard req={p} />}>
+              <Show when={!p().questions} fallback={<PermissionCard req={p()} />}>
                 <div class="bot-approval-head">
-                  <strong>需要确认 · {p.toolCall?.title || "执行操作"}</strong>
-                  <Show when={props.bot.tasks.find(t => t.id === p.threadId && t.linked)}>{task =>
-                    <button type="button" class="bot-inline-action" onClick={() => void choose(task()).catch(notifyError)}>查看会话 ↗</button>
+                  <strong>需要确认 · {p().toolCall?.title || "执行操作"}</strong>
+                  <Show when={props.bot.tasks.find(t => t.id === p().threadId && t.linked)}>{task =>
+                    <button type="button" class="bot-inline-action" onClick={() => {
+                      if (!stick && !reading) rememberReading();
+                      void choose(task()).catch(notifyError);
+                    }}>查看会话 ↗</button>
                   }</Show>
                 </div>
-                <Show when={p.toolCall?.rawInput}>
-                  <pre class="bot-approval-preview">{typeof p.toolCall?.rawInput === "string" ? p.toolCall.rawInput : JSON.stringify(p.toolCall?.rawInput).slice(0, 220)}</pre>
-                </Show>
+                <Show when={p().toolCall?.rawInput}>{raw =>
+                  <pre class="bot-approval-preview">{typeof raw() === "string" ? (raw() as string) : JSON.stringify(raw()).slice(0, 220)}</pre>
+                }</Show>
                 <div class="bot-row bot-approval-actions">
-                  <For each={p.options}>{opt =>
+                  <For each={p().options} keyed={opt => opt.optionId}>{opt =>
                     <button
                       type="button"
-                      class={["bot-approval-btn", opt.kind.startsWith("allow") ? "allow" : opt.kind.startsWith("reject") ? "reject" : ""]}
-                      onClick={() => void respondBotApproval(id, p.requestKey, opt.optionId).catch(notifyError)}
-                    >{opt.name}</button>
+                      class={["bot-approval-btn", opt().kind.startsWith("allow") ? "allow" : opt().kind.startsWith("reject") ? "reject" : ""]}
+                      onClick={() => void respondBotApproval(id, p().requestKey, opt().optionId).catch(notifyError)}
+                    >{opt().name}</button>
                   }</For>
                 </div>
               </Show>
             </div>
           }</For>
-          <For each={props.bot.tasks.filter(t => t.linked && waiting().includes(t.id) && !requests().some(p => p.threadId === t.id))}>{t =>
+          <For each={props.bot.tasks.filter(t => t.linked && waiting().includes(t.id) && !requests().some(p => p.threadId === t.id))} keyed={t => t.id}>{t =>
             <div class="bot-inline-approval bot-inline-approval-compact">
-              <span>「{t.title}」正在等待你的确认</span>
-              <button type="button" class="bot-primary" onClick={() => void choose(t).catch(notifyError)}>加载审批 ↗</button>
+              <span>「{t().title}」正在等待你的确认</span>
+              <button type="button" class="bot-primary" onClick={() => {
+                if (!stick && !reading) rememberReading();
+                void choose(t()).catch(notifyError);
+              }}>加载审批 ↗</button>
             </div>
           }</For>
         </div>
