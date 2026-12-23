@@ -1,11 +1,48 @@
 import assert from "node:assert/strict";
 
+// Check the flag, hair and cape separately on both original compositions.
+export async function checkJeanneWind(page, portrait = false) {
+  for (const closeup of portrait ? [false, true] : [false]) {
+    const canvas = page.locator((closeup ? ".jeanne-closeup" : ".fate-film") + " > .jeanne-wind.ready");
+    await canvas.waitFor();
+    const result = await canvas.evaluate(async (el, closeup) => {
+      const art = el.parentElement.querySelector("img");
+      const dark = el.closest(".fate-home").dataset.scene === "jeanne-alter";
+      const points = closeup
+        ? dark ? [[774, 70], [491, 44], [331, 374]] : [[290, 83], [345, 132], [303, 256]]
+        : dark ? [[1664, 127], [1540, 335], [1674, 488]] : [[162, 218], [121, 435], [102, 571]];
+      const tile = document.createElement("canvas");
+      tile.width = tile.height = 32;
+      const ctx = tile.getContext("2d", { willReadFrequently: true });
+      const scale = el.width / art.naturalWidth;
+      const sample = () => points.map(([x, y]) => {
+        ctx.drawImage(el, (x - 30) * scale, (y - 30) * scale, 60 * scale, 60 * scale, 0, 0, 32, 32);
+        return tile.toDataURL();
+      });
+      const before = sample(), start = performance.now();
+      let moving;
+      do {
+        await new Promise(resolve => setTimeout(resolve, 180));
+        moving = sample().map((pixels, i) => pixels !== before[i]);
+      } while (moving.includes(false) && performance.now() - start < 2500);
+      return {
+        aligned: el.clientWidth === art.clientWidth && el.clientHeight === art.clientHeight &&
+          getComputedStyle(el).objectPosition === getComputedStyle(art).objectPosition &&
+          Math.abs(el.height - art.naturalHeight * scale) < 1,
+        moving,
+      };
+    }, closeup);
+    assert.deepEqual(result, { aligned: true, moving: [true, true, true] });
+  }
+}
+
 // Sample the real canvas, including camera, speed lines and debris. Use the
 // animation clock so a slow CI runner cannot accidentally skip a short hold.
 export async function checkJeanneBattle(page, atlas) {
   // The Starlink production build adds a content hash to the atlas name.
   const canvas = page.locator(`.jeanne-battle:has(img[src*="/${atlas}"]) .jeanne-page`);
   await canvas.waitFor();
+  assert.equal(await page.locator(".jeanne-wind.ready").count(), 0, "Suspend the battlefield under the duel");
   const { call, recoil, hits } = await canvas.evaluate(async el => {
     const [clock] = el.parentElement.getAnimations();
     const sample = document.createElement("canvas");

@@ -1,9 +1,11 @@
 import { createEffect, createSignal, onSettled } from "solid-js";
 import { useMobileDismiss } from "../../starlink/mobileHistory";
 import { setTheme, state } from "../../store";
+import { themeModule } from "../../themeAssets";
 import { IconMoon, IconSun } from "../icons";
 import { HomeThemePicker } from "../ThemePicker";
 import { playManga } from "./jeanneManga";
+import { animate } from "./motion";
 import "./jeanne.css";
 
 export function JeanneMenu(props: { label: string; onOpen: () => void }) {
@@ -66,12 +68,39 @@ export function JeanneSwitch() {
 const ruler = new URL("../../assets/fate/jeanne/ruler.webp", import.meta.url).href;
 const avenger = new URL("../../assets/fate/jeanne/avenger.webp", import.meta.url).href;
 
-export function JeanneBattle(props: { enabled: boolean; art: string; title: string }) {
+const loadWind = themeModule("jeanneWind", () => import("./jeanneWind"));
+
+export function JeanneWind(props: {
+  enabled: boolean; dark: boolean; closeup?: boolean; art: HTMLImageElement; revision?: number;
+}) {
+  let canvas!: HTMLCanvasElement;
+  createEffect(
+    () => [props.enabled, props.dark, props.revision] as const,
+    ([enabled, dark]) => {
+      if (!enabled) return;
+      const img = props.art;
+      const animation = animate(canvas, false, "on", async (ctx, signal) => {
+        canvas.addEventListener("contextlost", () => canvas.classList.remove("ready"), { signal });
+        const [module] = await Promise.all([loadWind(), img.decode()]);
+        if (signal.aborted) return { paint() {} };
+        return module.jeanneWind(ctx, img, dark, !!props.closeup);
+      });
+      return () => {
+        animation.dispose();
+        canvas.classList.remove("ready");
+      };
+    },
+  );
+  return <canvas ref={canvas} class="jeanne-wind" aria-hidden="true" />;
+}
+
+export function JeanneBattle(props: {
+  enabled: boolean; art: string; title: string; playing: boolean; onPlaying: (active: boolean) => void;
+}) {
   let stage!: HTMLButtonElement, page!: HTMLCanvasElement, sheet!: HTMLImageElement;
   let previous: string | undefined;
   let skip: (() => void) | undefined;
-  const [playing, setPlaying] = createSignal(false);
-  useMobileDismiss(playing, () => skip?.());
+  useMobileDismiss(() => props.playing, () => skip?.());
   createEffect(
     () => [props.art, props.enabled, state.theme] as const,
     ([art, enabled, theme]) => {
@@ -86,7 +115,7 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
         owner.abort();
         clearTimeout(timeout);
         skip = undefined;
-        setPlaying(false);
+        props.onPlaying(false);
         stage.hidden = true;
         stage.style.backgroundImage = "";
         dispose?.();
@@ -98,7 +127,7 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
       // Never hold up the new workspace for a slow or unavailable relay.
       stage.style.backgroundImage = "url(" + from + ")";
       stage.hidden = false;
-      setPlaying(true);
+      props.onPlaying(true);
       page.hidden = true;
       timeout = window.setTimeout(stop, 1500);
       sheet.src = theme === "fate-jeanne" ? ruler : avenger;
