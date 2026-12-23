@@ -38,6 +38,7 @@ export type AskForm = {
   submitLabel?: string;
   fields: AskFormField[];
   submitted?: Record<string, string>;
+  skipped?: boolean;
 };
 
 export type ChainStep = {
@@ -137,6 +138,7 @@ export type Task = {
   // Only the host needs the previously grounded file names and constraints.
   sourceNotes?: string;
   answeredBy?: string;
+  questionSkipped?: boolean;
   project?: string;
   /** Last human correction reviewed for this dispatch. Never retain its prompt. */
   projectReview?: { request: string; at: number; scope?: string };
@@ -183,6 +185,8 @@ export type Bot = BotSettings & MemoryBook & {
   lastHumanTurn?: { id: string; task?: string };
   /** One-time notices for tasks manually stopped/interrupted, consumed on next brain turn. */
   stoppedNotices?: { id: string; matterId: string; title: string; phase: "cancelled" | "interrupted"; at: number }[];
+  /** Bounded list of skipped askForm line IDs so paged-out questions stay skipped. */
+  skippedAsks?: string[];
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string; cwd?: string;
@@ -213,6 +217,7 @@ export const stopped = (phase?: Task["phase"]) => phase === "cancelled" || phase
 export const missingRecord = (stage?: WorkUpdate, text?: string) =>
   stage === "interrupted" && !!text?.includes("未找到运行中的轮次或完成记录");
 export function workStatusLabel(task: Task) {
+  if (task.phase === "waiting" && task.questionSkipped && !task.answeredBy) return "已跳过补充";
   const last = task.updates?.at(-1);
   return task.phase === "interrupted" && missingRecord(last?.stage, last?.text) ? "结果待核对" : phases[task.phase];
 }
@@ -384,7 +389,7 @@ export type MatterDigestOptions = {
 export function isStoppedMatter(tasks: Task[]) {
   if (!tasks.length) return false;
   if (tasks.some(unfinished)) return false;
-  if (tasks.some(t => t.phase === "waiting" && !t.answeredBy)) return false;
+  if (tasks.some(t => t.phase === "waiting" && !t.answeredBy && !t.questionSkipped)) return false;
   return stopped(tasks.at(-1)!.phase);
 }
 
@@ -411,7 +416,7 @@ export function buildMattersDigest(
     const latest = matter.tasks.at(-1)!;
     const runningTask = [...matter.tasks].reverse().find(active);
     const queuedTask = [...matter.tasks].reverse().find(queued);
-    const waitingTask = [...matter.tasks].reverse().find(t => t.phase === "waiting" && !t.answeredBy);
+    const waitingTask = [...matter.tasks].reverse().find(t => t.phase === "waiting" && !t.answeredBy && !t.questionSkipped);
     const status = waitingTask
       ? "需要关注"
       : runningTask
@@ -603,12 +608,14 @@ export function appendInput(
       result: t.lastReceipt!.result.slice(0, 260),
       verification: t.lastReceipt!.verification.slice(0, 120),
     }));
+  const selectedRow = selected?.id ? bot.tasks.find(t => t.id === selected.id) : undefined;
   const payload: Record<string, unknown> = {
     recap,
     selected: selected && {
       title: selected.title,
-      status: selected.phase ? phases[selected.phase] : undefined,
-      question: selected.phase === "waiting" ? bot.tasks.find(t => t.id === selected.id)?.question : undefined,
+      status: selectedRow ? workStatusLabel(selectedRow) : (selected.phase ? phases[selected.phase] : undefined),
+      question: selected.phase === "waiting" && !selectedRow?.answeredBy && !selectedRow?.questionSkipped
+        ? selectedRow?.question : undefined,
     },
     memory,
     corrections,
@@ -932,6 +939,7 @@ export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string
 
 export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string) {
   delete task.attention;
+  delete task.questionSkipped;
   task.phase = phase;
   const now = Date.now();
   task.updatedAt = Math.max(validTimestamp(task.updatedAt), now);

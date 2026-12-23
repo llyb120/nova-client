@@ -1802,7 +1802,21 @@
 .bot-panel [data-work-status="attention"] { --notice-color: var(--amber, #de8519); }
 .bot-panel [data-work-status="corrected"] { --notice-color: var(--blue); }
 .bot-panel [data-work-status="done"] { --notice-color: var(--green); }
-.bot-panel [data-work-status="cancelled"] { --notice-color: var(--text-muted); }
+.bot-panel [data-work-status="cancelled"],
+.bot-panel [data-work-status="skipped"] { --notice-color: var(--text-muted); }
+
+.bot-history .bot-assistant[data-work-status="skipped"] {
+  padding: 11px 15px;
+  background: var(--bg-panel);
+  border-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-light);
+  border-radius: var(--bot-radius);
+}
+@container bot-history (max-width: 520px) {
+  .bot-history .bot-assistant:not(.bot-dispatch)[data-work-status="skipped"] {
+    padding: 10px 12px;
+  }
+}
 
 .bot-panel :is(.bot-assistant, .bot-matter-row):is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]) {
   background: color-mix(in srgb, var(--notice-color) 8%, var(--bg-panel));
@@ -2305,12 +2319,35 @@
 
 .bot-ask-actions {
   justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
   padding-top: 2px;
+}
+
+.bot-panel .bot-ask-secondary {
+  padding: 6px 12px;
+  border-radius: var(--bot-corner);
+  border: 1px solid var(--border-light);
+  background: var(--bg-input);
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.bot-panel .bot-ask-secondary:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .bot-ask-done {
   color: var(--green, #2fa36b);
   font-weight: 550;
+}
+
+.bot-ask-skipped {
+  color: var(--text-muted);
+  font-weight: 550;
+  margin-right: auto;
 }
 
 /* History Match Cards */

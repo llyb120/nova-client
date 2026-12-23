@@ -1286,6 +1286,129 @@ try {
   assert.equal(await activePane.evaluate(p => p.classList.contains("is-tracker-overlay")), false,
     "widening window back to 1500px restores side-by-side inline matters layout");
 
+  // 9) Pending supplement card ("待补充") skip flow: skip without sending prompt, preserve question, resume chat, and reopen to supplement later.
+  const skipBotId = await page.evaluate(async () => {
+    const api = window.__TAURI_INTERNALS__, base = api.invoke;
+    const rt = await import("/src/bots/runtime.ts");
+    const skipBrains = new Map();
+    api.invoke = async (cmd, a = {}) => {
+      if (cmd === "create_thread" && a.botBrain) {
+        const t = await base(cmd, a);
+        skipBrains.set(t.id, t);
+        return structuredClone(t);
+      }
+      if (cmd === "get_thread" && skipBrains.has(a.threadId)) {
+        return structuredClone(skipBrains.get(a.threadId));
+      }
+      if (cmd === "send_prompt" && skipBrains.has(a.threadId)) {
+        const t = skipBrains.get(a.threadId);
+        const input = a.text.split("【用户消息】\n").at(-1);
+        const push = item => t.items.push({ id: t.items.length + 1, ...item });
+        push({ type: "user", text: a.text });
+        if (input === "在吗") {
+          push({ type: "assistant", text: "我在，随时继续。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        } else if (input.includes("排查滚轮抖动需输入")) {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "start", title: "排查滚轮抖动" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "continue", title: "排查滚轮抖动" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        }
+        return;
+      }
+      return base(cmd, a);
+    };
+    const bid = crypto.randomUUID();
+    await rt.createBot("跳过验证助手", bid);
+    rt.select(bid);
+    rt.setMattersOpen(true);
+    window.skipBotState = () => rt.bots().find(b => b.id === bid);
+    return bid;
+  });
+  const skipPane = page.locator(`.bot-panel[data-bot-pane="${skipBotId}"]`);
+  await skipPane.waitFor({ state: "visible" });
+  const skipHistory = skipPane.locator(".bot-history");
+  const skipTracker = skipPane.locator(".bot-tracker");
+  const skipBox = skipPane.getByLabel("Bot 消息", { exact: true });
+  await skipBox.fill("排查滚轮抖动需输入");
+  await skipBox.press("Enter");
+
+  const askBubble = skipHistory.locator('.bot-assistant[data-work-status="attention"]');
+  await askBubble.waitFor({ state: "visible" });
+  const askLineId = await askBubble.evaluate(el => el.closest("[data-line-id]")?.getAttribute("data-line-id") || "");
+  assert.ok(askLineId, "pending supplement card must have a data-line-id row");
+  const askRow = skipHistory.locator(`[data-line-id="${askLineId}"]`);
+  assert.match(await askBubble.innerText(), /待补充/);
+  assert.match(await askBubble.innerText(), /需要哪种格式？/);
+  await skipTracker.locator('.bot-track-row[data-work-status="attention"]').waitFor({ state: "visible" });
+  assert.equal(await skipPane.locator(".bot-nav-badge.is-waiting").count(), 1);
+
+  const askFormLoc = askRow.locator(".bot-ask-form");
+  const skipBtn = askFormLoc.getByRole("button", { name: "跳过", exact: true });
+  const submitBtn = askFormLoc.getByRole("button", { name: "发送回答", exact: true });
+  await skipBtn.waitFor({ state: "visible" });
+  assert.equal(await skipBtn.isEnabled(), true);
+  assert.equal(await submitBtn.isDisabled(), true);
+
+  const beforeSkipCounts = await page.evaluate(() => ({
+    prompts: window.calls.filter(c => c.cmd === "send_prompt").length,
+    userLines: window.skipBotState().lines.filter(l => l.role === "user").length,
+  }));
+
+  // Clicking "跳过" must NOT send any answer prompt or user line, marks card "已跳过", keeps original question, and clears waiting attention.
+  await skipBtn.click();
+  const skippedBubble = askRow.locator('.bot-assistant[data-work-status="skipped"]');
+  await skippedBubble.waitFor({ state: "visible" });
+  assert.match(await skippedBubble.innerText(), /已跳过/);
+  assert.match(await skippedBubble.innerText(), /需要哪种格式？/);
+  await askFormLoc.getByText("已跳过", { exact: true }).waitFor({ state: "visible" });
+  const reopenBtn = askFormLoc.getByRole("button", { name: "补充回答", exact: true });
+  await reopenBtn.waitFor({ state: "visible" });
+  assert.equal(await askFormLoc.locator("input").isDisabled(), true);
+  assert.equal(await askFormLoc.getByRole("button", { name: "跳过", exact: true }).count(), 0);
+  assert.equal(await askFormLoc.getByRole("button", { name: "发送回答", exact: true }).count(), 0);
+
+  const afterSkipCounts = await page.evaluate(() => ({
+    prompts: window.calls.filter(c => c.cmd === "send_prompt").length,
+    userLines: window.skipBotState().lines.filter(l => l.role === "user").length,
+    questionSkipped: window.skipBotState().tasks[0]?.questionSkipped,
+  }));
+  assert.equal(afterSkipCounts.prompts, beforeSkipCounts.prompts, "skipping must not send any prompt");
+  assert.equal(afterSkipCounts.userLines, beforeSkipCounts.userLines, "skipping must not append a user chat message");
+  assert.equal(afterSkipCounts.questionSkipped, true);
+  await skipTracker.locator('.bot-track-row[data-work-status="done"]').waitFor({ state: "visible" });
+  assert.equal(await skipPane.locator(".bot-nav-badge.is-waiting").count(), 0);
+
+  // Bot conversation continues normally without being stuck waiting on the skipped question.
+  await skipBox.fill("在吗");
+  await skipBox.press("Enter");
+  await skipHistory.getByText("我在，随时继续。", { exact: true }).waitFor({ state: "visible" });
+
+  // User can still reopen ("补充回答"), cancel ("取消补充"), or submit a supplement ("发送回答") later.
+  await reopenBtn.click();
+  assert.equal(await askFormLoc.locator("input").isEnabled(), true);
+  await askFormLoc.getByRole("button", { name: "取消补充", exact: true }).click();
+  assert.equal(await askFormLoc.locator("input").isDisabled(), true);
+  await askFormLoc.getByRole("button", { name: "补充回答", exact: true }).click();
+  await askFormLoc.locator("input").fill("改用 JSON 格式");
+  await askFormLoc.getByRole("button", { name: "发送回答", exact: true }).click();
+  await askFormLoc.getByText("✓ 已回复", { exact: true }).waitFor({ state: "visible" });
+  await page.waitForFunction(() => window.skipBotState().tasks.length === 2);
+  const supplementState = await page.evaluate(() => {
+    const st = window.skipBotState();
+    return {
+      answeredBy: st.tasks[0].answeredBy,
+      secondId: st.tasks[1].id,
+      questionSkipped: st.tasks[0].questionSkipped,
+      dispatchedText: st.tasks[1].dispatchedText,
+    };
+  });
+  assert.equal(supplementState.answeredBy, supplementState.secondId);
+  assert.equal(supplementState.questionSkipped, undefined);
+  assert.match(supplementState.dispatchedText, /改用 JSON 格式/);
+  console.log("PASS pending supplement card skip, preserve question, chat continuation, and reopen supplement");
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
   console.log("PASS manual stop updates Bot matter immediately and stops listing cancelled task on subsequent turns");

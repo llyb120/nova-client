@@ -1317,6 +1317,7 @@ async function appendWork(
     delete task.lastReceipt;
     delete task.dependencyResult;
     delete task.question;
+    delete task.questionSkipped;
     delete bot.pending;
     delete bot.pendingExecutor;
     bot.selected = threadId;
@@ -1646,6 +1647,7 @@ async function dispatchSingleTask(
     const answered = parent && bot.tasks.find(t => t.id === parent.id && t.phase === "waiting" && !t.approval && t.question);
     if (answered) {
       answered.answeredBy = task.id;
+      delete answered.questionSkipped;
       answered.updatedAt = Math.max(answered.updatedAt ?? 0, started);
     }
     bot.tasks.push(task);
@@ -2956,7 +2958,7 @@ export function watchRemote() {
 }
 
 const manualNotice = "命令终端已创建。请打开工作会话检查草稿后手动发送，终端不提供结构化结果。";
-const watched = (task: Task) => active(task) || task.phase === "syncing" || (task.phase === "waiting" && !task.answeredBy);
+const watched = (task: Task) => active(task) || task.phase === "syncing" || (task.phase === "waiting" && !task.answeredBy && !task.questionSkipped);
 const runningIdlePolls = new Map<string, number>();
 
 async function reconcile(id: string, snapshot: Task) {

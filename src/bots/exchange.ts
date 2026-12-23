@@ -6,7 +6,7 @@ import { forget, remember, type Bot, type BotSettings, type ReplyTarget, type Ta
 import { memoryKinds, type Kind } from "./memory.ts";
 
 export type View = Pick<Bot, "id" | "revision" | "name" | "remember" | "allowSubagents" | "profile" | "brain" | "brainThreadId" |
-  "matterNotes" | "worker" | "cwd" | "lines" | "tasks" | "selected" | "pending" | "inbox">;
+  "matterNotes" | "worker" | "cwd" | "lines" | "tasks" | "selected" | "pending" | "inbox" | "skippedAsks">;
 export type LiveStatus = {
   phase?: string;
   preview?: string;
@@ -15,6 +15,7 @@ export type LiveStatus = {
 export type Entry = Pick<View, "id" | "name">;
 export type Change =
   | { kind: "select"; task?: string }
+  | { kind: "skip_ask"; line: string; task?: string }
   | { kind: "remember"; key: string; value: string; options: { kind: Kind; scope: string; expectedVersion?: number; expiresAt?: number } }
   | { kind: "forget"; key: string; scope: string; version: number };
 type Scoped = { id: string; revision: number };
@@ -42,6 +43,30 @@ export function changeBot(b: Bot, action: Change) {
       if (action.task && !b.tasks.some(t => t.id === action.task)) throw Error(stale);
       b.selected = action.task;
       return;
+    case "skip_ask": {
+      if (typeof action.line !== "string" || !action.line) throw Error(stale);
+      const entry = b.lines.find(l => l.id === action.line);
+      if (entry) {
+        if (!entry.askForm) throw Error(stale);
+        entry.askForm = { ...entry.askForm, skipped: true };
+      } else if (action.task && !b.tasks.some(t => t.id === action.task)) {
+        throw Error(stale);
+      }
+      if (!b.skippedAsks?.includes(action.line)) {
+        b.skippedAsks = [...(b.skippedAsks ?? []).slice(-63), action.line];
+      }
+      if (b.pendingExecutor?.question === action.line) delete b.pendingExecutor;
+      const targetId = entry ? entry.task : action.task;
+      const task = targetId ? b.tasks.find(t => t.id === targetId) : undefined;
+      if (task && task.phase === "waiting" && !task.approval && !task.answeredBy) {
+        const latestWaiting = b.lines.findLast(l => l.task === task.id && l.workUpdate === "waiting");
+        if (!latestWaiting || latestWaiting.id === action.line) {
+          task.questionSkipped = true;
+          task.updatedAt = Math.max(task.updatedAt ?? 0, Date.now());
+        }
+      }
+      return;
+    }
     case "remember": {
       const { kind, scope, expiresAt, expectedVersion } = action.options;
       if (!Object.hasOwn(memoryKinds, kind)) throw Error("未知记忆类型");
@@ -89,6 +114,7 @@ export function snapshot(bots: Bot[], id: string, revision?: number) {
     ["queued","running","waiting","starting","cancelling","syncing"].includes(t.phase));
   const bot: View = { id: b.id, revision: b.revision, name, profile, brain, brainThreadId, matterNotes, worker, cwd, remember,
     ...(allowSubagents ? { allowSubagents: true } : {}),
+    ...(b.skippedAsks?.length ? { skippedAsks: b.skippedAsks } : {}),
     selected, pending, ...(b.inbox?.length ? { inbox: b.inbox } : {}), lines: recent, tasks: visible.map(taskView) };
   return { index, bot, lineCount: lines.length, taskCursor: Math.max(0, tasks.length - 32) };
 }

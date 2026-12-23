@@ -49,7 +49,7 @@ function botNeedsAttention(id: string) {
   }
   if (openQuestions(b).length > 0) return true;
   return b.tasks.some(t =>
-    (t.phase === "waiting" && !t.answeredBy)
+    (t.phase === "waiting" && !t.answeredBy && !t.questionSkipped)
     || (t.attention && t.attention !== "已排队")
     || waiting().includes(t.id)
     || state.permissions.some(p => p.threadId === t.id));
@@ -696,7 +696,9 @@ function AskFormCard(props: {
   form: AskForm;
   disabled?: boolean;
   alreadySubmitted?: boolean;
+  alreadySkipped?: boolean;
   onSubmit: (summaryText: string) => Promise<void>;
+  onSkip?: () => Promise<void>;
 }) {
   const initialValues = () => {
     const init: Record<string, string> = {};
@@ -712,7 +714,13 @@ function AskFormCard(props: {
   const [checkedMap, setCheckedMap] = createSignal<Record<string, string[]>>({});
   const [submitted, setSubmitted] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
+  const [skipped, setSkipped] = createSignal(false);
+  const [skipping, setSkipping] = createSignal(false);
+  const [reopened, setReopened] = createSignal(false);
   const isSubmitted = () => submitted() || !!props.alreadySubmitted;
+  const isSkipped = () => !isSubmitted() && (skipped() || !!props.alreadySkipped);
+  const isLocked = () => isSubmitted() || (isSkipped() && !reopened());
+  const isBusy = () => submitting() || skipping() || !!props.disabled;
 
   const setField = (id: string, val: string) => setValues(prev => ({ ...prev, [id]: val }));
   const toggleCheck = (id: string, val: string) => {
@@ -724,7 +732,7 @@ function AskFormCard(props: {
   };
 
   const canSubmit = () => {
-    if (isSubmitted() || submitting() || props.disabled) return false;
+    if (isLocked() || isBusy()) return false;
     for (const f of props.form.fields) {
       if (!f.required) continue;
       if (f.kind === "checkbox") {
@@ -736,6 +744,20 @@ function AskFormCard(props: {
       }
     }
     return true;
+  };
+
+  const handleSkip = async () => {
+    if (!props.onSkip || isLocked() || isBusy()) return;
+    setSkipping(true);
+    try {
+      await props.onSkip();
+      setSkipped(true);
+      setReopened(false);
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setSkipping(false);
+    }
   };
 
   const handleSubmit = async (e: Event) => {
@@ -759,6 +781,7 @@ function AskFormCard(props: {
       await props.onSubmit(props.form.fields.length === 1 && props.form.fields[0].id === "answer"
         ? lines[0].replace(/^- [^：]+：/, "") : `${header}\n${lines.join("\n")}`);
       setSubmitted(true);
+      setReopened(false);
     } catch (err) {
       notifyError(err);
     } finally {
@@ -780,7 +803,7 @@ function AskFormCard(props: {
           <Show when={field.kind === "text"}>
             <input
               type="text"
-              disabled={isSubmitted() || props.disabled}
+              disabled={isLocked() || isBusy()}
               placeholder={field.placeholder || `请输入${field.label}`}
               value={values()[field.id] ?? ""}
               onInput={e => setField(field.id, e.currentTarget.value)}
@@ -788,7 +811,7 @@ function AskFormCard(props: {
           </Show>
           <Show when={field.kind === "select"}>
             <select
-              disabled={isSubmitted() || props.disabled}
+              disabled={isLocked() || isBusy()}
               value={values()[field.id] ?? ""}
               onChange={e => setField(field.id, e.currentTarget.value)}
             >
@@ -800,7 +823,7 @@ function AskFormCard(props: {
             <Show when={values()[field.id] === "__custom__"}>
               <input
                 type="text"
-                disabled={isSubmitted() || props.disabled}
+                disabled={isLocked() || isBusy()}
                 placeholder={field.placeholder || `输入自定义${field.label}`}
                 value={customValues()[field.id] ?? ""}
                 onInput={e => setCustomValues(prev => ({ ...prev, [field.id]: e.currentTarget.value }))}
@@ -812,16 +835,16 @@ function AskFormCard(props: {
               <For each={field.options ?? []}>{opt =>
                 <button
                   type="button"
-                  disabled={isSubmitted() || props.disabled}
+                  disabled={isLocked() || isBusy()}
                   class={["bot-ask-chip", { selected: values()[field.id] === opt.value }]}
                   onClick={() => setField(field.id, opt.value)}
                 >{opt.label}</button>
               }</For>
               <button type="button" class={["bot-ask-chip", { selected: values()[field.id] === "__custom__" }]}
-                disabled={isSubmitted() || props.disabled} onClick={() => setField(field.id, "__custom__")}>其他</button>
+                disabled={isLocked() || isBusy()} onClick={() => setField(field.id, "__custom__")}>其他</button>
             </div>
             <Show when={values()[field.id] === "__custom__"}>
-              <input type="text" placeholder="输入回答…" disabled={isSubmitted() || props.disabled}
+              <input type="text" placeholder="输入回答…" disabled={isLocked() || isBusy()}
                 value={customValues()[field.id] ?? ""}
                 onInput={e => setCustomValues(prev => ({ ...prev, [field.id]: e.currentTarget.value }))} />
             </Show>
@@ -831,7 +854,7 @@ function AskFormCard(props: {
               <For each={field.options ?? []}>{opt =>
                 <button
                   type="button"
-                  disabled={isSubmitted() || props.disabled}
+                  disabled={isLocked() || isBusy()}
                   class={["bot-ask-chip", { selected: (checkedMap()[field.id] ?? []).includes(opt.value) }]}
                   onClick={() => toggleCheck(field.id, opt.value)}
                 >{opt.label}</button>
@@ -842,9 +865,40 @@ function AskFormCard(props: {
       }</For>
       <div class="bot-row bot-ask-actions">
         <Show when={!isSubmitted()} fallback={<small class="bot-ask-done">✓ 已回复</small>}>
-          <button type="submit" class="bot-primary" disabled={!canSubmit()}>
-            {submitting() ? "发送中…" : (props.form.submitLabel || "发送回答")}
-          </button>
+          <Show
+            when={!isSkipped() || reopened()}
+            fallback={
+              <>
+                <small class="bot-ask-skipped">已跳过</small>
+                <button
+                  type="button"
+                  class="bot-ask-secondary"
+                  disabled={isBusy()}
+                  onClick={() => setReopened(true)}
+                >补充回答</button>
+              </>
+            }
+          >
+            <Show when={isSkipped() && reopened()}>
+              <button
+                type="button"
+                class="bot-ask-secondary"
+                disabled={isBusy()}
+                onClick={() => setReopened(false)}
+              >取消补充</button>
+            </Show>
+            <Show when={!isSkipped() && props.onSkip}>
+              <button
+                type="button"
+                class="bot-ask-secondary"
+                disabled={isBusy()}
+                onClick={() => void handleSkip()}
+              >{skipping() ? "跳过中…" : "跳过"}</button>
+            </Show>
+            <button type="submit" class="bot-primary" disabled={!canSubmit()}>
+              {submitting() ? "发送中…" : (props.form.submitLabel || "发送回答")}
+            </button>
+          </Show>
         </Show>
       </div>
     </form>
@@ -888,9 +942,19 @@ function pendingMessages(bot: View) {
   return [...(current ? [current] : []), ...(bot.inbox ?? [])];
 }
 
+function isAskReplied(bot: View, lineId: string) {
+  return bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === lineId)
+    || !!bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === lineId);
+}
+
+function isAskSkipped(bot: View, line: ChatLine) {
+  return !!(line.askForm?.skipped || bot.skippedAsks?.includes(line.id));
+}
+
 function openQuestions(bot: View) {
   const replied = new Set([...bot.lines, ...(bot.inbox ?? [])].map(l => l.replyTo?.id));
-  return bot.lines.filter(l => l.askForm && !replied.has(l.id) && !l.task);
+  const skipped = new Set(bot.skippedAsks);
+  return bot.lines.filter(l => l.askForm && !l.askForm.skipped && !skipped.has(l.id) && !replied.has(l.id) && !l.task);
 }
 
 const missingResultText = "还没收到本轮结果。请打开工作会话核对，未重复执行。";
@@ -918,7 +982,7 @@ function taskSummaryText(task: Task): string {
 
 type MatterStatusKind = "running" | "queued" | "attention" | "done" | "cancelled" | "error" | "corrected";
 
-function workNotice(l: ChatLine, task?: Task) {
+function workNotice(l: ChatLine, task?: Task, skipped = false) {
   // A corrected notice may have paged out of the writable tail. Project the
   // replacement from this dispatch only, without adding a duplicate message.
   const latest = task?.updates?.at(-1);
@@ -931,10 +995,13 @@ function workNotice(l: ChatLine, task?: Task) {
     task.lastReceipt.result === l.text ? "failed" : undefined);
   if (!stage || stage === "dispatch" || !["waiting", "failed", "interrupted", "corrected", "cancelled", "done"].includes(stage)) return;
   const label = phases[stage];
-  const kind = stage === "failed" || stage === "interrupted" ? "error" : stage === "waiting" ? "attention" : stage;
   const head = l.text.split("\n", 1)[0];
   const suffix = " · " + label;
   const title = head.endsWith(suffix) && l.text.length > head.length ? head.slice(0, -suffix.length) : "";
+  if (stage === "waiting" && skipped) {
+    return { kind: "skipped", label: "已跳过", title, body: title ? l.text.slice(head.length + 1) : l.text };
+  }
+  const kind = stage === "failed" || stage === "interrupted" ? "error" : stage === "waiting" ? "attention" : stage;
   if (missingRecord(stage, l.text)) return { kind, label: "结果待核对", title, body: missingResultText };
   return { kind, label: stage === "done" ? "已完成" : label, title, body: title ? l.text.slice(head.length + 1) : l.text };
 }
@@ -942,7 +1009,7 @@ function workNotice(l: ChatLine, task?: Task) {
 function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: MatterStatusKind } {
   const hasOpenAsk = openQuestions(bot).some(q => tasks.some(t => t.id === q.topicTask));
   const hasPermission = tasks.some(t => t.approval || waiting().includes(t.id) || state.permissions.some(p => p.threadId === t.id));
-  const hasUnansweredWaiting = tasks.some(t => t.phase === "waiting" && !t.answeredBy);
+  const hasUnansweredWaiting = tasks.some(t => t.phase === "waiting" && !t.answeredBy && !t.questionSkipped);
   if (hasOpenAsk || hasPermission || hasUnansweredWaiting) {
     return { label: "需要关注", kind: "attention" };
   }
@@ -1215,7 +1282,7 @@ function DotRightSidebar(props: {
               const isQueued = () => queued(step());
               const showClock = () => isQueued() || step().phase === "syncing" || step().phase === "corrected";
               const isAttention = () =>
-                (step().phase === "waiting" && !step().answeredBy)
+                (step().phase === "waiting" && !step().answeredBy && !step().questionSkipped)
                 || !!step().approval
                 || waiting().includes(step().id)
                 || state.permissions.some(p => p.threadId === step().id);
@@ -2044,7 +2111,9 @@ function Conversation(props: {
             if (cur.workUpdate && next?.role === "assistant" && next.task === cur.task) return;
             return linkedTask();
           });
-          const notice = createMemo(() => workNotice(l(), linkedTask()), {
+          const lineReplied = () => !!linkedTask()?.answeredBy || isAskReplied(props.bot, l().id);
+          const lineSkipped = () => !lineReplied() && isAskSkipped(props.bot, l());
+          const notice = createMemo(() => workNotice(l(), linkedTask(), lineSkipped()), {
             equals: (a, b) =>
               a === b || (!!a && !!b && a.kind === b.kind && a.label === b.label && a.title === b.title && a.body === b.body),
           });
@@ -2210,10 +2279,13 @@ function Conversation(props: {
                     <Show when={l().askForm}>{form =>
                       <AskFormCard
                         form={form()}
-                        disabled={submitting()}
-                        alreadySubmitted={!!props.bot.tasks.find(t => t.id === l().task)?.answeredBy ||
-                          props.bot.lines.some(m => m.role === "user" && m.replyTo?.kind === "message" && m.replyTo.id === l().id) ||
-                          props.bot.inbox?.some(m => m.replyTo?.kind === "message" && m.replyTo.id === l().id)}
+                        disabled={submitting() || (!desktop && !readyToWrite(id))}
+                        alreadySubmitted={lineReplied()}
+                        alreadySkipped={isAskSkipped(props.bot, l())}
+                        onSkip={async () => {
+                          const cur = l();
+                          await change(id, { kind: "skip_ask", line: cur.id, ...(cur.task ? { task: cur.task } : {}) });
+                        }}
                         onSubmit={async text => {
                           const cur = l();
                           if (!await send(id, text, undefined, uuid(), [], {

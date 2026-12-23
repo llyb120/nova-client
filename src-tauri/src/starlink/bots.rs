@@ -109,7 +109,7 @@ fn parse(mut payload: Value, session: uuid::Uuid) -> Reply {
     let limit = match action["kind"].as_str() {
         Some(
             "read" | "index" | "create" | "approval" | "respond_approval" | "stop_turn"
-            | "history" | "tasks" | "memory" | "forget" | "remember" | "select"
+            | "history" | "tasks" | "memory" | "forget" | "remember" | "select" | "skip_ask"
             | "remove" | "cancel",
         ) => 8192,
         Some("save") => 128 * 1024,
@@ -168,7 +168,7 @@ mod tests {
         let index = json!({"session":session.to_string(),"action":{"kind":"index"}});
         assert!(parse(index.clone(), session).is_ok());
         assert!(parse(index, uuid::Uuid::new_v4()).is_err());
-        for kind in ["respond_approval", "stop_turn"] {
+        for kind in ["respond_approval", "stop_turn", "skip_ask"] {
             assert!(parse(
                 json!({"session":session.to_string(),"action":{"kind":kind,"id":"b1"}}),
                 session

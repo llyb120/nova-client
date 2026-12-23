@@ -136,7 +136,7 @@ export function buildRouting(
   // Answers are grounded in an outstanding user question, not their first
   // word. A preference like "用…" must not resurrect an unrelated old task.
   const waiting = previous?.kind === "task" && previous.phase === "waiting"
-    ? bot.tasks.find(t => t.id === previous.id && !t.approval) : undefined;
+    ? bot.tasks.find(t => t.id === previous.id && !t.approval && !t.answeredBy && !t.questionSkipped) : undefined;
   // Only a literal option can override an accidental "start". For free text
   // the model sees the pending question and can choose to continue as usual.
   const shortAnswer = !!waiting?.question && comparable.length >= 1 &&
@@ -190,7 +190,7 @@ function matchesAskOption(line: ChatLine, input: string) {
 }
 
 export function clarificationReference(
-  bot: Pick<Bot, "lines" | "lastHumanTurn">,
+  bot: Pick<Bot, "lines" | "lastHumanTurn" | "skippedAsks">,
   input: string,
   explicit?: ReplyTarget,
 ): ReplyTarget | undefined {
@@ -198,7 +198,9 @@ export function clarificationReference(
   const index = bot.lines.findLastIndex(line => line.role === "user");
   const source = bot.lines[index]?.id ?? bot.lastHumanTurn?.id;
   if (!source) return;
+  const skipped = new Set(bot.skippedAsks);
   const matches = bot.lines.slice(index + 1).filter(line =>
+    !line.askForm?.skipped && !skipped.has(line.id) &&
     (line.askSource === source || (!line.askSource && index >= 0 && !line.task && !line.workUpdate))
     && matchesAskOption(line, input));
   if (matches.length !== 1) return;

@@ -1,13 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, buildDependencyContext, decide, finish, forget, latestMatterTask, line, matterActivityTime, newBot, publicText, remember, stripLiveActionFence, taskActivityTime, workInput, retireLegacyCoordination, taskMatter, workMatters,
+  appendInput, applyReport, buildDependencyContext, buildMattersDigest, decide, finish, forget, latestMatterTask, line, matterActivityTime, newBot, publicText, questionForm, remember, stripLiveActionFence, taskActivityTime, workInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
+import { changeBot, snapshot } from "../src/bots/exchange.ts";
 import {
   formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket,
 } from "../src/bots/matterTime.ts";
 
-import { buildRouting, latestVisibleHumanTurn } from "../src/bots/routing.ts";
+import { buildRouting, clarificationReference, latestVisibleHumanTurn } from "../src/bots/routing.ts";
 
 const settings = { name: "test", model: "local/light", worker: { agentKind: "lyra", model: "local/work/variant/high" }, cwd: "", remember: true };
 const packet = bot => JSON.parse(bot.context.at(-1).content);
@@ -444,4 +445,61 @@ test("matter date bucket and time formatting cover today, midnight, yesterday, e
   assert.equal(formatTimelineTime(yesterdayEvening, ref), "昨天 16:30");
   assert.equal(formatTimelineTime(earlierSameYear, ref), "12月18日 09:07");
   assert.equal(formatTimelineTime(previousYear, ref), "2025-11-03 08:04");
+});
+
+test("skip_ask marks pending supplement card as skipped, clears waiting attention/routing, and preserves paged-out projection", () => {
+  const b = newBot(settings);
+  const reqId = appendInput(b, "修复滚轮抖动");
+  delete b.pending;
+  const w = { ...task(), id: "t-wait", request: reqId, started: 1000, phase: "running", title: "修复滚轮抖动" };
+  b.tasks.push(w);
+  applyReport(b, w, { id: 1, reason: "end_turn", answer: "待补充：使用 CSV 还是 JSON？" });
+  const askLine = b.lines.at(-1);
+  assert.equal(w.phase, "waiting");
+  assert.ok(askLine.askForm);
+  assert.equal(buildMattersDigest(b)[0].status, "需要关注");
+  assert.match(buildMattersDigest(b)[0].pendingQuestion, /CSV/);
+  assert.equal(buildRouting(b, "CSV").shortAnswer, true);
+
+  // Also attach a standalone executor clarification card with pendingExecutor.
+  const execReq = line(b, "user", "换个执行器跑");
+  const execAskId = line(b, "assistant", "要用哪个执行器？");
+  Object.assign(b.lines.at(-1), {
+    askForm: questionForm(["119 N哥", "120 N哥"]),
+    askSource: execReq,
+    askPurpose: "executor",
+  });
+  b.pendingExecutor = { question: execAskId, input: "换个执行器跑", decision: { action: "start", title: "换执行器" } };
+  assert.equal(clarificationReference(b, "120 N哥")?.id, execAskId);
+
+  // Skip the executor clarification card: clears pendingExecutor and stops auto-binding option text.
+  changeBot(b, { kind: "skip_ask", line: execAskId });
+  assert.equal(b.lines.find(l => l.id === execAskId)?.askForm?.skipped, true);
+  assert.equal(b.pendingExecutor, undefined);
+  assert.equal(clarificationReference(b, "120 N哥"), undefined);
+
+  // Skip the work-session 待补充 card: marks askForm.skipped & task.questionSkipped without sending a prompt.
+  changeBot(b, { kind: "skip_ask", line: askLine.id, task: w.id });
+  assert.equal(askLine.askForm.skipped, true);
+  assert.equal(w.questionSkipped, true);
+  assert.equal(workStatusLabel(w), "已跳过补充");
+  const digestAfter = buildMattersDigest(b)[0];
+  assert.equal(digestAfter.status, "已跳过补充");
+  assert.equal(digestAfter.pendingQuestion, undefined);
+  assert.equal(buildRouting(b, "CSV").shortAnswer, false);
+
+  // Subsequent user input must not carry the skipped question in selected briefing.
+  b.selected = w.id;
+  appendInput(b, "继续聊别的");
+  assert.equal(packet(b).selected.status, "已跳过补充");
+  assert.equal(packet(b).selected.question, undefined);
+
+  // Approval-blocked waiting tasks are never marked questionSkipped by skip_ask, and snapshot projects skippedAsks.
+  const approvalTask = { ...task(), id: "t-perm", request: "r-perm", started: 2000, phase: "waiting", approval: true, title: "需审批" };
+  b.tasks.push(approvalTask);
+  changeBot(b, { kind: "skip_ask", line: "paged-out-ask-id", task: approvalTask.id });
+  assert.equal(approvalTask.questionSkipped, undefined);
+  const view = snapshot([b], b.id).bot;
+  assert.ok(view.skippedAsks?.includes(askLine.id));
+  assert.ok(view.skippedAsks?.includes("paged-out-ask-id"));
 });
