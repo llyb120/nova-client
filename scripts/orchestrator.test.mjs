@@ -1654,6 +1654,7 @@ async function compileTerminalStageBundle(dev) {
     export const traceThreadSwitchLayoutDone = () => {};
     export const setTheme = () => {};
     export const selectThemeSeries = () => {};
+    export const selectJeanneDuel = () => {};
     export const toggleSteinsGate = () => {};
     export const searchReveal = () => null;
     export const setSearchReveal = () => {};
@@ -1689,6 +1690,7 @@ async function compileTerminalStageBundle(dev) {
       cwd: "D:\\\\code\\\\nova-client-master",
       disposed: false,
       status: tabStatus,
+      mirrorState: () => undefined,
       error: () => "",
       setCliReady: () => {},
       terminal: { focus: () => {}, hasSelection: () => false },
@@ -1703,6 +1705,9 @@ async function compileTerminalStageBundle(dev) {
     export const closeTerminalTab = async () => {};
     export const createTerminalTab = () => mockTab;
     export const ensureTerminalTabStarted = async () => {};
+    export const ensureThreadTerminalStarted = async () => mockTab;
+    export const retryMirroredTerminal = () => {};
+    export const noteNewRemoteTerminal = () => {};
     export const sendTerminalCancel = () => true;
     export const closeTerminalGroup = async () => {};
     export const dispatchRemoteTerminalAsk = async () => {};
@@ -1718,6 +1723,8 @@ async function compileTerminalStageBundle(dev) {
   `;
 
   const mockWorkspaceTerminal = `
+    export const confirmRemoteStart = async () => false;
+    export function RemoteTerminalNotice() { return null; }
     export default function WorkspaceTerminal(props) {
       return (
         <section class="workspace-terminal" aria-label="交互式终端">
@@ -1813,7 +1820,7 @@ async function compileTerminalStageBundle(dev) {
     platform: "browser",
     format: "esm",
     conditions: ["browser", ...(dev ? ["development"] : [])],
-    loader: { ".css": "empty" },
+    loader: { ".css": "empty", ".webp": "empty", ".svg": "empty" },
     plugins: [
       {
         name: "terminal-stage-ui-fixture",
@@ -2371,7 +2378,7 @@ async function compileHomeDelegateBundle(dev) {
     render(
       () => (
         <div class="app" style="height: 100vh; width: 100vw; display: flex; flex-direction: column;">
-          <div class="window-titlebar" style="height: 38px; flex: none;" />
+          <div class="window-titlebar" />
           <div class="app-body" style="flex: 1; min-height: 0; display: flex;">
             <Show
               when={activeMode() === "home"}
@@ -2482,6 +2489,7 @@ async function compileHomeDelegateBundle(dev) {
     export const refreshProjects = async () => {};
     export const toggleSteinsGate = () => {};
     export const selectThemeSeries = () => {};
+    export const selectJeanneDuel = () => {};
     export const setTheme = () => {};
     export const refreshSlashCommands = async () => {};
     export const refreshThreads = async () => {};
@@ -2540,7 +2548,7 @@ async function compileHomeDelegateBundle(dev) {
   const mockModules = {
     "@tauri-apps/api/core": `export class Channel {} export const invoke = (cmd, args) => window.__mockInvoke(cmd, args ?? {}); export const convertFileSrc = (p) => p;`,
     "@tauri-apps/api/event": `export const listen = async (event, handler) => window.__mockListen(event, handler);`,
-    "@tauri-apps/plugin-dialog": `export const message = async (msg) => { window.__homeEvents.dialogs.push(String(msg)); }; export const open = async () => null;`,
+    "@tauri-apps/plugin-dialog": `export const confirm = async () => false; export const message = async (msg) => { window.__homeEvents.dialogs.push(String(msg)); }; export const open = async () => null;`,
     store: mockStore,
     ipc: mockIpc,
     sessionShortcuts: `
@@ -2563,7 +2571,7 @@ async function compileHomeDelegateBundle(dev) {
     platform: "browser",
     format: "esm",
     conditions: ["browser", ...(dev ? ["development"] : [])],
-    loader: { ".css": "empty", ".webp": "empty", ".woff2": "empty" },
+    loader: { ".css": "empty", ".webp": "empty", ".svg": "empty", ".woff2": "empty" },
     plugins: [
       {
         name: "home-delegate-fixture",
@@ -2608,6 +2616,8 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
   const css = [
     "../src/app.css",
     "../src/components/ThemePicker.css",
+    "../src/components/VegaHandoff.css",
+    "../src/components/StarAtlas.css",
     "../src/components/SessionDelegateBar.css",
   ]
     .map((p) => readFileSync(new URL(p, import.meta.url), "utf8"))
@@ -2628,6 +2638,8 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
       await page.goto("http://home-delegate.test/", { waitUntil: "domcontentloaded" });
 
       await page.evaluate(() => {
+        // This fixture checks desktop controls. Starlink adds an attachment button before Send.
+        window.__TAURI_INTERNALS__ = { invoke: (...args) => window.__mockInvoke(...args) };
         localStorage.setItem("fd:lastNewThreadProject", "D:\\code\\nova");
         localStorage.setItem("fd:newThreadAutoMode", "0");
         const db = { sessions: {}, presets: [], activities: [], stickyThreads: {} };

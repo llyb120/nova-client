@@ -625,10 +625,6 @@ export interface Settings {
   powershellUtf8Enabled: boolean;
   /** 是否允许 Lyra 自动切换当前项目和工具工作目录；默认开启。 */
   autoChangeProjectEnabled: boolean;
-  /** ponytail 极简模式：system prompt 注入最小完整实现规则；默认开启。 */
-  ponytailEnabled: boolean;
-  /** ponytail 强度；旧配置缺省为 full。 */
-  ponytailLevel: "lite" | "full" | "ultra";
   /** Lyra 循环内推理预算：连续低价值长思考自动降档，出错/收尾回原档；默认关闭。 */
   effortGovernorEnabled: boolean;
   interleavedToolsEnabled: boolean;

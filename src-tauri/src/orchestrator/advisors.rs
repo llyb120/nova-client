@@ -19,10 +19,10 @@ impl AdvisorRole {
         }
     }
 
-    fn instructions(self) -> &'static str {
+    pub(super) fn instructions(self) -> &'static str {
         match self {
-            Self::Planner => "本轮只负责规划。结合需求和项目现状，给出可执行的步骤、风险及验收标准。追问时基于已有方案修订。由主模型实现，请勿修改文件。",
-            Self::Verifier => "本轮只负责验证。对照原始需求和验收标准，独立检查实际改动与测试证据。区分已通过、未通过和无法验证的项，给出问题位置、依据和复验建议。由主模型修复，请勿修改文件。",
+            Self::Planner => "本轮只负责规划。结合需求和现有代码，给出满足当前需求的最简单完整实现方案，说明可直接复用或修改的位置、关键机制、风险和验收标准。区分真实输入边界与已验证的内部契约。新增抽象、兼容分支或兜底时，说明具体需求或现有调用依据。只把确有必要的设计限制写成验收约束。追问时基于已有方案修订。由主模型实现，请勿修改文件。",
+            Self::Verifier => "本轮只负责验证。对照最新需求、当前方案和验收标准，独立检查实际改动与测试证据。只按明确约束核对复用、抽象和容错边界，接受满足约束的等价实现。不要因个人风格否决实现，也不要为假想风险要求额外封装或兜底。区分已通过、未通过和无法验证的项，给出问题位置、依据和复验建议。由主模型修复，请勿修改文件。",
         }
     }
 }
@@ -121,12 +121,12 @@ impl SessionDelegateConfig {
     pub(super) fn advisor_rule(&self) -> String {
         let has = |role| self.targets.iter().any(|t| t.advisor_role == Some(role));
         let plan = if has(AdvisorRole::Planner) {
-            "先用 worker=\"planner\" 将需求、约束和必要上下文交给规划器，取得方案与验收标准后再实现。需要调整时向它追问。"
+            "先用 worker=\"planner\" 将需求、约束和必要上下文交给规划器，取得最简单完整的实现方案与验收标准后再实现。需要调整时向它追问。"
         } else {
             "由你自行规划。"
         };
         let verify = if self.shared_advisor_session() {
-            "实现后用 worker=\"verifier\" 在规划会话中提交改动位置、测试证据和需求变化，请它按原方案独立核查。发现问题由你修复，再交给验证器复验。"
+            "实现后用 worker=\"verifier\" 在规划会话中提交改动位置、测试证据和需求变化，请它按最新方案独立核查。发现问题由你修复，再交给验证器复验。"
         } else if has(AdvisorRole::Verifier) {
             "实现后用 worker=\"verifier\" 提交需求、方案、改动位置与测试结果，请验证器独立核查。发现问题由你修复，再交给验证器复验。"
         } else {
@@ -188,7 +188,8 @@ pub(super) fn prepare_run(
 mod tests {
     use super::*;
     use crate::orchestrator::delegate::{
-        build_commander_brief, build_target_role_prompt_block, format_get_config_payload,
+        build_commander_brief, build_target_role_prompt_block, effective_target_role_note,
+        format_get_config_payload,
     };
     use crate::orchestrator::store::{
         get_sticky_thread_in_file, list_sticky_threads_for_commander, load_file,
@@ -246,6 +247,20 @@ mod tests {
         assert!(brief.contains("worker=\"planner\"") && brief.contains("worker=\"verifier\""));
         assert!(brief.contains("必须亲自实现"));
         assert!(!brief.contains("必须先由你自己亲自调研"));
+    }
+
+    #[test]
+    fn saved_advisors_use_current_instructions_without_rewriting_custom_workers() {
+        let mut cfg = configure(&mut SessionDelegatesFile::default(), "local/strong");
+        for target in &mut cfg.targets {
+            target.role_note = "旧版说明".into();
+        }
+        let planner = effective_target_role_note(&cfg.targets[0], false);
+        let verifier = effective_target_role_note(&cfg.targets[1], false);
+        assert!(planner.contains("最简单完整实现方案") && planner.contains("现有调用依据"));
+        assert!(verifier.contains("当前方案") && verifier.contains("接受满足约束的等价实现"));
+        cfg.targets[0].advisor_role = None;
+        assert_eq!(effective_target_role_note(&cfg.targets[0], false), "旧版说明");
     }
 
     #[test]
