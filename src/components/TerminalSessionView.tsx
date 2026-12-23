@@ -1699,7 +1699,10 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       next[2] === prev[2] &&
       next[3] === prev[3] &&
       next[4] === prev[4] &&
-      next[5] === prev[5]
+      next[5] === prev[5] &&
+      next[6] === prev[6] &&
+      next[7] === prev[7] &&
+      next[8] === prev[8]
     ) {
       return;
     }
