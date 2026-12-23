@@ -83,9 +83,9 @@ export function playManga(stage: HTMLElement, canvas: HTMLCanvasElement, sheet: 
 
 function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boolean, title: string) {
   const sw = sheet.naturalWidth / 2, sh = sheet.naturalHeight / 6;
-  const accent = dark ? "#ff2152" : "#ffd473";
-  const shade = dark ? "#230e22" : "#fcf7e9";
-  const textInk = dark ? "#fff4e6" : "#262543";
+  const accent = dark ? "#b4bff8" : "#ffe39f";
+  const shade = dark ? "#10121c" : "#fffbf0";
+  const textInk = dark ? "#edeef6" : "#28354a";
   const [call, answer] = dark ? title.split("，") : [title.slice(0, 2), title.slice(2)];
   let w = 1600, time = 0, portrait = false;
   const r = (start: number, end: number) => range(time, start, end);
@@ -208,7 +208,7 @@ function manga(g: CanvasRenderingContext2D, sheet: HTMLImageElement, dark: boole
     }
     fill(p, shade);
     g.lineWidth = 4;
-    g.strokeStyle = dark ? "#ec5575" : "#b78746";
+    g.strokeStyle = dark ? "#9da6ce" : "#bb9654";
     g.stroke();
     g.font = '900 ' + size + 'px "STKaiti","KaiTi","Noto Serif CJK SC","Songti SC",serif';
     g.fillStyle = textInk;

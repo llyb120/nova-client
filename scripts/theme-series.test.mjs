@@ -332,6 +332,8 @@ try {
     const duel = page.locator('.jeanne-battle');
     const sun = page.getByRole('button',{name:'贞德 · 亮色',exact:true});
     const moon = page.getByRole('button',{name:'黑贞德 · 暗色',exact:true});
+    const homeText = ['.jeanne-menu summary', '.home-composer .pill', '.home-composer .composer-input'];
+    const chatText = ['.fate-banner small', '.fate-banner strong', '.ht-user-bubble', '.ht-assistant', '.chat-foot .composer-input'];
     const checkPhase = async (id, mode) => {
       await theme(id);
       await painting.evaluate(el=>el.decode());
@@ -345,6 +347,7 @@ try {
     const choice = page.getByRole('button',{name:'Ruler/Avenger',exact:true});
     await choice.click();
     await checkPhase('fate-jeanne','light');
+    await checkContrast(homeText);
     assert.ok(!fateArt.has('night.webp') && !fateArt.has('ruler.webp') && !fateArt.has('avenger.webp'));
     await shot('jeanne-light');
     await moon.click();
@@ -356,6 +359,12 @@ try {
     assert.equal(await input.inputValue(),'双旗之下');
     await input.fill('');
     await shot('jeanne-dark');
+    await checkContrast(homeText);
+    await page.evaluate(()=>window.test.setHome(false));
+    await page.locator('.fate-banner strong').waitFor();
+    await checkContrast(chatText);
+    await page.evaluate(()=>window.test.setHome(true));
+    await moon.waitFor();
     await page.locator('.jeanne-menu summary').click();
     assert.equal(await choice.getAttribute('aria-pressed'), 'true');
     await choice.click();
@@ -384,7 +393,7 @@ try {
     assert.equal(await duel.locator('canvas').evaluate(el=>el.width),0);
     await page.evaluate(()=>window.test.setHome(false));
     await page.getByText('Ruler  ⁄  贞德').waitFor();
-    await checkContrast(['.fate-banner strong','.ht-user-bubble','.ht-assistant','.chat-foot .composer-input']);
+    await checkContrast(chatText);
     await page.evaluate(()=>window.test.setHome(true));
     await sun.waitFor();
     assert.ok(await duel.isHidden());

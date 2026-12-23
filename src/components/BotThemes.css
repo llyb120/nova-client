@@ -127,7 +127,7 @@
 }
 :root[data-theme^="fate-jeanne"] .bot-panel {
   --bot-action: var(--jeanne-action);
-  --bot-action-ink: white;
+  --bot-action-ink: var(--jeanne-ink);
   --bot-trim: var(--jeanne-edge);
   --bot-detail: color-mix(in srgb, var(--fate-gold) 62%, var(--text));
 }

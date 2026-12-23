@@ -520,13 +520,13 @@ export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
   },
   "fate-jeanne": {
     ...BASE_TERMINAL_THEMES["ink-light"],
-    background: "#fafaff", foreground: "#232e50", cursor: "#354e87", cursorAccent: "#ffffff",
-    selectionBackground: "#d1dff8", selectionInactiveBackground: "#e6ebf5",
+    background: "#fcfbf7", foreground: "#28354a", cursor: "#836126", cursorAccent: "#ffffff",
+    selectionBackground: "#efe1c1", selectionInactiveBackground: "#eeeae0",
   },
   "fate-jeanne-alter": {
     ...BASE_TERMINAL_THEMES["kid-dark"],
-    background: "#150f1c", foreground: "#f8eef8", cursor: "#ff8cab", cursorAccent: "#150f1c",
-    selectionBackground: "#672744", selectionInactiveBackground: "#382337",
+    background: "#0c0d12", foreground: "#edeef6", cursor: "#cbd0eb", cursorAccent: "#0c0d12",
+    selectionBackground: "#3d445e", selectionInactiveBackground: "#262936",
   },
   "fate-saber": {
     ...BASE_TERMINAL_THEMES["ink-light"],
