@@ -441,7 +441,7 @@
   box-shadow: var(--inset-hi), 0 7px 28px -7px var(--shadow);
 }
 :root[data-theme^="fate-jeanne"] :is(.home-composer, .chat-foot .composer):focus-within {
-  border-color: var(--jeanne-edge);
+  border-color: var(--fate-gold);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--jeanne-edge) 20%, transparent), var(--shadow-md);
 }
 :root[data-theme^="fate-jeanne"] .sidebar {
@@ -453,4 +453,5 @@
   border-color: var(--jeanne-line);
 }
 :root[data-theme^="fate-jeanne"] .sdb-trigger-icon { color: var(--fate-gold); }
+:root[data-theme^="fate-jeanne"] .composer-input { caret-color: var(--fate-gold); }
 :root[data-theme^="fate-jeanne"] .composer-input::placeholder { color: var(--text-faint); }
