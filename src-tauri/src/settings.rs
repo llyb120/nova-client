@@ -195,9 +195,6 @@ fn default_workspace_mode() -> String {
 fn default_powershell_utf8() -> bool {
     true
 }
-fn default_ponytail_level() -> String {
-    "full".into()
-}
 fn default_antigravity_path() -> String {
     "agy".into()
 }
@@ -314,12 +311,6 @@ pub struct Settings {
     pub powershell_utf8_enabled: bool,
     /// 是否允许 Lyra 自动切换当前项目和工具工作目录；默认开启。
     pub auto_change_project_enabled: bool,
-    /// ponytail 极简模式：在 system prompt 注入「最小实现/最少改动」规则。默认开启。
-    #[serde(default = "default_true")]
-    pub ponytail_enabled: bool,
-    /// ponytail 强度：lite / full / ultra；旧配置缺省为 full。
-    #[serde(default = "default_ponytail_level")]
-    pub ponytail_level: String,
     /// Lyra 循环内推理预算：连续「只调工具、没解释、思考量大」的轮次自动降一档，
     /// 出错/截断/收尾立即回原档。默认关闭。
     #[serde(default)]
@@ -464,8 +455,6 @@ impl Default for Settings {
             windows_shell_shim_enabled: false,
             powershell_utf8_enabled: true,
             auto_change_project_enabled: true,
-            ponytail_enabled: true,
-            ponytail_level: default_ponytail_level(),
             effort_governor_enabled: false,
             interleaved_tools_enabled: false,
             lyra_scheduler: None,
@@ -794,11 +783,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_ponytail_settings_default_to_full() {
-        let settings: Settings = serde_json::from_str(r#"{"ponytailEnabled":false}"#).unwrap();
-        assert!(!settings.ponytail_enabled);
-        assert_eq!(settings.ponytail_level, "full");
+    fn retired_prompt_settings_are_ignored_and_dropped_on_save() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"ponytailEnabled":true,"ponytailLevel":"ultra","checkpointEnabled":true}"#,
+        )
+        .unwrap();
+        assert!(settings.checkpoint_enabled);
         assert!(!settings.effort_governor_enabled);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved.get("ponytailEnabled").is_none());
+        assert!(saved.get("ponytailLevel").is_none());
     }
 
     #[test]

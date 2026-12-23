@@ -1762,7 +1762,7 @@ impl OrchestratorRuntime {
         //    reused sessions) and optional system_prompt.
         let current_self_planning = !advising && active_config.is_some_and(has_self_planning_stage);
         let current_role_note = matched_target
-            .map(|t| effective_target_role_note(&t.role_note, current_self_planning))
+            .map(|t| effective_target_role_note(t, current_self_planning))
             .filter(|s| !s.is_empty());
         let (prev_role_note, prev_self_planning, last_image_turn) = {
             let mut map = self.sessions.lock().unwrap();
@@ -3064,8 +3064,12 @@ pub(crate) fn has_self_planning_stage(config: &SessionDelegateConfig) -> bool {
     })
 }
 
-pub(crate) fn effective_target_role_note(raw_role_note: &str, self_planning: bool) -> String {
-    let trimmed = raw_role_note.trim();
+pub(crate) fn effective_target_role_note(target: &DelegateTarget, self_planning: bool) -> String {
+    // Saved advisor presets may contain the built-in wording from an older release.
+    if let Some(role) = target.advisor_role {
+        return role.instructions().into();
+    }
+    let trimmed = target.role_note.trim();
     if self_planning && trimmed.contains("自主规划") {
         SELF_PLANNING_TARGET_OVERRIDE_NOTE.to_string()
     } else {
@@ -3240,7 +3244,7 @@ fn format_target_json(
         "model": target.model,
         "reasoning_effort": target.reasoning_effort,
         "target_thread_id": target.target_thread_id,
-        "role_note": effective_target_role_note(&target.role_note, self_planning),
+        "role_note": effective_target_role_note(target, self_planning),
         "reuse_session": target.reuse_session,
         "session_id": bound_tid,
         "thread_id": bound_tid,
@@ -3336,10 +3340,16 @@ pub(crate) fn build_brief_payload_for_config(
                 return None;
             }
             let is_update = last_sent_revision.is_some() || cfg.revision > 1;
+            let mut brief = build_commander_brief(cfg, active_threads, is_update);
+            // Terminal and ACP commanders do not receive Lyra's stable system prompt.
+            if last_sent_revision.is_none() {
+                brief.push('\n');
+                brief.push_str(crate::lyra::prompt::SIMPLE_CODE_RULES);
+            }
             Some(DelegateBriefPayload {
                 revision: cfg.revision,
                 enabled: true,
-                brief: build_commander_brief(cfg, active_threads, is_update),
+                brief,
             })
         }
         _ => {
@@ -3449,7 +3459,7 @@ pub fn build_commander_brief(
     } else {
         lines.push("可指挥目标：".to_string());
         for t in &config.targets {
-            let effective_role = effective_target_role_note(&t.role_note, self_planning);
+            let effective_role = effective_target_role_note(t, self_planning);
             let role_suffix = if effective_role.is_empty() {
                 String::new()
             } else {

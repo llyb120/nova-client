@@ -347,15 +347,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const [autoChangeProjectEnabled, setAutoChangeProjectEnabled] = createSignal(
     s?.autoChangeProjectEnabled !== false,
   );
-  const [ponytailEnabled, setPonytailEnabled] = createSignal(s?.ponytailEnabled ?? true);
   const [lyraScheduler, setLyraScheduler] = createSignal<"default" | "ctf">(
     s?.lyraScheduler === "ctf" ? "ctf" : "default",
   );
   const [effortGovernorEnabled, setEffortGovernorEnabled] = createSignal(s?.effortGovernorEnabled ?? false);
   const [interleavedToolsEnabled, setInterleavedToolsEnabled] = createSignal(s?.interleavedToolsEnabled ?? false);
-  const [ponytailLevel, setPonytailLevel] = createSignal<"lite" | "full" | "ultra">(
-    s?.ponytailLevel === "lite" ? "lite" : s?.ponytailLevel === "ultra" ? "ultra" : "full",
-  );
   const [checkpointEnabled, setCheckpointEnabled] = createSignal(
     s?.checkpointEnabled ?? false,
   );
@@ -1476,11 +1472,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     windowsShellShimEnabled: windowsShellShimEnabled(),
     powershellUtf8Enabled: powershellUtf8Enabled(),
     autoChangeProjectEnabled: autoChangeProjectEnabled(),
-    ponytailEnabled: ponytailEnabled(),
     lyraScheduler: lyraScheduler(),
     effortGovernorEnabled: effortGovernorEnabled(),
     interleavedToolsEnabled: interleavedToolsEnabled(),
-    ponytailLevel: ponytailLevel(),
     checkpointEnabled: checkpointEnabled(),
     headlessBrowserEnabled: browserModeEnabled(),
     contextRetrievalMode: contextRetrievalMode(),
@@ -3239,37 +3233,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   默认开启，支持 Lyra。切换后会更新会话目录及所属项目。关闭后不提供目录切换工具。
                 </span>
               </div>
-              <div class="field">
-                <span class="field-label">ponytail 极简模式</span>
-                <label class="backend-switch">
-                  <input
-                    type="checkbox"
-                    checked={ponytailEnabled()}
-                    onChange={(e) => setPonytailEnabled(e.currentTarget.checked)}
-                  />
-                  <span>启用</span>
-                </label>
-                <span class="field-hint">
-                  默认开启。让 Lyra 以“懒惰资深工程师”方式工作，完成最小但完整的变更。保存后对新会话生效。
-                </span>
-              </div>
-              <label class="field">
-                <span class="field-label">ponytail 强度</span>
-                <select
-                  class="field-input"
-                  value={ponytailLevel()}
-                  disabled={!ponytailEnabled()}
-                  onChange={(e) =>
-                    setPonytailLevel(
-                      e.currentTarget.value === "lite" ? "lite" : e.currentTarget.value === "ultra" ? "ultra" : "full",
-                    )
-                  }
-                >
-                  <option value="lite">lite：先给出更小方案</option>
-                  <option value="full">full：最小完整实现（默认）</option>
-                  <option value="ultra">ultra：同时质疑不必要需求</option>
-                </select>
-              </label>
               <div class="field">
                 <span class="field-label">循环内推理预算</span>
                 <label class="backend-switch">

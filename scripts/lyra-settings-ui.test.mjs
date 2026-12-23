@@ -21,6 +21,7 @@ test("Lyra offers only native and CTF scheduling and defaults old settings to na
   assert.deepEqual([...select.matchAll(/<option value="([^"]+)"/g)].map(m => m[1]), ["default", "ctf"]);
   assert.match(modal, /lyraScheduler:\s*lyraScheduler\(\),/);
   assert.doesNotMatch(modal + panel, /flowSchedulerEnabled|WorkspaceFlow|inspect_flow/);
+  assert.doesNotMatch(modal, /ponytail/i);
 });
 
 test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", async (t) => {

@@ -677,8 +677,6 @@ async fn handle_prompt(
             shell: shell.clone(),
             skills_text: format_skills_prompt(&skills),
             custom_instructions: agent_instructions,
-            ponytail: settings.ponytail_enabled,
-            ponytail_level: settings.ponytail_level.clone(),
             desktop,
             subagents: subagents && minimal_scope.is_none(),
             minimal_scope: minimal_scope.clone(),
