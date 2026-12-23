@@ -340,6 +340,7 @@ try {
     await rt.send(id,"查查看我今天一共提交了多少代码",undefined,window.gitTask);
     return {id,task:window.gitTask};
   });
+  await page.locator(".bot-panel:visible .bot-matters-trigger").click();
   const tracker=page.locator(".bot-tracker:visible");
   await tracker.locator(".bot-matter-row").filter({hasText:"统计今日提交代码量"}).click();
   await tracker.locator(".bot-track-events li.is-current").waitFor();

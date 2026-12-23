@@ -46,6 +46,7 @@ import {
 
 export const OPEN_BOT_IDS_STORAGE_KEY = "nova.bot.openIds";
 export const LAST_USED_BOT_ID_STORAGE_KEY = "nova.bot.lastUsedId";
+export const BOT_MATTERS_OPEN_STORAGE_KEY = "nova.bot.mattersOpen";
 
 function normalizeOpenBotIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -106,6 +107,46 @@ function writePersistedLastUsedBotId(id: string, storageKey = lastUsedBotStorage
   } catch {
     // storage is optional
   }
+}
+
+function readPersistedMattersOpen(): boolean {
+  if (typeof localStorage === "undefined") return false;
+  try {
+    const raw = localStorage.getItem(BOT_MATTERS_OPEN_STORAGE_KEY);
+    if (raw === null) return false;
+    return JSON.parse(raw) === true;
+  } catch {
+    return false;
+  }
+}
+
+function writePersistedMattersOpen(open: boolean) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(BOT_MATTERS_OPEN_STORAGE_KEY, JSON.stringify(Boolean(open)));
+  } catch {
+    // storage is optional
+  }
+}
+
+let currentMattersOpen = readPersistedMattersOpen();
+const [mattersOpenSignal, setMattersOpenSignal] = createSignal(currentMattersOpen);
+export const mattersOpen = mattersOpenSignal;
+
+export function rehydrateMattersOpen(): boolean {
+  const saved = readPersistedMattersOpen();
+  if (saved !== currentMattersOpen) {
+    currentMattersOpen = saved;
+    setMattersOpenSignal(saved);
+  }
+  return saved;
+}
+
+export function setMattersOpen(next: boolean | ((prev: boolean) => boolean)) {
+  const resolved = Boolean(typeof next === "function" ? next(currentMattersOpen) : next);
+  currentMattersOpen = resolved;
+  setMattersOpenSignal(resolved);
+  writePersistedMattersOpen(resolved);
 }
 
 export const localBots = () => isTauriRuntime() && !isStarlinkActive();
@@ -251,6 +292,7 @@ export function setPanel(open: boolean, options?: { persist?: boolean }) {
     return;
   }
   setCollapsedInternal(false);
+  rehydrateMattersOpen();
   if (currentOpenBotIds.length > 0) {
     const activeId = botId() || currentOpenBotIds[currentOpenBotIds.length - 1] || "";
     if (activeId) rememberLastUsedBot(activeId);
@@ -337,6 +379,7 @@ export function select(id: string) {
   if (local) panelMutationSeq++;
   setBotId(resolved);
   setCollapsedInternal(false);
+  rehydrateMattersOpen();
   if (!resolved) {
     for (const oldId of currentOpenBotIds) trimHistory(oldId);
     setOpenBotIds([]);

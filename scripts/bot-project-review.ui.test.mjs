@@ -87,6 +87,7 @@ try {
   const receipt = page.locator('[data-line-id="' + notice + '"] .bot-assistant:visible');
   const row = page.locator('[data-matter-id="' + key + '"]:visible');
   await receipt.waitFor();
+  await page.locator(".bot-panel:visible .bot-matters-trigger").click();
   await row.waitFor();
   for (const el of [receipt, row]) {
     assert.equal(await el.getAttribute("data-work-status"), "error");

@@ -12,9 +12,9 @@ import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 import {
   available, botId, bots, cancelQueuedTask, change, closeBotPane, collapsed, createBot, creatingPane, directory,
   focusBot, getBotLive, getBotView, lastUsedBot, lastUsedBotId, localBots, localDirectoryReady, storedUserLine,
-  localUnread, loadLocalHistory, notifyError, openBotIds, openCreateBotPane, panel, reconcileLastUsedBotWithDirectory,
-  rehydrateLastUsedBotId, removeBot, clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select,
-  send, setBotId, setCollapsed, setCreatingPane, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
+  localUnread, loadLocalHistory, mattersOpen, notifyError, openBotIds, openCreateBotPane, panel, reconcileLastUsedBotWithDirectory,
+  rehydrateLastUsedBotId, rehydrateMattersOpen, removeBot, clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select,
+  send, setBotId, setCollapsed, setCreatingPane, setMattersOpen, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
 import { MobileChatSheet } from "./MobileChatSheet";
 import { PermissionCard } from "./PermissionCard";
@@ -1312,6 +1312,7 @@ function DotRightSidebar(props: {
                 type="button"
                 class="bot-tool-btn is-pill-accent"
                 aria-label={props.narrow ? "返回聊天" : "收起事项栏"}
+                aria-expanded={props.open ? "true" : "false"}
                 title={props.narrow ? "返回聊天" : "收起右侧栏"}
                 onClick={props.onToggleOpen}
               ><MattersListIcon /></button>
@@ -2405,12 +2406,11 @@ function RemoteReadError() {
 }
 
 /* ==========================================================================
-   Individual Bot Pane: Left = Chat Window, Right = Always-on Dot Matters Sidebar
+   Individual Bot Pane: Left = Chat Window, Right = Collapsible Dot Matters Sidebar
    ========================================================================== */
 function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   const [rightTab, setRightTab] = createSignal<"activity" | "memory" | "settings">("activity");
   const [selectedMatterId, setSelectedMatterId] = createSignal("");
-  const [desktopSidebarOpen, setDesktopSidebarOpen] = createSignal(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = createSignal(false);
   const [pendingReply, setPendingReply] = createSignal<ReplyTarget | undefined>(undefined);
   const widthKey = () => "nova.bot.paneWidth." + props.id;
@@ -2463,18 +2463,18 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     window.removeEventListener("resize", checkNarrow);
   });
 
-  const sidebarOpen = () => narrow() ? mobileDrawerOpen() : desktopSidebarOpen();
+  const sidebarOpen = () => narrow() ? mobileDrawerOpen() : mattersOpen();
   useMobileDismiss(() => narrow() && mobileDrawerOpen(), () => setMobileDrawerOpen(false), "content");
   useMobileDismiss(() => narrow() && mobileDrawerOpen() && !!selectedMatterId(), () => setSelectedMatterId(""), "content");
   const toggleSidebar = () => {
     if (narrow()) setMobileDrawerOpen(v => !v);
-    else setDesktopSidebarOpen(v => !v);
+    else setMattersOpen(v => !v);
   };
   const openRightTab = (tab: "activity" | "memory" | "settings", matterId?: string) => {
     setRightTab(tab);
     if (matterId !== undefined) setSelectedMatterId(matterId);
     if (narrow()) setMobileDrawerOpen(true);
-    else setDesktopSidebarOpen(true);
+    else setMattersOpen(true);
   };
 
   const startResize = (e: PointerEvent) => {
@@ -2551,15 +2551,16 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
         <Show when={bot()}>
           <button
             type="button"
-            class={["bot-matters-trigger", { active: sidebarOpen(), "is-collapsed-desktop": !desktopSidebarOpen(), "is-open-desktop": !narrow() && desktopSidebarOpen() }]}
+            class={["bot-matters-trigger", { active: sidebarOpen(), "is-collapsed-desktop": !mattersOpen(), "is-open-desktop": !narrow() && mattersOpen() }]}
             aria-label="事项"
+            aria-expanded={sidebarOpen() ? "true" : "false"}
             title={sidebarOpen() ? "收起右侧事项栏" : "展开右侧事项栏"}
             onClick={() => {
               if (narrow()) {
                 setRightTab("activity");
                 setMobileDrawerOpen(v => !v);
               } else {
-                setDesktopSidebarOpen(v => !v);
+                setMattersOpen(v => !v);
               }
             }}
           >
@@ -2626,7 +2627,7 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
             </div>
 
             {/* Subtle resizable divider between Chat and Right Matters Sidebar */}
-            <Show when={desktopSidebarOpen()}>
+            <Show when={mattersOpen()}>
               <div
                 class="bot-sidebar-resizer"
                 title="拖动调整事项栏宽度（双击重置）"
@@ -2638,7 +2639,7 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
               />
             </Show>
 
-            {/* RIGHT COLUMN: Always-on Dot Matters & Task Chain Sidebar */}
+            {/* RIGHT COLUMN: Collapsible Dot Matters & Task Chain Sidebar */}
             <DotRightSidebar
               bot={bot()!}
               open={sidebarOpen()}
@@ -2683,6 +2684,7 @@ export function BotPanel(props: { fullStage?: boolean }) {
   useMobileDismiss(() => available() && panel() && !collapsed(), () => setPanel(false), "content");
   createEffect(owner, local => {
     rehydrateLastUsedBotId();
+    rehydrateMattersOpen();
     return local ? watchBots() : undefined;
   });
   const leaveTarget = () => {

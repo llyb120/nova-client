@@ -47,6 +47,8 @@ try {
   });
   const panel = page.locator(".bot-panel:visible").first();
   await panel.locator(".bot-assistant").first().waitFor();
+  await panel.locator(".bot-matters-trigger").click();
+  await panel.locator(".bot-tracker").waitFor({ state: "visible" });
   const history = panel.locator(".bot-history");
   const answer = history.locator(".bot-assistant[data-work-status=done]").first();
   const strong = answer.locator("strong");

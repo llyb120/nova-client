@@ -109,8 +109,16 @@ try {
   const send = async text => { await box.fill(text); await box.press("Enter"); };
   const history = page.locator(".bot-history");
   const tracker = page.locator(".bot-tracker");
-  // Right sidebar MUST be visible on the right of the Bot chat window even before any matters exist!
+  const mattersTrigger = page.locator(".bot-matters-trigger");
+  // Without prior user selection, the right matters sidebar defaults to collapsed without writing storage.
+  await tracker.waitFor({ state: "hidden" });
+  await mattersTrigger.waitFor({ state: "visible" });
+  assert.equal(await mattersTrigger.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), null);
+  await mattersTrigger.click();
   await tracker.waitFor({ state: "visible" });
+  assert.equal(await mattersTrigger.getAttribute("aria-expanded"), "true");
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), "true");
   const chatBox = await page.locator(".bot-chat-column").boundingBox();
   const trackerBox = await tracker.boundingBox();
   assert.ok(chatBox && trackerBox && trackerBox.x >= chatBox.x + chatBox.width - 4,
@@ -1090,9 +1098,68 @@ try {
   assert.equal(await page.locator(".bot-panel").count(), 0);
   assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), "[]");
 
+  // 7) Matters sidebar open/collapsed state persists across reopen, Bot switch, narrow split-pane reload, and background task updates.
+  await page.evaluate(id => {
+    localStorage.setItem("nova.bot.paneWidth." + id, "440");
+    window.__botRt.select(id);
+  }, secondId);
+  await page.locator(".bot-panel").waitFor();
+  // Inherited "true" from earlier user click.
+  await page.locator(".bot-tracker").waitFor({ state: "visible" });
+  const collapseBtn = page.locator('.bot-tracker button[aria-label="收起事项栏"]');
+  assert.equal(await collapseBtn.getAttribute("aria-expanded"), "true");
+  await collapseBtn.click();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.BOT_MATTERS_OPEN_STORAGE_KEY)), "false");
+  assert.equal(await page.locator(".bot-matters-trigger").getAttribute("aria-expanded"), "false");
+  const expandedChatBox = await page.locator(".bot-chat-column").boundingBox();
+  assert.ok(expandedChatBox && expandedChatBox.width >= 430, `collapsed matters sidebar must give full 440px split-pane width to chat (got ${expandedChatBox?.width})`);
+
+  // Reopen, switch Bot, and reload: must stay collapsed and never auto-open on task status changes.
+  await page.evaluate(async ({ firstId, secondBotId }) => {
+    window.__botRt.closeBotPane(secondBotId);
+    window.__botRt.select(secondBotId);
+    window.__botRt.select(firstId);
+  }, { firstId: id, secondBotId: secondId });
+  await page.locator(`.bot-panel[data-bot-pane="${id}"]`).waitFor();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(`.bot-panel[data-bot-pane="${id}"]`).waitFor();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), "false");
+
+  // Background task update while collapsed must NOT force-open the matters sidebar.
+  await page.evaluate(async botId => {
+    const rt = await import("/src/bots/runtime.ts");
+    const current = structuredClone(rt.bots().find(x => x.id === botId));
+    if (current && current.tasks.length > 0) {
+      const { lines: _ignored, ...body } = current;
+      const expected = current.revision;
+      body.revision = expected + 1;
+      const now = Date.now();
+      body.tasks[0] = { ...body.tasks[0], phase: "done", completedAt: now, updatedAt: now };
+      await window.__TAURI_INTERNALS__.invoke("personal_bot_store", {
+        op: { kind: "commit", id: botId, expected, body, changes: [], append: [], wake: false },
+      });
+      rt.closeBotPane(botId);
+      rt.select(botId);
+    }
+  }, id);
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+
+  // Clearing the key falls back to default collapsed without writing storage prematurely.
+  await page.evaluate(async () => {
+    localStorage.removeItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY);
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(`.bot-panel[data-bot-pane="${id}"]`).waitFor();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), null);
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
   console.log("PASS manual stop updates Bot matter immediately and stops listing cancelled task on subsequent turns");
   console.log("PASS wait-step chaining (A -> B -> C), failure blocking, cancel-wait, and markdown table layout");
   console.log("PASS bot open-state persistence and update-restart restore (open, closed, fresh, stale, marker override)");
+  console.log("PASS matters sidebar default-collapsed and last-choice inheritance across reopen, switch, task updates, and reload");
 } finally {store.close();await browser?.close();await server.close();}
