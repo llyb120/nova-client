@@ -1877,16 +1877,6 @@
   transition: opacity 0.14s ease;
 }
 
-.bot-msg-links {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 6px;
-  margin-top: 4px;
-  min-width: 0;
-  max-width: 100%;
-}
-
 .bot-msg-row:hover .bot-user-actions,
 .bot-msg-row:focus-within .bot-user-actions,
 .bot-msg-row.bot-show-actions .bot-user-actions,
@@ -1897,31 +1887,85 @@
   pointer-events: auto;
 }
 
+/* Keep the matter, summary and work session together in narrow split panes. */
+.bot-assistant-bubble-line.has-task {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  max-width: 42em;
+  background: var(--card-surface);
+  box-shadow: inset 0 0 0 1px var(--card-border);
+  border-radius: var(--bot-radius);
+  padding-block: 2px 8px;
+}
+
+.bot-history .has-task .bot-assistant {
+  width: 100%;
+  max-width: 100%;
+  padding: 3px 15px 8px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.bot-history .has-task .bot-dispatch .bot-msg-body {
+  font-size: 1em;
+}
+.bot-panel .has-task .bot-assistant:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]) {
+  padding: 9px 12px;
+  margin-bottom: 8px;
+}
+
+.has-task .bot-msg-links,
+.has-task .bot-msg-actions {
+  margin-inline: 11px;
+}
+
 .bot-panel .bot-matter-chip {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: min(100%, 240px);
-  padding: 3px 5px;
+  gap: 7px;
+  width: 100%;
+  min-height: 44px;
+  padding: 5px 4px;
   border-radius: var(--bot-corner);
-  font-size: 12px;
-  color: var(--bot-muted);
+  text-align: left;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
 }
 .bot-matter-chip svg {
   flex: none;
+  color: var(--bot-ink);
 }
-
-.bot-panel .bot-matter-chip span {
+.bot-matter-chip span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-
+.bot-matter-chip small {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--bot-ink);
+  font-size: 12px;
+  font-weight: 500;
+}
 .bot-panel .bot-matter-chip:hover {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  background: var(--bot-tint);
+}
+.bot-queue-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.bot-panel .bot-queue-actions .bot-cancel-wait {
+  min-height: 44px;
+  padding-inline: 12px;
 }
 
 .bot-history .bot-link {
@@ -1958,6 +2002,42 @@
 
 .bot-panel .bot-msg-action.is-copied {
   color: var(--accent);
+}
+
+.bot-panel .has-task .bot-msg-actions {
+  flex-wrap: wrap;
+  gap: 4px;
+  opacity: 1;
+  pointer-events: auto;
+  padding: 0;
+}
+.bot-panel .has-task :is(.bot-msg-action, .bot-open-work) {
+  justify-content: center;
+  gap: 5px;
+  width: auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+  font-size: 13px;
+  touch-action: manipulation;
+}
+.bot-panel .has-task .bot-open-work {
+  flex: 1 1 110px;
+  max-width: 166px;
+  margin-right: auto;
+  background: var(--bot-tint);
+  font-weight: 600;
+}
+.bot-panel .has-task .bot-msg-action:not(.bot-reply-btn) span {
+  min-width: 3em;
+}
+.bot-panel .has-task .bot-open-work:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.bot-panel .has-task .bot-msg-action svg,
+.bot-panel .bot-open-work svg { width: 16px; height: 16px; }
+.bot-panel .has-task button:active {
+  background: color-mix(in srgb, var(--accent) 21%, transparent);
 }
 
 /* Live streaming bubble & phase indicator */
@@ -2753,43 +2833,46 @@
 .bot-msg-body .md-seg:empty + .md-seg > :first-child { margin-top: 0; }
 .bot-msg-body .md-seg:last-child > :last-child { margin-bottom: 0; }
 
-/* In narrow panes the actions share the footer with the work links.
-   Reserve their space even when hidden so focus/hover never moves the text. */
+/* Ordinary messages keep their lightweight controls below the text on narrow screens. */
 @container bot-history (max-width: 520px) {
-  .bot-msg-row-assistant {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 2px 4px;
+  .bot-assistant-bubble-line:not(.has-task) {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
   }
-  .bot-assistant-bubble-line { display: contents; }
-  .bot-history .bot-assistant {
-    grid-column: 1 / -1;
-    grid-row: 1;
-    max-width: 100%;
-  }
-  .bot-history .bot-assistant:not(.bot-dispatch) { padding: 10px 12px; }
-  .bot-msg-links {
-    grid-column: 1;
-    grid-row: 2;
-    margin-top: 0;
-  }
-  .bot-msg-actions {
-    grid-column: 2;
-    grid-row: 2;
-    padding-bottom: 0;
-    align-self: start;
-  }
-  .bot-msg-row-assistant:not(:has(.bot-msg-links)) .bot-msg-actions {
-    grid-column: 1 / -1;
-    justify-self: start;
-  }
-  .bot-panel .bot-msg-action { width: 32px; height: 32px; }
+  .bot-history .bot-assistant { max-width: 100%; }
+  .bot-history :where(.bot-assistant-bubble-line:not(.has-task)) .bot-assistant:not(.bot-dispatch) { padding: 10px 12px; }
+  .bot-msg-actions { padding-bottom: 0; }
+  .bot-panel .bot-msg-action { width: 36px; height: 36px; }
   .bot-msg-row.is-grouped { margin-top: 5px; }
   .bot-msg-row-assistant + .bot-msg-row-user { margin-top: 12px; }
 }
 
-@container bot-history (min-width: 258px) and (max-width: 520px) {
-  .bot-msg-links:not(:has(.bot-wait-pill)) { flex-wrap: nowrap; }
+@container bot-history (max-width: 315px) {
+  .has-task .bot-msg-action span { display: none; }
+}
+
+@container bot-history (max-width: 244px) {
+  .bot-panel .has-task .bot-open-work { flex-basis: 86px; padding-inline: 3px; }
+  .bot-panel .bot-open-work svg { display: none; }
+}
+
+@media (pointer: coarse) {
+  .bot-msg-row :is(.bot-msg-actions, .bot-user-actions) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .bot-panel .bot-msg-action,
+  .bot-panel .bot-composer-bar > button,
+  .bot-panel .bot-reply-banner button {
+    width: 44px;
+    height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .bot-panel .bot-composer-bar textarea { align-self: center; }
+  .bot-panel .bot-reply-banner { padding: 0 0 0 10px; }
 }
 
 /* ==========================================================================
@@ -2831,7 +2914,8 @@
   .bot-header-actions { gap: 2px; }
   .bot-panel .bot-matters-trigger { padding: 0 6px; gap: 4px; }
   .bot-panel .bot-back, .bot-panel .bot-mobile-mem-btn { padding-inline: 6px; }
-  .bot-user-stack { max-width: 94%; }
+  .bot-panel.is-full-stage .bot-history { padding: 12px 14px; }
+  .bot-user-stack { max-width: 100%; }
   .bot-back { display: inline-flex; align-items: center; }
   .bot-panel .bot-mobile-mem-btn { display: inline-flex; align-items: center; }
   .bot-panel .bot-matters-trigger.is-open-desktop { display: inline-flex; }

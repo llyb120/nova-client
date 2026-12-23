@@ -33,7 +33,7 @@ import {
 import { formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket } from "../bots/matterTime";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import {
-  IconAlertCircle, IconChat, IconCheck, IconChevronLeft, IconClock, IconFolder, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
+  IconAlertCircle, IconChat, IconCheck, IconChevronLeft, IconChevronRight, IconClock, IconFolder, IconPanelRight, IconPlus, IconSend, IconStop, IconX,
 } from "./icons";
 import "./BotPanel.css";
 import "./BotThemes.css";
@@ -1573,13 +1573,15 @@ function Conversation(props: {
   let copyTimer: number | undefined;
   onCleanup(() => window.clearTimeout(copyTimer));
   const copyMessage = (lineId: string, text: string) => {
-    void navigator.clipboard?.writeText(text).then(() => {
+    const failed = () => showToast("复制失败，请选中文字后手动复制");
+    if (!navigator.clipboard?.writeText) return failed();
+    void navigator.clipboard.writeText(text).then(() => {
       setCopiedId(lineId);
       window.clearTimeout(copyTimer);
       copyTimer = window.setTimeout(() => {
         if (copiedId() === lineId) setCopiedId("");
       }, 1600);
-    }).catch(() => {});
+    }).catch(failed);
   };
   const live = () => getBotLive(id);
   const [scrolledUp, setScrolledUp] = createSignal(false);
@@ -2036,12 +2038,12 @@ function Conversation(props: {
             return tid ? props.bot.tasks.find(t => t.id === tid) : undefined;
           });
           // Consecutive updates for one session share the last row's controls.
-          const footerTask = () => {
+          const footerTask = createMemo(() => {
             const cur = l();
             const next = rows()[idx() + 1];
             if (cur.workUpdate && next?.role === "assistant" && next.task === cur.task) return;
             return linkedTask();
-          };
+          });
           const notice = createMemo(() => workNotice(l(), linkedTask()), {
             equals: (a, b) =>
               a === b || (!!a && !!b && a.kind === b.kind && a.label === b.label && a.title === b.title && a.body === b.body),
@@ -2109,7 +2111,31 @@ function Conversation(props: {
               </Show>
 
               <Show when={l().role === "assistant"}>
-                <div class="bot-assistant-bubble-line">
+                <div class={["bot-assistant-bubble-line", { "has-task": !!footerTask() }]}>
+                  <Show when={footerTask()}>{task =>
+                    <div class="bot-msg-links">
+                      <button
+                        type="button"
+                        class="bot-matter-chip"
+                        title={`查看任务进度 · ${taskMatter(task()).title}`}
+                        onClick={() => props.onFocusMatter(taskMatter(task()).id)}
+                      >
+                        <IconFolder size={16} />
+                        <span>{taskMatter(task()).title}</span>
+                        <small>进度<IconChevronRight size={14} /></small>
+                      </button>
+                      <Show when={queued(task())}>
+                        <div class="bot-queue-actions">
+                          <span class="bot-wait-pill">等待前置</span>
+                          <button
+                            type="button"
+                            class="bot-cancel-wait"
+                            onClick={() => void cancelQueuedTask(id, task().id).catch(notifyError)}
+                          >取消等待</button>
+                        </div>
+                      </Show>
+                    </div>
+                  }</Show>
                   <article
                     tabindex={0}
                     onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l().id); } if (e.key === "Escape") setReplyMenu(""); }}
@@ -2128,7 +2154,7 @@ function Conversation(props: {
                           ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
                       </div>
                     }</Show>
-                    <Show when={l().workUpdate === "dispatch"}><IconClock size={14} class="bot-dispatch-icon" /></Show>
+                    <Show when={l().workUpdate === "dispatch" && !footerTask()}><IconClock size={14} class="bot-dispatch-icon" /></Show>
                     <Show when={notice()}>{n =>
                       <div class="bot-notice-heading">
                         <span class="bot-notice-badge">
@@ -2202,6 +2228,12 @@ function Conversation(props: {
                     }</Show>
                   </article>
                   <div class="bot-msg-actions">
+                    <Show when={footerTask()?.linked && footerTask()}>{task =>
+                      <button type="button" class="bot-link bot-open-work" data-open-thread={task().id} onClick={e => {
+                        rememberReading(e.currentTarget);
+                        void choose(task()).catch(notifyError);
+                      }}>打开工作会话<ExternalArrowIcon /></button>
+                    }</Show>
                     <button
                       type="button"
                       class="bot-msg-action bot-reply-btn"
@@ -2211,7 +2243,7 @@ function Conversation(props: {
                         const cur = l();
                         pickReply({ kind: "message", id: cur.id, role: cur.role, snippet: cur.text.slice(0, 120), task: cur.task ?? cur.topicTask });
                       }}
-                    ><ReplyIcon /></button>
+                    ><ReplyIcon /><Show when={footerTask()}><span>回复</span></Show></button>
                     <button
                       type="button"
                       class={["bot-msg-action", { "is-copied": copiedId() === l().id }]}
@@ -2222,36 +2254,10 @@ function Conversation(props: {
                       <Show when={copiedId() === l().id} fallback={<CopyIcon />}>
                         <CheckIcon />
                       </Show>
+                      <Show when={footerTask()}><span>{copiedId() === l().id ? "已复制" : "复制"}</span></Show>
                     </button>
                   </div>
                 </div>
-                <Show when={footerTask()}>{task =>
-                  <div class="bot-msg-links">
-                    <button
-                      type="button"
-                      class="bot-matter-chip"
-                      title="在右侧查看任务链进度"
-                      onClick={() => props.onFocusMatter(taskMatter(task()).id)}
-                    >
-                      <IconFolder size={13} />
-                      <span>{taskMatter(task()).title}</span>
-                    </button>
-                    <Show when={queued(task())}>
-                      <span class="bot-wait-pill">等待前置</span>
-                      <button
-                        type="button"
-                        class="bot-cancel-wait"
-                        onClick={() => void cancelQueuedTask(id, task().id).catch(notifyError)}
-                      >取消等待</button>
-                    </Show>
-                    <Show when={task().linked}>
-                      <button type="button" class="bot-link" data-open-thread={task().id} onClick={e => {
-                        rememberReading(e.currentTarget);
-                        void choose(task()).catch(notifyError);
-                      }}>打开工作会话 ↗</button>
-                    </Show>
-                  </div>
-                }</Show>
               </Show>
             </div>
           );
