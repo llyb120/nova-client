@@ -1156,10 +1156,141 @@ try {
   await page.locator(".bot-tracker").waitFor({ state: "hidden" });
   assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), null);
 
+  // 8) Narrow Bot split-pane & narrow desktop window protection: opening a matter never squeezes Bot chat below 380px.
+  await page.setViewportSize({ width: 1400, height: 860 });
+  await page.evaluate(async ({ botId, workThreadId }) => {
+    localStorage.setItem("nova.bot.paneWidth." + botId, "440");
+    localStorage.setItem("nova.bot.sidebarWidth." + botId, "460");
+    const tabs = await import("/src/sessionTabsStore.ts");
+    await tabs.activateTab(workThreadId, { exactThread: true });
+    const rt = await import("/src/bots/runtime.ts");
+    rt.closeBotPane(botId);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    rt.select(botId);
+  }, { botId: id, workThreadId: first.id });
+  const activePane = page.locator(`.bot-panel[data-bot-pane="${id}"]:not(.is-full-stage)`);
+  await activePane.waitFor({ state: "visible" });
+  const beforeMatterChatBox = await activePane.locator(".bot-chat-column").boundingBox();
+  assert.ok(beforeMatterChatBox && beforeMatterChatBox.width >= 438 && beforeMatterChatBox.width <= 442,
+    `expected ~439px chat column before opening matter, got ${JSON.stringify(beforeMatterChatBox)}`);
+
+  // Clicking a matter chip inside the narrow 440px Bot pane opens Matter Detail as a right-edge overlay without squeezing chat.
+  await activePane.locator(".bot-matter-chip").first().click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await activePane.locator(".bot-tracker").getByText("进度", { exact: true }).waitFor();
+  const narrowSplitMetrics = await activePane.evaluate(pane => {
+    const host = pane.closest(".bot-panels-host");
+    const chat = pane.querySelector(".bot-chat-column");
+    const tr = pane.querySelector(".bot-tracker");
+    const textarea = pane.querySelector(".bot-composer textarea");
+    const hist = pane.querySelector(".bot-history");
+    return {
+      isOverlay: pane.classList.contains("is-tracker-overlay"),
+      paneWidth: pane.getBoundingClientRect().width,
+      chatWidth: chat.getBoundingClientRect().width,
+      trackerWidth: tr.getBoundingClientRect().width,
+      textareaWidth: textarea.getBoundingClientRect().width,
+      textareaHeight: textarea.getBoundingClientRect().height,
+      docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      hostOverflow: (host?.scrollWidth ?? 0) - (host?.clientWidth ?? 0),
+      histOverflow: (hist?.scrollWidth ?? 0) - (hist?.clientWidth ?? 0),
+      hasResizer: !!pane.querySelector(".bot-sidebar-resizer"),
+      hasScrim: !!pane.querySelector(".bot-tracker-scrim"),
+    };
+  });
+  assert.equal(narrowSplitMetrics.isOverlay, true, "440px Bot pane must switch matters panel to overlay mode");
+  assert.equal(narrowSplitMetrics.hasResizer, false, "inline sidebar resizer must be hidden in overlay mode");
+  assert.equal(narrowSplitMetrics.hasScrim, true, "overlay mode must render dismiss scrim over left chat strip");
+  assert.ok(narrowSplitMetrics.chatWidth >= 380 && Math.abs(narrowSplitMetrics.chatWidth - beforeMatterChatBox.width) <= 1,
+    `opening matter in 440px pane must not squeeze Bot chat: before=${beforeMatterChatBox.width}, after=${JSON.stringify(narrowSplitMetrics)}`);
+  assert.ok(narrowSplitMetrics.textareaWidth >= 200 && narrowSplitMetrics.textareaHeight <= 42,
+    `composer input must remain wide and single-line: ${JSON.stringify(narrowSplitMetrics)}`);
+  assert.ok(narrowSplitMetrics.docOverflow <= 0 && narrowSplitMetrics.hostOverflow <= 1 && narrowSplitMetrics.histOverflow <= 1,
+    `zero horizontal overflow in narrow Bot pane: ${JSON.stringify(narrowSplitMetrics)}`);
+
+  // Clicking "回复任务" in overlay Matter Detail closes the drawer and uncovers the focused composer.
+  await activePane.locator('.bot-tracker button[aria-label="回复任务"]').click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "hidden" });
+  await activePane.locator(".bot-reply-banner").waitFor({ state: "visible" });
+  await page.keyboard.press("Escape");
+  await activePane.locator(".bot-reply-banner").waitFor({ state: "hidden" });
+
+  // Direct close from Matter Detail toolbar and scrim click dismissal in overlay mode.
+  await activePane.locator(".bot-matter-chip").first().click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await activePane.locator('.bot-tracker button[aria-label="收起事项栏"]').click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "hidden" });
+  await activePane.locator(".bot-matters-trigger").click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await activePane.locator(".bot-tracker-scrim").click({ position: { x: 16, y: 120 } });
+  await activePane.locator(".bot-tracker").waitFor({ state: "hidden" });
+
+  // Wide split window (1500px, default paneWidth): side-by-side layout, and large saved sidebarWidth (460px) is clamped so chat >= 380px.
+  await page.setViewportSize({ width: 1500, height: 840 });
+  await activePane.locator(".bot-split-resizer").dblclick();
+  await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts");
+    rt.setMattersOpen(true);
+  });
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await layoutSettled();
+  const wideSplitMetrics = await activePane.evaluate(pane => {
+    const chat = pane.querySelector(".bot-chat-column").getBoundingClientRect();
+    const tr = pane.querySelector(".bot-tracker").getBoundingClientRect();
+    return {
+      isOverlay: pane.classList.contains("is-tracker-overlay"),
+      chatWidth: chat.width,
+      trackerWidth: tr.width,
+      sideBySide: tr.left >= chat.right - 2,
+    };
+  });
+  assert.equal(wideSplitMetrics.isOverlay, false, "wide split pane must keep side-by-side layout");
+  assert.equal(wideSplitMetrics.sideBySide, true, `wide split pane must place tracker to right of chat: ${JSON.stringify(wideSplitMetrics)}`);
+  assert.ok(wideSplitMetrics.chatWidth >= 380 && wideSplitMetrics.trackerWidth >= 232,
+    `saved 460px sidebarWidth must clamp to preserve >= 380px Bot chat: ${JSON.stringify(wideSplitMetrics)}`);
+
+  // Dragging .bot-sidebar-resizer far left must stop cleanly at chatWidth >= 380px.
+  const resizerBox = await activePane.locator(".bot-sidebar-resizer").boundingBox();
+  await page.mouse.move(resizerBox.x + resizerBox.width / 2, resizerBox.y + resizerBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(100, resizerBox.y + resizerBox.height / 2, { steps: 6 });
+  await page.mouse.up();
+  await layoutSettled();
+  const afterDragChatBox = await activePane.locator(".bot-chat-column").boundingBox();
+  assert.ok(afterDragChatBox && afterDragChatBox.width >= 379.5,
+    `dragging sidebar resizer must never compress Bot chat below 380px (got ${afterDragChatBox?.width})`);
+
+  // Continuous window scaling (1500 -> 860 -> 740 -> 1500) with split work session + matters open: zero overflow and automatic overlay/inline transitions.
+  for (const vw of [860, 740]) {
+    await page.setViewportSize({ width: vw, height: 820 });
+    await layoutSettled();
+    const scaled = await activePane.evaluate(pane => {
+      const host = pane.closest(".bot-panels-host");
+      const chat = pane.querySelector(".bot-chat-column");
+      const hist = pane.querySelector(".bot-history");
+      return {
+        isOverlay: pane.classList.contains("is-tracker-overlay"),
+        chatWidth: chat.getBoundingClientRect().width,
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        hostOverflow: (host?.scrollWidth ?? 0) - (host?.clientWidth ?? 0),
+        histOverflow: (hist?.scrollWidth ?? 0) - (hist?.clientWidth ?? 0),
+      };
+    });
+    assert.equal(scaled.isOverlay, true, `narrow desktop window ${vw}px in split mode must use overlay tracker`);
+    assert.ok(scaled.chatWidth >= 380, `Bot chat width at ${vw}px window must stay >= 380px (got ${scaled.chatWidth})`);
+    assert.ok(scaled.docOverflow <= 0 && scaled.hostOverflow <= 1 && scaled.histOverflow <= 1,
+      `zero horizontal overflow at ${vw}px window: ${JSON.stringify(scaled)}`);
+  }
+  await page.setViewportSize({ width: 1500, height: 840 });
+  await layoutSettled();
+  assert.equal(await activePane.evaluate(p => p.classList.contains("is-tracker-overlay")), false,
+    "widening window back to 1500px restores side-by-side inline matters layout");
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
   console.log("PASS manual stop updates Bot matter immediately and stops listing cancelled task on subsequent turns");
   console.log("PASS wait-step chaining (A -> B -> C), failure blocking, cancel-wait, and markdown table layout");
   console.log("PASS bot open-state persistence and update-restart restore (open, closed, fresh, stale, marker override)");
   console.log("PASS matters sidebar default-collapsed and last-choice inheritance across reopen, switch, task updates, and reload");
+  console.log("PASS narrow Bot pane & narrow window protect >= 380px Bot chat via right-edge overlay drawer and return to side-by-side on wide windows");
 } finally {store.close();await browser?.close();await server.close();}

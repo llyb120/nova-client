@@ -82,8 +82,8 @@
   flex: 0 0 auto;
   width: clamp(580px, 48vw, 740px);
   min-height: 0;
-  min-width: 440px;
-  max-width: 1080px;
+  min-width: 384px;
+  max-width: min(1080px, 82vw, calc(100vw - 300px));
   background:
     radial-gradient(ellipse 84% 340px at 0 0, var(--bot-tint), transparent),
     radial-gradient(ellipse 70% 260px at 100% 100%, var(--wash-1), transparent),
@@ -206,7 +206,7 @@
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
-  min-width: 0;
+  min-width: min(380px, 100%);
   min-height: 0;
 }
 
@@ -280,6 +280,7 @@
 }
 
 .bot-header-name {
+  flex: 0 1 auto;
   font-size: 14px;
   font-weight: 650;
   color: var(--text);
@@ -291,7 +292,7 @@
 }
 
 .bot-panel .bot-brain-badge {
-  flex: 0 1 auto;
+  flex: 0 2 auto;
   min-width: 0;
   max-width: 180px;
   overflow: hidden;
@@ -530,8 +531,8 @@
   display: flex;
   flex-direction: column;
   flex: 0 0 var(--bot-sidebar-width, clamp(304px, 28%, 372px));
-  min-width: 248px;
-  max-width: 460px;
+  min-width: 232px;
+  max-width: min(460px, calc(100% - 384px));
   min-height: 0;
   background: radial-gradient(ellipse 80% 205px at 50% 0, var(--bot-tint), transparent), var(--bot-side);
   border-left: 1px solid var(--bot-line);
@@ -541,11 +542,38 @@
 
 .bot-panel:not(.is-full-stage) .bot-tracker {
   flex: 0 0 var(--bot-sidebar-width, clamp(232px, 38%, 310px));
-  min-width: 216px;
+  min-width: 232px;
+  max-width: min(460px, calc(100% - 384px));
 }
 
 .bot-tracker.is-collapsed {
   display: none;
+}
+
+.bot-tracker-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 11;
+  background: color-mix(in srgb, var(--backdrop, rgba(7, 9, 14, 0.52)) 62%, transparent);
+  cursor: pointer;
+}
+
+/* Narrow Bot pane (< 616px inner width): open Matters as a right-edge overlay drawer
+   instead of compressing the Bot chat column below 380px. */
+.bot-panel.is-tracker-overlay .bot-tracker {
+  display: none;
+  position: absolute;
+  inset: 0 0 0 auto;
+  flex: none;
+  width: min(calc(100% - 44px), 340px);
+  min-width: min(100%, 248px);
+  max-width: 100%;
+  z-index: 12;
+  box-shadow: var(--shadow-lg);
+}
+
+.bot-panel.is-tracker-overlay .bot-tracker.is-open {
+  display: flex;
 }
 
 .bot-tracker-tools {

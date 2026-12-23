@@ -973,6 +973,7 @@ function DotRightSidebar(props: {
   bot: View;
   open: boolean;
   narrow: boolean;
+  overlay?: boolean;
   tab: "activity" | "memory" | "settings";
   onTabChange: (t: "activity" | "memory" | "settings") => void;
   selectedMatterId: string;
@@ -1123,6 +1124,16 @@ function DotRightSidebar(props: {
               title="全部事项"
               onClick={() => props.onSelectMatter("")}
             ><MattersListIcon /></button>
+            <Show when={props.overlay}>
+              <button
+                type="button"
+                class="bot-tool-btn"
+                aria-label={props.narrow ? "返回聊天" : "收起事项栏"}
+                aria-expanded={props.open ? "true" : "false"}
+                title={props.narrow ? "返回聊天" : "收起右侧栏"}
+                onClick={props.onToggleOpen}
+              ><IconX size={15} /></button>
+            </Show>
           </div>
         </div>
 
@@ -2380,11 +2391,25 @@ function Conversation(props: {
   </>;
 }
 
+export const MIN_BOT_CHAT_WIDTH = 380;
 const DEFAULT_SPLIT_WIDTH = 640;
-const MIN_SPLIT_WIDTH = 440;
+const MIN_SPLIT_WIDTH = 384;
 const MAX_SPLIT_WIDTH = 1080;
-const MIN_SIDEBAR_WIDTH = 248;
+const MIN_SIDEBAR_WIDTH = 232;
 const MAX_SIDEBAR_WIDTH = 460;
+const SIDEBAR_RESIZER_WIDTH = 4;
+export const MIN_INLINE_MATTERS_PANE_WIDTH =
+  MIN_BOT_CHAT_WIDTH + MIN_SIDEBAR_WIDTH + SIDEBAR_RESIZER_WIDTH;
+
+function estimatePaneInnerWidth(fullStage: boolean, savedPaneWidth: number | null): number {
+  if (typeof window === "undefined") return DEFAULT_SPLIT_WIDTH;
+  const vw = window.innerWidth;
+  if (vw <= 720 || document.documentElement.hasAttribute("data-mobile")) return vw;
+  if (fullStage) return Math.max(0, vw - 52);
+  const desired = savedPaneWidth ?? Math.min(740, Math.max(580, Math.round(vw * 0.48)));
+  const hostMax = Math.min(MAX_SPLIT_WIDTH, Math.round(vw * 0.82), vw - 300);
+  return Math.max(MIN_BOT_CHAT_WIDTH, Math.min(desired, Math.max(MIN_SPLIT_WIDTH, hostMax)) - 1);
+}
 
 function readSavedWidth(key: string, min: number, max: number): number | null {
   try {
@@ -2409,6 +2434,7 @@ function RemoteReadError() {
    Individual Bot Pane: Left = Chat Window, Right = Collapsible Dot Matters Sidebar
    ========================================================================== */
 function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
+  let paneRef: HTMLElement | undefined;
   const [rightTab, setRightTab] = createSignal<"activity" | "memory" | "settings">("activity");
   const [selectedMatterId, setSelectedMatterId] = createSignal("");
   const [mobileDrawerOpen, setMobileDrawerOpen] = createSignal(false);
@@ -2417,6 +2443,15 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   const sidebarKey = () => "nova.bot.sidebarWidth." + props.id;
   const [paneWidth, setPaneWidth] = createSignal<number | null>(readSavedWidth(widthKey(), MIN_SPLIT_WIDTH, MAX_SPLIT_WIDTH));
   const [sidebarWidth, setSidebarWidth] = createSignal<number | null>(readSavedWidth(sidebarKey(), MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+  const [compactPane, setCompactPane] = createSignal(
+    estimatePaneInnerWidth(props.fullStage, paneWidth()) < MIN_INLINE_MATTERS_PANE_WIDTH,
+  );
+  const syncPaneCompact = () => {
+    const measured = paneRef?.isConnected && paneRef.clientWidth > 0
+      ? paneRef.clientWidth
+      : estimatePaneInnerWidth(props.fullStage, paneWidth());
+    setCompactPane(measured < MIN_INLINE_MATTERS_PANE_WIDTH);
+  };
 
   const bot = () => getBotView(props.id);
   // Scope the model palette to this pane. No scene, canvas or playback is needed.
@@ -2449,12 +2484,30 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     setSelectedMatterId("");
     setMobileDrawerOpen(false);
     setPendingReply(undefined);
-    setPaneWidth(readSavedWidth(widthKey(), MIN_SPLIT_WIDTH, MAX_SPLIT_WIDTH));
+    const nextW = readSavedWidth(widthKey(), MIN_SPLIT_WIDTH, MAX_SPLIT_WIDTH);
+    setPaneWidth(nextW);
     setSidebarWidth(readSavedWidth(sidebarKey(), MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+    setCompactPane(estimatePaneInnerWidth(props.fullStage, nextW) < MIN_INLINE_MATTERS_PANE_WIDTH);
+  });
+
+  createEffect(
+    () => [props.fullStage, paneWidth(), collapsed()] as const,
+    () => { syncPaneCompact(); },
+  );
+
+  onSettled(() => {
+    syncPaneCompact();
+    if (!paneRef) return;
+    const ro = new ResizeObserver(() => syncPaneCompact());
+    ro.observe(paneRef);
+    return () => ro.disconnect();
   });
 
   const mql = matchMedia("(max-width: 720px)");
-  const checkNarrow = () => setNarrow(mql.matches || window.innerWidth <= 720 || document.documentElement.hasAttribute("data-mobile"));
+  const checkNarrow = () => {
+    setNarrow(mql.matches || window.innerWidth <= 720 || document.documentElement.hasAttribute("data-mobile"));
+    syncPaneCompact();
+  };
   const [narrow, setNarrow] = createSignal(mql.matches || window.innerWidth <= 720 || document.documentElement.hasAttribute("data-mobile"));
   mql.addEventListener("change", checkNarrow);
   window.addEventListener("resize", checkNarrow);
@@ -2463,6 +2516,8 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     window.removeEventListener("resize", checkNarrow);
   });
 
+  const overlayTracker = () => narrow() || compactPane();
+  const desktopOverlay = () => !narrow() && compactPane();
   const sidebarOpen = () => narrow() ? mobileDrawerOpen() : mattersOpen();
   useMobileDismiss(() => narrow() && mobileDrawerOpen(), () => setMobileDrawerOpen(false), "content");
   useMobileDismiss(() => narrow() && mobileDrawerOpen() && !!selectedMatterId(), () => setSelectedMatterId(""), "content");
@@ -2484,7 +2539,11 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     const target = (e.currentTarget as HTMLElement).parentElement;
     const startW = target ? target.getBoundingClientRect().width : (paneWidth() ?? DEFAULT_SPLIT_WIDTH);
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(MIN_SPLIT_WIDTH, Math.min(MAX_SPLIT_WIDTH, Math.round(startW + ev.clientX - startX)));
+      const maxAllowedPane = Math.max(
+        MIN_SPLIT_WIDTH,
+        Math.min(MAX_SPLIT_WIDTH, Math.round(window.innerWidth * 0.82), window.innerWidth - 300),
+      );
+      const next = Math.max(MIN_SPLIT_WIDTH, Math.min(maxAllowedPane, Math.round(startW + ev.clientX - startX)));
       setPaneWidth(next);
     };
     const onUp = () => {
@@ -2504,7 +2563,12 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
     const aside = (e.currentTarget as HTMLElement).nextElementSibling as HTMLElement | null;
     const startW = aside ? aside.getBoundingClientRect().width : (sidebarWidth() ?? 340);
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(startW - (ev.clientX - startX))));
+      const bodyW = paneRef?.clientWidth || estimatePaneInnerWidth(props.fullStage, paneWidth());
+      const maxAllowedSidebar = Math.min(
+        MAX_SIDEBAR_WIDTH,
+        Math.max(MIN_SIDEBAR_WIDTH, bodyW - MIN_BOT_CHAT_WIDTH - SIDEBAR_RESIZER_WIDTH),
+      );
+      const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxAllowedSidebar, Math.round(startW - (ev.clientX - startX))));
       setSidebarWidth(next);
     };
     const onUp = () => {
@@ -2551,7 +2615,7 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
         <Show when={bot()}>
           <button
             type="button"
-            class={["bot-matters-trigger", { active: sidebarOpen(), "is-collapsed-desktop": !mattersOpen(), "is-open-desktop": !narrow() && mattersOpen() }]}
+            class={["bot-matters-trigger", { active: sidebarOpen(), "is-collapsed-desktop": !mattersOpen(), "is-open-desktop": !overlayTracker() && mattersOpen() }]}
             aria-label="事项"
             aria-expanded={sidebarOpen() ? "true" : "false"}
             title={sidebarOpen() ? "收起右侧事项栏" : "展开右侧事项栏"}
@@ -2590,7 +2654,8 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
 
   return (
     <aside
-      class={["bot-panel", { "bot-collapsed": collapsed(), "bot-focused": botId() === props.id, "is-full-stage": props.fullStage }]}
+      ref={paneRef}
+      class={["bot-panel", { "bot-collapsed": collapsed(), "bot-focused": botId() === props.id, "is-full-stage": props.fullStage, "is-tracker-overlay": desktopOverlay() }]}
       style={{
         width: !props.fullStage && paneWidth() ? `${paneWidth()}px` : undefined,
         "--accent": team()?.tone,
@@ -2599,6 +2664,13 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
       aria-label={bot() ? `${bot()!.name} Bot 分屏` : "个人 Bot 聊天"}
       data-bot-pane={props.id}
       onPointerDown={() => focusBot(props.id)}
+      onKeyDown={e => {
+        if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented && overlayTracker() && sidebarOpen()) {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleSidebar();
+        }
+      }}
     >
       <Show when={bot()?.id} keyed fallback={
         <>
@@ -2626,8 +2698,8 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
               </div>
             </div>
 
-            {/* Subtle resizable divider between Chat and Right Matters Sidebar */}
-            <Show when={mattersOpen()}>
+            {/* Subtle resizable divider between Chat and Right Matters Sidebar (inline side-by-side mode only) */}
+            <Show when={sidebarOpen() && !overlayTracker()}>
               <div
                 class="bot-sidebar-resizer"
                 title="拖动调整事项栏宽度（双击重置）"
@@ -2639,11 +2711,20 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
               />
             </Show>
 
+            <Show when={overlayTracker() && sidebarOpen()}>
+              <div
+                class="bot-tracker-scrim"
+                aria-hidden="true"
+                onClick={toggleSidebar}
+              />
+            </Show>
+
             {/* RIGHT COLUMN: Collapsible Dot Matters & Task Chain Sidebar */}
             <DotRightSidebar
               bot={bot()!}
               open={sidebarOpen()}
               narrow={narrow()}
+              overlay={overlayTracker()}
               tab={rightTab()}
               onTabChange={t => {
                 setRightTab(t);
@@ -2655,9 +2736,10 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
               onReply={target => {
                 setPendingReply(target);
                 if (narrow()) setMobileDrawerOpen(false);
+                else if (compactPane()) setMattersOpen(false);
               }}
               memoryCount={memoryCount()}
-              width={sidebarWidth() ?? undefined}
+              width={!overlayTracker() ? (sidebarWidth() ?? undefined) : undefined}
             />
           </div>
         )}
