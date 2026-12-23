@@ -60,6 +60,7 @@
   --bot-rule: var(--sword-line, var(--moon-line, var(--zhaolie-line)));
   --bot-stamp: color-mix(in srgb, var(--seal) 79%, black);
   --bot-radius: 8px;
+  --bot-bubble-radius: 10px;
   --bot-corner: 5px;
   --bot-pill: 6px;
   --bot-input-radius: 12px;
@@ -75,6 +76,7 @@
 :root[data-theme^="nyanko-"] .bot-panel {
   --bot-rule: var(--nyanko-line);
   --bot-radius: 19px;
+  --bot-bubble-radius: 19px;
   --bot-corner: 14px;
   --bot-trim: var(--accent-2);
   --bot-tail: 10px;
@@ -133,6 +135,7 @@
 :root[data-theme^="fate-jeanne"] .bot-composer { background: var(--jeanne-panel); }
 :root[data-theme="fate-kiritsugu"] .bot-panel {
   --bot-radius: 5px;
+  --bot-bubble-radius: 5px;
   --bot-corner: 3px;
   --bot-pill: 3px;
   --bot-input-radius: 6px;
@@ -143,6 +146,7 @@
 :root[data-theme="shinjuku"] .bot-panel {
   --bot-heading: "Songti SC", "Noto Serif CJK SC", SimSun, serif;
   --bot-radius: 4px 14px;
+  --bot-bubble-radius: 4px 16px;
   --bot-corner: 3px 11px;
   --bot-pill: 3px 10px;
   --bot-input-radius: 4px 17px;
