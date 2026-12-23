@@ -1036,9 +1036,10 @@ async function launchQueuedTask(id: string, taskId: string, resolvedDeps: Task[]
   const preset = terminalMenu(profile.terminalMenuId);
   const background = spec.background === true;
   const workText = workInput(spec.input, spec.brief, spec.acceptance, background, combinedContext);
-  const displayText = !preset && !profile.roam
+  const displayText = !profile.roam
     ? workDisplayText(spec.input, spec.action === "continue" ? taskMatter(task).title : undefined, task.stepTitle)
     : undefined;
+  const expectedDispatchedText = !preset ? (displayText ?? workText) : workText;
   const doneNames = freshDeps.resolvedDeps.map(d => excerpt(d.stepTitle || d.title, 40)).join("、");
 
   const claimed = await edit(id, bot => {
@@ -1052,7 +1053,7 @@ async function launchQueuedTask(id: string, taskId: string, resolvedDeps: Task[]
     work.updatedAt = now;
     delete work.attention;
     delete work.queuedSpec;
-    work.dispatchedText = displayText ?? workText;
+    work.dispatchedText = expectedDispatchedText;
     work.updates = [...(work.updates ?? []).slice(-31), {
       at: now,
       stage: "starting",
@@ -1487,7 +1488,7 @@ async function dispatchSingleTask(
     chosenExecutor && !decision.brief?.includes(input) && excerpt(input, 600),
     decision.brief && excerpt(decision.brief, 1200),
     decision.acceptance && "验收标准：" + excerpt(decision.acceptance, 400)].filter(Boolean).join("\n");
-  const displayText = !preset && !profile?.roam
+  const displayText = !profile?.roam
     ? workDisplayText(input, parent ? taskMatter(parent).title : source?.title, decision.stepTitle)
     : undefined;
 
@@ -1510,6 +1511,7 @@ async function dispatchSingleTask(
   const depContext = depState?.status === "ready" ? buildDependencyContext(latestBot, depState.resolvedDeps) : "";
   const combinedContext = [depContext, context].filter(Boolean).join("\n\n");
   const workText = workInput(input, decision.brief, decision.acceptance, background, combinedContext);
+  const expectedDispatchedText = !preset ? (displayText ?? workText) : workText;
   // A read-only follow-up can run beside the original work. A change of
   // executor, an explicit restart or a narrower scope replaces its own step.
   const replacesParent = !background || !!chosenExecutor || !!decision.executorHint ||
@@ -1637,7 +1639,7 @@ async function dispatchSingleTask(
         : {}),
       project: profile.cwd,
       updates: [{ at: started, stage: "starting", text: stepTitle || input.slice(0, 360) }],
-      dispatchedText: displayText ?? workText,
+      dispatchedText: expectedDispatchedText,
       ...(sourceNotes ? { sourceNotes } : {}),
       ...(background ? { background: true } : {}),
     };

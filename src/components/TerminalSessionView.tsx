@@ -28,6 +28,7 @@ import {
   prepareTerminalPromptWithDelegateBrief,
   resetBriefSentRevision,
 } from "../orchestrator";
+import { promptDisplayOf, rememberPromptDisplay } from "../promptDisplay";
 import { hasTerminalDraft } from "../promptDraft";
 import { resolveUserScrollStick } from "../scrollStick";
 import {
@@ -1305,6 +1306,10 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       }
     } else {
       preparedBrief?.commit();
+      if (preparedBrief?.injected) {
+        const userTyped = promptDisplayOf(payload) ?? promptDisplayOf(displayPrompt) ?? displayPrompt;
+        rememberPromptDisplay(outboundPayload, userTyped);
+      }
       if (supportsRichCli && shouldSubmit && isClearCmd) {
         resetBriefSentRevision(tid);
       }

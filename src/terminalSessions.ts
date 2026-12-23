@@ -28,6 +28,7 @@ import {
 } from "./agyTerminalPrompt";
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
+import { promptDisplayOf, rememberPromptDisplay } from "./promptDisplay";
 import { isThemePref, type ThemePref } from "./themes";
 import { canStartHistoryTerminal, hostWindowTarget, isHostWindowThread } from "./starlink/windowTabs";
 import {
@@ -1998,6 +1999,7 @@ export async function dispatchRemoteTerminalSend(
   const isPromptTurn =
     nativeImagePaths.length > 0 || extraFallbackPaths.length > 0 || !isAgySlashUiCommand(payload);
   let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
+  let resolvedBaseText = baseText;
   let ok = false;
   try {
     if (nativeImagePaths.length > 0) {
@@ -2027,6 +2029,7 @@ export async function dispatchRemoteTerminalSend(
             [...failedPaths, ...extraFallbackPaths],
             true,
           );
+          resolvedBaseText = resolvedText;
           if (isPromptTurn && resolvedText) {
             preparedBrief = await prepareTerminalPromptWithDelegateBrief(threadId, resolvedText);
             return preparedBrief.payload;
@@ -2051,6 +2054,10 @@ export async function dispatchRemoteTerminalSend(
     throw new Error(tab.error() || "终端未就绪，发送失败");
   }
   preparedBrief?.commit();
+  if (preparedBrief?.injected) {
+    const userTyped = promptDisplayOf(baseText) ?? promptDisplayOf(resolvedBaseText) ?? resolvedBaseText;
+    rememberPromptDisplay(preparedBrief.payload, userTyped);
+  }
   if (isClearCmd && tab.cliKind !== "devin") {
     resetBriefSentRevision(threadId);
   }

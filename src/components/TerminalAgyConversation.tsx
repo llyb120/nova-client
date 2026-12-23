@@ -8,6 +8,7 @@ import {
   type AgyAskSubmissionItem,
 } from "../agyTerminalPrompt";
 import { api } from "../ipc";
+import { promptDisplayOf } from "../promptDisplay";
 import type { AgyAskBlock, AgyTurn } from "../types";
 import type { MarkdownRevealDetail } from "./LongMarkdown";
 import { Markdown } from "./Markdown";
@@ -109,6 +110,7 @@ export function TerminalAgyConversation(props: {
   const cliLabel = () => props.cliLabel ?? "反重力 CLI";
   const [stickToBottom, setStickToBottom] = createSignal(true);
   const [expandedPrompts, setExpandedPrompts] = createSignal<Record<number, boolean>>({});
+  const [expandedSysPrompts, setExpandedSysPrompts] = createSignal<Record<number, boolean>>({});
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
   let feedRef: HTMLDivElement | undefined;
   let copyTimer: number | undefined;
@@ -144,6 +146,11 @@ export function TerminalAgyConversation(props: {
     const parsed = parseCliTurnItemId(itemId);
     if (parsed?.kind === "user") {
       setExpandedPrompts((prev) => (prev[parsed.turnIndex] ? prev : { ...prev, [parsed.turnIndex]: true }));
+      const turn = untrack(() => props.turns.find((item) => item.index === parsed.turnIndex));
+      const typed = turn ? promptDisplayOf(turn.prompt) : undefined;
+      if (typed !== undefined && !typed.toLowerCase().includes(query.toLowerCase())) {
+        setExpandedSysPrompts((prev) => (prev[parsed.turnIndex] ? prev : { ...prev, [parsed.turnIndex]: true }));
+      }
     }
     const apply = () => {
       revealFrame = 0;
@@ -228,6 +235,7 @@ export function TerminalAgyConversation(props: {
     () => {
       clearSearchHighlight();
       setExpandedPrompts({});
+      setExpandedSysPrompts({});
       setStickToBottom(true);
       queueMicrotask(() => {
         if (untrack(stickToBottom)) scrollToBottom(false);
@@ -269,6 +277,10 @@ export function TerminalAgyConversation(props: {
 
   const togglePromptExpanded = (index: number) => {
     setExpandedPrompts((prev) => ({ ...prev, [index]: !prev[index] }));
+  };
+
+  const toggleSysPromptExpanded = (index: number) => {
+    setExpandedSysPrompts((prev) => ({ ...prev, [index]: !prev[index] }));
   };
 
   const copyText = async (key: string, text: string) => {
@@ -357,7 +369,10 @@ export function TerminalAgyConversation(props: {
             <For each={props.turns}>
               {(turn, idx) => {
                 const isLast = () => idx() === props.turns.length - 1;
-                const long = () => isLongPrompt(turn.prompt);
+                const typed = () => promptDisplayOf(turn.prompt);
+                const sysExpanded = () => !!expandedSysPrompts()[turn.index];
+                const shownPrompt = () => (typed() !== undefined && !sysExpanded() ? typed()! : turn.prompt);
+                const long = () => isLongPrompt(shownPrompt());
                 const expanded = () => !!expandedPrompts()[turn.index];
                 const promptCopyKey = `u:${turn.index}`;
                 const promptCopied = () => copiedKey() === promptCopyKey;
@@ -404,7 +419,7 @@ export function TerminalAgyConversation(props: {
                                 </For>
                               </div>
                             </Show>
-                            <Show when={turn.prompt.trim().length > 0}>
+                            <Show when={shownPrompt().trim().length > 0}>
                               <div
                                 class={[
                                   "ht-user-text",
@@ -412,7 +427,7 @@ export function TerminalAgyConversation(props: {
                                   { folded: long() && !expanded() },
                                 ]}
                               >
-                                {turn.prompt}
+                                {shownPrompt()}
                               </div>
                             </Show>
                             <Show when={long()}>
@@ -430,7 +445,7 @@ export function TerminalAgyConversation(props: {
                             <button
                               type="button"
                               class={["terminal-agy-copy-btn", "user", { copied: promptCopied() }]}
-                              title="复制用户输入"
+                              title="复制完整提示词"
                               aria-label={`复制第 ${turn.index} 轮输入`}
                               onClick={() => void copyText(promptCopyKey, turn.prompt)}
                             >
@@ -440,6 +455,17 @@ export function TerminalAgyConversation(props: {
                             </button>
                           </Show>
                         </div>
+                        <Show when={typed() !== undefined}>
+                          <button
+                            type="button"
+                            class="ht-fold ht-user-fold"
+                            aria-expanded={sysExpanded() ? "true" : "false"}
+                            onClick={() => toggleSysPromptExpanded(turn.index)}
+                          >
+                            <span>{sysExpanded() ? "收起系统修改内容" : "该提示词经过系统修改，展开查看完整内容"}</span>
+                            <IconChevron size={12} open={sysExpanded()} />
+                          </button>
+                        </Show>
                       </div>
                     </div>
 

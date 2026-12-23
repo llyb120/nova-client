@@ -2500,7 +2500,12 @@ export async function createTerminalThread(
       showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
+  if (draft) {
+    if (draft.displayText && typeof rememberPromptDisplay === "function") {
+      rememberPromptDisplay(draft.text, draft.displayText);
+    }
+    saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli, draft.displayText);
+  }
   const meta: ThreadMeta = {
     ...threadMetaFromThread(t, false),
     terminalThread: true,

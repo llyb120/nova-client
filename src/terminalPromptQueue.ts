@@ -7,6 +7,7 @@ import {
 } from "./agyTerminalPrompt";
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
+import { promptDisplayOf, rememberPromptDisplay } from "./promptDisplay";
 import {
   cancelAutoSendTerminalDraft,
   hasAutoSendTerminalDraft,
@@ -501,6 +502,7 @@ async function sendTerminalPayload(
     const briefRef: { current: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null } = {
       current: null,
     };
+    let resolvedBaseText = cleanText;
     let pastedImageCount = 0;
     let ok = false;
     try {
@@ -531,6 +533,7 @@ async function sendTerminalPayload(
             [...failed, ...partitioned.fallbackPaths],
             true,
           );
+          resolvedBaseText = resolvedText;
           if (resolvedText) {
             briefRef.current = await prepareTerminalPromptWithDelegateBrief(threadId, resolvedText);
             return briefRef.current.payload;
@@ -547,6 +550,10 @@ async function sendTerminalPayload(
       return "failed";
     }
     briefRef.current?.commit();
+    if (briefRef.current?.injected) {
+      const userTyped = promptDisplayOf(cleanText) ?? promptDisplayOf(resolvedBaseText) ?? resolvedBaseText;
+      rememberPromptDisplay(briefRef.current.payload, userTyped);
+    }
     return "sent";
   }
   const payload = formatTerminalPromptWithPaths(text, paths);
@@ -570,6 +577,10 @@ async function sendTerminalPayload(
     return "failed";
   }
   preparedBrief?.commit();
+  if (preparedBrief?.injected) {
+    const userTyped = promptDisplayOf(text) ?? promptDisplayOf(payload) ?? payload;
+    rememberPromptDisplay(outboundPayload, userTyped);
+  }
   if (supportsRichCli && isClearCmd) {
     resetBriefSentRevision(threadId);
   }
