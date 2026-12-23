@@ -469,9 +469,17 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     } else {
       const { process } = splitTurnBody(group.body, !!group.turn);
       if (group.turn && process.some(it => it.id === itemId)) toggleExpanded(`turn-${group.turn.id}`, true, props.threadId);
-      for (const segment of processSegments(process)) {
-        if (segment.type === "process" && segment.items.some(it => it.id === itemId)) {
-          toggleExpanded(`process-${segment.id}`, true, props.threadId);
+      const segmentPools = typeof group.preAskBodyCount === "number"
+        ? [
+            splitTurnBody(group.body.slice(0, group.preAskBodyCount), true).process,
+            splitTurnBody(group.body.slice(group.preAskBodyCount), !!group.turn).process,
+          ]
+        : [process];
+      for (const pool of segmentPools) {
+        for (const segment of processSegments(pool)) {
+          if (segment.type === "process" && segment.items.some(it => it.id === itemId)) {
+            toggleExpanded(`process-${segment.id}`, true, props.threadId);
+          }
         }
       }
       const item = group.body.find(it => it.id === itemId);
@@ -553,6 +561,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
 
   const groupId = (group?: Group) => group?.user?.id ?? group?.body[0]?.id ?? group?.turn?.id;
   const sameGroupContent = (a: Group, b: Group): boolean => {
+    if (a.preAskBodyCount !== b.preAskBodyCount) return false;
     if (a.user?.id !== b.user?.id || a.user?.text !== b.user?.text
       || (a.user?.images?.length ?? 0) !== (b.user?.images?.length ?? 0)) return false;
     if (a.turn?.id !== b.turn?.id || a.turn?.actualModel !== b.turn?.actualModel

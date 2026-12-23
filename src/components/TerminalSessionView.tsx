@@ -752,8 +752,12 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         if (isRunningAgyPhase(next)) {
           setCompletedOnce(false);
           clearOptimisticTimers();
+          if (next === "reviewing" && prev !== "reviewing") {
+            void refreshCliTurns(tid, { silent: true });
+          }
         } else if (next === "idle" && isRunningAgyPhase(prev)) {
           setCompletedOnce(true);
+          void refreshCliTurns(tid, { silent: true });
           if (untrack(isAgySession)) {
             void refreshAntigravityQuota(false, untrack(agyAccountId));
           } else if (untrack(isCodexSession)) {
@@ -762,6 +766,9 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           scheduleOptimisticPrune(tid);
         } else if (next === "error") {
           setCompletedOnce(false);
+          if (prev !== "error") {
+            void refreshCliTurns(tid, { silent: true });
+          }
           if (isRunningAgyPhase(prev)) {
             holdTerminalPromptQueue(tid);
           }
@@ -1666,7 +1673,20 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     const last = groups[groups.length - 1];
     const lastBody = last?.body[last.body.length - 1];
     const lastTextLen = lastBody && "text" in lastBody ? (lastBody as { text: string }).text.length : 0;
-    return [tid, groups.length, last?.body.length ?? 0, last?.turn?.id ?? -1, lastTextLen, asksSig] as const;
+    const lastBodyId = lastBody?.id ?? -1;
+    const lastBodyStatus = lastBody && "status" in lastBody ? (lastBody.status ?? "") : "";
+    const preAskCount = last?.preAskBodyCount ?? -1;
+    return [
+      tid,
+      groups.length,
+      last?.body.length ?? 0,
+      last?.turn?.id ?? -1,
+      lastTextLen,
+      asksSig,
+      lastBodyId,
+      lastBodyStatus,
+      preAskCount,
+    ] as const;
   }, (next, prev) => {
     if (!prev || prev[0] !== next[0] || prev[1] === 0) return;
     if (

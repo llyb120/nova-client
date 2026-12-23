@@ -158,3 +158,26 @@ const answerPos = orderedHtml.indexOf('final answer');
 const extraPos = orderedHtml.indexOf('[EXTRA_AFTER_CONCLUSION]');
 assert(foldPos >= 0 && beforePos > foldPos && answerPos > beforePos && extraPos > answerPos,
   'beforeConclusion must render between process fold and conclusion so post-ask CLI replies stay visible at the bottom');
+
+// 当轮次包含已回答提问切分点（preAskBodyCount）且仍在执行中时：提问前的工具汇总在卡片上方，提问后的实时工具进度与说明必须渲染在卡片下方
+const preTool = { id: 21, type: 'tool', ts: 0, toolCallId: 'pre-1', kind: 'search', title: '搜索旧仓库', status: 'completed', locations: [], content: [] };
+const postNote = { id: 22, type: 'assistant', text: '正在修改 Nova 客户端提示词折叠', ts: 0 };
+const postLiveTool = { id: 23, type: 'tool', ts: 0, toolCallId: 'post-1', kind: 'read', title: '读取 workspace_terminal.rs', status: 'in_progress', locations: [{ path: 'src/workspace_terminal.rs' }], content: [] };
+const livePostAskHtml = render(
+  { user, body: [preTool, postNote, postLiveTool], preAskBodyCount: 1 },
+  {},
+  { running: true, latest: true, beforeConclusion: '[ANSWERED_ASK_CARD]', extra: '[LIVE_PENDING_STRIP]' },
+);
+const preSummaryPos = livePostAskHtml.indexOf('搜索文件与资料 ×1');
+const askCardPos = livePostAskHtml.indexOf('[ANSWERED_ASK_CARD]');
+const postNotePos = livePostAskHtml.indexOf('正在修改 Nova 客户端提示词折叠');
+const postLiveToolPos = livePostAskHtml.indexOf('进行中 · 读取 workspace_terminal.rs');
+const pendingStripPos = livePostAskHtml.indexOf('[LIVE_PENDING_STRIP]');
+assert(
+  preSummaryPos >= 0 &&
+    askCardPos > preSummaryPos &&
+    postNotePos > askCardPos &&
+    postLiveToolPos > postNotePos &&
+    pendingStripPos > postLiveToolPos,
+  'post-ask notes and live tool progress must render below the answered ask card while CLI continues executing',
+);

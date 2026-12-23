@@ -5,6 +5,8 @@ export interface Group {
   user?: UserItem;
   body: Item[];
   turn?: TurnItem;
+  /** CLI 轮次中位于已结算提问卡片（`beforeConclusion`）之前/之上的前缀 body 条目数。 */
+  preAskBodyCount?: number;
 }
 
 function sameGroup(a: Group | undefined, b: Group | undefined): boolean {

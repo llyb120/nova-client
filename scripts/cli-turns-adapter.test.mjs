@@ -231,3 +231,72 @@ test("partitionCliTurnAsks keeps answered multi-question card above post-ask con
   assert.deepEqual(multiAsk.beforeConclusion.map((a) => a.id), ["4"]);
   assert.deepEqual(multiAsk.afterConclusion.map((a) => a.id), ["9"]);
 });
+
+test("cliTurnsToGroups splits pre-ask and post-ask items at preAskBodyCount and streams post-ask output below answered ask", () => {
+  const baseAsk = {
+    id: "5",
+    stepIndex: 5,
+    status: "answered",
+    questions: [
+      {
+        question: "请确认这项补充要求要改哪里？",
+        options: ["(Recommended) 改 Nova 客户端"],
+        isMultiSelect: false,
+        answers: ["(Recommended) 改 Nova 客户端"],
+      },
+    ],
+  };
+  const preAskProcess = [
+    { id: "tool:2:0", stepIndex: 2, itemType: "tool", kind: "search", title: "搜索目录", status: "completed" },
+    { id: "thought:4", stepIndex: 4, itemType: "thought", title: "确认目标仓库归属" },
+  ];
+
+  // 1. Immediately after user answers ask_question while CLI is thinking on next step:
+  //    preAskBodyCount = 2, and a trailing "思考中…" placeholder is appended to the post-ask tail.
+  const waitingNextStep = cliTurnsToGroups(
+    [
+      {
+        index: 1,
+        prompt: "补充要求",
+        promptTimestamp: 1_700_000_000_000,
+        asks: [baseAsk],
+        processItems: preAskProcess,
+        responses: [],
+      },
+    ],
+    { running: true, phase: "working" },
+  );
+  assert.equal(waitingNextStep[0].preAskBodyCount, 2);
+  assert.equal(waitingNextStep[0].body.length, 3);
+  assert.equal(waitingNextStep[0].body[2].type, "thought");
+  assert.equal(waitingNextStep[0].body[2].text, "思考中…");
+
+  // 2. As post-ask tools, intermediate notes, and responses stream in (stepIndex > 5),
+  //    all post-ask items stay after preAskBodyCount (= 2) so HtmlTurn renders them below 已回答提问.
+  const streamingPostAsk = cliTurnsToGroups(
+    [
+      {
+        index: 1,
+        prompt: "补充要求",
+        promptTimestamp: 1_700_000_000_000,
+        asks: [baseAsk],
+        processItems: [
+          ...preAskProcess,
+          { id: "note:6", stepIndex: 6, itemType: "note", title: "好的，开始检查 Nova 客户端提示词折叠逻辑。" },
+          { id: "tool:6:0", stepIndex: 6, itemType: "tool", kind: "execute", title: "执行 Check handoff prompt builders in Rust", status: "completed" },
+          { id: "tool:8:0", stepIndex: 8, itemType: "tool", kind: "read", title: "读取 workspace_terminal.rs", status: "in_progress" },
+        ],
+        responses: [],
+      },
+    ],
+    { running: true, phase: "tool_use" },
+    waitingNextStep,
+  );
+  assert.equal(streamingPostAsk[0].preAskBodyCount, 2);
+  assert.equal(streamingPostAsk[0].body.length, 5);
+  assert.equal(streamingPostAsk[0].body[2].type, "assistant");
+  assert.equal(streamingPostAsk[0].body[2].text, "好的，开始检查 Nova 客户端提示词折叠逻辑。");
+  assert.equal(streamingPostAsk[0].body[3].type, "tool");
+  assert.equal(streamingPostAsk[0].body[4].type, "tool");
+  assert.equal(streamingPostAsk[0].body[4].status, "in_progress");
+});
