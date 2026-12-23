@@ -24,7 +24,8 @@ import {
   verifyStarlinkDispatchConnection,
 } from "./starlink/bridge";
 import { isWebStarlinkMode } from "./starlink/env";
-import { state } from "./store";
+import { setState, state } from "./store";
+import { matchesAgyModel } from "./agyModel";
 import {
   isRunningTerminalCliPhase,
   isTerminalCliPhaseBusy,
@@ -39,7 +40,42 @@ export type TerminalQueuedPrompt = {
   text: string;
   ts: number;
   images: PromptImage[];
+  /** Bot follow-ups can select a model for the next idle turn. */
+  agyModel?: string;
 };
+
+const [switchingModels, setSwitchingModels] = createSignal(new Set<string>());
+export const switchingAgyModel = (threadId: string) => switchingModels().has(threadId);
+
+/** The native command checks the PTY binding and waits for the CLI's model label. */
+export async function switchAgyModel(threadId: string, model: string) {
+  const tab = getTerminalGroup("thread:" + threadId).tabs()[0];
+  if (!tab || tab.disposed || tab.status() !== "running" || tab.cliKind !== "antigravity") {
+    throw Error("请先恢复原反重力 CLI 会话。");
+  }
+  if (switchingAgyModel(threadId)) throw Error("该会话正在切换模型。");
+  const sessionId = tab.id;
+  setSwitchingModels(ids => new Set(ids).add(threadId));
+  try {
+    const label = await api.switchAgyTerminalModel(threadId, sessionId, model);
+    if (tab.disposed || tab.id !== sessionId || tab.status() !== "running" ||
+        getTerminalGroup("thread:" + threadId).tabs()[0] !== tab || !label ||
+        !matchesAgyModel(model, label, state.modelOptions?.antigravity)) {
+      throw Error("未确认原终端的模型，未继续发送。");
+    }
+    setState(s => {
+      const config = s.threads.find(t => t.id === threadId)?.terminalConfig;
+      if (config?.mode === "antigravity") config.model = model;
+    });
+    return label;
+  } finally {
+    setSwitchingModels(ids => {
+      const next = new Set(ids);
+      next.delete(threadId);
+      return next;
+    });
+  }
+}
 
 export type TerminalQueueDispatcher = (
   item: TerminalQueuedPrompt,
@@ -316,6 +352,7 @@ export function enqueueTerminalPrompt(
   text: string,
   images: PromptImage[],
   id?: string,
+  agyModel?: string,
 ): void {
   const now = Date.now();
   const itemId = id?.trim() || `${threadId}:term-queued:${now}:${Math.random().toString(36).slice(2, 8)}`;
@@ -326,6 +363,7 @@ export function enqueueTerminalPrompt(
       {
         id: itemId,
         threadId,
+        ...(agyModel ? { agyModel } : {}),
         text,
         ts: now,
         images: images.map((image) => ({ ...image })),
@@ -614,7 +652,8 @@ export async function dispatchTerminalQueuedPrompt(
   steerNow = false,
   options?: { auto?: boolean },
 ): Promise<boolean> {
-  if (inFlight.has(item.id)) return false;
+  if (inFlight.has(item.id) || switchingAgyModel(item.threadId)) return false;
+  if (item.agyModel && (state.running[item.threadId] || isTerminalCliPhaseBusy(item.threadId))) return false;
   const isAuto = options?.auto === true;
   if (isAuto && !untrack(isStarlinkQueueDispatchReady)) return false;
   inFlight.add(item.id);
@@ -653,6 +692,13 @@ export async function dispatchTerminalQueuedPrompt(
       return next;
     });
     setTerminalQueueDispatchingIds((ids) => new Set(ids).add(item.id));
+    if (item.agyModel) {
+      await switchAgyModel(item.threadId, item.agyModel);
+      // Stop/withdraw or a manual turn may have arrived during confirmation.
+      if (!untrack(terminalQueuedPrompts).some(p => p.id === item.id)
+        || untrack(terminalQueueHeldThreadIds).has(item.threadId)
+        || state.running[item.threadId] || isTerminalCliPhaseBusy(item.threadId)) return false;
+    }
     const hasMore = untrack(terminalQueuedPrompts).some(
       (queued) => queued.threadId === item.threadId && queued.id !== item.id,
     );
@@ -818,6 +864,7 @@ function startTerminalPromptQueueDispatcher() {
         if (seenThreads.has(item.threadId)) continue;
         if (
           held.has(item.threadId) ||
+          switchingAgyModel(item.threadId) ||
           state.running[item.threadId] ||
           busyThreads.has(item.threadId) ||
           pendingStart.has(item.threadId) ||

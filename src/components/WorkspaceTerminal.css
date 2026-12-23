@@ -1039,6 +1039,13 @@
 .terminal-agy-workspace.split-open .terminal-composer-bar {
   flex-wrap: wrap;
 }
+.terminal-agy-model-picker {
+  min-width: 88px;
+  max-width: min(240px, 100%);
+}
+.terminal-mobile-options .terminal-agy-model-picker {
+  max-width: 100%;
+}
 .terminal-composer-attach,
 .terminal-composer-fill {
   display: inline-flex;

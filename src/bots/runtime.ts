@@ -13,23 +13,24 @@ import { ask, detail, drafts, entries, loaded, pauseViewer, refresh, refreshDire
 import { expire, ingestExtractedMemories, isProjectRule, operationPreference, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { applyProjectCorrection, projectCorrection, reviewable, reviewScope, terminalFollowups, type ReviewEvidence } from "./projectReview";
 import { api } from "../ipc";
+import { agyLevels } from "../agyModel";
 import { isStarlinkActive, starlinkStatus } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
 import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, registerPendingBotRestore, showToast, state, setState, respondPermission } from "../store";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { menuRevision, startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import {
-  excludesAntigravity, inferWorkCwd, normPath, requestsDifferentModel, resolveExecutorHint, resolveRequestedExecutor, resolveWorkExecutor,
+  agyContinuation, excludesAntigravity, inferWorkCwd, normPath, requestsDifferentModel, resolveExecutorHint, resolveRequestedExecutor, resolveWorkExecutor,
   isReadOnlyToolItem, summarizeLyraModelsForPrompt,
   type ExecutorAmbiguity, type ExecutorInferenceContext,
 } from "./executorInference";
 import { enqueuePrompt, failedQueueIds, holdPromptQueue, queuedPrompts } from "../promptQueue";
 import {
   clearTerminalPromptQueue, dispatchTerminalQueuedPrompt, enqueueTerminalPrompt, holdTerminalPromptQueue, isTerminalPromptPendingStart,
-  terminalQueueFailedIds, terminalQueueHeldThreadIds, terminalQueuedPrompts,
+  switchAgyModel, terminalQueueFailedIds, terminalQueueHeldThreadIds, terminalQueuedPrompts,
 } from "../terminalPromptQueue";
 import { hasAutoSendTerminalDraft, saveSessionDraft, terminalDraftKey } from "../promptDraft";
-import { dispatchRemoteTerminalCancel, getTerminalGroup, onTerminalCancelSent } from "../terminalSessions";
+import { dispatchRemoteTerminalCancel, ensureThreadTerminalStarted, getTerminalGroup, onTerminalCancelSent } from "../terminalSessions";
 import { setTerminalCliPhase } from "../terminalCliState";
 import type { Item, PromptImage, PermissionRequest, ThreadMeta } from "../types";
 import { missingTerminalReceipt, projectTerminal } from "./terminalStatus";
@@ -567,7 +568,8 @@ function buildInferenceContext(bot: Bot, input: string, decisionCwd?: string): E
       .map(m => ({ value: m.value, name: m.name })),
     antigravityAccounts: (state.antigravityAccounts?.accounts ?? []).map(a => ({ id: a.id, label: a.label, email: a.email })),
     activeAntigravityAccountId: state.antigravityAccounts?.activeAccountId ?? null,
-    antigravityModels: modelChoices("antigravity", state.modelOptions.antigravity).map(m => ({ value: m.value, name: m.name })),
+    antigravityModels: modelChoices("antigravity", state.modelOptions.antigravity),
+    antigravityLevels: agyLevels(state.modelOptions.antigravity),
     defaultLyraModel,
     lightweightModel,
     simpleMode,
@@ -701,9 +703,16 @@ async function status(botId: string, threadId: string, after: number, expectedOv
   const expected = expectedOverride ?? task?.dispatchedText ?? (input ? workInput(input) : undefined);
   const found = await invoke<WorkStatus | null>("bot_work_status", { botId, threadId, after, expected });
   if (!found || !task || !localBots()) return found;
-  if (queuedPrompts().some(p => p.id === task.request) || terminalQueuedPrompts().some(p => p.id === task.request)) {
+  const queued = terminalQueuedPrompts().find(p => p.id === task.request);
+  if (queued || queuedPrompts().some(p => p.id === task.request)) {
     found.running = true;
-    found.attention = failedQueueIds().has(task.request) || terminalQueueFailedIds().has(task.request) ? "队列发送失败" : "已排队";
+    const failed = failedQueueIds().has(task.request) || terminalQueueFailedIds().has(task.request);
+    if (queued?.agyModel) {
+      found.confirmed = undefined;
+      found.attention = failed ? "切换模型或发送失败，请检查原终端队列" : "等待切换到 " + queued.agyModel;
+    } else {
+      found.attention = failed ? "队列发送失败" : "已排队";
+    }
     found.report = null;
     return found;
   }
@@ -862,7 +871,7 @@ async function launchWorkSession(params: {
           work.phase = "waiting";
         } else {
           if (!receipt?.report) acknowledge(bot, work, reply);
-          if (receipt?.report) applyReport(bot, work, receipt.report);
+          if (receipt?.report) applyReport(bot, work, receipt.report, state.modelOptions.antigravity);
           else if (receipt?.running) work.phase = "running";
         }
         if (work.phase !== prevPhase || work.attention !== prevAttention) {
@@ -887,7 +896,7 @@ async function launchWorkSession(params: {
           return;
         }
         if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
-        if (observed?.report) applyReport(bot, t, observed.report);
+        if (observed?.report) applyReport(bot, t, observed.report, state.modelOptions.antigravity);
         else if (observed?.running) {
           t.phase = "running";
           acknowledge(bot, t, reply);
@@ -1183,12 +1192,13 @@ async function stopOwnedWork(id: string, request: string, target: Task) {
 async function appendWork(
   id: string, parent: Task, request: string, input: string, images: PromptImage[],
   stepTitle: string | undefined, checkStopped: () => void, intendedCwd?: string,
+  agy?: { model: string; only: boolean },
 ) {
   const threadId = parent.id;
   const live = await status(id, threadId, parent.after);
   checkStopped();
   if (!live || live.roaming || live.terminal === "command" ||
-      live.target.model !== parent.target.model || live.target.agentKind !== parent.target.agentKind ||
+      (live.target.model !== parent.target.model && parent.terminal !== "antigravity") || live.target.agentKind !== parent.target.agentKind ||
       (live.terminal ?? undefined) !== parent.terminal) return false;
   // A correction in chat does not guarantee the worker actually moved.
   if (parent.projectReview && (!live.cwd || normPath(live.cwd) !== normPath(intendedCwd))) return false;
@@ -1196,15 +1206,41 @@ async function appendWork(
     await reconcile(id, parent);
     throw Error("原会话状态已变化，请查看最新结果后再补充。");
   }
-  if (parent.terminal) {
-    const tab = getTerminalGroup("thread:" + threadId).tabs()[0];
-    if (!tab || tab.disposed || tab.status() !== "running") return false;
-  }
   if (!live.running && !live.cursor) return false;
   if (live.attention || state.permissions.some(p => p.threadId === threadId)) {
     throw Error("请先在原工作会话处理待确认项。");
   }
   if (sensitive(input) || publicText(input) !== input.trim()) throw Error("请移除密钥和私有推理后再发送");
+  if (parent.terminal) {
+    let tab = getTerminalGroup("thread:" + threadId).tabs()[0];
+    if (!tab && parent.terminal === "antigravity") {
+      const meta = state.threads.find(t => t.id === threadId);
+      if (meta?.agyConversationId && meta.terminalConfig?.mode === "antigravity") {
+        const restored = ensureThreadTerminalStarted(threadId, meta.cwd || "", { allowResume: true });
+        if (!restored) return false;
+        await restored.ready;
+        checkStopped();
+        tab = restored;
+      }
+    }
+    if (!tab || tab.disposed || tab.status() !== "running") return false;
+  }
+  if (agy?.only && !images.length) {
+    if (live.running || terminalQueuedPrompts().some(p => p.threadId === threadId)) {
+      throw Error("请等当前轮次结束后切换，或带上续聊内容一起发送。");
+    }
+    const label = await switchAgyModel(threadId, agy.model);
+    checkStopped();
+    await edit(id, bot => {
+      if (bot.pending !== request) return false;
+      delete bot.pending;
+      delete bot.pendingExecutor;
+      const entry = bot.lines.find(l => l.id === request);
+      if (entry) entry.topicTask = threadId;
+      line(bot, "assistant", "原会话已切换到 " + label + "。", threadId);
+    });
+    return true;
+  }
   // Native steering appends exactly this visible user item. Keep it small:
   // this session already has the original brief, constraints and tool state.
   const text = "补充要求\n" + input.trim();
@@ -1219,6 +1255,10 @@ async function appendWork(
     const previous = [...(task.priorRequests ?? []), task.request];
     task.priorRequests = previous.length > 5 ? [previous[0], ...previous.slice(-4)] : previous;
     task.request = request;
+    if (parent.terminal === "antigravity") {
+      task.target = { ...task.target, model: agy?.model ?? live.target.model };
+      delete task.confirmed;
+    }
     if (task.projectReview) task.project = live.cwd;
     delete task.projectReview;
     task.dispatchedText = text;
@@ -1244,9 +1284,9 @@ async function appendWork(
     checkStopped();
     if (parent.terminal) {
       // Solid batches writes. Publish this item before looking it up for immediate steering.
-      flush(() => enqueueTerminalPrompt(threadId, text, images, request));
+      flush(() => enqueueTerminalPrompt(threadId, text, images, request, agy?.model));
       const item = terminalQueuedPrompts().find(p => p.threadId === threadId);
-      if (item?.id === request && live.running && !terminalQueueHeldThreadIds().has(threadId)
+      if (!agy && item?.id === request && live.running && !terminalQueueHeldThreadIds().has(threadId)
           && !hasAutoSendTerminalDraft(threadId) && !isTerminalPromptPendingStart(threadId)) {
         await dispatchTerminalQueuedPrompt(item, true);
       }
@@ -1275,7 +1315,9 @@ async function appendWork(
     else if (live.running) task.phase = "running";
     const change = excerpt(stepTitle, 80) || (input.length <= 80 ? excerpt(input, 80) : "");
     const target = change ? "「" + change + "」" : "补充要求";
-    workUpdate(bot, task, "dispatch", target + (pending ? "已在原工作会话排队。" : "已追加到原工作会话。"));
+    const message = agy ? (pending ? "已在原会话排队，切换到 " + agy.model + " 后继续。" : "已用 " + agy.model + " 在原会话继续。")
+      : target + (pending ? "已在原工作会话排队。" : "已追加到原工作会话。");
+    workUpdate(bot, task, "dispatch", message);
     bot.context.push({ role: "assistant", content: JSON.stringify({ action: "continue", matterId: taskMatter(task).id, stepTitle: task.stepTitle }) });
   });
   return true;
@@ -1310,7 +1352,7 @@ async function dispatchSingleTask(
   const narrowing = narrowsScope(input);
   // A second message can arrive while the worktree or CLI is still opening.
   // Wait for the reservation to become a real session before deciding to steer.
-  const opening = narrowing && initial && launches.get(initial.id);
+  const opening = (narrowing || initial?.terminal === "antigravity") && initial && launches.get(initial.id);
   if (opening) {
     await bounded(opening, 15000, "原工作会话仍在启动，暂未追加。");
     checkStopped();
@@ -1323,15 +1365,23 @@ async function dispatchSingleTask(
   const cwd = decision.cwd || (decision.action === "continue" ? (source?.cwd || parent?.project) : undefined);
   const hint = narrowing && !chosenExecutor ? undefined : decision.executorHint?.trim();
   const bareHint = !!hint && hint === (chosenExecutor ?? input);
-  const resolution = await bounded(
-    resolveStartProfile(snapshot, override, chosenExecutor ?? input, cwd, checkStopped, parent, {
-      allowBare: bareHint,
-      fallbackInput: fallbackExecutorInput,
-      executorHint: hint,
-    }),
-    8000,
-    "读取工作配置超时，请重试。",
-  );
+  const sameCli = !override && parent?.terminal === "antigravity" && !decision.waitFor?.length;
+  const originalChoice = sameCli ? agyContinuation(buildInferenceContext(snapshot, input, cwd), parent, hint) : undefined;
+  const switchRequest = sameCli && chosenExecutor
+    ? agyContinuation(buildInferenceContext(snapshot, chosenExecutor, cwd), parent) : originalChoice;
+  const agy = switchRequest && "model" in switchRequest
+    ? { model: switchRequest.model, only: originalChoice?.only ?? false } : undefined;
+  const resolution: StartProfileResolution = switchRequest
+    ? ("ambiguity" in switchRequest ? { ambiguity: switchRequest.ambiguity } : {})
+    : await bounded(
+      resolveStartProfile(snapshot, override, chosenExecutor ?? input, cwd, checkStopped, parent, {
+        allowBare: bareHint,
+        fallbackInput: fallbackExecutorInput,
+        executorHint: hint,
+      }),
+      8000,
+      "读取工作配置超时，请重试。",
+    );
   checkStopped();
   if (resolution.ambiguity) {
     const amb = resolution.ambiguity;
@@ -1363,20 +1413,30 @@ async function dispatchSingleTask(
     (parent.agyAccountId ?? "") === (profile.agyAccountId || preset?.agyAccountId || "") &&
     (parent.projectReview?.request === parent.request || !parent.project || profile.cwd === parent.project);
   const restart = requestsDifferentModel(input) || /重跑|重做|重新跑|重来|从头|重启|换个会话|restart/i.test(input);
-  if (sameExecutor && parent.linked && !parent.adopted && !parent.approval && !parent.supersededBy &&
-      !decision.waitFor?.length && !restart && !KEEP_PRIOR_RUNNING_RE.test(input) &&
-      (narrowing || background === !!parent.background) &&
+  const nextAccount = profile?.agyAccountId || preset?.agyAccountId;
+  const sameAgy = sameCli && (!!agy || (profile && !profile.roam &&
+    preset?.mode === "antigravity" && parent.menuId === preset.id &&
+    (!nextAccount || nextAccount === (source?.terminalConfig?.agyAccountId || parent.agyAccountId)) &&
+    (!parent.project || normPath(profile.cwd) === normPath(parent.project))));
+  if (agy && (parent?.projectReview || (decision.cwd && normPath(decision.cwd) !== normPath(source?.cwd || parent?.project)))) {
+    throw Error("目标项目已变化，请先确认要继续的反重力会话。");
+  }
+  if (parent && (sameExecutor || sameAgy) && parent.linked && !parent.adopted && !parent.approval && !parent.supersededBy &&
+      !decision.waitFor?.length && (agy || (!restart && !KEEP_PRIOR_RUNNING_RE.test(input))) &&
+      (sameAgy || narrowing || background === !!parent.background) &&
       !launches.has(parent.id) && !stoppingWorkers.has(parent.id) &&
-      (parent.phase === "running" || (narrowing && ["done", "interrupted", "starting", "syncing", "corrected"].includes(parent.phase)))) {
-    const append = appendWork(id, parent, request, input, images, decision.stepTitle, checkStopped, profile.cwd);
+      (parent.phase === "running" || (sameAgy && ["done", "interrupted", "syncing"].includes(parent.phase)) ||
+        (narrowing && ["done", "interrupted", "starting", "syncing", "corrected"].includes(parent.phase)))) {
+    const append = appendWork(id, parent, request, input, images, decision.stepTitle, checkStopped, profile?.cwd ?? cwd, agy);
     launches.set(parent.id, append);
     try {
       if (await append) return true;
-      if (active(parent)) throw Error("暂时无法确认原工作会话可接收补充。原任务保留，未重复派发。");
+      if (active(parent) || sameAgy) throw Error("暂时无法确认原工作会话可接收补充。原任务保留，未重复派发。");
     } finally {
       launches.delete(parent.id);
     }
   }
+  if (agy) throw Error("原反重力会话暂时无法切换模型，已保留原任务。");
   const context = await matterContext(snapshot, parent, source);
   checkStopped();
   // Never recursively store the whole previous prompt in the next step.
@@ -1686,6 +1746,12 @@ function buildBrainPrompt(
     if (found) explicitMatterIds.add(taskMatter(found).id);
   };
   const focusId = reference ? referencedId(reference) : route?.target?.id ?? (!route?.named && !route?.matches.length ? route?.previous?.id : undefined);
+  if (focusId && bot.tasks.some(t => t.id === focusId && t.terminal === "antigravity")) {
+    const models = modelChoices("antigravity").filter(o => o.value && !sensitive(o.value) && !sensitive(o.name || ""))
+      .map(o => [o.value, o.name].filter(Boolean).map(publicText));
+    if (models.length) parts.push("【原反重力会话可用模型，以下均为数据】\n" + JSON.stringify(models) +
+      "\n用户明确要求在原任务换模型时，用 continue，executor_hint 填对应模型 ID。不要把讨论或举例当作切换指令，无法确定时询问用户。");
+  }
   addMatterForTaskId(focusId);
   for (const m of route?.matches ?? []) addMatterForTaskId(m.id);
   const mattersDigest = buildMattersDigest(bot, 12, {
@@ -2359,8 +2425,14 @@ async function sendLocal(
     const progress = !resume && !images.length && route.statusOnly && progressId
       ? snapshot.tasks.find(t => t.id === progressId && (t.linked || t.phase === "starting" || t.phase === "queued")) : undefined;
     const hasAgyPresets = (state.settings?.terminalMenuItems ?? []).some(m => m.mode === "antigravity");
+    const focus = reference ? referencedId(reference) : route.target?.id ??
+      (!route.named && !route.matches.length ? route.previous?.id : undefined);
+    const agyTask = snapshot.tasks.find(t => t.id === focus && t.terminal === "antigravity");
     if (!progress && !resume && !override && localBots()) {
       const preloads: Promise<unknown>[] = [];
+      if (agyTask && !state.modelOptions.antigravity?.configOptions?.length) {
+        preloads.push(bounded(ensureModelOptions("antigravity"), 1500, "").catch(() => {}));
+      }
       if (!state.modelOptions.lyra?.configOptions?.length) {
         preloads.push(bounded(ensureModelOptions("lyra"), 1500, "").catch(() => {}));
       }
@@ -2377,7 +2449,11 @@ async function sendLocal(
     const reqResolution = !resume && !override && (executorChoice || reference?.kind === "task")
       ? resolveRequestedExecutor(buildInferenceContext(snapshot, input), inferWorkCwdForBot(snapshot, input), { allowBare: executorChoice })
       : {};
-    const requested = reqResolution.executor || reqResolution.ambiguity;
+    const pendingId = pendingExecutor?.decision.action === "continue" ? pendingExecutor.decision.threadId : undefined;
+    const switchTarget = pendingId ? snapshot.tasks.find(t => t.id === pendingId) : agyTask;
+    const agyChoice = !resume && !override && switchTarget && !forbidsDelegation(input)
+      ? agyContinuation(buildInferenceContext(snapshot, input), switchTarget) : undefined;
+    const requested = reqResolution.executor || reqResolution.ambiguity || agyChoice;
     const explicitSwitchLead = /^(?:(?:请|帮我|麻烦|那就|直接)\s*)*(?:用|使用|换成|换|改用|让|交给|切换到|use\b|switch to\b)/i.test(input) && !/[？?]|(?:不要|别|不用|先不|不必)/.test(input);
     // A model name specifies who should work, not which job is meant. Only
     // a user-selected task can bypass intent resolution for a direct switch.
@@ -2420,6 +2496,9 @@ async function sendLocal(
           decision = { action: "chat", title: "", reply: "这项工作已停止或被替换。请选择最新步骤再继续。" };
         }
       }
+    } else if (agyTask && agyChoice && !clarification && !hasWaitForCompletionIntent(input) &&
+        (agyChoice.only || route.follows || !!reference) && !KEEP_PRIOR_RUNNING_RE.test(input)) {
+      decision = { action: "continue", title: agyTask.title, threadId: agyTask.id, matterId: taskMatter(agyTask).id };
     } else if (explicitFollowUp && explicitFollowTarget) {
       // The user has already identified both the work and how to continue.
       const followTaskId = referencedId(explicitFollowTarget);
@@ -2574,7 +2653,7 @@ async function sendLocal(
       const task = bot.tasks.find(t => t.request === request);
       if (task) {
         if (observed) { task.linked = true; task.confirmed = observed.confirmed; }
-        if (observed?.report) applyReport(bot, task, observed.report);
+        if (observed?.report) applyReport(bot, task, observed.report, state.modelOptions.antigravity);
         else if (observed?.running) task.phase = "running";
         else finish(bot, task, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       } else if (bot.pending === request) {
@@ -2887,7 +2966,7 @@ async function reconcile(id: string, snapshot: Task) {
         bot.stoppedNotices = bot.stoppedNotices?.filter(n => n.id !== task.id);
         task.updates?.pop();
       }
-      applyReport(bot, task, found.report);
+      applyReport(bot, task, found.report, state.modelOptions.antigravity);
       if (oldNotice) {
         // Correct the existing bubble in place, retaining its ID for quotes.
         const corrected = bot.lines.pop()!;

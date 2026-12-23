@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { capture } from "../src/bots/memory.ts";
 import { newBot } from "../src/bots/conversation.ts";
+import { matchesAgyModel } from "../src/agyModel.ts";
 import {
+  agyContinuation,
   excludesAntigravity,
   extractReadOnlyClues,
   inferWorkCwd,
@@ -25,6 +27,65 @@ const availableModels = [
   { value: "anthropic/claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
   { value: "openai/gpt-5.4", name: "GPT-5.4" },
 ];
+
+test("unknown providers, opaque IDs and new strengths come entirely from the CLI catalog", () => {
+  const task = {id:"one",terminal:"antigravity",target:{model:"private/old@1"}};
+  const levels = [{value:"sprint",name:"飞速"},{value:"steady",name:"常规"}];
+  const models = [
+    {value:"private/old@1", name:"Older (飞速)"},
+    {value:"vendor/alpha:17@c", name:"Bright Comet (常规)"},
+    {value:"vendor/omega:48@f", name:"Bright Comet (飞速)"},
+    {value:"k2-2029", name:"秋水"},
+    {value:"odd-8", name:"Version Eight"},
+    {value:"odd-9", name:"Version Nine"},
+  ];
+  const source = {configOptions:[{id:"model",options:models},{id:"thought_level",options:levels}]};
+  const pick = (input,hint)=>agyContinuation(baseCtx({input,antigravityModels:models,antigravityLevels:levels}),task,hint);
+  assert.deepEqual(pick("用 Comet 继续"),{model:models[2].value,only:false});
+  assert.deepEqual(pick("切换到 Bright Comet (常规)"),{model:models[1].value,only:true});
+  assert.deepEqual(pick("切到 vendor/alpha:17@c"),{model:models[1].value,only:true});
+  assert.deepEqual(pick("用秋水继续"),{model:models[3].value,only:false});
+  assert.deepEqual(pick("接下来这轮交由秋水完成",models[3].value),{model:models[3].value,only:false});
+  assert.equal(pick("接着检查日志",models[3].value),undefined);
+  assert.equal(pick("换成 Version").ambiguity.options.length,2);
+  assert.equal(matchesAgyModel(models[2].value,"Bright Comet (飞速)",source),true);
+  assert.equal(matchesAgyModel(models[2].value,"Bright Comet (常规)",source),false);
+  assert.equal(matchesAgyModel("k2-2029","秋水 (飞速)",source),true);
+  assert.equal(matchesAgyModel("k2-2029","秋水 (High)",source),false);
+  models.push({value:"k4",name:"秋水"});
+  assert.equal(matchesAgyModel("k2-2029","秋水",source),false);
+  assert.equal(pick("换成秋水").ambiguity.options.length,2);
+});
+
+test("same-session Antigravity requests follow the live effort, explicit slug and account", () => {
+  const task = {id:"one", terminal:"antigravity", menuId:"a", agyAccountId:"alice",
+    target:{model:"gemini-4-helium-xhigh"}};
+  const ctx = baseCtx({
+    sessions:[{id:"one",terminalConfig:{mode:"antigravity",model:"gemini-4-helium-high",agyAccountId:"alice"}}],
+    terminalMenuItems:[
+      {id:"a",name:"账户 H",mode:"antigravity",model:"gemini-4-helium-high",agyAccountId:"alice"},
+      {id:"b",name:"账户 N",mode:"antigravity",model:"gemini-4-neon-xhigh",agyAccountId:"alice"},
+      {id:"c",name:"其他账户",mode:"antigravity",model:"gemini-4-neon-xhigh",agyAccountId:"bob"},
+    ],
+    antigravityModels:["gemini-4-neon-high","gemini-4-neon-xhigh"].map(value=>({value})),
+    antigravityLevels:["high","xhigh"].map(value=>({value})),
+  });
+  const pick = (input, extras={})=>agyContinuation({...ctx,input,...extras},task);
+  assert.deepEqual(pick("用Neon继续干活"),{model:"gemini-4-neon-high",only:false});
+  assert.deepEqual(pick("用 Neon 继续，不要修改测试"),{model:"gemini-4-neon-high",only:false});
+  assert.deepEqual(pick("切换模型到 Neon"),{model:"gemini-4-neon-high",only:true});
+  assert.deepEqual(pick("换成 neon xhigh"),{model:"gemini-4-neon-xhigh",only:true});
+  assert.deepEqual(pick("切到 gemini-4-neon-xhigh"),{model:"gemini-4-neon-xhigh",only:true});
+  assert.deepEqual(pick("用账户 N 继续"),{model:"gemini-4-neon-xhigh",only:false});
+  assert.deepEqual(pick("切到 Neon",{sessions:[]}),{model:"gemini-4-neon-xhigh",only:true});
+  const unknown = agyContinuation({...ctx,sessions:[],input:"用Neon继续"}, {...task,target:{model:""}});
+  assert.equal(unknown.ambiguity.options.length,2);
+  for (const input of ["不要换成Neon","先别切换模型到 Neon","能换成Neon吗？","用其他账户 Neon 继续","新开会话用Neon","对比Helium和Neon","切到 neon ultra"]) {
+    assert.equal(pick(input),undefined,input);
+  }
+  assert.equal(pick("切到 Neon",{simpleMode:true}),undefined);
+  assert.equal(agyContinuation({...ctx,input:"切到 Neon"},{...task,terminal:"codex"}),undefined);
+});
 
 const baseCtx = (overrides = {}) => ({
   input: "帮我修一下登录超时问题",

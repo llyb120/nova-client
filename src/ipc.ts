@@ -313,6 +313,8 @@ export const api = {
     invoke<string | null>("get_terminal_cli_phase", { threadId, sessionId }),
   getTerminalCliState: (threadId: string, sessionId?: string) =>
     invoke<TerminalCliRuntimeState | null>("get_terminal_cli_state", { threadId, sessionId }),
+  switchAgyTerminalModel: (threadId: string, sessionId: string, model: string) =>
+    invoke<string>("switch_agy_terminal_model", { threadId, sessionId, model }),
   getDevinTerminalModels: (refresh = false) =>
     invoke<ModelOptions>("get_devin_terminal_models", { refresh }),
   getCodexTerminalModels: (refresh = false) =>
