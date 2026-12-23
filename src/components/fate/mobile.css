@@ -137,7 +137,8 @@
     text-transform: uppercase;
     letter-spacing: .22em;
   }
-  :root[data-mobile] .fate-home[data-scene="jeanne-alter"] .fate-name { color: #ffb6c9; }
+  :root[data-mobile] .fate-home[data-scene="jeanne-alter"] .fate-verse p { color: var(--text); }
+  :root[data-mobile] .fate-home[data-scene="jeanne-alter"] .fate-name { color: var(--fate-gold); }
 }
 /* With the keyboard open, the action row stays above the panoramic shot.
    On a wide phone the portrait and battlefield sit side by side instead. */

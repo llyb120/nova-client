@@ -15,7 +15,8 @@ export function drawHeader(
   const burst = Math.min(1, p * 7) * Math.min(1, (1 - p) * 2.35);
   const level = 0.55 + burst * 0.45;
   const lance = scene === "lancer";
-  const red = scene === "archer" || scene === "jeanne-alter";
+  const avenger = scene === "jeanne-alter";
+  const archer = scene === "archer";
   const moon = scene === "assassin";
   const t = clock;
   c.save();
@@ -36,7 +37,7 @@ export function drawHeader(
       c.moveTo(x, y);
       c.lineTo(x + 4 * z, y - 20 * z);
       c.stroke();
-    } else if (!red) {
+    } else if (!archer && !avenger) {
       const x = mod(v * w - 28 * speed * t + Math.sin(t + v * 12) * 18, w * 0.7) + w * 0.31;
       const y = mod(f * h + speed * 17 * t + 12 * Math.sin(v * 14 + t * 1.4), h + 18) - 9;
       c.translate(x, y);
@@ -79,11 +80,11 @@ export function drawHeader(
       c.globalAlpha = level * (0.35 + 0.62 * Math.sin(life * Math.PI));
       let len = (k % 4 === 0 ? 12 * z : 3 * z) / zed;
       let g = c.createLinearGradient(-len, 0, 1, 0);
-      g.addColorStop(0, "#dd280000");
-      g.addColorStop(0.65, "#ff6026");
-      g.addColorStop(1, "#ffecac");
+      g.addColorStop(0, avenger ? "#9caaff00" : "#dd280000");
+      g.addColorStop(0.65, avenger ? "#a5afde" : "#ff6026");
+      g.addColorStop(1, avenger ? "#f2f4ff" : "#ffecac");
       c.fillStyle = g;
-      c.shadowColor = "#ff520f";
+      c.shadowColor = avenger ? "#9da9ec" : "#ff520f";
       c.shadowBlur = 6;
       c.beginPath();
       c.moveTo(-len, 0);
@@ -95,13 +96,14 @@ export function drawHeader(
     c.restore();
   }
   if (p < 0.9) {
+    const cool = avenger || moon;
     const dx = w * (0.27 + 0.81 * (1 - Math.pow(1 - p, 2.1)));
     const g = c.createLinearGradient(dx - w * 0.43, 0, dx, 0);
-    g.addColorStop(0, "#fff00000");
-    g.addColorStop(0.85, lance ? "#ff1645" : red ? "#ff673a" : moon ? "#adabff" : "#ffd352");
-    g.addColorStop(1, moon ? "#f6fcff" : "#fff6d3");
+    g.addColorStop(0, avenger ? "#cbd0eb00" : "#fff00000");
+    g.addColorStop(0.85, lance ? "#ff1645" : archer ? "#ff673a" : cool ? "#adabff" : "#ffd352");
+    g.addColorStop(1, cool ? "#f6fcff" : "#fff6d3");
     c.globalAlpha = burst;
-    c.shadowColor = lance ? "#ff0a3d" : red ? "#ff4220" : moon ? "#9b87ff" : "#ffbc3d";
+    c.shadowColor = lance ? "#ff0a3d" : archer ? "#ff4220" : cool ? "#9b87ff" : "#ffbc3d";
     c.shadowBlur = 6;
     c.fillStyle = g;
     c.fillRect(dx - w * 0.43, h - 4, w * 0.43, 1.6);

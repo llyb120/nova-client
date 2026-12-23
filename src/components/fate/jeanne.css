@@ -84,7 +84,6 @@
   border-radius: 22px;
 }
 .jeanne-switch button:hover { color: var(--text); background: var(--bg-hover); }
-:root[data-theme="fate-jeanne"] .jeanne-switch button[aria-pressed="true"] { color: #ffe5a5; }
 :root[data-theme^="fate-jeanne"] .home .recent { inset: 68px 2% auto auto; }
 .fate-home[data-scene^="jeanne"].fate-gallery .fate-controls > :not(.fate-expand) { display: none; }
 

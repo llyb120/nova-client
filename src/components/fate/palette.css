@@ -1,70 +1,75 @@
+/* Keep the metallic highlights on the fittings. Text uses a darker ink on both finishes. */
 :root[data-theme="fate-jeanne"] {
   color-scheme: light;
-  --bg: #fafaff;
-  --bg-sidebar: #f0f4fc;
-  --bg-panel: #fffefa;
-  --bg-float: #fff;
-  --bg-input: #f4f6fc;
-  --bg-code: #eff3fa;
-  --text: #232e50;
-  --text-dim: #394865;
-  --text-muted: #53627d;
-  --text-faint: #5d6982;
-  --accent: #354e87;
-  --accent-2: #4564a2;
+  --bg: #fcfbf7;
+  --bg-sidebar: #f6f3eb;
+  --bg-panel: #fffefb;
+  --bg-float: #fffdfa;
+  --bg-input: #f9f7f0;
+  --bg-code: #f0f4f6;
+  --text: #28354a;
+  --text-dim: #405066;
+  --text-muted: #546176;
+  --text-faint: #636b78;
+  --accent: #395a79;
+  --accent-2: #79602e;
   --on-accent: #fff;
-  --seal: #93691f;
+  --seal: #806027;
   --on-seal: #fff;
-  --blue: #2d599c;
-  --cyan: #1e6b80;
-  --red: #b22c48;
-  --green: #217055;
-  --violet: #71549e;
-  --yellow: #85611d;
-  --tea: #965736;
-  --amber: #8a5f22;
-  --shadow: #24386c2a;
-  --backdrop: #20316462;
+  --blue: #365f86;
+  --cyan: #276b79;
+  --red: #aa3847;
+  --green: #2d6b55;
+  --violet: #695488;
+  --yellow: #806124;
+  --tea: #865534;
+  --amber: #825c22;
+  --shadow: #62533829;
+  --backdrop: #27344966;
   --inset-hi: inset 0 1px #fff;
-  --fate-gold: #946b27;
-  --fate-flare: #ffdf8c;
-  --jeanne-edge: #cfad69;
-  --jeanne-action: linear-gradient(125deg, #48699e, #283869);
-  --jeanne-panel: linear-gradient(120deg, #fffef9fa, #f5f8fff7);
+  --fate-gold: #836126;
+  --fate-flare: #ffedbc;
+  --jeanne-edge: #bb9654;
+  --jeanne-ink: #413019;
+  --jeanne-action: linear-gradient(122deg, #e4c485, #fff3d0 40%, #eed398 69%, #dbb675);
+  --jeanne-rim: linear-gradient(110deg, #af8849, #f3dfab 29%, #c19b57 50%, #f6e8be 71%, #b49254);
+  --jeanne-panel: linear-gradient(118deg, #fffbf0, #fffefb 40%, #fff 68%, #faf8f1);
 }
 :root[data-theme="fate-jeanne-alter"] {
   color-scheme: dark;
-  --bg: #150f1c;
-  --bg-sidebar: #120c19;
-  --bg-panel: #211827;
-  --bg-float: #2a1c30;
-  --bg-input: #271a2c;
-  --bg-code: #1c1526;
-  --text: #f8eef8;
-  --text-dim: #e0cfdf;
-  --text-muted: #c1afc9;
-  --text-faint: #af9bb9;
-  --accent: #ff8cab;
-  --accent-2: #f4a3d3;
-  --on-accent: #270e20;
-  --seal: #ff86a8;
-  --on-seal: #1c101e;
-  --blue: #a9c6ff;
-  --cyan: #99d9e7;
-  --red: #ff8698;
-  --green: #91dfbb;
-  --violet: #cfafff;
-  --yellow: #ffda9d;
-  --tea: #f6b9ac;
-  --amber: #ffba85;
-  --shadow: #07000f91;
-  --backdrop: #0d0514c7;
-  --inset-hi: inset 0 1px #ffdbee0d;
-  --fate-gold: #ff90ac;
-  --fate-flare: #fa124b;
-  --jeanne-edge: #c14a77;
-  --jeanne-action: linear-gradient(125deg, #b52252, #70143d);
-  --jeanne-panel: linear-gradient(120deg, #25172bf7, #170f20fa);
+  --bg: #0c0d12;
+  --bg-sidebar: #090a0f;
+  --bg-panel: #14161e;
+  --bg-float: #1c1e29;
+  --bg-input: #1b1d27;
+  --bg-code: #12141c;
+  --text: #edeef6;
+  --text-dim: #cdd1e2;
+  --text-muted: #adb3c9;
+  --text-faint: #989fb7;
+  --accent: #c4c9ee;
+  --accent-2: #b9afe4;
+  --on-accent: #10121c;
+  --seal: #c4c9ee;
+  --on-seal: #10121c;
+  --blue: #abcaff;
+  --cyan: #98d7e5;
+  --red: #f79a95;
+  --green: #90d6b8;
+  --violet: #c7b4f4;
+  --yellow: #ebd39b;
+  --tea: #debea3;
+  --amber: #edc58b;
+  --shadow: #02030991;
+  --backdrop: #03040acf;
+  --inset-hi: inset 0 1px #e3e9ff12;
+  --fate-gold: #cbd0eb;
+  --fate-flare: #c1cafd;
+  --jeanne-edge: #878eae;
+  --jeanne-ink: #161927;
+  --jeanne-action: linear-gradient(122deg, #a6b0cd, #edf0ff 40%, #cbd0eb 69%, #9d9fbf);
+  --jeanne-rim: linear-gradient(110deg, #777e98, #3b3e4d 29%, #989fbc 50%, #43475e 71%, #6d7595);
+  --jeanne-panel: linear-gradient(118deg, #1b1d28, #13151e 40%, #111219 68%, #181924);
 }
 :root[data-theme="fate-kiritsugu"] {
   color-scheme: dark;
@@ -398,21 +403,55 @@
 }
 :root[data-theme="fate-kiritsugu"] .composer-btn.send:disabled:not(.stop) {opacity: .58}
 
-:root[data-theme^="fate-jeanne"] :is(.composer-btn.send:not(.stop), .new-thread-btn, .jeanne-switch button[aria-pressed="true"]) {
+:root[data-theme^="fate-jeanne"] {
+  --bubble-bg: color-mix(in srgb, var(--jeanne-edge) 15%, var(--bg-panel));
+  --bubble-border: color-mix(in srgb, var(--jeanne-edge) 39%, transparent);
+  --card-border: color-mix(in srgb, var(--jeanne-edge) 36%, transparent);
+  --jeanne-line: color-mix(in srgb, var(--jeanne-edge) 32%, var(--bg-panel));
+}
+:root[data-theme^="fate-jeanne"] :is(
+  .window-titlebar, .app-left-shell > .titlebar-side.rail-aligned, .pane-titlebar,
+  .global-right-dock-header, .mobile-bar
+) {
+  background: linear-gradient(var(--bg-panel), var(--bg-sidebar));
+  border-bottom-color: var(--jeanne-line);
+}
+:root[data-theme^="fate-jeanne"] .sidebar-rail {
+  background: linear-gradient(165deg, var(--bg-panel), var(--bg-sidebar) 45%);
+  border-right-color: var(--jeanne-line);
+}
+:root[data-theme^="fate-jeanne"] .chat-primary {
+  background: radial-gradient(ellipse at 50% 0, var(--bg-panel), transparent 72%);
+}
+:root[data-theme^="fate-jeanne"] .html-turn .markdown blockquote {
+  border-left-color: var(--jeanne-edge);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--jeanne-edge) 10%, transparent), transparent);
+}
+:root[data-theme^="fate-jeanne"] :is(
+  .composer-btn.send:not(.stop), .new-thread-btn, .jeanne-switch button[aria-pressed="true"],
+  .jeanne-menu .home-theme-picker button[aria-pressed="true"]
+) {
   background: var(--jeanne-action);
-  color: #fff;
-  box-shadow: inset 0 0 0 1px #fffbdf30, 0 2px 8px var(--shadow);
+  color: var(--jeanne-ink);
+  box-shadow: inset 0 0 0 1px var(--jeanne-edge), inset 0 2px #ffffff94, 0 2px 8px var(--shadow);
 }
 :root[data-theme^="fate-jeanne"] :is(.home-composer, .chat-foot .composer) {
-  background: var(--jeanne-panel);
-  border-color: color-mix(in srgb, var(--jeanne-edge) 72%, var(--bg-panel));
+  background: var(--jeanne-panel) padding-box, var(--jeanne-rim) border-box;
+  border-color: transparent;
   box-shadow: var(--inset-hi), 0 7px 28px -7px var(--shadow);
 }
 :root[data-theme^="fate-jeanne"] :is(.home-composer, .chat-foot .composer):focus-within {
-  border-color: var(--jeanne-edge);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--jeanne-edge) 25%, transparent), var(--shadow-md);
+  border-color: var(--fate-gold);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--jeanne-edge) 20%, transparent), var(--shadow-md);
 }
 :root[data-theme^="fate-jeanne"] .sidebar {
   background: radial-gradient(ellipse 110% 240px at 0 0, var(--bg-hover), transparent), var(--bg-sidebar);
 }
+:root[data-theme^="fate-jeanne"] .composer-bar { border-top-color: var(--jeanne-line); }
+:root[data-theme^="fate-jeanne"] :is(.composer-bar .pill, .sdb-trigger):not(:hover, [aria-expanded="true"]) {
+  background: var(--bg-input);
+  border-color: var(--jeanne-line);
+}
+:root[data-theme^="fate-jeanne"] .sdb-trigger-icon { color: var(--fate-gold); }
+:root[data-theme^="fate-jeanne"] .composer-input { caret-color: var(--fate-gold); }
 :root[data-theme^="fate-jeanne"] .composer-input::placeholder { color: var(--text-faint); }
