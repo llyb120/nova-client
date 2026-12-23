@@ -10,7 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import { checkJeanneBattle, checkJeanneWind } from "./jeanne-battle.mjs";
+import { checkJeanneBattle } from "./jeanne-battle.mjs";
 import { attachWsStream, createStarlinkRelayServer } from "./starlink-web-server.mjs";
 
 const distDir = path.resolve("dist");
@@ -1875,7 +1875,6 @@ async function testMobileFate(browser) {
     await page.locator(".mobile-bar").waitFor();
     await page.locator(".jeanne-switch").waitFor();
     await checkHome();
-    await checkJeanneWind(page, true);
     await page.locator(".jeanne-menu summary").tap();
     const choice = page.locator('.jeanne-menu [data-choice^="fate-jeanne"]');
     assert.equal(await choice.count(), 1);
@@ -1894,7 +1893,6 @@ async function testMobileFate(browser) {
     await checkJeanneBattle(page, "avenger");
     await back(".jeanne-page");
     await page.locator('.fate-home[data-scene="jeanne-alter"]').waitFor();
-    await checkJeanneWind(page, true);
     for (const [width, height] of [[844, 390], [320, 568]]) {
       await page.setViewportSize({ width, height });
       await checkHome();
@@ -1932,7 +1930,6 @@ async function testMobileFate(browser) {
     await page.locator(".jeanne-switch button").first().tap();
     await page.locator('.fate-home[data-scene="jeanne"]').waitFor();
     assert.equal(await page.locator(".jeanne-battle").isVisible(), false);
-    assert.equal(await page.locator(".jeanne-wind.ready").count(), 0);
     assert.equal(await input.inputValue(), draft);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "搜索会话", exact: true }).tap();

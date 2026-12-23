@@ -19,7 +19,7 @@
   height: min(100%, 57cqw);
   top: max(0px, (100cqh - 57cqw - var(--fate-dock-h)) / 2);
 }
-.fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film > :is(.fate-art, .jeanne-wind) {
+.fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {
   width: 100%;
   height: 100%;
   object-position: 50% 51%;
@@ -88,29 +88,34 @@
 :root[data-theme^="fate-jeanne"] .home .recent { inset: 68px 2% auto auto; }
 .fate-home[data-scene^="jeanne"].fate-gallery .fate-controls > :not(.fate-expand) { display: none; }
 
-.jeanne-wind,
-.jeanne-closeup,
-.jeanne-closeup img,
-.jeanne-closeup::after {
+/* The gold glints descend. The embers travel up out of the valley. */
+.fate-home[data-scene^="jeanne"][data-motion="on"]:not(.fate-gallery) .fate-film:after {
+  content: "";
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  pointer-events: none;
+  left: 0;
+  top: 0;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--fate-flare);
+  color: var(--fate-flare);
+  box-shadow:
+    10cqw 32cqh 1px, 18cqw 40cqh 2px, 19cqw 59cqh 0, 26cqw 50cqh 2px,
+    30cqw 68cqh 0, 35cqw 18cqh 1px, 37cqw 43cqh 0, 42cqw 61cqh 2px,
+    54cqw 15cqh 0, 56cqw 57cqh 1px, 59cqw 37cqh 2px, 62cqw 71cqh 1px,
+    68cqw 45cqh 0, 70cqw 39cqh 1px, 74cqw 62cqh 2px, 78cqw 13cqh 0,
+    80cqw 50cqh 1px, 88cqw 63cqh 0, 90cqw 26cqh 1px, 94cqw 49cqh 2px;
+  animation: jeanne-motes 6s ease-in-out infinite;
 }
-.jeanne-closeup {
-  display: none;
-  width: auto;
-  height: auto;
+.fate-home[data-scene="jeanne-alter"][data-motion="on"]:not(.fate-gallery) .fate-film:after {
+  animation-direction: reverse;
+  animation-duration: 4s;
 }
-.jeanne-closeup :is(img, canvas) { object-position: var(--focus); }
-.jeanne-closeup::after { content: ""; background: var(--shade); }
-.jeanne-wind { --fate-weather-fade: 0; }
-.fate-film > .jeanne-wind { left: auto; }
-.jeanne-wind:not(.ready) { visibility: hidden; }
-.fate-film > .fate-art:has(~ .jeanne-wind.ready),
-.jeanne-closeup img:has(+ .jeanne-wind.ready) { opacity: 0; }
+@keyframes jeanne-motes {
+  0% { transform: translate(3cqw,-8cqh); opacity: 0; }
+  40% { opacity: .93; }
+  100% { transform: translate(-5cqw,16cqh); opacity: 0; }
+}
 .jeanne-battle:not([hidden]) {
   position: absolute;
   inset: 0;
@@ -133,7 +138,7 @@
 }
 
 @container painting (aspect-ratio < 7/4) {
-  .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film > :is(.fate-art, .jeanne-wind) {
+  .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {
     mask-image: linear-gradient(#000 82%, transparent);
   }
 }
@@ -141,7 +146,7 @@
   .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film {
     top: max(0px, (100cqh - 57cqw - var(--fate-dock-h)) * .27);
   }
-  .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film > :is(.fate-art, .jeanne-wind) {
+  .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {
     mask-image: linear-gradient(transparent, #000 14% 80%, transparent);
   }
 }

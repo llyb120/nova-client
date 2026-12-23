@@ -81,26 +81,28 @@
   inset: 0;
   height: 100%;
 }
-:root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film > :is(.fate-art, .jeanne-wind) {
+:root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {
   object-fit: contain;
   object-position: center;
   mask: none;
 }
 :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-poem { display: none; }
 @container painting (aspect-ratio < 20/19) and (height > 316px) {
-  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .jeanne-closeup {
-    display: block;
+  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film::before {
+    content: "";
+    position: absolute;
     inset: clamp(0px, 100px - (100cqh - 49cqw) * .24, 58px) 0 49cqw;
-    --focus: 53% 15%;
-    --shade: linear-gradient(0deg, #0e0c21d4, transparent 50%);
+    background:
+      linear-gradient(0deg, #0e0c21d4, transparent 50%),
+      var(--jeanne-portrait) 53% 15% / cover;
     clip-path: polygon(0 0, 100% 0, 100% calc(100% - 8cqw), 0 100%);
     z-index: 1;
   }
-  :root[data-mobile] .fate-home[data-scene="jeanne-alter"]:not(.fate-gallery) .jeanne-closeup {
-    --focus: 34% 12%;
+  :root[data-mobile] .fate-home[data-scene="jeanne-alter"]:not(.fate-gallery) .fate-film::before {
+    background-position: center, 34% 12%;
     clip-path: polygon(0 0, 100% 0, 100% 100%, 0 calc(100% - 8cqw));
   }
-  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film > :is(.fate-art, .jeanne-wind) {
+  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {
     top: auto;
     bottom: 0;
     height: 57cqw;
@@ -140,7 +142,7 @@
 /* With the keyboard open, the action row stays above the panoramic shot.
    On a wide phone the portrait and battlefield sit side by side instead. */
 @container painting (aspect-ratio >= 20/19) or (height <= 316px) {
-  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film > :is(.fate-art, .jeanne-wind) {
+  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {
     top: auto;
     bottom: 0;
     height: min(100%, 54cqw);
@@ -150,13 +152,14 @@
   }
 }
 @container painting (aspect-ratio >= 5/2) {
-  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .jeanne-closeup {
-    display: block;
+  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film::before {
+    content: "";
+    position: absolute;
     inset: 0 min(65%, 195cqh) 0 0;
-    --focus: 50% 18%;
+    background: var(--jeanne-portrait) 50% 18% / cover;
     mask-image: linear-gradient(black 88%, transparent);
   }
-  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-film > :is(.fate-art, .jeanne-wind) {
+  :root[data-mobile] .fate-home[data-scene^="jeanne"]:not(.fate-gallery) .fate-art {
     width: min(65%, 195cqh);
     border-left: 2px solid var(--jeanne-edge);
   }

@@ -29,8 +29,6 @@ export interface Plane {
   scale: number;
 }
 export interface Painter {
-  // A textured canvas can share the image's CSS crop and source dimensions.
-  source?: HTMLImageElement;
   layout?: () => void;
   paint: (seconds: number, width: number, height: number) => void;
 }
@@ -109,12 +107,6 @@ export function animate(
     width = canvas.clientWidth;
     height = canvas.clientHeight;
     dpr = Math.min(devicePixelRatio, chat ? 1.65 : 2);
-    if (painter?.source && width && height) {
-      const { naturalWidth, naturalHeight } = painter.source;
-      dpr = Math.min(1, dpr * Math.max(width / naturalWidth, height / naturalHeight));
-      width = naturalWidth;
-      height = naturalHeight;
-    }
     const w = Math.round(width * dpr),
       h = Math.round(height * dpr);
     const resized = canvas.width !== w || canvas.height !== h;
@@ -166,7 +158,6 @@ export function animate(
     resize.observe(canvas);
     visibility.observe(canvas);
     canvas.addEventListener("contextlost", pause, { signal });
-    canvas.addEventListener("contextrestored", sync, { signal });
     document.addEventListener("visibilitychange", sync, { signal });
     if (chat) {
       scope.addEventListener("wheel", silent, { signal, passive: true });
