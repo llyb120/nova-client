@@ -271,12 +271,95 @@ fn github_api_latest(channel: &str) -> String {
     github_api_latest_for(channel, platform_release_prefix())
 }
 
+const INSTALLED_CHANNEL_FILE: &str = "update-installed-channel";
+
+fn normalize_update_channel(channel: &str) -> &'static str {
+    if channel.trim() == "develop" {
+        "develop"
+    } else {
+        "release"
+    }
+}
+
 fn selected_update_channel(app: &AppHandle) -> String {
     crate::settings::Settings::load(&crate::nova_data_dir(app)).update_channel
 }
 
-fn compiled_update_channel() -> &'static str {
-    option_env!("NOVA_BUILD_CHANNEL").unwrap_or("release")
+fn compiled_update_channel() -> Option<&'static str> {
+    option_env!("NOVA_BUILD_CHANNEL")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_update_channel)
+}
+
+fn read_installed_channel_at(data_dir: &Path) -> Option<&'static str> {
+    let raw = std::fs::read_to_string(data_dir.join(INSTALLED_CHANNEL_FILE)).ok()?;
+    match raw.trim() {
+        "develop" => Some("develop"),
+        "release" => Some("release"),
+        _ => None,
+    }
+}
+
+fn write_installed_channel_at(data_dir: &Path, channel: &str) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(
+        data_dir.join(INSTALLED_CHANNEL_FILE),
+        normalize_update_channel(channel),
+    );
+}
+
+fn ensure_installed_channel_at(data_dir: &Path, fallback_channel: &str) -> &'static str {
+    if let Some(existing) = read_installed_channel_at(data_dir) {
+        return existing;
+    }
+    let initial =
+        compiled_update_channel().unwrap_or_else(|| normalize_update_channel(fallback_channel));
+    write_installed_channel_at(data_dir, initial);
+    initial
+}
+
+fn persist_installed_channel_from_marker(marker_path: &Path) {
+    let Some(data_dir) = marker_path.parent() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(marker_path) else {
+        return;
+    };
+    let Ok(marker) = serde_json::from_str::<StagedMarker>(&text) else {
+        return;
+    };
+    write_installed_channel_at(data_dir, &marker.channel);
+}
+
+/// 判断目标通道的 `latest` 是否应当作为待升级版本：
+/// - 通道中立构建（`release` 与 `develop` 共用版本号并直接复用同一套产物）在同版本号时绝不重复下载安装；
+/// - 用户在设置中切换通道（`target != installed`）且目标通道最新版与当前版本不同号时，允许跨通道升级或降级；
+/// - 未切换通道时严格要求 `latest > current`，防止缓存/分页延迟导致意外回退。
+fn should_update_for_channel(
+    target_channel: &str,
+    installed_channel: &str,
+    compiled_channel: Option<&str>,
+    latest: &str,
+    current: &str,
+) -> bool {
+    let target = normalize_update_channel(target_channel);
+    let installed = normalize_update_channel(installed_channel);
+    let same_version = match (parse_ver(latest), parse_ver(current)) {
+        (Some(l), Some(c)) => l == c,
+        _ => latest.trim() == current.trim(),
+    };
+    if same_version {
+        return compiled_channel.is_some_and(|cc| cc != target && installed != target);
+    }
+    let channel_switch = target != installed || compiled_channel.is_some_and(|cc| cc != target);
+    if channel_switch {
+        return true;
+    }
+    match (parse_ver(latest), parse_ver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => latest.trim() != current.trim(),
+    }
 }
 
 /// 当前平台专属 Release tag 前缀；Windows 沿用主 Release（空前缀）。
@@ -1145,10 +1228,13 @@ fn apply_window_state(win: &tauri::Window, ws: &WindowState) {
 /// 启动早期调用：升级重启则把窗口还原成更新前的样子；普通启动则正常显示并聚焦。
 /// 窗口在配置里以 visible:false 创建，统一由这里决定如何呈现，避免升级重启时的闪烁/抢焦点。
 pub fn restore_window_on_launch(app: &AppHandle) {
+    let data_dir = crate::nova_data_dir(app);
+    let selected_channel = crate::settings::Settings::load(&data_dir).update_channel;
+    let _ = ensure_installed_channel_at(&data_dir, &selected_channel);
     let Some(win) = main_window(app) else {
         return;
     };
-    let remember = std::fs::read_to_string(crate::nova_data_dir(app).join("window-layout-enabled")).ok().as_deref() != Some("false");
+    let remember = std::fs::read_to_string(data_dir.join("window-layout-enabled")).ok().as_deref() != Some("false");
     REMEMBER_WINDOW_LAYOUT.store(remember, std::sync::atomic::Ordering::SeqCst);
     match take_restore_window(app) {
         Some(ws) => apply_window_state(&win, &ws),
@@ -1393,17 +1479,22 @@ pub fn staged_upgrade_version(app: &AppHandle) -> Option<String> {
     let marker = valid_staged(app)?;
     let current = app.package_info().version.to_string();
     let latest = latest_discovered_version();
-    let target_channel = selected_update_channel(app);
-    let channel_switch = target_channel != compiled_update_channel();
-    match (parse_ver(&marker.version), parse_ver(&current)) {
-        (Some(staged), Some(cur))
-            if (staged > cur || channel_switch)
-                && marker.channel == target_channel
-                && staged_is_latest_discovered(&marker.version, latest.as_deref()) =>
-        {
-            Some(marker.version)
-        }
-        _ => None,
+    let data_dir = crate::nova_data_dir(app);
+    let target_channel = crate::settings::Settings::load(&data_dir).update_channel;
+    let installed_channel = ensure_installed_channel_at(&data_dir, &target_channel);
+    if marker.channel == target_channel
+        && staged_is_latest_discovered(&marker.version, latest.as_deref())
+        && should_update_for_channel(
+            &target_channel,
+            installed_channel,
+            compiled_update_channel(),
+            &marker.version,
+            &current,
+        )
+    {
+        Some(marker.version)
+    } else {
+        None
     }
 }
 
@@ -2001,6 +2092,8 @@ async fn resolve_desktop_update_plan(app: &AppHandle) -> Result<UpdatePlan, Stri
     .await
     .map_err(|e| format!("检查更新失败:{e}"))?;
     let current_exe = std::env::current_exe().ok();
+    let data_dir = crate::nova_data_dir(app);
+    let installed_channel = ensure_installed_channel_at(&data_dir, &channel);
     let compiled_channel = compiled_update_channel();
     let plan = plan_update_for_release(
         release.as_ref(),
@@ -2008,13 +2101,20 @@ async fn resolve_desktop_update_plan(app: &AppHandle) -> Result<UpdatePlan, Stri
         &channel,
         &current,
         |latest, cur| {
-            if channel != compiled_channel {
-                return true;
+            let has_update = should_update_for_channel(
+                &channel,
+                installed_channel,
+                compiled_channel,
+                latest,
+                cur,
+            );
+            if !has_update
+                && normalize_update_channel(&channel) != installed_channel
+                && compiled_channel.is_none()
+            {
+                write_installed_channel_at(&data_dir, &channel);
             }
-            match (parse_ver(latest), parse_ver(cur)) {
-                (Some(latest), Some(cur)) => latest > cur,
-                _ => latest != cur,
-            }
+            has_update
         },
         |latest, chan| {
             valid_staged(app)
@@ -2230,6 +2330,7 @@ fn apply_update_from_helper_args(args: &[String]) -> Result<(), String> {
         return Err(e);
     }
 
+    persist_installed_channel_from_marker(&marker);
     remove_file_if_exists(&marker);
     remove_file_if_exists(&error_log);
     let _ = std::fs::remove_dir_all(&stage_dir);
@@ -2850,6 +2951,7 @@ fn install_headless_in_place(
         return Err(error);
     }
 
+    persist_installed_channel_from_marker(marker_file);
     remove_file_if_exists(marker_file);
     remove_file_if_exists(error_log);
     let _ = std::fs::remove_dir_all(extract_dir);
@@ -4496,5 +4598,61 @@ mod tests {
             Some("legacy-thread".to_string())
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn shared_version_promoted_builds_never_loop_and_preserve_channel_switch_downgrade() {
+        use super::{
+            ensure_installed_channel_at, persist_installed_channel_from_marker,
+            read_installed_channel_at, should_update_for_channel, StagedMarker,
+        };
+
+        // 1. Channel-neutral promoted build (compiled_channel = None):
+        // Same version on release or develop must NEVER trigger an infinite self-update loop.
+        assert!(!should_update_for_channel(
+            "release", "release", None, "0.1.954", "0.1.954"
+        ));
+        assert!(!should_update_for_channel(
+            "release", "develop", None, "0.1.954", "0.1.954"
+        ));
+        assert!(!should_update_for_channel(
+            "develop", "release", None, "0.1.954", "0.1.954"
+        ));
+
+        // 2. Normal monotonic upgrade on the same channel works; stale lower version on same channel is ignored.
+        assert!(should_update_for_channel(
+            "release", "release", None, "0.1.955", "0.1.954"
+        ));
+        assert!(!should_update_for_channel(
+            "release", "release", None, "0.1.824", "0.1.954"
+        ));
+
+        // 3. Explicit channel switch in Settings (`target != installed`) allows both downgrade and upgrade.
+        assert!(should_update_for_channel(
+            "release", "develop", None, "0.1.954", "0.1.960"
+        ));
+        assert!(should_update_for_channel(
+            "develop", "release", None, "0.1.960", "0.1.954"
+        ));
+
+        // 4. Installed channel tracking persists cleanly from startup and staged update application.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_installed_channel_at(dir.path()), None);
+        assert_eq!(ensure_installed_channel_at(dir.path(), "develop"), "develop");
+        assert_eq!(ensure_installed_channel_at(dir.path(), "release"), "develop");
+
+        let marker_path = dir.path().join("update-staged.json");
+        std::fs::write(
+            &marker_path,
+            serde_json::to_string(&StagedMarker {
+                version: "0.1.954".into(),
+                channel: "release".into(),
+                dir: dir.path().join("staged").to_string_lossy().to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        persist_installed_channel_from_marker(&marker_path);
+        assert_eq!(read_installed_channel_at(dir.path()), Some("release"));
     }
 }

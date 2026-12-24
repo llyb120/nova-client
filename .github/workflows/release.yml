@@ -1,12 +1,21 @@
 name: Release
 
-# push 到 master → 预占唯一版本号(draft) → Windows 主包优先构建发布 → Linux/macOS 各自发布到独立平台 Release
-# 不可变发布下主 Release 发布后不能再追加资产，因此 Linux/macOS 迟到产物使用 linux-${TAG} / macos-${TAG} 独立 Release。
-# Windows 发布不等待 Linux/macOS；macOS/Linux 排队、超时或失败不会阻塞 Windows 发布。
+# push 到 master：
+# 1) 默认优先匹配同代码树的 develop 已发布版本（若同提交 develop.yml 仍在收尾 Linux/macOS 则自动等待完成），
+#    直接沿用该 dev-v* 的版本号并复用现成三端构建产物，仅重算正式版增量补丁后发布 v* / linux-v* / macos-v*；
+# 2) 若 master 含独有提交或手动勾选 force_rebuild，则对齐 develop 最新版本号走源码构建流程。
+# 不可变发布下主 Release 发布后不能再追加资产，因此 Linux/macOS 使用 linux-${TAG} / macos-${TAG} 独立 Release。
 
 on:
   push:
     branches: [master]
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "强制从源码重新编译（不复用 dev-v* 现成包，但仍对齐 develop 最新版本号）"
+        required: false
+        type: boolean
+        default: false
 
 env:
   TAG_PREFIX: v
@@ -17,9 +26,10 @@ permissions:
 
 jobs:
   prepare:
-    name: Reserve next version
+    name: Resolve version & release mode
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # 若刚推完 develop 立刻合入 master，允许等待同提交 develop.yml 三端构建收尾后再直接复用产物
+    timeout-minutes: 50
     concurrency:
       group: nova-prepare-release
       cancel-in-progress: false
@@ -27,24 +37,113 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
       release_id: ${{ steps.ver.outputs.release_id }}
+      mode: ${{ steps.ver.outputs.mode }}
+      dev_tag: ${{ steps.ver.outputs.dev_tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Compute & reserve next version (patch +1)
+        with:
+          fetch-depth: 50
+      - name: Match develop build or reserve aligned version
         id: ver
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild }}
         run: |
           set -euo pipefail
+          git fetch origin develop "+refs/tags/dev-v*:refs/tags/dev-v*" "+refs/tags/v*:refs/tags/v*" --prune
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          HEAD_TREE=$(git rev-parse 'HEAD^{tree}')
+          SRC_SHA=""
+          if git tag --points-at "$HEAD_SHA" | grep -Eq '^dev-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            SRC_SHA="$HEAD_SHA"
+          elif git rev-parse --verify HEAD^2 >/dev/null 2>&1 \
+            && [ "$(git rev-parse 'HEAD^2^{tree}')" = "$HEAD_TREE" ]; then
+            SRC_SHA=$(git rev-parse HEAD^2)
+          elif git merge-base --is-ancestor "$HEAD_SHA" origin/develop 2>/dev/null; then
+            SRC_SHA="$HEAD_SHA"
+          elif git rev-parse --verify origin/develop >/dev/null 2>&1 \
+            && [ "$(git rev-parse 'origin/develop^{tree}')" = "$HEAD_TREE" ]; then
+            SRC_SHA=$(git rev-parse origin/develop)
+          else
+            while IFS= read -r dtag; do
+              [ -z "$dtag" ] && continue
+              if [ "$(git rev-parse "${dtag}^{tree}" 2>/dev/null || true)" = "$HEAD_TREE" ]; then
+                SRC_SHA=$(git rev-parse "${dtag}^{commit}")
+                break
+              fi
+            done < <(git for-each-ref --sort=-creatordate --count=15 --format='%(refname:short)' 'refs/tags/dev-v*')
+          fi
+
+          if [ -n "$SRC_SHA" ] && [ "$FORCE_REBUILD" != "true" ]; then
+            for attempt in $(seq 1 120); do
+              ACTIVE=$(gh api "repos/${REPO}/actions/runs?head_sha=${SRC_SHA}&per_page=20" \
+                --jq '[.workflow_runs[] | select((.path == ".github/workflows/develop.yml" or .name == "Develop") and .status != "completed")] | length' 2>/dev/null || echo "0")
+              if [ "${ACTIVE:-0}" -eq 0 ]; then
+                break
+              fi
+              echo "Waiting for in-progress develop.yml run(s) on ${SRC_SHA} to finish (${attempt}/120, active=${ACTIVE})..."
+              sleep 20
+            done
+            git fetch origin "+refs/tags/dev-v*:refs/tags/dev-v*" "+refs/tags/v*:refs/tags/v*" --prune
+          fi
+
           CUR=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
-          REMOTE_TAGS=$(git ls-remote --tags origin "refs/tags/${TAG_PREFIX}*" | sed -n "s#.*refs/tags/${TAG_PREFIX}\([0-9][0-9.]*\)\$#\1#p" || true)
-          # 同时扫描远端所有正式渠道 Release（含并发构建中刚预占的 draft），防止并发 push 撞号
-          REMOTE_RELEASES=$(gh api "repos/${REPO}/releases?per_page=100" --jq ".[].tag_name" 2>/dev/null | sed -n "s#^${TAG_PREFIX}\([0-9][0-9.]*\)\$#\1#p" || true)
-          BASE=$(printf '%s\n%s\n%s\n' "$CUR" "$REMOTE_TAGS" "$REMOTE_RELEASES" | grep -v '^$' | sort -V | tail -1)
-          IFS=. read -r A B C <<< "$BASE"
-          A=${A:-0}; B=${B:-0}; C=${C:-0}
-          NEW="${A}.${B}.$((C+1))"
+          REL_TAGS=$(git ls-remote --tags origin "refs/tags/v*" | sed -n 's#.*refs/tags/v\([0-9][0-9.]*\)$#\1#p' || true)
+          DEV_TAGS=$(git ls-remote --tags origin "refs/tags/dev-v*" | sed -n 's#.*refs/tags/dev-v\([0-9][0-9.]*\)$#\1#p' || true)
+          ALL_RELEASES=$(gh api "repos/${REPO}/releases?per_page=100" --jq ".[].tag_name" 2>/dev/null || true)
+          REL_RELEASES=$(printf '%s\n' "$ALL_RELEASES" | sed -n 's#^v\([0-9][0-9.]*\)$#\1#p' || true)
+          DEV_RELEASES=$(printf '%s\n' "$ALL_RELEASES" | sed -n 's#^dev-v\([0-9][0-9.]*\)$#\1#p' || true)
+
+          USED_REL=$(printf '%s\n%s\n' "$REL_TAGS" "$REL_RELEASES" | grep -v '^$' | sort -uV || true)
+          MAX_REL=$(printf '%s\n%s\n' "$CUR" "$USED_REL" | grep -v '^$' | sort -V | tail -1)
+          MAX_DEV=$(printf '%s\n%s\n' "$DEV_TAGS" "$DEV_RELEASES" | grep -v '^$' | sort -V | tail -1 || true)
+
+          ver_unused_in_release() {
+            local candidate="$1"
+            ! printf '%s\n' "$USED_REL" | grep -Fxq "$candidate"
+          }
+          ver_gt() {
+            python3 -c 'import sys; k=lambda s: tuple(int(x) for x in s.split(".") if x.isdigit()); sys.exit(0 if k(sys.argv[1]) > k(sys.argv[2]) else 1)' "$1" "$2"
+          }
+
+          MODE="build"
+          DEV_TAG=""
+          NEW=""
+          MATCHED_DEV_VER=""
+          if [ -n "$SRC_SHA" ]; then
+            while IFS= read -r cand; do
+              [ -z "$cand" ] && continue
+              [ -z "$MATCHED_DEV_VER" ] && MATCHED_DEV_VER="$cand"
+              if [ "$FORCE_REBUILD" != "true" ] && ver_unused_in_release "$cand" && ver_gt "$cand" "$MAX_REL"; then
+                HAS_WIN_ZIP=$(gh api "repos/${REPO}/releases/tags/dev-v${cand}" \
+                  --jq "select(.draft == false) | [.assets[].name | ascii_downcase] | index(\"nova-${cand}.zip\") != null" 2>/dev/null || echo "false")
+                if [ "$HAS_WIN_ZIP" = "true" ]; then
+                  MODE="promote"
+                  DEV_TAG="dev-v${cand}"
+                  NEW="$cand"
+                  break
+                fi
+              fi
+            done < <(git tag --points-at "$SRC_SHA" | sed -n 's#^dev-v\([0-9][0-9.]*\)$#\1#p' | sort -V -r)
+          fi
+
+          if [ -z "$NEW" ]; then
+            # 源码构建模式：优先对齐同提交或当前 develop 最新且尚未发过正式版的版本号；否则在全通道最高版本上 +1
+            if [ -n "$MATCHED_DEV_VER" ] && ver_unused_in_release "$MATCHED_DEV_VER" && ver_gt "$MATCHED_DEV_VER" "$MAX_REL"; then
+              NEW="$MATCHED_DEV_VER"
+            elif [ -n "$SRC_SHA" ] && [ -n "$MAX_DEV" ] && ver_unused_in_release "$MAX_DEV" && ver_gt "$MAX_DEV" "$MAX_REL"; then
+              NEW="$MAX_DEV"
+            else
+              BASE=$(printf '%s\n%s\n%s\n' "$CUR" "$MAX_REL" "$MAX_DEV" | grep -v '^$' | sort -V | tail -1)
+              IFS=. read -r A B C <<< "$BASE"
+              A=${A:-0}; B=${B:-0}; C=${C:-0}
+              NEW="${A}.${B}.$((C+1))"
+            fi
+          fi
+
           TAG="${TAG_PREFIX}${NEW}"
           RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
             -f tag_name="$TAG" \
@@ -53,14 +152,17 @@ jobs:
             -F draft=true \
             -F prerelease=false \
             --jq '.id')
-          echo "reserved ${TAG} (draft release_id=${RELEASE_ID}, base=${BASE})"
+          echo "reserved ${TAG} (mode=${MODE}, dev_tag=${DEV_TAG:-none}, draft release_id=${RELEASE_ID})"
           echo "version=${NEW}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "dev_tag=${DEV_TAG}" >> "$GITHUB_OUTPUT"
 
   build-windows:
     name: Build (windows, primary)
     needs: prepare
+    if: needs.prepare.outputs.mode == 'build'
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -99,8 +201,15 @@ jobs:
           if-no-files-found: error
 
   publish-windows:
-    name: Write back version & publish Release (Windows primary)
+    name: Publish Release (Windows primary)
     needs: [prepare, build-windows]
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.result == 'success' &&
+      (
+        (needs.prepare.outputs.mode == 'promote' && needs.build-windows.result == 'skipped') ||
+        (needs.prepare.outputs.mode == 'build' && needs.build-windows.result == 'success')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -124,11 +233,25 @@ jobs:
           workspaces: crates/nova-delta -> target
       - name: Build nova-delta
         run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
-      - name: Download Windows artifact
+      - name: Download Windows artifact (build mode)
+        if: needs.prepare.outputs.mode == 'build'
         uses: actions/download-artifact@v4
         with:
           name: update-zip-windows
           path: dist/windows
+      - name: Download pre-built Windows packages from develop Release (promote mode)
+        if: needs.prepare.outputs.mode == 'promote'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEV_TAG: ${{ needs.prepare.outputs.dev_tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/windows
+          gh release download "$DEV_TAG" --repo "$REPO" -p "*.zip" -D dist/windows
+          test -f "dist/windows/nova-${VER}.zip"
       - name: Generate Windows deltas and update manifest
         shell: bash
         env:
@@ -211,8 +334,8 @@ jobs:
 
   cleanup-draft:
     name: Cleanup unused draft on Windows failure
-    needs: [prepare, build-windows]
-    if: ${{ always() && needs.prepare.result == 'success' && needs.build-windows.result != 'success' }}
+    needs: [prepare, build-windows, publish-windows]
+    if: ${{ always() && needs.prepare.result == 'success' && needs.publish-windows.result != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -233,6 +356,7 @@ jobs:
   build-linux:
     name: Build (linux, addon)
     needs: prepare
+    if: needs.prepare.outputs.mode == 'build'
     # xcap / libspa 0.10 requires newer PipeWire headers than Jammy's 0.3.48.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -304,37 +428,76 @@ jobs:
   publish-linux:
     name: Publish Linux Release
     needs: [prepare, publish-windows, build-linux]
-    if: ${{ always() && !cancelled() && needs.publish-windows.result == 'success' && needs.build-linux.outputs.built == 'true' }}
+    if: >-
+      always() && !cancelled() &&
+      needs.publish-windows.result == 'success' &&
+      (
+        needs.prepare.outputs.mode == 'promote' ||
+        needs.build-linux.outputs.built == 'true'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
       group: nova-publish-linux-${{ needs.prepare.outputs.tag }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - name: Use crates.io (skip China mirror on GitHub runners)
+      - if: needs.prepare.outputs.mode == 'build'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: update-zip-linux
+          path: dist
+      - if: needs.prepare.outputs.mode == 'build'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Nova-linux-v${{ needs.prepare.outputs.version }}
+          path: dist
+      - name: Download pre-built Linux packages from develop Release (promote mode)
+        if: needs.prepare.outputs.mode == 'promote'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEV_TAG: ${{ needs.prepare.outputs.dev_tag }}
+        run: |
+          set -euo pipefail
+          LINUX_DEV_TAG="linux-${DEV_TAG}"
+          if gh api "repos/${REPO}/releases/tags/${LINUX_DEV_TAG}" --jq 'select(.draft == false) | .id' 2>/dev/null | grep -q .; then
+            mkdir -p dist
+            gh release download "$LINUX_DEV_TAG" --repo "$REPO" -p "*.zip" -p "*.deb" -p "*.AppImage" -D dist || true
+          fi
+      - name: Check Linux artifacts
+        id: check
+        shell: bash
+        run: |
+          if [ -d dist ] && find dist -type f -name '*.zip' | grep -q .; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Linux artifacts available; skipping Linux Release."
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check.outputs.has_files == 'true'
+        uses: actions/checkout@v4
+      - if: steps.check.outputs.has_files == 'true'
+        name: Use crates.io (skip China mirror on GitHub runners)
         shell: bash
         run: |
           mkdir -p .cargo
           printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
-      - uses: actions/setup-python@v5
+      - if: steps.check.outputs.has_files == 'true'
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
+      - if: steps.check.outputs.has_files == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.check.outputs.has_files == 'true'
+        uses: swatinem/rust-cache@v2
         with:
           workspaces: crates/nova-delta -> target
-      - name: Build nova-delta
+      - if: steps.check.outputs.has_files == 'true'
+        name: Build nova-delta
         run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: update-zip-linux
-          path: dist
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: Nova-linux-v${{ needs.prepare.outputs.version }}
-          path: dist
-      - name: Generate Linux deltas and publish independent Linux Release
+      - if: steps.check.outputs.has_files == 'true'
+        name: Generate Linux deltas and publish independent Linux Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -381,6 +544,7 @@ jobs:
   build-macos:
     name: Build (${{ matrix.name }}, addon)
     needs: prepare
+    if: needs.prepare.outputs.mode == 'build'
     strategy:
       fail-fast: false
       matrix:
@@ -445,16 +609,32 @@ jobs:
       group: nova-publish-macos-${{ needs.prepare.outputs.tag }}
       cancel-in-progress: false
     steps:
-      - uses: actions/download-artifact@v4
+      - if: needs.prepare.outputs.mode == 'build'
+        uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           pattern: update-zip-macos-*
           path: ${{ runner.temp }}/addon-dist
-      - uses: actions/download-artifact@v4
+      - if: needs.prepare.outputs.mode == 'build'
+        uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           pattern: Nova-macos-*-dmg-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/addon-dist
+      - name: Download pre-built macOS packages from develop Release (promote mode)
+        if: needs.prepare.outputs.mode == 'promote'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEV_TAG: ${{ needs.prepare.outputs.dev_tag }}
+        run: |
+          set -euo pipefail
+          MACOS_DEV_TAG="macos-${DEV_TAG}"
+          if gh api "repos/${REPO}/releases/tags/${MACOS_DEV_TAG}" --jq 'select(.draft == false) | .id' 2>/dev/null | grep -q .; then
+            mkdir -p "${{ runner.temp }}/addon-dist"
+            gh release download "$MACOS_DEV_TAG" --repo "$REPO" -p "*.zip" -p "*.dmg" -D "${{ runner.temp }}/addon-dist" || true
+          fi
       - name: Check macOS artifacts
         id: check
         shell: bash
