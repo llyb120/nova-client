@@ -1,0 +1,160 @@
+/* Keep all overrides on the Bot pane. The workspace and neighbouring panes
+   can have different model colours. Only the profile and headings use display type. */
+.bot-panel :is(.bot-header-name, .bot-profile-name, .bot-empty h3, .bot-tracker-goal h3) {
+  font-family: var(--bot-heading, inherit);
+}
+
+.bot-panel .bot-header {
+  position: relative;
+}
+.bot-panel .bot-header::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 1px;
+  pointer-events: none;
+  background: var(--bot-rule);
+  opacity: .56;
+}
+
+:root[data-theme="ink-light"] .bot-panel {
+  --bot-pattern: linear-gradient(var(--grid-dot) 1px, transparent 1px) 0 0 / 22px 22px,
+                 linear-gradient(90deg, var(--grid-dot) 1px, transparent 1px) 0 0 / 22px 22px;
+  --bot-input-radius: var(--r-lg);
+  --bot-pill: var(--r-sm);
+}
+
+:root[data-theme="ink-dark"] .bot-panel {
+  --bot-trim: var(--atlas-brass, var(--accent));
+  --bot-pattern: radial-gradient(circle, var(--bot-trim) .65px, transparent 1px) 15px 8px / 157px 139px,
+                 radial-gradient(circle, var(--accent) .6px, transparent 1px) 0 0 / 93px 89px,
+                 radial-gradient(circle, var(--border-strong) .8px, transparent 1px) 4px 9px / 49px 43px;
+  --bot-action: var(--bot-trim);
+}
+:root[data-theme="ink-dark"] .bot-face {
+  border-radius: 50%;
+  outline: 1px solid var(--bot-trim);
+  outline-offset: 3px;
+}
+
+:root[data-theme="rainbow"] .bot-panel {
+  --bot-rule: var(--prism-line);
+  --bot-radius: var(--r-lg);
+  --bot-trim: var(--accent-2);
+}
+:root[data-theme="rainbow"] .bot-ornament {
+  color: var(--cyan);
+}
+:root[data-theme="rainbow"] .bot-ornament:last-child {
+  color: var(--accent-2);
+}
+
+/* The small avatar and button labels need more contrast than a send icon. */
+:root:is([data-theme="rainbow"], [data-theme="nyanko-light"], [data-theme="zhaolie-dark"]) .bot-panel {
+  --bot-action: color-mix(in srgb, var(--accent) 77%, black);
+}
+
+/* The seal, paper and fine line are shared with the corresponding home view. */
+:root:is([data-theme^="gujian-"], [data-theme^="nanyuan-"], [data-theme^="zhaolie-"]) .bot-panel {
+  --bot-heading: "Songti SC", "Noto Serif CJK SC", SimSun, serif;
+  --bot-rule: var(--sword-line, var(--moon-line, var(--zhaolie-line)));
+  --bot-stamp: color-mix(in srgb, var(--seal) 79%, black);
+  --bot-radius: 8px;
+  --bot-bubble-radius: 10px;
+  --bot-corner: 5px;
+  --bot-pill: 6px;
+  --bot-input-radius: 12px;
+  --bot-pattern: repeating-linear-gradient(90deg, var(--grid-dot) 0 1px, transparent 1px 32px);
+}
+:root:is([data-theme^="gujian-"], [data-theme^="nanyuan-"], [data-theme^="zhaolie-"]) .bot-panel :is(.bot-avatar:not(.is-create), .bot-face) {
+  border-radius: 5px;
+  color: var(--on-seal);
+  background: var(--bot-stamp);
+  box-shadow: inset 0 0 0 2px var(--bot-stamp), inset 0 0 0 3px color-mix(in srgb, var(--on-seal) 68%, transparent);
+}
+
+:root[data-theme^="nyanko-"] .bot-panel {
+  --bot-rule: var(--nyanko-line);
+  --bot-radius: 19px;
+  --bot-bubble-radius: 19px;
+  --bot-corner: 14px;
+  --bot-trim: var(--accent-2);
+  --bot-tail: 10px;
+}
+:root[data-theme^="nyanko-"] .bot-face { border-radius: 50%; }
+
+:root:is([data-theme="kid-dark"], [data-theme="haibara-light"]) .bot-panel {
+  --bot-action: var(--conan-action);
+  --bot-rule: var(--conan-line);
+  --bot-input-radius: var(--r-lg);
+  --bot-pattern: linear-gradient(120deg, transparent 8%, var(--grid-dot) 8% 12%, transparent 12% 13%, var(--grid-dot) 13% 13.2%, transparent 13.2%);
+}
+
+:root[data-theme^="steins-"] .bot-panel {
+  --bot-heading: var(--sg-serif);
+  --bot-trim: var(--sg-clock-ink);
+  --bot-radius: 12px;
+  --bot-corner: 6px;
+  --bot-input-radius: 18px;
+  --bot-pattern: repeating-linear-gradient(0deg, var(--bot-line) 0 1px, transparent 1px 5px) 0 38px / 100% 21px no-repeat;
+}
+:root[data-theme^="steins-"] .bot-face {
+  border-radius: 50%;
+  outline: 1px dashed var(--bot-trim);
+  outline-offset: 3px;
+}
+:root[data-theme^="steins-"] .bot-panel .bot-user {
+  border-right: 2px solid var(--bot-trim);
+  border-radius: 13px 13px 4px 13px;
+}
+
+:root[data-theme^="fate-"] .bot-panel {
+  --bot-heading: var(--fate-serif);
+  --bot-trim: var(--fate-gold);
+  --bot-radius: 10px;
+  --bot-corner: 6px;
+  --bot-pill: 8px;
+  --bot-input-radius: 18px;
+  --bot-line: color-mix(in srgb, var(--bot-trim) 30%, transparent);
+  --bot-pattern: radial-gradient(ellipse 58% 90% at top left, color-mix(in srgb, var(--fate-flare) 10%, transparent), transparent);
+}
+:root[data-theme^="fate-"] .bot-face {
+  border-radius: 50%;
+  border: 3px double var(--bot-trim);
+}
+:root[data-theme^="fate-"] .bot-panel .bot-avatar:not(.is-create) {
+  background: var(--bubble-bg);
+  color: var(--bot-ink);
+  border: 1px solid var(--bot-trim);
+}
+:root[data-theme^="fate-jeanne"] .bot-panel {
+  --bot-action: var(--jeanne-action);
+  --bot-action-ink: var(--jeanne-ink);
+  --bot-detail: color-mix(in srgb, var(--fate-gold) 62%, var(--text));
+}
+:root[data-theme^="fate-jeanne"] .bot-composer { background: var(--jeanne-panel); }
+:root[data-theme="fate-kiritsugu"] .bot-panel {
+  --bot-radius: 5px;
+  --bot-bubble-radius: 5px;
+  --bot-corner: 3px;
+  --bot-pill: 3px;
+  --bot-input-radius: 6px;
+  --bot-pattern: radial-gradient(var(--grid-dot) .85px, transparent 1px) 0 0 / 5px 5px;
+}
+:root[data-theme="fate-kiritsugu"] .bot-face { border-radius: 4px; }
+
+:root[data-theme="shinjuku"] .bot-panel {
+  --bot-heading: "Songti SC", "Noto Serif CJK SC", SimSun, serif;
+  --bot-radius: 4px 14px;
+  --bot-bubble-radius: 4px 16px;
+  --bot-corner: 3px 11px;
+  --bot-pill: 3px 10px;
+  --bot-input-radius: 4px 17px;
+  --bot-pattern: radial-gradient(var(--bot-tint) .92px, transparent 1.2px) 0 0 / 5px 5px;
+  --bot-rule: linear-gradient(90deg, var(--sj-deep, var(--accent)), var(--accent), transparent);
+}
+:root[data-theme="shinjuku"] .bot-panel .bot-send-btn:enabled {
+  color: var(--on-accent);
+  background: var(--accent);
+  box-shadow: 0 0 16px var(--bot-tint);
+}

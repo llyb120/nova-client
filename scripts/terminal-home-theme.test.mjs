@@ -185,6 +185,8 @@ render(()=><Fixture/>,document.getElementById('root')!);
   };
   const dark = await sample('ink-dark', '#141821', '#e06c75');
   const light = await sample('ink-light', '#eff3f9', '#c23d46');
+  const jeanne = await sample('fate-jeanne', '#f4f6f9', '#c23d46');
+  const alter = await sample('fate-jeanne-alter', '#1b1b23', '#ff8299');
   const saber = await sample('fate-saber', '#f7f9ff', '#c23d46');
   const kiritsugu = await sample('fate-kiritsugu', '#121316', '#ff8299');
   const archer = await sample('fate-archer', '#151014', '#ff8299');
@@ -194,7 +196,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
   const restored = await sample('ink-dark', '#141821', '#e06c75');
   assert.deepEqual(restored.pixels, dark.pixels);
   assert.equal(await page.evaluate(() => window.homeTest.created.length), 1);
-  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,saber,kiritsugu,archer,gilgamesh,assassin,lancer,restored},null,2));
+  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,saber,jeanne,alter,kiritsugu,archer,gilgamesh,assassin,lancer,restored},null,2));
   record('Ink and Fate terminal pixels match their palettes, with indexed and truecolor preserved on switch and restore');
 
   const stable = await page.evaluate(async () => {
@@ -228,6 +230,64 @@ render(()=><Fixture/>,document.getElementById('root')!);
   assert.equal(await page.evaluate(() => window.homeTest.active().initCommand), 'echo global-cmd');
   assert.deepEqual(errors, []);
   record('chat sidebar has no terminal tab, custom preset overrides global command, and returning to terminal session retains PTY');
+
+  assert.equal(await page.locator('.terminal-agy-model-picker').count(), 0);
+  await page.evaluate(async () => {
+    const { api } = await import('/src/ipc.ts');
+    const { terminalApi } = await import('/src/terminalSessions.ts');
+    const { setState } = await import('/src/store.ts');
+    const original = terminalApi.create;
+    terminalApi.create = async (...args) => {
+      await original(...args);
+      return {cliKind:'antigravity', altScreen:true};
+    };
+    const models = [
+      { value:'gemini-4-helium-high', name:'Gemini 4 Helium (High)' },
+      // The model ID can be unrelated to its searchable display name.
+      { value:'lab/opaque:77@rev2', name:'Gemini 4 Neon (XHigh)' },
+    ];
+    window.modelSwitches = [];
+    let modelLabel = models[0].name;
+    api.getTerminalCliState = async () => ({ phase:'idle', modelLabel });
+    api.getAgyTerminalTurns = async () => [{prompt:'上一轮',response:'已确认',model:models[0].value}];
+    api.getAgyTerminalSwarm = async () => null;
+    api.switchAgyTerminalModel = async (tid, sid, model) => {
+      window.modelSwitches.push([tid,sid,model]);
+      if (model === models[0].value) throw Error('未确认模型');
+      return modelLabel = models[1].name;
+    };
+    setState(s => {
+      s.threads.push({ ...s.threads[0], id:'agy', terminalThread:true, agyConversationId:'original',
+        terminalConfig:{ mode:'antigravity', model:models[0].value, agyAccountId:'acct' } });
+      s.modelOptions.antigravity = {configOptions:[{id:'model',options:models}]};
+    });
+    await new Promise(r => requestAnimationFrame(r));
+    window.homeTest.route('agy');
+  });
+  const picker = page.locator('.terminal-agy-model-picker button.pill');
+  await picker.waitFor();
+  await page.locator('.terminal-composer-input').fill('下一条草稿');
+  const sid = await page.evaluate(() => window.homeTest.active().id);
+  await picker.click();
+  const search = page.locator('.sel-pop .sel-search');
+  await search.fill('neoN');
+  await page.locator('.sel-item').filter({hasText:'Helium'}).waitFor({state:'hidden'});
+  assert.equal(await page.locator('.sel-item').count(), 1);
+  await search.press('Enter');
+  await page.waitForFunction(() => document.querySelector('.terminal-agy-model-picker')?.textContent.includes('Neon'));
+  await picker.click();
+  await page.locator('.sel-item').filter({hasText:'Helium'}).click();
+  await page.waitForFunction(() => window.modelSwitches.length === 2);
+  assert.match(await picker.innerText(), /Neon/);
+  assert.equal(await page.locator('.terminal-composer-input').inputValue(), '下一条草稿');
+  assert.deepEqual(await page.evaluate(async () => {
+    const { state } = await import('/src/store.ts');
+    const meta = state.threads.find(t => t.id === 'agy');
+    return [window.modelSwitches,window.homeTest.active().id,meta.agyConversationId,meta.terminalConfig.model,
+      meta.terminalConfig.agyAccountId,window.homeTest.closed];
+  }), [[['agy',sid,'lab/opaque:77@rev2'],['agy',sid,'gemini-4-helium-high']],sid,'original','lab/opaque:77@rev2','acct',[]]);
+  assert.deepEqual(errors, []);
+  record('Antigravity model picker keeps PTY, conversation, account and draft, and rejects unconfirmed changes');
 } catch(error) {
   report.push({passed:false,error:String(error.stack||error)});
   if(page)await page.screenshot({path:path.join(output,'failure.png')}).catch(()=>{});

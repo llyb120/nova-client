@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
+import { checkJeanneBattle } from './jeanne-battle.mjs';
 
 const name = `theme-series-${process.pid}`;
 const output = process.env.TEST_OUTPUT_DIR;
@@ -324,7 +325,80 @@ try {
   await page.locator('.fate-gallery').waitFor();
   await page.keyboard.press('Escape');
   await input.waitFor();
-  assert.equal(await picker.count(), 6);
+  assert.equal(await picker.count(), 7);
+  assert.equal(await page.locator('.home-theme-picker [data-choice^="fate-jeanne"]').count(), 1);
+  // Both outcomes are persistent themes. Only an actual duel needs the cels.
+  {
+    const duel = page.locator('.jeanne-battle');
+    const sun = page.getByRole('button',{name:'贞德 · 亮色',exact:true});
+    const moon = page.getByRole('button',{name:'黑贞德 · 暗色',exact:true});
+    const homeText = ['.jeanne-menu summary', '.home-composer .pill', '.home-composer .composer-input'];
+    const chatText = ['.fate-banner small', '.fate-banner strong', '.ht-user-bubble', '.ht-assistant', '.chat-foot .composer-input'];
+    const checkPhase = async (id, mode) => {
+      await theme(id);
+      await painting.evaluate(el=>el.decode());
+      assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),mode);
+      assert.equal(await page.evaluate(()=>localStorage.getItem('fd:theme')),id);
+      assert.equal(await (mode==='light'?sun:moon).getAttribute('aria-pressed'),'true');
+      assert.equal(await page.locator('.jeanne-menu summary').innerText(), 'Ruler/Avenger');
+      assert.equal(await page.locator('.jeanne-switch button[aria-pressed="true"]').count(), 1);
+    };
+    await input.fill('双旗之下');
+    const choice = page.getByRole('button',{name:'Ruler/Avenger',exact:true});
+    await choice.click();
+    await checkPhase('fate-jeanne','light');
+    await checkContrast(homeText);
+    assert.ok(!fateArt.has('night.webp') && !fateArt.has('ruler.webp') && !fateArt.has('avenger.webp'));
+    await shot('jeanne-light');
+    await moon.click();
+    await checkPhase('fate-jeanne-alter','dark');
+    await checkJeanneBattle(page, 'avenger');
+    assert.ok(!fateArt.has('ruler.webp'));
+    await page.keyboard.press('Escape');
+    await duel.waitFor({state:'hidden'});
+    assert.equal(await input.inputValue(),'双旗之下');
+    await input.fill('');
+    await shot('jeanne-dark');
+    await checkContrast(homeText);
+    await page.evaluate(()=>window.test.setHome(false));
+    await page.locator('.fate-banner strong').waitFor();
+    await checkContrast(chatText);
+    await page.evaluate(()=>window.test.setHome(true));
+    await moon.waitFor();
+    await page.locator('.jeanne-menu summary').click();
+    assert.equal(await choice.getAttribute('aria-pressed'), 'true');
+    await choice.click();
+    assert.ok(await duel.isHidden());
+    await checkPhase('fate-jeanne-alter','dark');
+    await page.locator('.jeanne-menu summary').click();
+    await page.getByRole('button',{name:'Saber · 遥远的理想乡'}).click();
+    await theme('fate-saber');
+    await choice.click();
+    await checkPhase('fate-jeanne-alter','dark');
+    assert.ok(await duel.isHidden());
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.locator('.fate-home[data-motion="off"]').waitFor();
+    await sun.click();
+    await checkPhase('fate-jeanne','light');
+    assert.ok(await duel.isHidden() && !fateArt.has('ruler.webp'));
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await page.locator('.fate-home[data-motion="on"]').waitFor();
+    await moon.click();
+    await duel.click();
+    await sun.click();
+    await checkJeanneBattle(page, 'ruler');
+    await duel.waitFor({state:'hidden'});
+    assert.equal(await duel.locator('img').getAttribute('src'),null);
+    assert.equal(await duel.evaluate(el=>el.getAnimations({subtree:true}).length),0);
+    assert.equal(await duel.locator('canvas').evaluate(el=>el.width),0);
+    await page.evaluate(()=>window.test.setHome(false));
+    await page.getByText('Ruler  ⁄  贞德').waitFor();
+    await checkContrast(chatText);
+    await page.evaluate(()=>window.test.setHome(true));
+    await sun.waitFor();
+    assert.ok(await duel.isHidden());
+    await page.locator('.jeanne-menu summary').click();
+  }
   await page.getByRole('button', {name: 'Archer · 无限剑制'}).click();
   await theme('fate-archer');
   await page.locator('.fate-cloth:not([hidden])').waitFor();
@@ -791,10 +865,15 @@ try {
   await page.locator('.kiri-page .zoomed').waitFor();
   await readComic.click();
   assert.ok(!fateArt.has('moon.webp') && !fateArt.has('promise.webp'), 'Moonlight is opt-in');
-  await page.locator('.kiri-tools button[title="月下的约定"]').click();
+  // The slider may be clamped to its new range before the two image requests start.
+  await Promise.all([
+    page.waitForRequest('**/kiritsugu/moon.webp'),
+    page.waitForRequest('**/kiritsugu/promise.webp'),
+    page.locator('.kiri-tools button[title="月下的约定"]').click(),
+  ]);
   await page.waitForFunction(()=>{
     const el=document.querySelector('.kiri-seek');
-    return +el.max < 13 && el.valueAsNumber > 0 && el.valueAsNumber < 13;
+    return +el.max < 13 && el.valueAsNumber > 0 && el.valueAsNumber < 12;
   });
   assert.ok(fateArt.has('moon.webp') && fateArt.has('promise.webp'));
   await shot('kiritsugu-moon');

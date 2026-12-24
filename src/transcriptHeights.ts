@@ -58,6 +58,18 @@ export class TranscriptHeights {
     return true;
   }
 
+  /** Clear a row's measured flag and restore it to the current session estimate without polluting `measured`. */
+  invalidate(index: number): boolean {
+    const previous = this.get(index);
+    if (previous === 0) return false;
+    this.measured.delete(index);
+    if (this.estimate === previous) return false;
+    const delta = this.estimate - previous;
+    this.heights[index] = this.estimate;
+    for (let i = index + 1; i <= this.length; i += i & -i) this.tree[i] += delta;
+    return true;
+  }
+
   /** Lower median of measured rows no taller than `limit`. Oversized rows (a tool card taller than
    *  a few screens) would blow the total up; null when nothing qualifies.
    */

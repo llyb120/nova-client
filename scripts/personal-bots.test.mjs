@@ -1,10 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, decide, forget, line, newBot, publicText, remember, stripLiveActionFence, workInput, retireLegacyCoordination, taskMatter, workMatters,
+  appendInput, applyReport, buildDependencyContext, buildMattersDigest, decide, finish, forget, latestMatterTask, line, matterActivityTime, newBot, publicText, questionForm, remember, stripLiveActionFence, taskActivityTime, workInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
+import { changeBot, snapshot } from "../src/bots/exchange.ts";
+import {
+  formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket,
+} from "../src/bots/matterTime.ts";
 
-import { buildRouting, latestVisibleHumanTurn } from "../src/bots/routing.ts";
+import { buildRouting, clarificationReference, latestVisibleHumanTurn } from "../src/bots/routing.ts";
 
 const settings = { name: "test", model: "local/light", worker: { agentKind: "lyra", model: "local/work/variant/high" }, cwd: "", remember: true };
 const packet = bot => JSON.parse(bot.context.at(-1).content);
@@ -77,7 +81,10 @@ test("worker receives only the user task and no credentials, private reasoning o
   assert.doesNotMatch(text, /私有名称|local\/light/);
   for (const item of ["token=synthetic", "密码是示例", "Bearer synthetic", "<think>private</think>answer"]) {
     assert.throws(() => workInput(item));
-    assert.doesNotMatch(publicText(item), /synthetic|示例|private/);
+  }
+  assert.equal(publicText("<think>private</think>answer"), "answer");
+  for (const item of ["token=synthetic", "密码是示例", "Bearer synthetic"]) {
+    assert.equal(publicText(item), item);
   }
   assert.throws(() => remember(b, "密钥", "synthetic", "manual"));
 });
@@ -287,7 +294,7 @@ test("ask action, polite action questions, short approvals, trailing prose, and 
   assert.equal(stripLiveActionFence(streaming), "好的，我来安排一个工作会话。");
 });
 
-test("promoted background brain tasks preserve full Markdown reports and surface real errors", () => {
+test("short background lists keep their answers and surface real errors", () => {
   const b = newBot(settings);
   const bg = {
     ...task(),
@@ -315,6 +322,55 @@ test("promoted background brain tasks preserve full Markdown reports and surface
   assert.match(b.lines.at(-1).text, /上游超时/);
 });
 
+test("chat returns the reported total and caveat with a link, dependent work still gets the breakdown", () => {
+  const bot = newBot(settings);
+  const bg = { ...task(), background: true };
+  bot.tasks.push(bg);
+  const table = "| 仓库 | 新增 | 删除 |\n|---|---|---|\n| alpha | 12 | 4 |\n| beta | 10 | 3 |\n| **合计** | 22 | 7 |";
+  const report = "### 分仓统计\n" + table + "\n限制：只含本地分支。";
+  applyReport(bot, bg, { id: 1, reason: "end_turn", answer: report });
+  assert.equal(bot.lines.at(-1).text, "合计 新增 22 删除 7\n限制：只含本地分支。");
+  assert.equal(bot.lines.at(-1).task, bg.id);
+  assert.ok(buildDependencyContext(bot, [bg]).includes(table));
+  const next = { ...task(), id: "b", background: true };
+  bot.tasks.push(next);
+  applyReport(bot, next, { id: 1, reason: "end_turn", answer: "失败：读取超时\n" + table });
+  assert.equal(next.phase, "failed");
+  assert.match(bot.lines.at(-1).text, /读取超时/);
+  assert.doesNotMatch(bot.lines.at(-1).text, /alpha/);
+});
+
+test("query summaries keep the significant comparison, method and caveat without all the detail", () => {
+  const bot = newBot(settings);
+  const job = {...task(),background:true};
+  bot.tasks.push(job);
+  const answer = [
+    "结论：今天共提交 40 次。", "要点：原始记录 51 次，其中 11 次是重复提交。",
+    "限制：只统计本地可见分支。", "", "| 目录 | 次数 |", "|---|---|", "| alpha | 20 |", "| beta | 20 |",
+  ].join("\n");
+  applyReport(bot, job, { id: 1, reason: "end_turn", answer });
+  assert.equal(bot.lines.at(-1).text, "今天共提交 40 次。\n原始记录 51 次，其中 11 次是重复提交。\n限制：只统计本地可见分支。");
+  assert.ok(buildDependencyContext(bot,[job]).includes("| beta |"));
+});
+
+test("delivery keeps the verification and its exception even with noisy, long output", () => {
+  const bot = newBot(settings);
+  const job = task();
+  bot.tasks.push(job);
+  const answer = [
+    "### 改动文件", "明细".repeat(2500), "~~~text", "失败：示例文本", "~~~",
+    "**结果：** 默认显示 Markdown 预览。", "**要点：** 可切回原文，按版本记住选择。",
+    "验证：" + "执行很长的命令、".repeat(50) + "47 项检查通过，2 项未验证。",
+    "限制：没有人工检查大屏排版。",
+  ].join("\n");
+  applyReport(bot, job, { id:1,reason:"end_turn",answer });
+  assert.equal(job.phase,"done");
+  const text = bot.lines.at(-1).text;
+  assert.match(text,/默认显示 Markdown 预览。[\s\S]*按版本记住选择[\s\S]*47 项检查通过[\s\S]*2 项未验证[\s\S]*没有人工检查/);
+  assert.doesNotMatch(text,/示例文本|很长的命令|改动文件/);
+  assert.ok(text.length<140);
+});
+
 test("short distinctive keyword matches a single linked Bot task title without requiring full 'Bot · ' prefix", () => {
   const b = newBot(settings);
   b.tasks.push(
@@ -326,4 +382,124 @@ test("short distinctive keyword matches a single linked Bot task title without r
   // Generic action phrases or ambiguous tokens must not falsely pick one task
   assert.equal(buildRouting(b, "再查下").target, undefined);
   assert.equal(buildRouting(b, "继续").target, undefined);
+});
+
+test("matter activity time aggregates all task updates, notes, asks and linked threads for descending sort", () => {
+  const mk = (id, title, extra = {}) => ({ ...task(), id, request: id, title, started: 1000, ...extra });
+  const m1a = mk("m1-a", "旧并行事项", { started: 1000, updatedAt: 5000, phase: "running", linked: true });
+  const m1b = mk("m1-b", "旧并行事项", { started: 2000, completedAt: 2500, phase: "done", matter: { id: "m1-a", title: "旧并行事项" } });
+  const m2 = mk("m2", "新完成事项", { started: 3000, completedAt: 4000, phase: "done" });
+  const m3 = mk("m3", "较早等待事项", { started: 1500, phase: "waiting", updates: [{ at: 4500, stage: "waiting", text: "待补充" }] });
+
+  // m1-a is not the tail task of its matter, yet its updatedAt=5000 must bubble m1 to the top.
+  assert.equal(taskActivityTime(m1a), 5000);
+  assert.equal(taskActivityTime(m3), 4500);
+  assert.equal(latestMatterTask([m1a, m1b]).id, "m1-a");
+  assert.deepEqual(workMatters([m1a, m1b, m2, m3]).map(m => m.id), ["m1-a", "m3", "m2"]);
+
+  // A linked thread activity update on m2 moves m2 to the top without mutating Bot storage.
+  const threadUpdatedAt = new Map([["m2", 6000]]);
+  assert.equal(matterActivityTime({ id: "m2", tasks: [m2] }, { threadUpdatedAt }), 6000);
+  assert.deepEqual(workMatters([m1a, m1b, m2, m3], { threadUpdatedAt }).map(m => m.id), ["m2", "m1-a", "m3"]);
+
+  // An askForm targeting m3 updates its latest activity, whereas a plain progress-check chat line does not.
+  const plainQuery = { id: "l-chat", role: "user", text: "旧并行事项怎么样了？", at: 9000, topicTask: "m1-a" };
+  const askLine = { id: "l-ask", role: "assistant", text: "需要确认分支", at: 7000, topicTask: "m3", askForm: { fields: [{ id: "answer", label: "回答", kind: "text" }] } };
+  assert.equal(matterActivityTime({ id: "m1-a", tasks: [m1a, m1b] }, { lines: [plainQuery] }), 5000);
+  assert.equal(matterActivityTime({ id: "m3", tasks: [m3] }, { lines: [askLine] }), 7000);
+  assert.deepEqual(workMatters([m1a, m1b, m2, m3], { lines: [plainQuery, askLine], threadUpdatedAt }).map(m => m.id), ["m3", "m2", "m1-a"]);
+
+  // finish(..., "waiting", ...) sets updatedAt even though completedAt stays unset.
+  const b = newBot(settings);
+  const running = mk("run-1", "进行中任务", { started: 1000, phase: "running" });
+  b.tasks.push(running);
+  finish(b, running, "waiting", "请确认是否继续");
+  assert.equal(running.completedAt, undefined);
+  assert.ok((running.updatedAt ?? 0) > 1000);
+  assert.equal(taskActivityTime(running), running.updatedAt);
+});
+
+test("matter date bucket and time formatting cover today, midnight, yesterday, earlier and cross-year", () => {
+  const ref = new Date(2026, 11, 22, 16, 34, 0); // 2026-12-22 16:34 local
+  const todayMidnight = new Date(2026, 11, 22, 0, 5, 0).getTime();
+  const todayAfternoon = new Date(2026, 11, 22, 16, 30, 0).getTime();
+  const yesterdayEvening = new Date(2026, 11, 21, 16, 30, 0).getTime();
+  const earlierSameYear = new Date(2026, 11, 18, 9, 7, 0).getTime();
+  const previousYear = new Date(2025, 10, 3, 8, 4, 0).getTime();
+
+  assert.equal(matterDateBucket(todayMidnight, ref), "今天");
+  assert.equal(matterDateBucket(todayAfternoon, ref), "今天");
+  assert.equal(matterDateBucket(yesterdayEvening, ref), "昨天");
+  assert.equal(matterDateBucket(earlierSameYear, ref), "更早");
+  assert.equal(matterDateBucket(previousYear, ref), "更早");
+  assert.equal(matterDateBucket(0, ref), "更早");
+
+  assert.equal(formatMatterTime(todayMidnight, ref), "00:05");
+  assert.equal(formatMatterTime(todayAfternoon, ref), "16:30");
+  assert.equal(formatMatterTime(yesterdayEvening, ref), "昨天 16:30");
+  assert.equal(formatMatterTime(earlierSameYear, ref), "12月18日");
+  assert.equal(formatMatterTime(previousYear, ref), "2025-11-03");
+  assert.equal(formatMatterTime(0, ref), "");
+
+  assert.equal(formatMatterFullTime(earlierSameYear), "2026-12-18 09:07");
+  assert.equal(formatTimelineTime(yesterdayEvening, ref), "昨天 16:30");
+  assert.equal(formatTimelineTime(earlierSameYear, ref), "12月18日 09:07");
+  assert.equal(formatTimelineTime(previousYear, ref), "2025-11-03 08:04");
+});
+
+test("skip_ask marks pending supplement card as skipped, clears waiting attention/routing, and preserves paged-out projection", () => {
+  const b = newBot(settings);
+  const reqId = appendInput(b, "修复滚轮抖动");
+  delete b.pending;
+  const w = { ...task(), id: "t-wait", request: reqId, started: 1000, phase: "running", title: "修复滚轮抖动" };
+  b.tasks.push(w);
+  applyReport(b, w, { id: 1, reason: "end_turn", answer: "待补充：使用 CSV 还是 JSON？" });
+  const askLine = b.lines.at(-1);
+  assert.equal(w.phase, "waiting");
+  assert.ok(askLine.askForm);
+  assert.equal(buildMattersDigest(b)[0].status, "需要关注");
+  assert.match(buildMattersDigest(b)[0].pendingQuestion, /CSV/);
+  assert.equal(buildRouting(b, "CSV").shortAnswer, true);
+
+  // Also attach a standalone executor clarification card with pendingExecutor.
+  const execReq = line(b, "user", "换个执行器跑");
+  const execAskId = line(b, "assistant", "要用哪个执行器？");
+  Object.assign(b.lines.at(-1), {
+    askForm: questionForm(["119 N哥", "120 N哥"]),
+    askSource: execReq,
+    askPurpose: "executor",
+  });
+  b.pendingExecutor = { question: execAskId, input: "换个执行器跑", decision: { action: "start", title: "换执行器" } };
+  assert.equal(clarificationReference(b, "120 N哥")?.id, execAskId);
+
+  // Skip the executor clarification card: clears pendingExecutor and stops auto-binding option text.
+  changeBot(b, { kind: "skip_ask", line: execAskId });
+  assert.equal(b.lines.find(l => l.id === execAskId)?.askForm?.skipped, true);
+  assert.equal(b.pendingExecutor, undefined);
+  assert.equal(clarificationReference(b, "120 N哥"), undefined);
+
+  // Skip the work-session 待补充 card: marks askForm.skipped & task.questionSkipped without sending a prompt.
+  changeBot(b, { kind: "skip_ask", line: askLine.id, task: w.id });
+  assert.equal(askLine.askForm.skipped, true);
+  assert.equal(w.questionSkipped, true);
+  assert.equal(workStatusLabel(w), "已跳过补充");
+  const digestAfter = buildMattersDigest(b)[0];
+  assert.equal(digestAfter.status, "已跳过补充");
+  assert.equal(digestAfter.pendingQuestion, undefined);
+  assert.equal(buildRouting(b, "CSV").shortAnswer, false);
+
+  // Subsequent user input must not carry the skipped question in selected briefing.
+  b.selected = w.id;
+  appendInput(b, "继续聊别的");
+  assert.equal(packet(b).selected.status, "已跳过补充");
+  assert.equal(packet(b).selected.question, undefined);
+
+  // Approval-blocked waiting tasks are never marked questionSkipped by skip_ask, and snapshot projects skippedAsks.
+  const approvalTask = { ...task(), id: "t-perm", request: "r-perm", started: 2000, phase: "waiting", approval: true, title: "需审批" };
+  b.tasks.push(approvalTask);
+  changeBot(b, { kind: "skip_ask", line: "paged-out-ask-id", task: approvalTask.id });
+  assert.equal(approvalTask.questionSkipped, undefined);
+  const view = snapshot([b], b.id).bot;
+  assert.ok(view.skippedAsks?.includes(askLine.id));
+  assert.ok(view.skippedAsks?.includes("paged-out-ask-id"));
 });

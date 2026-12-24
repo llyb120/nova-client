@@ -329,6 +329,9 @@ function applyThemeLocal(theme: ThemePref) {
   const previous = state.theme;
   if (previous !== theme) {
     localStorage.setItem(`${THEME_KEY}:${seriesForTheme(previous).id}`, previous);
+    if (previous === "fate-jeanne" || previous === "fate-jeanne-alter") {
+      localStorage.setItem(`${THEME_KEY}:jeanne`, previous);
+    }
     if (theme === "steins-gate" && (previous === "steins-alpha" || previous === "steins-beta")) {
       localStorage.setItem(`${THEME_KEY}:steins-origin`, previous);
     }
@@ -347,6 +350,11 @@ export function toggleSteinsGate() {
   } else if (state.theme === "steins-alpha" || state.theme === "steins-beta") {
     setTheme("steins-gate");
   }
+}
+
+/** 从其他角色回到双贞德时沿用上次的明暗选择。 */
+export function selectJeanneDuel() {
+  setTheme(localStorage.getItem(`${THEME_KEY}:jeanne`) === "fate-jeanne-alter" ? "fate-jeanne-alter" : "fate-jeanne");
 }
 
 export function selectThemeSeries(series: ThemeSeries) {
@@ -1614,7 +1622,7 @@ export function reloadPaneThread(id: string) {
  * - 为非焦点可见列加载并维护独立实时视图；
  * - 卸载已关闭/切走列的内存视图并回存 LRU 快照。
  */
-export function syncVisiblePaneThreads(visibleIds: readonly string[]) {
+export function syncVisiblePaneThreads(visibleIds: readonly string[], focusedThreadId?: string | null) {
   const next = new Set(visibleIds.filter((id) => !!id && !isPendingThreadId(id)));
   let changed = next.size !== visiblePaneThreadIds.size;
   if (!changed) {
@@ -1644,10 +1652,13 @@ export function syncVisiblePaneThreads(visibleIds: readonly string[]) {
     }
   }
 
-  if (changed) reportActivity(true);
+  // 焦点列正在切往新会话（activateTab 先更新列状态再调 openThread）时，由 openThread 独占加载与
+  // reportActivity，不将其误作后台分屏并发拉第二份 getThreadView 造成切入后二次重排跳动。
+  const switchingFocused = !!focusedThreadId && focusedThreadId !== state.currentId;
+  if (changed && !switchingFocused) reportActivity(true);
 
   for (const id of next) {
-    if (id === state.currentId) continue;
+    if (id === state.currentId || (focusedThreadId && id === focusedThreadId)) continue;
     void hydrateBackgroundPaneThread(id);
   }
 }
@@ -2217,7 +2228,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
     rememberThreadSnapshot(t);
     if (state.currentId !== id) return;
     const agentKind = t.agentKind;
-    if (cached || refreshVisible) {
+    if (cached || refreshVisible || (!state.loadingThread && state.items.length > 0)) {
       showThreadSnapshot(t, false, true, options?.resetHistory);
     } else {
       commitSnapshot(t, false);
@@ -2489,7 +2500,12 @@ export async function createTerminalThread(
       showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
+  if (draft) {
+    if (draft.displayText && typeof rememberPromptDisplay === "function") {
+      rememberPromptDisplay(draft.text, draft.displayText);
+    }
+    saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli, draft.displayText);
+  }
   const meta: ThreadMeta = {
     ...threadMetaFromThread(t, false),
     terminalThread: true,

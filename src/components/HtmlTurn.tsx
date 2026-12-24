@@ -30,6 +30,7 @@ type HtmlTurnProps = {
   onReturnToCurrent: () => void;
   loadItems?: (ids: number[]) => Promise<void>;
   onHistoryLoadSettled?: () => void;
+  beforeConclusion?: JSX.Element;
   extra?: JSX.Element;
 };
 type DetailProps = {
@@ -41,7 +42,18 @@ type DetailProps = {
 /** One measured group; its parent owns width, outer scrolling and windowing. */
 export function HtmlTurn(props: HtmlTurnProps) {
   const fileMenu = createFileContextMenu();
+  const hasAskSplit = () => typeof props.group.preAskBodyCount === "number";
   const body = createMemo(() => splitTurnBody(props.group.body, !!props.group.turn));
+  const preSplit = createMemo(() =>
+    hasAskSplit()
+      ? splitTurnBody(props.group.body.slice(0, props.group.preAskBodyCount!), true)
+      : { process: [] as Item[], conclusion: [] as Item[] },
+  );
+  const postSplit = createMemo(() =>
+    hasAskSplit()
+      ? splitTurnBody(props.group.body.slice(props.group.preAskBodyCount!), !!props.group.turn)
+      : body(),
+  );
   const active = () => props.running && !props.group.turn;
   const turnKey = () => `turn-${props.group.turn?.id ?? props.group.user?.id ?? body().process[0]?.id ?? 0}`;
   const turnOpen = () => isExpanded(turnKey(), body().process.some(item =>
@@ -118,7 +130,7 @@ export function HtmlTurn(props: HtmlTurnProps) {
         </button>
       </Show>
       {/* A closed finished process mounts no item/Markdown/tool bodies. */}
-      <Show when={!foldedTurn() || turnOpen()}>
+      <Show when={!hasAskSplit() && (!foldedTurn() || turnOpen())}>
         <div class={{ "ht-turn-process": foldedTurn() }}>
           <Show when={isMobileViewport() && props.latest && active() && props.group.user && !body().process.length}>
             <div class="ht-thinking" role="status">处理中…</div>
@@ -126,7 +138,30 @@ export function HtmlTurn(props: HtmlTurnProps) {
           <HtmlProcess items={body().process} live={active()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
         </div>
       </Show>
-      <HtmlItems items={body().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+      <Show when={hasAskSplit() && (!foldedTurn() || turnOpen()) && preSplit().process.length > 0}>
+        <div class={{ "ht-turn-process": foldedTurn() }}>
+          <HtmlProcess items={preSplit().process} live={false} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+        </div>
+      </Show>
+      <Show when={hasAskSplit() && preSplit().conclusion.length > 0}>
+        <HtmlItems items={preSplit().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+      </Show>
+      {props.beforeConclusion}
+      <Show
+        when={
+          hasAskSplit() &&
+          (!foldedTurn() || turnOpen() || postSplit().conclusion.length === 0) &&
+          (postSplit().process.length > 0 || (isMobileViewport() && props.latest && active() && !!props.group.user))
+        }
+      >
+        <div class={{ "ht-turn-process": foldedTurn() && postSplit().conclusion.length > 0 }}>
+          <Show when={isMobileViewport() && props.latest && active() && props.group.user && !postSplit().process.length}>
+            <div class="ht-thinking" role="status">处理中…</div>
+          </Show>
+          <HtmlProcess items={postSplit().process} live={active()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+        </div>
+      </Show>
+      <HtmlItems items={postSplit().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
       {props.extra}
     </Show>
     <fileMenu.Menu />

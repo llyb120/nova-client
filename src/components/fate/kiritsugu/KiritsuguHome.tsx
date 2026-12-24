@@ -2,10 +2,10 @@ import { lazyTheme } from "../../../themeAssets";
 import { createEffect, createSignal, For, Loading, onSettled, Show, untrack } from "solid-js";
 import { chapterAt, names, starts, subtitles, wipes } from "./timing";
 import { mountPlayer } from "./player";
+import { isFinishedAt, rates, readKiritsuguPrefs, writeKiritsuguPrefs } from "./prefs";
 import "./kiritsugu.css";
 
 const Reader = lazyTheme("Reader", () => import("./Reader"));
-const rates = [1, 1.25, 1.5, 2, 0.75];
 const clock = (t: number) => "0:" + String(Math.floor(t)).padStart(2, "0");
 const scenes = [
   new URL("../../../assets/fate/kiritsugu/castle.webp", import.meta.url).href,
@@ -19,79 +19,135 @@ const scenes = [
 
 export default function KiritsuguHome(props: { cover: string; enabled: boolean }) {
   const urls = [untrack(() => props.cover), ...scenes];
+  const initial = readKiritsuguPrefs();
+  const initialEnabled = untrack(() => props.enabled);
+  const initialBook = initial?.book ?? false;
+  const initialTime = initial ? initial.time : initialEnabled ? 0 : 6.25;
+  const initialWantPlay = initial ? initial.play : true;
+  const initialFinished = isFinishedAt(initialTime);
   const [ready, setReady] = createSignal(false);
+  const [canPlay, setCanPlay] = createSignal(false);
   const [issue, setIssue] = createSignal(false);
-  const [play, setPlay] = createSignal(untrack(() => props.enabled));
-  const [finished, setFinished] = createSignal(false);
-  const [page, setPage] = createSignal(0);
-  const [book, setBook] = createSignal(false);
-  const [frame, setFrame] = createSignal(-1);
-  const [letters, setLetters] = createSignal(true);
-  const [rate, setRate] = createSignal(1);
+  const [play, setPlay] = createSignal(!initialBook && !initialFinished && initialWantPlay && initialEnabled);
+  const [finished, setFinished] = createSignal(initialFinished);
+  const [page, setPage] = createSignal(chapterAt(initialTime));
+  const [book, setBook] = createSignal(initialBook);
+  const [frame, setFrame] = createSignal(initial?.frame ?? -1);
+  const [letters, setLetters] = createSignal(initial?.letters ?? true);
+  const [rate, setRate] = createSignal(initial?.rate ?? 1);
   const bonus = () => page() === 6;
   const from = () => (bonus() ? starts[6] : 0);
   const duration = () => (bonus() ? starts[7] - starts[6] : starts[6]);
   const playLabel = () => (issue() ? "重试" : finished() ? "重新播放" : play() ? "暂停演出" : "继续播放");
   let player: ReturnType<typeof mountPlayer>;
   let canvas!: HTMLCanvasElement, seek!: HTMLInputElement, counter!: HTMLSpanElement;
-  let saved = 0,
-    resumeMain = false,
-    resumeBook = false,
-    savedFrame = -1;
+  let currentTime = initialTime,
+    currentBook = initialBook,
+    currentFrame = initial?.frame ?? -1,
+    currentLetters = initial?.letters ?? true,
+    currentRate = initial?.rate ?? 1,
+    wantPlay = initialWantPlay,
+    hasPersisted = initial !== null,
+    lastEnabled = initialEnabled,
+    saved = initial?.saved ?? 0,
+    resumeMain = initial?.resumeMain ?? false,
+    resumeBook = initialBook,
+    savedFrame = initial?.savedFrame ?? -1;
+  function persist() {
+    hasPersisted = true;
+    writeKiritsuguPrefs({
+      book: currentBook,
+      play: wantPlay,
+      time: player?.time ?? currentTime,
+      frame: currentBook ? currentFrame : -1,
+      letters: currentLetters,
+      rate: currentRate,
+      saved,
+      resumeMain,
+      savedFrame,
+    });
+  }
+  function selectFrame(next: number, save = true) {
+    currentFrame = next;
+    setFrame(next);
+    if (save) persist();
+  }
   function report(t: number, ended: boolean) {
+    currentTime = t;
+    const prevLabel = counter.textContent;
     setPage(chapterAt(t));
     setReady(true);
     if (ended) {
+      wantPlay = false;
       setPlay(false);
       setFinished(true);
     }
     const local = t >= starts[6] ? t - starts[6] : t;
     seek.valueAsNumber = local;
     const label = clock(ended ? Math.ceil(local) : local);
-    if (counter.textContent !== label) counter.textContent = label;
+    if (prevLabel !== label) counter.textContent = label;
+    if (ended || (t > 0 && prevLabel !== label)) persist();
   }
   // Pass the new values directly. Solid can batch signal writes until the event ends.
   function update(
-    t = player?.time ?? 0,
+    t = player?.time ?? currentTime,
     running = play(),
-    { reading = book(), showText = letters(), speed = rate() } = {},
+    {
+      reading = currentBook,
+      showText = currentLetters,
+      speed = currentRate,
+      save = true,
+      keepPlayPref = false,
+    } = {},
   ) {
-    const playing = running && !reading && props.enabled;
+    const done = isFinishedAt(t);
+    const playing = running && !reading && !done && props.enabled;
+    currentTime = t;
+    currentBook = reading;
+    if (!reading) currentFrame = -1;
+    currentLetters = showText;
+    currentRate = speed;
+    if (!keepPlayPref) wantPlay = !reading && !done && running;
     setIssue(false);
     setBook(reading);
+    if (!reading) setFrame(-1);
     setLetters(showText);
     setRate(speed);
     setPlay(playing);
-    setFinished(t >= starts[t >= starts[6] ? 7 : 6] - 0.001);
+    setFinished(done);
     setPage(chapterAt(t));
     player?.update(t, playing, reading, showText, speed);
+    if (save) persist();
   }
   function toggle() {
     if (!props.enabled) return;
-    update(finished() ? from() : player?.time, !play());
+    update(finished() ? from() : player?.time ?? currentTime, !play());
   }
   function goTo(i: number) {
-    setFrame(-1);
+    selectFrame(-1, false);
     const at = i === 0 ? 0 : starts[i] + wipes[i] + 0.001;
-    update(props.enabled || book() ? at : starts[i] + (starts[i + 1] - starts[i]) * 0.84, props.enabled);
+    update(props.enabled || currentBook ? at : starts[i] + (starts[i + 1] - starts[i]) * 0.84, props.enabled);
   }
   function moon() {
     if (!bonus()) {
-      saved = player?.time ?? 0;
-      resumeMain = book() ? resumeBook : play();
-      savedFrame = frame();
-      setFrame(-1);
-      update(starts[6] + (props.enabled ? 0 : 2.95), true);
+      saved = player?.time ?? currentTime;
+      resumeMain = currentBook ? resumeBook : play();
+      savedFrame = currentFrame;
+      selectFrame(-1, false);
+      update(starts[6] + (props.enabled || currentBook ? 0 : 2.95), true);
     } else {
-      setFrame(book() ? savedFrame : -1);
+      selectFrame(currentBook ? savedFrame : -1, false);
       resumeBook = resumeMain;
       update(saved, resumeMain);
     }
   }
   function reader() {
-    setFrame(-1);
-    if (book()) {
-      update(finished() ? from() : player?.time, resumeBook, { reading: false });
+    selectFrame(-1, false);
+    if (currentBook) {
+      const restart = finished();
+      const baseTime = restart ? from() : player?.time ?? currentTime;
+      const targetTime = !props.enabled && baseTime === 0 ? 6.25 : baseTime;
+      update(targetTime, restart ? true : resumeBook, { reading: false });
     } else {
       resumeBook = play();
       update(undefined, false, { reading: true });
@@ -99,7 +155,7 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
   }
   function step(dir: number) {
     const here = page(),
-      next = frame() + dir;
+      next = currentFrame + dir;
     if (next < 0 && here === 0) return;
     if (next < 0 && bonus()) {
       moon();
@@ -108,28 +164,53 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
     if (next >= (bonus() ? 3 : 4)) {
       if (here === 5) {
         moon();
-        setFrame(0);
+        selectFrame(0);
         return;
       }
       goTo(bonus() ? 0 : here + 1);
-      setFrame(0);
+      selectFrame(0);
       return;
     }
     if (next < 0) {
       goTo(here - 1);
-      setFrame(3);
+      selectFrame(3);
       return;
     }
-    setFrame(next);
+    selectFrame(next);
   }
   onSettled(() => {
     player = mountPlayer(canvas, urls, report, () => {
       setIssue(true);
       setPlay(false);
     });
-    if (player) untrack(() => update(props.enabled ? 0 : 6.25, props.enabled));
-    else setBook(true);
+    setCanPlay(Boolean(player));
+    if (player) {
+      const enabled = untrack(() => props.enabled);
+      const startAt = !enabled && !currentBook && currentTime === 0 ? 6.25 : currentTime;
+      untrack(() =>
+        update(startAt, wantPlay, {
+          reading: currentBook,
+          showText: currentLetters,
+          speed: currentRate,
+          save: false,
+          keepPlayPref: !enabled,
+        }),
+      );
+    } else {
+      setBook(true);
+    }
+    const flushPrefs = () => {
+      if (hasPersisted || currentBook || !wantPlay || (player && player.time > 0)) persist();
+    };
+    const onVisibility = () => {
+      if (document.hidden) flushPrefs();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", flushPrefs);
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", flushPrefs);
+      flushPrefs();
       player?.dispose();
       player = undefined;
     };
@@ -137,8 +218,14 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
   createEffect(
     () => props.enabled,
     (enabled) => {
+      if (enabled === lastEnabled) return;
+      lastEnabled = enabled;
       if (!player) return;
-      untrack(() => update(enabled && finished() ? from() : player?.time, enabled));
+      untrack(() =>
+        update(enabled && finished() ? from() : player?.time ?? currentTime, enabled, {
+          keepPlayPref: !enabled,
+        }),
+      );
     },
   );
   return (
@@ -165,7 +252,7 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
               urls={urls}
               page={page()}
               frame={frame()}
-              select={(i) => (frame() === -1 ? setFrame(i) : step(1))}
+              select={(i) => (currentFrame === -1 ? selectFrame(i) : step(1))}
             />
           </Loading>
         </Show>
@@ -226,7 +313,7 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
             type="button"
             title="调整播放速度"
             disabled={!props.enabled}
-            onClick={() => update(undefined, undefined, { speed: rates[(rates.indexOf(rate()) + 1) % rates.length] })}
+            onClick={() => update(undefined, undefined, { speed: rates[(rates.indexOf(currentRate) + 1) % rates.length] })}
           >
             {rate()}×
           </button>
@@ -246,7 +333,7 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
             <button type="button" disabled={!page() && !frame()} onClick={() => step(-1)}>
               ← 上一格
             </button>
-            <button type="button" onClick={() => setFrame(-1)}>
+            <button type="button" onClick={() => selectFrame(-1)}>
               整页阅读
             </button>
             <button type="button" onClick={() => step(1)}>
@@ -259,7 +346,7 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
             type="button"
             title={letters() ? "隐藏文字" : "显示文字"}
             aria-pressed={letters() ? "true" : "false"}
-            onClick={() => update(undefined, undefined, { showText: !letters() })}
+            onClick={() => update(undefined, undefined, { showText: !currentLetters })}
           >
             <svg viewBox="0 0 24 24">
               <path d="M1 12Q12 -3 23 12Q12 27 1 12Z" />
@@ -275,7 +362,7 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
               />
             </svg>
           </button>
-          <button type="button" class="kiri-reader" disabled={book() && !player} onClick={reader}>
+          <button type="button" class="kiri-reader" disabled={book() && !canPlay()} onClick={reader}>
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d={book() ? "M5 3L20 12 5 21Z" : "M2 4h20v16H2zM13 4l-3 16M12 12h10"} />
             </svg>

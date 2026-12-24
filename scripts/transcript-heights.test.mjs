@@ -174,6 +174,24 @@ test("reestimate only rewrites unmeasured rows and rebuilds the prefix sums", ()
   check(heights, [30, 90, 90]);
 });
 
+test("invalidate restores current session estimate without polluting measured set", () => {
+  const heights = new TranscriptHeights(5, 240);
+  heights.set(0, 360);
+  heights.set(1, 380);
+  assert.equal(heights.reestimate(370), true);
+  check(heights, [360, 380, 370, 370, 370]);
+  // Invalidating an unmeasured row keeps the session's current estimate (370), never collapses to 240.
+  assert.equal(heights.invalidate(2), false);
+  // Invalidating a measured row clears its measured flag and returns it to current estimate (370).
+  assert.equal(heights.invalidate(0), true);
+  check(heights, [370, 380, 370, 370, 370]);
+  // A subsequent reestimate still updates invalidated rows (proving `measured` was not polluted).
+  assert.equal(heights.reestimate(410), true);
+  check(heights, [410, 380, 410, 410, 410]);
+  assert.equal(heights.invalidate(-1), false);
+  assert.equal(heights.invalidate(99), false);
+});
+
 test("reestimate matches a naive model after random measurements", () => {
   const random = randomSource();
   const heights = new TranscriptHeights(40, 100);

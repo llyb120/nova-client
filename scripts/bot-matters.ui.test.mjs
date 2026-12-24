@@ -109,8 +109,16 @@ try {
   const send = async text => { await box.fill(text); await box.press("Enter"); };
   const history = page.locator(".bot-history");
   const tracker = page.locator(".bot-tracker");
-  // Right sidebar MUST be visible on the right of the Bot chat window even before any matters exist!
+  const mattersTrigger = page.locator(".bot-matters-trigger");
+  // Without prior user selection, the right matters sidebar defaults to collapsed without writing storage.
+  await tracker.waitFor({ state: "hidden" });
+  await mattersTrigger.waitFor({ state: "visible" });
+  assert.equal(await mattersTrigger.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), null);
+  await mattersTrigger.click();
   await tracker.waitFor({ state: "visible" });
+  assert.equal(await mattersTrigger.getAttribute("aria-expanded"), "true");
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), "true");
   const chatBox = await page.locator(".bot-chat-column").boundingBox();
   const trackerBox = await tracker.boundingBox();
   assert.ok(chatBox && trackerBox && trackerBox.x >= chatBox.x + chatBox.width - 4,
@@ -202,6 +210,127 @@ try {
   assert.equal(recovery.calls[0].threadId,request);
   assert.equal(recovery.tasks.length,3);
   assert.equal(new Set(recovery.tasks.map(t=>t.matter.id)).size,2);
+
+  // A long thread reflows while the async selection replaces its DOM nodes.
+  await page.setViewportSize({ width: 1500, height: 840 });
+  const anchorId = await page.evaluate(async ({id,worker}) => {
+    const rt = await import("/src/bots/runtime.ts");
+    const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === id));
+    const expected = body.revision++;
+    if (body.selected === worker) throw Error('expected an older task');
+    const append = Array.from({length: 36}, (_,i) => ({
+      id: crypto.randomUUID(), role: "assistant", at: Date.now() + i,
+      text: "第 " + i + " 轮。" + "这是会随会话列宽变化而自动换行的测试内容，滚动到之前的消息后再查看工作会话。".repeat(3),
+      ...(i === 24 ? {task:worker} : {}),
+    }));
+    await window.nativeBotStore({ kind:"commit", id, body, expected, changes:[], append, wake:false });
+    rt.select(id);
+    return append[24].id;
+  }, {id,worker:first.id});
+  const openLink = history.locator(`[data-line-id="${anchorId}"] .bot-link`);
+  await openLink.waitFor();
+  const getPos = () => openLink.evaluate(b=>{
+    const h=b.closest(".bot-history");
+    return {offset:b.getBoundingClientRect().top-h.getBoundingClientRect().top, width:h.clientWidth, height:h.clientHeight, top:h.scrollTop, gap:h.scrollHeight-h.scrollTop-h.clientHeight};
+  });
+  await openLink.evaluate(b=>b.scrollIntoView({block:"center"}));
+  await page.waitForFunction(()=>document.querySelector(".bot-scroll-bottom"));
+  const before = await getPos();
+  const layoutSettled = () => page.evaluate(() => new Promise(done =>
+    requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  await openLink.click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, first.id);
+  await layoutSettled();
+  const after = await getPos();
+  assert.ok(before.gap > 120 && after.width < before.width && Math.abs(after.offset - before.offset) < 3,
+    "reading position changed when opening work " + JSON.stringify({before,after}));
+  await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
+  await layoutSettled();
+  const back = await getPos();
+  assert.ok(back.width === before.width && Math.abs(back.offset - before.offset) < 3,
+    "reading position changed when returning " + JSON.stringify({before,back}));
+  await page.getByRole("button", {name:"回到底部"}).click();
+  await tracker.locator(".bot-track-row").first().click();
+  await tracker.getByRole("button", {name:"打开最新工作会话"}).click();
+  await page.waitForFunction(async () => !!(await import("/src/store.ts")).state.currentId);
+  await layoutSettled();
+  assert.ok(Math.abs((await getPos()).gap) < 2, "following the latest message should survive opening a tab");
+
+  // Already in split mode: opening a different task (which commits bot.selected) must keep keyed DOM nodes
+  // and never shift Bot's own scrollbar, whether scrolled up or pinned at the bottom.
+  const latestTaskId = await page.evaluate(async () => (await import("/src/store.ts")).state.currentId);
+  assert.notEqual(latestTaskId, first.id);
+  await openLink.evaluate(b => b.scrollIntoView({ block: "center" }));
+  await layoutSettled();
+  const beforeSplitScrolled = await getPos();
+  await openLink.evaluate(b => { window.__botOpenBtnRef = b; });
+  await openLink.click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, first.id);
+  await layoutSettled();
+  const afterSplitScrolled = await getPos();
+  const preservedBtn = await openLink.evaluate(b => b === window.__botOpenBtnRef);
+  assert.equal(preservedBtn, true, "selecting another task must not tear down message row DOM nodes");
+  assert.ok(
+    Math.abs(afterSplitScrolled.top - beforeSplitScrolled.top) <= 1 && Math.abs(afterSplitScrolled.offset - beforeSplitScrolled.offset) <= 1,
+    "split-mode work switch shifted scrolled Bot history " + JSON.stringify({ beforeSplitScrolled, afterSplitScrolled }),
+  );
+  await page.getByRole("button", { name: "回到底部" }).click();
+  await layoutSettled();
+  const beforeSplitBottom = await getPos();
+  await tracker.getByRole("button", { name: "打开最新工作会话" }).click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, latestTaskId);
+  await layoutSettled();
+  const afterSplitBottom = await getPos();
+  assert.ok(
+    Math.abs(afterSplitBottom.gap) < 2 && Math.abs(afterSplitBottom.top - beforeSplitBottom.top) <= 1,
+    "split-mode work switch at bottom shifted Bot history " + JSON.stringify({ beforeSplitBottom, afterSplitBottom }),
+  );
+
+  // Full-stage at bottom: switching bot.selected while opening another task must never clamp scrollTop to 0
+  // or trigger older() pagination.
+  await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
+  await layoutSettled();
+  const rowsBeforeFullSelect = await history.locator("[data-line-id]").count();
+  await tracker.getByRole("button", { name: "全部事项" }).click();
+  await tracker.locator(".bot-track-row").nth(1).click();
+  await tracker.locator(".bot-open-work").first().click();
+  await page.waitForFunction(async w => (await import("/src/store.ts")).state.currentId === w, first.id);
+  await layoutSettled();
+  const afterFullSelect = await getPos();
+  const rowsAfterFullSelect = await history.locator("[data-line-id]").count();
+  assert.ok(Math.abs(afterFullSelect.gap) < 2, "full-stage bottom open shifted off bottom " + JSON.stringify(afterFullSelect));
+  assert.equal(rowsAfterFullSelect, rowsBeforeFullSelect, "opening a different task must not falsely trigger older() history pagination");
+
+  await page.evaluate(async () => (await import("/src/sessionTabsStore.ts")).openNewSessionInColumn());
+  console.log("PASS work tab opens on the clicked line, round trips and preserves bottom following");
+
+  // Small upward scroll (<48px from bottom) must immediately detach bottom-stick so async inner growth
+  // does not yank the user back to bottom; downward wheel back to bottom smoothly re-engages without jitter.
+  await layoutSettled();
+  const botBox = await history.boundingBox();
+  await page.mouse.move(botBox.x + botBox.width / 2, botBox.y + botBox.height / 2);
+  await page.mouse.wheel(0, -24);
+  await layoutSettled();
+  const afterSmallUp = await history.evaluate(h => ({ top: h.scrollTop, gap: h.scrollHeight - h.scrollTop - h.clientHeight }));
+  assert.ok(afterSmallUp.gap >= 15 && afterSmallUp.gap < 48, `Expected small upward gap < 48px, got ${JSON.stringify(afterSmallUp)}`);
+  await history.evaluate(h => {
+    const spacer = document.createElement("div");
+    spacer.id = "bot-scroll-growth-probe";
+    spacer.style.height = "20px";
+    h.querySelector(".bot-history-inner").appendChild(spacer);
+  });
+  await layoutSettled();
+  const afterInnerGrowth = await history.evaluate(h => {
+    const top = h.scrollTop;
+    h.querySelector("#bot-scroll-growth-probe")?.remove();
+    return top;
+  });
+  assert.ok(Math.abs(afterInnerGrowth - afterSmallUp.top) <= 1,
+    `Small upward scroll in Bot chat was yanked back to bottom on resize: ${afterSmallUp.top} -> ${afterInnerGrowth}`);
+  await page.mouse.wheel(0, 120);
+  await layoutSettled();
+  assert.ok(Math.abs((await getPos()).gap) < 2, "scrolling back down to bottom should land cleanly at bottom");
+  console.log("PASS Bot chat small upward scroll detaches bottom-stick and downward wheel lands cleanly");
 
   // Direct Bot switching: clicking/selecting a different Bot replaces the open pane instead of multi-opening.
   const switchCheck = await page.evaluate(async (firstId) => {
@@ -627,7 +756,10 @@ try {
       tableRight: tableWrap?.getBoundingClientRect().right ?? 0,
       tableScrollWidth: tableWrap?.scrollWidth ?? 0,
       tableClientWidth: tableWrap?.clientWidth ?? 0,
-      actionsLeft: actions?.getBoundingClientRect().left ?? 0,
+      bubbleBottom: bubble?.getBoundingClientRect().bottom ?? 0,
+      actionsTop: actions?.getBoundingClientRect().top ?? 0,
+      actionsRight: actions?.getBoundingClientRect().right ?? 0,
+      historyRight: hist?.getBoundingClientRect().right ?? 0,
       rowHeight: firstBodyRow?.getBoundingClientRect().height ?? 0,
       fileBtnWidth: fileBtn?.getBoundingClientRect().width ?? 0,
       fileBtnHeight: fileBtn?.getBoundingClientRect().height ?? 0,
@@ -649,8 +781,8 @@ try {
     `wide table inside narrow bubble should scroll horizontally inside itself: ${JSON.stringify(layoutCheck)}`,
   );
   assert.ok(
-    layoutCheck.actionsLeft >= layoutCheck.bubbleRight - 1,
-    `assistant bubble must not overlap action buttons: ${JSON.stringify(layoutCheck)}`,
+    layoutCheck.actionsTop >= layoutCheck.bubbleBottom - 1 && layoutCheck.actionsRight <= layoutCheck.historyRight + 1,
+    `narrow pane actions must fit below the assistant bubble: ${JSON.stringify(layoutCheck)}`,
   );
   assert.ok(
     layoutCheck.rowHeight > 20 && layoutCheck.rowHeight < 70,
@@ -667,6 +799,208 @@ try {
   if (process.env.BOT_LAYOUT_SCREENSHOT) {
     await page.locator(".bot-panel").screenshot({ path: process.env.BOT_LAYOUT_SCREENSHOT });
   }
+
+  // Sidebar matters list: time labels, descending order by latest activity within each date bucket,
+  // live reordering on new activity, title truncation without overlap, and persistence across reload.
+  await page.setViewportSize({ width: 1400, height: 860 });
+  const sidebarOrderCheck = await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts");
+    const botId = crypto.randomUUID();
+    await rt.createBot("时间排序测试机", botId);
+    const now = new Date();
+    const atLocal = (daysAgo, hour, minute) => {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, hour, minute, 0, 0);
+      return d.getTime();
+    };
+    const tTodayEarly = atLocal(0, 8, 15);
+    const tTodayMid = atLocal(0, 9, 40);
+    const tTodayLate = atLocal(0, 10, 5);
+    const tYesterdayEarly = atLocal(1, 9, 10);
+    const tYesterdayLate = atLocal(1, 18, 25);
+    const tEarlierOld = atLocal(4, 11, 20);
+    const tEarlierNew = atLocal(3, 15, 45);
+    const mkTask = (id, title, phase, started, extra = {}) => ({
+      id,
+      request: id,
+      title,
+      stepTitle: title,
+      phase,
+      target: { agentKind: "lyra", model: "test/worker" },
+      after: 0,
+      started,
+      linked: false,
+      matter: { id, title },
+      ...extra,
+    });
+    const commitTasks = async (tasks) => {
+      const current = structuredClone(rt.bots().find(x => x.id === botId));
+      const { lines: _ignored, ...body } = current;
+      const expected = current.revision;
+      body.tasks = tasks;
+      body.revision = expected + 1;
+      await window.nativeBotStore({
+        kind: "commit",
+        id: botId,
+        expected,
+        body,
+        changes: [],
+        append: [],
+        wake: false,
+      });
+      await rt.loadLocalHistory(botId).catch(() => {});
+      // Trigger store read so local signal catches up immediately.
+      rt.select(botId);
+      await new Promise(r => setTimeout(r, 120));
+    };
+    const longTitle = "超长标题用于验证侧栏事项时间显示时不会挤压换行或者与右侧时间标签发生任何重叠";
+    const initialTasks = [
+      mkTask("m-today-early", longTitle, "done", tTodayEarly, { completedAt: tTodayEarly }),
+      mkTask("m-today-late", "今天最新中断事项", "interrupted", tTodayEarly, { completedAt: tTodayLate }),
+      mkTask("m-today-mid", "今天中间完成事项", "done", tTodayMid, { completedAt: tTodayMid }),
+      mkTask("m-yest-early", "昨天较早事项", "done", tYesterdayEarly, { completedAt: tYesterdayEarly }),
+      mkTask("m-yest-late", "昨天较晚事项", "done", tYesterdayLate, { completedAt: tYesterdayLate }),
+      mkTask("m-earlier-old", "更早旧事项", "done", tEarlierOld, { completedAt: tEarlierOld }),
+      mkTask("m-earlier-new", "更早新事项", "done", tEarlierNew, { completedAt: tEarlierNew }),
+    ];
+    await commitTasks(initialTasks);
+    // Force full reload of bot from hostStore to reflect committed revision.
+    rt.closeBotPane(botId);
+    rt.select(botId);
+    await new Promise(r => setTimeout(r, 180));
+
+    const snapshotDom = () => {
+      const groups = Array.from(document.querySelectorAll(".bot-tracker .bot-date-group")).map(g => {
+        const heading = g.querySelector(".bot-date-heading")?.textContent?.trim() ?? "";
+        const rows = Array.from(g.querySelectorAll(".bot-matter-row")).map(row => {
+          const titleEl = row.querySelector(".bot-matter-title");
+          const timeEl = row.querySelector(".bot-matter-time");
+          const rowRect = row.getBoundingClientRect();
+          const titleRect = titleEl?.getBoundingClientRect();
+          const timeRect = timeEl?.getBoundingClientRect();
+          return {
+            id: row.getAttribute("data-matter-id") || "",
+            title: titleEl?.textContent?.trim() || "",
+            time: timeEl?.textContent?.trim() || "",
+            timeTitle: timeEl?.getAttribute("title") || "",
+            overlap: !!(titleRect && timeRect && titleRect.right > timeRect.left + 1),
+            timeOutOfBounds: !!(timeRect && timeRect.right > rowRect.right + 1),
+            timeMultiline: !!(timeRect && timeRect.height > 26),
+          };
+        });
+        return { heading, rows };
+      });
+      return groups;
+    };
+
+    const beforeUpdate = snapshotDom();
+
+    // Update the bottom item in "今天" with newer activity -> must move to the very top of "今天".
+    const bumpedToday = atLocal(0, 11, 55);
+    const nextTasks = initialTasks.map(t => t.id === "m-today-early"
+      ? { ...t, updatedAt: bumpedToday, updates: [{ at: bumpedToday, stage: "done", text: "补充了新进展" }] }
+      : t);
+    await commitTasks(nextTasks);
+    rt.closeBotPane(botId);
+    rt.select(botId);
+    await new Promise(r => setTimeout(r, 180));
+    const afterSameGroupBump = snapshotDom();
+
+    // Update an item from "昨天" with an activity today -> must move into "今天" at the top.
+    const bumpedYesterday = atLocal(0, 12, 30);
+    const promotedTasks = nextTasks.map(t => t.id === "m-yest-early"
+      ? { ...t, updatedAt: bumpedYesterday, updates: [{ at: bumpedYesterday, stage: "running", text: "今天恢复执行" }] }
+      : t);
+    await commitTasks(promotedTasks);
+    rt.closeBotPane(botId);
+    rt.select(botId);
+    await new Promise(r => setTimeout(r, 180));
+    const afterCrossGroupBump = snapshotDom();
+
+    return { botId, beforeUpdate, afterSameGroupBump, afterCrossGroupBump };
+  });
+
+  assert.deepEqual(sidebarOrderCheck.beforeUpdate.map(g => g.heading), ["今天", "昨天", "更早"]);
+  assert.deepEqual(
+    sidebarOrderCheck.beforeUpdate[0].rows.map(r => [r.id, r.time]),
+    [
+      ["m-today-late", "10:05"],
+      ["m-today-mid", "09:40"],
+      ["m-today-early", "08:15"],
+    ],
+    "今天 group must be ordered descending by latest activity time and show HH:mm",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.beforeUpdate[1].rows.map(r => [r.id, r.time]),
+    [
+      ["m-yest-late", "昨天 18:25"],
+      ["m-yest-early", "昨天 09:10"],
+    ],
+    "昨天 group must be ordered descending and show 昨天 HH:mm",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.beforeUpdate[2].rows.map(r => r.id),
+    ["m-earlier-new", "m-earlier-old"],
+    "更早 group must be ordered descending by latest activity time",
+  );
+  for (const g of sidebarOrderCheck.beforeUpdate) {
+    for (const r of g.rows) {
+      assert.ok(r.time.length > 0 && r.timeTitle.length > 0, `every matter row must render visible time and tooltip: ${JSON.stringify(r)}`);
+      assert.equal(r.overlap, false, `title must truncate cleanly without overlapping time: ${JSON.stringify(r)}`);
+      assert.equal(r.timeOutOfBounds, false, `time must stay inside matter row bounds: ${JSON.stringify(r)}`);
+      assert.equal(r.timeMultiline, false, `time must stay single-line: ${JSON.stringify(r)}`);
+    }
+  }
+  assert.deepEqual(
+    sidebarOrderCheck.afterSameGroupBump[0].rows.map(r => [r.id, r.time]),
+    [
+      ["m-today-early", "11:55"],
+      ["m-today-late", "10:05"],
+      ["m-today-mid", "09:40"],
+    ],
+    "updating an older item in 今天 must move it to the top of 今天 with updated time",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.afterCrossGroupBump[0].rows.map(r => [r.id, r.time]),
+    [
+      ["m-yest-early", "12:30"],
+      ["m-today-early", "11:55"],
+      ["m-today-late", "10:05"],
+      ["m-today-mid", "09:40"],
+    ],
+    "updating an item from 昨天 with today activity must move it to the top of 今天",
+  );
+  assert.deepEqual(
+    sidebarOrderCheck.afterCrossGroupBump[1].rows.map(r => [r.id, r.time]),
+    [["m-yest-late", "昨天 18:25"]],
+  );
+
+  // Reload page and confirm time labels, buckets, and ordering stay identical.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(`.bot-panel[data-bot-pane="${sidebarOrderCheck.botId}"] .bot-matter-row`).first().waitFor();
+  const afterReload = await page.evaluate(() =>
+    Array.from(document.querySelectorAll(".bot-tracker .bot-date-group")).map(g => ({
+      heading: g.querySelector(".bot-date-heading")?.textContent?.trim() ?? "",
+      rows: Array.from(g.querySelectorAll(".bot-matter-row")).map(row => ({
+        id: row.getAttribute("data-matter-id") || "",
+        time: row.querySelector(".bot-matter-time")?.textContent?.trim() || "",
+      })),
+    })),
+  );
+  assert.deepEqual(
+    afterReload,
+    sidebarOrderCheck.afterCrossGroupBump.map(g => ({
+      heading: g.heading,
+      rows: g.rows.map(r => ({ id: r.id, time: r.time })),
+    })),
+    "sidebar matter timestamps, grouping, and sort order must persist consistently after reload",
+  );
+
+  // Restore secondId selection for open-state persistence checks below.
+  await page.evaluate(async (id) => {
+    const rt = await import("/src/bots/runtime.ts");
+    rt.select(id);
+    await new Promise(r => setTimeout(r, 80));
+  }, switchCheck.secondId);
 
   // Bot open-state persistence across normal restart and update restart.
   const secondId = switchCheck.secondId;
@@ -695,7 +1029,7 @@ try {
     await page.waitForFunction(() => window.__botRt.localDirectoryReady());
   };
 
-  // 2) Closing Bot persists closed state and stays closed across reload.
+  // 2) Closing Bot persists closed state and stays closed across reload, while keeping lastUsedBotId intact.
   await page.evaluate(async id => {
     const rt = await import("/src/bots/runtime.ts");
     const store = await import("/src/store.ts");
@@ -703,31 +1037,45 @@ try {
     await store.applyStagedUpdate(rt.openBotIdsForUpdate());
   }, secondId);
   assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).OPEN_BOT_IDS_STORAGE_KEY)), "[]");
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).LAST_USED_BOT_ID_STORAGE_KEY)), secondId);
   assert.deepEqual(await page.evaluate(() => window.calls.findLast(c => c.cmd === "apply_staged_update")?.openBotIds), []);
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitDirectoryReady();
   assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
+  assert.equal(await page.evaluate(() => window.__botRt.lastUsedBotId()), secondId);
+  assert.equal(await page.evaluate(() => window.__botRt.lastUsedBot()?.id), secondId);
   assert.equal(await page.locator(".bot-panel").count(), 0);
+
+  // Sending a message to another Bot updates lastUsedBotId immediately and persists across reload.
+  await page.evaluate(async firstBotId => {
+    await window.__botRt.send(firstBotId, "你好");
+  }, id);
+  assert.equal(await page.evaluate(() => window.__botRt.lastUsedBotId()), id);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY)), id);
 
   // 3) First install / no persisted record stays closed without forcing open or creating a key.
   await page.evaluate(() => {
     localStorage.removeItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY);
+    localStorage.removeItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY);
   });
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitDirectoryReady();
   assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
   assert.equal(await page.locator(".bot-panel").count(), 0);
   assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), null);
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY)), null);
 
   // 4) Deleted / stale Bot ID in storage is pruned cleanly on startup.
   await page.evaluate(() => {
     localStorage.setItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY, JSON.stringify(["deleted-bot-id"]));
+    localStorage.setItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY, "deleted-bot-id");
   });
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitDirectoryReady();
   assert.deepEqual(await page.evaluate(() => [...window.__botRt.openBotIds()]), []);
   assert.equal(await page.locator(".bot-panel").count(), 0);
   assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), "[]");
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.LAST_USED_BOT_ID_STORAGE_KEY)), null);
 
   // 5) Update-restart marker restores open Bot even if WebView2 localStorage missed the flush.
   await page.evaluate(id => {
@@ -750,9 +1098,322 @@ try {
   assert.equal(await page.locator(".bot-panel").count(), 0);
   assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.OPEN_BOT_IDS_STORAGE_KEY)), "[]");
 
+  // 7) Matters sidebar open/collapsed state persists across reopen, Bot switch, narrow split-pane reload, and background task updates.
+  await page.evaluate(id => {
+    localStorage.setItem("nova.bot.paneWidth." + id, "440");
+    window.__botRt.select(id);
+  }, secondId);
+  await page.locator(".bot-panel").waitFor();
+  // Inherited "true" from earlier user click.
+  await page.locator(".bot-tracker").waitFor({ state: "visible" });
+  const collapseBtn = page.locator('.bot-tracker button[aria-label="收起事项栏"]');
+  assert.equal(await collapseBtn.getAttribute("aria-expanded"), "true");
+  await collapseBtn.click();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => localStorage.getItem(window.__botRt.BOT_MATTERS_OPEN_STORAGE_KEY)), "false");
+  assert.equal(await page.locator(".bot-matters-trigger").getAttribute("aria-expanded"), "false");
+  const expandedChatBox = await page.locator(".bot-chat-column").boundingBox();
+  assert.ok(expandedChatBox && expandedChatBox.width >= 430, `collapsed matters sidebar must give full 440px split-pane width to chat (got ${expandedChatBox?.width})`);
+
+  // Reopen, switch Bot, and reload: must stay collapsed and never auto-open on task status changes.
+  await page.evaluate(async ({ firstId, secondBotId }) => {
+    window.__botRt.closeBotPane(secondBotId);
+    window.__botRt.select(secondBotId);
+    window.__botRt.select(firstId);
+  }, { firstId: id, secondBotId: secondId });
+  await page.locator(`.bot-panel[data-bot-pane="${id}"]`).waitFor();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(`.bot-panel[data-bot-pane="${id}"]`).waitFor();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), "false");
+
+  // Background task update while collapsed must NOT force-open the matters sidebar.
+  await page.evaluate(async botId => {
+    const rt = await import("/src/bots/runtime.ts");
+    const current = structuredClone(rt.bots().find(x => x.id === botId));
+    if (current && current.tasks.length > 0) {
+      const { lines: _ignored, ...body } = current;
+      const expected = current.revision;
+      body.revision = expected + 1;
+      const now = Date.now();
+      body.tasks[0] = { ...body.tasks[0], phase: "done", completedAt: now, updatedAt: now };
+      await window.__TAURI_INTERNALS__.invoke("personal_bot_store", {
+        op: { kind: "commit", id: botId, expected, body, changes: [], append: [], wake: false },
+      });
+      rt.closeBotPane(botId);
+      rt.select(botId);
+    }
+  }, id);
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+
+  // Clearing the key falls back to default collapsed without writing storage prematurely.
+  await page.evaluate(async () => {
+    localStorage.removeItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY);
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator(`.bot-panel[data-bot-pane="${id}"]`).waitFor();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(async () => localStorage.getItem((await import("/src/bots/runtime.ts")).BOT_MATTERS_OPEN_STORAGE_KEY)), null);
+
+  // 8) Narrow Bot split-pane & narrow desktop window protection: opening a matter never squeezes Bot chat below 380px.
+  await page.setViewportSize({ width: 1400, height: 860 });
+  await page.evaluate(async ({ botId, workThreadId }) => {
+    localStorage.setItem("nova.bot.paneWidth." + botId, "440");
+    localStorage.setItem("nova.bot.sidebarWidth." + botId, "460");
+    const tabs = await import("/src/sessionTabsStore.ts");
+    await tabs.activateTab(workThreadId, { exactThread: true });
+    const rt = await import("/src/bots/runtime.ts");
+    rt.closeBotPane(botId);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    rt.select(botId);
+  }, { botId: id, workThreadId: first.id });
+  const activePane = page.locator(`.bot-panel[data-bot-pane="${id}"]:not(.is-full-stage)`);
+  await activePane.waitFor({ state: "visible" });
+  const beforeMatterChatBox = await activePane.locator(".bot-chat-column").boundingBox();
+  assert.ok(beforeMatterChatBox && beforeMatterChatBox.width >= 438 && beforeMatterChatBox.width <= 442,
+    `expected ~439px chat column before opening matter, got ${JSON.stringify(beforeMatterChatBox)}`);
+
+  // Clicking a matter chip inside the narrow 440px Bot pane opens Matter Detail as a right-edge overlay without squeezing chat.
+  await activePane.locator(".bot-matter-chip").first().click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await activePane.locator(".bot-tracker").getByText("进度", { exact: true }).waitFor();
+  const narrowSplitMetrics = await activePane.evaluate(pane => {
+    const host = pane.closest(".bot-panels-host");
+    const chat = pane.querySelector(".bot-chat-column");
+    const tr = pane.querySelector(".bot-tracker");
+    const textarea = pane.querySelector(".bot-composer textarea");
+    const hist = pane.querySelector(".bot-history");
+    return {
+      isOverlay: pane.classList.contains("is-tracker-overlay"),
+      paneWidth: pane.getBoundingClientRect().width,
+      chatWidth: chat.getBoundingClientRect().width,
+      trackerWidth: tr.getBoundingClientRect().width,
+      textareaWidth: textarea.getBoundingClientRect().width,
+      textareaHeight: textarea.getBoundingClientRect().height,
+      docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      hostOverflow: (host?.scrollWidth ?? 0) - (host?.clientWidth ?? 0),
+      histOverflow: (hist?.scrollWidth ?? 0) - (hist?.clientWidth ?? 0),
+      hasResizer: !!pane.querySelector(".bot-sidebar-resizer"),
+      hasScrim: !!pane.querySelector(".bot-tracker-scrim"),
+    };
+  });
+  assert.equal(narrowSplitMetrics.isOverlay, true, "440px Bot pane must switch matters panel to overlay mode");
+  assert.equal(narrowSplitMetrics.hasResizer, false, "inline sidebar resizer must be hidden in overlay mode");
+  assert.equal(narrowSplitMetrics.hasScrim, true, "overlay mode must render dismiss scrim over left chat strip");
+  assert.ok(narrowSplitMetrics.chatWidth >= 380 && Math.abs(narrowSplitMetrics.chatWidth - beforeMatterChatBox.width) <= 1,
+    `opening matter in 440px pane must not squeeze Bot chat: before=${beforeMatterChatBox.width}, after=${JSON.stringify(narrowSplitMetrics)}`);
+  assert.ok(narrowSplitMetrics.textareaWidth >= 200 && narrowSplitMetrics.textareaHeight <= 42,
+    `composer input must remain wide and single-line: ${JSON.stringify(narrowSplitMetrics)}`);
+  assert.ok(narrowSplitMetrics.docOverflow <= 0 && narrowSplitMetrics.hostOverflow <= 1 && narrowSplitMetrics.histOverflow <= 1,
+    `zero horizontal overflow in narrow Bot pane: ${JSON.stringify(narrowSplitMetrics)}`);
+
+  // Clicking "回复任务" in overlay Matter Detail closes the drawer and uncovers the focused composer.
+  await activePane.locator('.bot-tracker button[aria-label="回复任务"]').click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "hidden" });
+  await activePane.locator(".bot-reply-banner").waitFor({ state: "visible" });
+  await page.keyboard.press("Escape");
+  await activePane.locator(".bot-reply-banner").waitFor({ state: "hidden" });
+
+  // Direct close from Matter Detail toolbar and scrim click dismissal in overlay mode.
+  await activePane.locator(".bot-matter-chip").first().click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await activePane.locator('.bot-tracker button[aria-label="收起事项栏"]').click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "hidden" });
+  await activePane.locator(".bot-matters-trigger").click();
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await activePane.locator(".bot-tracker-scrim").click({ position: { x: 16, y: 120 } });
+  await activePane.locator(".bot-tracker").waitFor({ state: "hidden" });
+
+  // Wide split window (1500px, default paneWidth): side-by-side layout, and large saved sidebarWidth (460px) is clamped so chat >= 380px.
+  await page.setViewportSize({ width: 1500, height: 840 });
+  await activePane.locator(".bot-split-resizer").dblclick();
+  await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts");
+    rt.setMattersOpen(true);
+  });
+  await activePane.locator(".bot-tracker").waitFor({ state: "visible" });
+  await layoutSettled();
+  const wideSplitMetrics = await activePane.evaluate(pane => {
+    const chat = pane.querySelector(".bot-chat-column").getBoundingClientRect();
+    const tr = pane.querySelector(".bot-tracker").getBoundingClientRect();
+    return {
+      isOverlay: pane.classList.contains("is-tracker-overlay"),
+      chatWidth: chat.width,
+      trackerWidth: tr.width,
+      sideBySide: tr.left >= chat.right - 2,
+    };
+  });
+  assert.equal(wideSplitMetrics.isOverlay, false, "wide split pane must keep side-by-side layout");
+  assert.equal(wideSplitMetrics.sideBySide, true, `wide split pane must place tracker to right of chat: ${JSON.stringify(wideSplitMetrics)}`);
+  assert.ok(wideSplitMetrics.chatWidth >= 380 && wideSplitMetrics.trackerWidth >= 232,
+    `saved 460px sidebarWidth must clamp to preserve >= 380px Bot chat: ${JSON.stringify(wideSplitMetrics)}`);
+
+  // Dragging .bot-sidebar-resizer far left must stop cleanly at chatWidth >= 380px.
+  const resizerBox = await activePane.locator(".bot-sidebar-resizer").boundingBox();
+  await page.mouse.move(resizerBox.x + resizerBox.width / 2, resizerBox.y + resizerBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(100, resizerBox.y + resizerBox.height / 2, { steps: 6 });
+  await page.mouse.up();
+  await layoutSettled();
+  const afterDragChatBox = await activePane.locator(".bot-chat-column").boundingBox();
+  assert.ok(afterDragChatBox && afterDragChatBox.width >= 379.5,
+    `dragging sidebar resizer must never compress Bot chat below 380px (got ${afterDragChatBox?.width})`);
+
+  // Continuous window scaling (1500 -> 860 -> 740 -> 1500) with split work session + matters open: zero overflow and automatic overlay/inline transitions.
+  for (const vw of [860, 740]) {
+    await page.setViewportSize({ width: vw, height: 820 });
+    await layoutSettled();
+    const scaled = await activePane.evaluate(pane => {
+      const host = pane.closest(".bot-panels-host");
+      const chat = pane.querySelector(".bot-chat-column");
+      const hist = pane.querySelector(".bot-history");
+      return {
+        isOverlay: pane.classList.contains("is-tracker-overlay"),
+        chatWidth: chat.getBoundingClientRect().width,
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        hostOverflow: (host?.scrollWidth ?? 0) - (host?.clientWidth ?? 0),
+        histOverflow: (hist?.scrollWidth ?? 0) - (hist?.clientWidth ?? 0),
+      };
+    });
+    assert.equal(scaled.isOverlay, true, `narrow desktop window ${vw}px in split mode must use overlay tracker`);
+    assert.ok(scaled.chatWidth >= 380, `Bot chat width at ${vw}px window must stay >= 380px (got ${scaled.chatWidth})`);
+    assert.ok(scaled.docOverflow <= 0 && scaled.hostOverflow <= 1 && scaled.histOverflow <= 1,
+      `zero horizontal overflow at ${vw}px window: ${JSON.stringify(scaled)}`);
+  }
+  await page.setViewportSize({ width: 1500, height: 840 });
+  await layoutSettled();
+  assert.equal(await activePane.evaluate(p => p.classList.contains("is-tracker-overlay")), false,
+    "widening window back to 1500px restores side-by-side inline matters layout");
+
+  // 9) Pending supplement card ("待补充") skip flow: skip without sending prompt, preserve question, resume chat, and reopen to supplement later.
+  const skipBotId = await page.evaluate(async () => {
+    const api = window.__TAURI_INTERNALS__, base = api.invoke;
+    const rt = await import("/src/bots/runtime.ts");
+    const skipBrains = new Map();
+    api.invoke = async (cmd, a = {}) => {
+      if (cmd === "create_thread" && a.botBrain) {
+        const t = await base(cmd, a);
+        skipBrains.set(t.id, t);
+        return structuredClone(t);
+      }
+      if (cmd === "get_thread" && skipBrains.has(a.threadId)) {
+        return structuredClone(skipBrains.get(a.threadId));
+      }
+      if (cmd === "send_prompt" && skipBrains.has(a.threadId)) {
+        const t = skipBrains.get(a.threadId);
+        const input = a.text.split("【用户消息】\n").at(-1);
+        const push = item => t.items.push({ id: t.items.length + 1, ...item });
+        push({ type: "user", text: a.text });
+        if (input === "在吗") {
+          push({ type: "assistant", text: "我在，随时继续。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        } else if (input.includes("排查滚轮抖动需输入")) {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "start", title: "排查滚轮抖动" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "continue", title: "排查滚轮抖动" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        }
+        return;
+      }
+      return base(cmd, a);
+    };
+    const bid = crypto.randomUUID();
+    await rt.createBot("跳过验证助手", bid);
+    rt.select(bid);
+    rt.setMattersOpen(true);
+    window.skipBotState = () => rt.bots().find(b => b.id === bid);
+    return bid;
+  });
+  const skipPane = page.locator(`.bot-panel[data-bot-pane="${skipBotId}"]`);
+  await skipPane.waitFor({ state: "visible" });
+  const skipHistory = skipPane.locator(".bot-history");
+  const skipTracker = skipPane.locator(".bot-tracker");
+  const skipBox = skipPane.getByLabel("Bot 消息", { exact: true });
+  await skipBox.fill("排查滚轮抖动需输入");
+  await skipBox.press("Enter");
+
+  const askBubble = skipHistory.locator('.bot-assistant[data-work-status="attention"]');
+  await askBubble.waitFor({ state: "visible" });
+  const askLineId = await askBubble.evaluate(el => el.closest("[data-line-id]")?.getAttribute("data-line-id") || "");
+  assert.ok(askLineId, "pending supplement card must have a data-line-id row");
+  const askRow = skipHistory.locator(`[data-line-id="${askLineId}"]`);
+  assert.match(await askBubble.innerText(), /待补充/);
+  assert.match(await askBubble.innerText(), /需要哪种格式？/);
+  await skipTracker.locator('.bot-track-row[data-work-status="attention"]').waitFor({ state: "visible" });
+  assert.equal(await skipPane.locator(".bot-nav-badge.is-waiting").count(), 1);
+
+  const askFormLoc = askRow.locator(".bot-ask-form");
+  const skipBtn = askFormLoc.getByRole("button", { name: "跳过", exact: true });
+  const submitBtn = askFormLoc.getByRole("button", { name: "发送回答", exact: true });
+  await skipBtn.waitFor({ state: "visible" });
+  assert.equal(await skipBtn.isEnabled(), true);
+  assert.equal(await submitBtn.isDisabled(), true);
+
+  const beforeSkipCounts = await page.evaluate(() => ({
+    prompts: window.calls.filter(c => c.cmd === "send_prompt").length,
+    userLines: window.skipBotState().lines.filter(l => l.role === "user").length,
+  }));
+
+  // Clicking "跳过" must NOT send any answer prompt or user line, marks card "已跳过", keeps original question, and clears waiting attention.
+  await skipBtn.click();
+  const skippedBubble = askRow.locator('.bot-assistant[data-work-status="skipped"]');
+  await skippedBubble.waitFor({ state: "visible" });
+  assert.match(await skippedBubble.innerText(), /已跳过/);
+  assert.match(await skippedBubble.innerText(), /需要哪种格式？/);
+  await askFormLoc.getByText("已跳过", { exact: true }).waitFor({ state: "visible" });
+  const reopenBtn = askFormLoc.getByRole("button", { name: "补充回答", exact: true });
+  await reopenBtn.waitFor({ state: "visible" });
+  assert.equal(await askFormLoc.locator("input").isDisabled(), true);
+  assert.equal(await askFormLoc.getByRole("button", { name: "跳过", exact: true }).count(), 0);
+  assert.equal(await askFormLoc.getByRole("button", { name: "发送回答", exact: true }).count(), 0);
+
+  const afterSkipCounts = await page.evaluate(() => ({
+    prompts: window.calls.filter(c => c.cmd === "send_prompt").length,
+    userLines: window.skipBotState().lines.filter(l => l.role === "user").length,
+    questionSkipped: window.skipBotState().tasks[0]?.questionSkipped,
+  }));
+  assert.equal(afterSkipCounts.prompts, beforeSkipCounts.prompts, "skipping must not send any prompt");
+  assert.equal(afterSkipCounts.userLines, beforeSkipCounts.userLines, "skipping must not append a user chat message");
+  assert.equal(afterSkipCounts.questionSkipped, true);
+  await skipTracker.locator('.bot-track-row[data-work-status="done"]').waitFor({ state: "visible" });
+  assert.equal(await skipPane.locator(".bot-nav-badge.is-waiting").count(), 0);
+
+  // Bot conversation continues normally without being stuck waiting on the skipped question.
+  await skipBox.fill("在吗");
+  await skipBox.press("Enter");
+  await skipHistory.getByText("我在，随时继续。", { exact: true }).waitFor({ state: "visible" });
+
+  // User can still reopen ("补充回答"), cancel ("取消补充"), or submit a supplement ("发送回答") later.
+  await reopenBtn.click();
+  assert.equal(await askFormLoc.locator("input").isEnabled(), true);
+  await askFormLoc.getByRole("button", { name: "取消补充", exact: true }).click();
+  assert.equal(await askFormLoc.locator("input").isDisabled(), true);
+  await askFormLoc.getByRole("button", { name: "补充回答", exact: true }).click();
+  await askFormLoc.locator("input").fill("改用 JSON 格式");
+  await askFormLoc.getByRole("button", { name: "发送回答", exact: true }).click();
+  await askFormLoc.getByText("✓ 已回复", { exact: true }).waitFor({ state: "visible" });
+  await page.waitForFunction(() => window.skipBotState().tasks.length === 2);
+  const supplementState = await page.evaluate(() => {
+    const st = window.skipBotState();
+    return {
+      answeredBy: st.tasks[0].answeredBy,
+      secondId: st.tasks[1].id,
+      questionSkipped: st.tasks[0].questionSkipped,
+      dispatchedText: st.tasks[1].dispatchedText,
+    };
+  });
+  assert.equal(supplementState.answeredBy, supplementState.secondId);
+  assert.equal(supplementState.questionSkipped, undefined);
+  assert.match(supplementState.dispatchedText, /改用 JSON 格式/);
+  console.log("PASS pending supplement card skip, preserve question, chat continuation, and reopen supplement");
+
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");
   console.log("PASS manual stop updates Bot matter immediately and stops listing cancelled task on subsequent turns");
   console.log("PASS wait-step chaining (A -> B -> C), failure blocking, cancel-wait, and markdown table layout");
   console.log("PASS bot open-state persistence and update-restart restore (open, closed, fresh, stale, marker override)");
+  console.log("PASS matters sidebar default-collapsed and last-choice inheritance across reopen, switch, task updates, and reload");
+  console.log("PASS narrow Bot pane & narrow window protect >= 380px Bot chat via right-edge overlay drawer and return to side-by-side on wide windows");
 } finally {store.close();await browser?.close();await server.close();}

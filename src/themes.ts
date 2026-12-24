@@ -1,7 +1,11 @@
 import { exclusiveNumberForToken } from "./exclusiveIdentity";
 
-const FATE_THEMES = ["fate-saber", "fate-archer", "fate-gilgamesh", "fate-assassin", "fate-lancer", "fate-kiritsugu"] as const;
+const FATE_THEMES = [
+  "fate-saber", "fate-archer", "fate-gilgamesh", "fate-assassin", "fate-lancer", "fate-kiritsugu",
+  "fate-jeanne", "fate-jeanne-alter",
+] as const;
 export type FateTheme = (typeof FATE_THEMES)[number];
+export const JEANNE_DUEL_LABEL = "Ruler/Avenger";
 
 /** 界面皮肤标识。新增皮肤在此统一注册，供 store / UI / 终端 / 看板复用。 */
 export type ThemePref =
@@ -151,10 +155,12 @@ export const THEMES: readonly ThemeMeta[] = [
   { id: "fate-assassin", mode: "dark", title: "Assassin · 佐佐木小次郎", eyebrow: "SASAKI KOJIRO", shortLabel: "Assassin" },
   { id: "fate-lancer", mode: "dark", title: "Lancer · 库丘林", eyebrow: "GÁE BOLG", shortLabel: "Lancer" },
   { id: "fate-kiritsugu", mode: "dark", title: "Master · 卫宫切嗣", eyebrow: "EMIYA KIRITSUGU", shortLabel: "Master" },
+  { id: "fate-jeanne", mode: "light", title: "Ruler · 贞德", eyebrow: "JEANNE D’ARC", shortLabel: "贞德" },
+  { id: "fate-jeanne-alter", mode: "dark", title: "Avenger · 黑贞德", eyebrow: "JEANNE D’ARC ALTER", shortLabel: "黑贞德" },
   { id: "shinjuku", mode: "dark", title: "算力回战 · 新宿决战", eyebrow: "SHINJUKU", shortLabel: "算力回战" },
 ];
 
-/** 外观页只选择系列。首页展示 themeIds，隐藏世界线仅通过变动率仪进入。 */
+/** 首页展示 themeIds。系列内的特殊切换（变动率仪、双贞德明暗）不再单列。 */
 export const THEME_SERIES: readonly ThemeSeries[] = [
   {
     id: "classic",
@@ -196,8 +202,9 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
   {
     id: "fate",
     title: "Fate/stay night",
-    note: "Saber · 双 Archer · Assassin · Lancer · Master",
-    themeIds: FATE_THEMES,
+    note: "Saber · 双 Archer · Assassin · Lancer · Master · 双贞德",
+    themeIds: FATE_THEMES.filter(id => id !== "fate-jeanne-alter"),
+    hiddenTheme: "fate-jeanne-alter",
   },
   {
     id: "shinjuku",

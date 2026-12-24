@@ -10,6 +10,47 @@ const submit = (bot, input, id) => {
   return bot.pending ? JSON.parse(bot.context.at(-1).content) : null;
 };
 
+test("a live correction can dispatch and persist before the worker responds", () => {
+  const bot = fresh();
+  bot.selected = "work";
+  bot.tasks.push({id:"work",title:"统计今日提交代码量",phase:"running"});
+  const first = submit(bot, "涉及到 Git 的操作，一般用 deepseek-v4.1-flash-1214 做", "switch");
+  assert.equal(bot.pending, "switch");
+  assert.equal(bot.lines.at(-1).preference, undefined);
+  assert.equal(first.memory[0].scope, "Git");
+  assert.equal(first.memory[0].value, "deepseek-v4.1-flash-1214");
+  const saved = structuredClone(bot);
+  assert.equal(saved.memory[0].source, "switch");
+  assert.equal(recall(saved, "查查看我今天一共提交了多少代码")[0].value, first.memory[0].value);
+  assert.deepEqual(recall(saved, "查看代码里的表单提交按钮"), []);
+  assert.deepEqual(recall(saved, "查看 GitHub 登录按钮"), []);
+  assert.equal(submit(saved, "以后 Git 操作默认用 Codex CLI"), null);
+  assert.equal(saved.memory.length, 1);
+  assert.equal(saved.memory[0].value, "Codex CLI");
+  assert.equal(saved.lines.at(-2).preference, true);
+  const row = saved.memory[0];
+  forget(saved, row.key, row.scope);
+  submit(saved, "涉及到git的操作，一般用deepseek-v4.1-flash-1214做");
+  assert.equal(saved.memory.length, 0);
+});
+
+test("operation defaults are scoped and cannot be inferred from a one-off request or quote", () => {
+  const bot = fresh();
+  bot.selected = "work";
+  bot.tasks.push({id:"work",title:"修复登录超时",phase:"running"});
+  for (const input of ["这次 Git 操作用 Codex", "git一般用codex吗？", "你为什么都用Codex",
+      "他说Git一般用Codex", "Git 一般不要用 Codex", "Git 默认用 Codex，帮我跑测试"]) {
+    submit(bot, input);
+    assert.equal(bot.memory.length, 0, input);
+  }
+  assert.equal(submit(bot, "涉及查询的任务，都用42T组做"), null);
+  assert.equal(recall(bot, "统计代码行数")[0].value, "42T组");
+  assert.deepEqual(recall(bot, "调整侧边栏布局"), []);
+  const off = fresh(false);
+  submit(off, "Git 操作一般用 Codex");
+  assert.deepEqual(off.memory, []);
+});
+
 test("local explicit memory commands preserve typed sources even with automatic capture off", () => {
   const a = fresh(false), b = fresh();
   for (const input of ["记住 [春季] 决定：发布渠道：官网", "记住 [秋季] 承诺：发布渠道：邮件", "记住 我住在广州", "记住 偏好：饮料：茶"]) {

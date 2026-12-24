@@ -345,6 +345,22 @@ export const IconOldSword = (p: P) =>
     </>,
     p,
   );
+export const IconSun = (p: P) =>
+  svg(
+    <>
+      <circle cx="12" cy="12" r="4.6" />
+      <path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.4 4.4l2 2m11.2 11.2 2 2m0-15.2-2 2M6.4 17.6l-2 2" />
+    </>,
+    p,
+  );
+export const IconMoon = (p: P) =>
+  svg(
+    <>
+      <path d="M10 3a9 9 0 1 0 11 11A9 9 0 0 1 10 3Z" />
+      <path d="M17 1l1 3 3 1-3 1-1 3-1-3-3-1 3-1Z" fill="currentColor" stroke="none" />
+    </>,
+    p,
+  );
 export const IconNanyuanMoon = (p: P) =>
   svg(
     <>

@@ -57,12 +57,23 @@ export function onSessionDraftChange(listener: DraftChangeListener): () => void 
   };
 }
 
-export function saveSessionDraft(threadId: string | null, text: string, images: PromptImage[], autoSend = false) {
+export function saveSessionDraft(
+  threadId: string | null,
+  text: string,
+  images: PromptImage[],
+  autoSend = false,
+  displayText?: string,
+) {
   if (!text && images.length === 0) {
     if (sessionDrafts.delete(threadId)) notifyDraftChange();
     return;
   }
-  sessionDrafts.set(threadId, { text, images: images.map((image) => ({ ...image })), ...(autoSend ? { autoSend } : {}) });
+  sessionDrafts.set(threadId, {
+    text,
+    images: images.map((image) => ({ ...image })),
+    ...(autoSend ? { autoSend } : {}),
+    ...(displayText ? { displayText } : {}),
+  });
   notifyDraftChange();
 }
 

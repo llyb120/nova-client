@@ -22,15 +22,17 @@ import {
   type TerminalKeyStep,
   type TerminalSendAttachments,
 } from "../agyTerminalPrompt";
-import { cliTurnsToGroups } from "../cliTurnsAdapter";
+import { cliTurnsToGroups, partitionCliTurnAsks } from "../cliTurnsAdapter";
 import { api } from "../ipc";
 import {
   prepareTerminalPromptWithDelegateBrief,
   resetBriefSentRevision,
 } from "../orchestrator";
+import { promptDisplayOf, rememberPromptDisplay } from "../promptDisplay";
 import { hasTerminalDraft } from "../promptDraft";
 import { resolveUserScrollStick } from "../scrollStick";
 import {
+  ensureModelOptions,
   modelChoices,
   parseStageInput,
   refreshAntigravityQuota,
@@ -54,6 +56,8 @@ import {
   releaseTerminalPromptQueue,
   removeTerminalQueuedPrompt,
   setTerminalQueueViewBusy,
+  switchAgyModel,
+  switchingAgyModel,
   terminalQueueDispatchingIds,
   terminalQueueFailedIds,
   terminalQueueHeldThreadIds,
@@ -77,8 +81,10 @@ import {
 import { isFateTheme, isSteinsTheme } from "../themes";
 import type { AgyAskBlock, AgySwarmState, AgyTurn, PromptImage } from "../types";
 import { terminalCliLabel } from "../utils";
+import { agyModelFromLabel } from "../agyModel";
 import { setWorkspaceLayout, workspaceLayout } from "../workspaceLayout";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
+import { SearchSelect } from "./SearchSelect";
 import { CodexQuotaBadge } from "./CodexQuotaBadge";
 import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
 import { SessionDelegateBar } from "./SessionDelegateBar";
@@ -652,14 +658,18 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     return Promise.allSettled(tasks).then(() => {});
   };
 
+  let turnsThreadId = untrack(() => props.threadId);
   createEffect(
     () => [props.threadId, cliConversationId(), isCliSession()] as const,
     ([tid, , cli]) => {
+      const switched = tid !== turnsThreadId;
+      turnsThreadId = tid;
       if (!cli) {
         setAgyTurns([]);
         setTurnsLoadedThreadId(null);
         return;
       }
+      if (switched) setAgyTurns([]);
       refreshCliTurns(tid);
     },
   );
@@ -743,8 +753,12 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         if (isRunningAgyPhase(next)) {
           setCompletedOnce(false);
           clearOptimisticTimers();
+          if (next === "reviewing" && prev !== "reviewing") {
+            void refreshCliTurns(tid, { silent: true });
+          }
         } else if (next === "idle" && isRunningAgyPhase(prev)) {
           setCompletedOnce(true);
+          void refreshCliTurns(tid, { silent: true });
           if (untrack(isAgySession)) {
             void refreshAntigravityQuota(false, untrack(agyAccountId));
           } else if (untrack(isCodexSession)) {
@@ -753,6 +767,9 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           scheduleOptimisticPrune(tid);
         } else if (next === "error") {
           setCompletedOnce(false);
+          if (prev !== "error") {
+            void refreshCliTurns(tid, { silent: true });
+          }
           if (isRunningAgyPhase(prev)) {
             holdTerminalPromptQueue(tid);
           }
@@ -906,6 +923,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   });
 
   const terminalReady = () => activeTerminalTab()?.status() === "running";
+  const composerReady = () => terminalReady() && !switchingAgyModel(props.threadId);
 
   createEffect(
     () =>
@@ -1146,15 +1164,19 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     }
   };
 
-  const handleSubmitAsk = (ask: AgyAskBlock, submissions: AgyAskSubmissionItem[]) =>
-    isCodexSession()
+  const handleSubmitAsk = (ask: AgyAskBlock, submissions: AgyAskSubmissionItem[]) => {
+    enableBottomFollow();
+    return isCodexSession()
       ? sendCodexAskAction(ask, () => api.submitCodexTerminalAsk(props.threadId, ask.id, submissions))
       : sendAskSteps(ask, buildAgyAskKeySteps(ask.questions, submissions));
+  };
 
-  const handleSkipAsk = (ask: AgyAskBlock) =>
-    isCodexSession()
+  const handleSkipAsk = (ask: AgyAskBlock) => {
+    enableBottomFollow();
+    return isCodexSession()
       ? sendCodexAskAction(ask, () => api.skipCodexTerminalAsk(props.threadId, ask.id))
       : sendAskSteps(ask, buildAgyAskSkipSteps(ask.questions.length));
+  };
 
   const handleFocusTerminal = () => {
     if (isCliSession()) {
@@ -1186,7 +1208,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     attachments?: TerminalSendAttachments,
   ): Promise<boolean> => {
     const tab = activeTerminalTab();
-    if (!tab) return false;
+    if (!tab || switchingAgyModel(props.threadId)) return false;
     tab.allowInitialAutoSend = false;
     const tid = props.threadId;
     if (isManagedCliMode() && !await waitForAgyStartupReady(tid, tab)) return false;
@@ -1284,6 +1306,10 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       }
     } else {
       preparedBrief?.commit();
+      if (preparedBrief?.injected) {
+        const userTyped = promptDisplayOf(payload) ?? promptDisplayOf(displayPrompt) ?? displayPrompt;
+        rememberPromptDisplay(outboundPayload, userTyped);
+      }
       if (supportsRichCli && shouldSubmit && isClearCmd) {
         resetBriefSentRevision(tid);
       }
@@ -1642,18 +1668,51 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       : [];
   });
 
-  // 轮次、进度或回复变化时保持吸底跟随（与普通聊天页一致）。
+  // 轮次、进度、提问卡片状态或回复实际变化时保持吸底跟随（仅同一会话内内容变化触发，切换会话或阶段转 idle 不重复强写 scrollTop）。
   createEffect(() => {
+    const tid = props.threadId;
     const groups = cliGroups();
+    const turns = displayedTurns();
+    const lastTurn = turns[turns.length - 1];
+    const asksSig = (lastTurn?.asks ?? []).map((a) => `${a.id}:${a.status}`).join(",");
     const last = groups[groups.length - 1];
-    void last?.body.length;
-    void agyPhase();
-  }, scheduleBottomPin);
+    const lastBody = last?.body[last.body.length - 1];
+    const lastTextLen = lastBody && "text" in lastBody ? (lastBody as { text: string }).text.length : 0;
+    const lastBodyId = lastBody?.id ?? -1;
+    const lastBodyStatus = lastBody && "status" in lastBody ? (lastBody.status ?? "") : "";
+    const preAskCount = last?.preAskBodyCount ?? -1;
+    return [
+      tid,
+      groups.length,
+      last?.body.length ?? 0,
+      last?.turn?.id ?? -1,
+      lastTextLen,
+      asksSig,
+      lastBodyId,
+      lastBodyStatus,
+      preAskCount,
+    ] as const;
+  }, (next, prev) => {
+    if (!prev || prev[0] !== next[0] || prev[1] === 0) return;
+    if (
+      next[1] === prev[1] &&
+      next[2] === prev[2] &&
+      next[3] === prev[3] &&
+      next[4] === prev[4] &&
+      next[5] === prev[5] &&
+      next[6] === prev[6] &&
+      next[7] === prev[7] &&
+      next[8] === prev[8]
+    ) {
+      return;
+    }
+    scheduleBottomPin();
+  });
 
   createEffect(
     () => props.threadId,
     () => {
-      enableBottomFollow();
+      setStickToBottom(true);
     },
   );
 
@@ -1763,6 +1822,24 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   const composerWaitingAsk = createMemo(
     () => !!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error",
   );
+  const modelLocked = () => !terminalReady() || isAgyStarting() || isComposerRunning()
+    || composerWaitingAsk() || agyPhase() === "reviewing" || !!currentQueuedPrompts().length
+    || switchingAgyModel(props.threadId);
+  const activeModelId = () => {
+    const label = agyLiveModelLabel();
+    if (!label) return agyModel() || "default";
+    return agyModelFromLabel(label, state.modelOptions.antigravity) || label;
+  };
+  const pickAgyModel = async (model: string) => {
+    const thread = props.threadId;
+    if (modelLocked() || !model) return;
+    try {
+      const label = await switchAgyModel(thread, model);
+      if (!disposedView && props.threadId === thread) setAgyLiveModelLabel(label);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
   const composerSupportsSteer = createMemo(
     () =>
       isActuallyRunning() &&
@@ -1832,7 +1909,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
               </Show>
               <div ref={chatBodyRef} class="chat-body">
                 <HtmlTranscript
-                  ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}
+                  ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); }}
                   threadId={props.threadId}
                   groups={cliGroups()}
                   permissions={[]}
@@ -1849,11 +1926,39 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                   }}
                   onBrowseDetail={cancelBottomFollow}
                   emptyHint={`在下方输入任务，${cliDisplayName()} 将在 ${cwdDisplay()} 中工作。`}
+                  renderTurnBeforeConclusion={(_group, idx) => {
+                    const beforeAsks = () => partitionCliTurnAsks(displayedTurns()[idx]).beforeConclusion;
+                    return (
+                      <Show when={beforeAsks().length > 0}>
+                        <div class="cli-turn-extras cli-turn-asks-before">
+                          <div class="terminal-agy-asks">
+                            <For each={beforeAsks()} keyed={(ask) => ask.id}>
+                              {(ask) => (
+                                <TerminalAgyAskCard
+                                  ask={ask()}
+                                  cliLabel={cliDisplayName()}
+                                  interactive={false}
+                                  submitting={threadScopedAskId(submittingAskKey()) === ask().id}
+                                  touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask().id}
+                                  terminalReady={terminalReady()}
+                                  agyPhase={agyPhase()}
+                                  onSubmit={handleSubmitAsk}
+                                  onSkip={handleSkipAsk}
+                                  onFocusTerminal={handleFocusTerminal}
+                                />
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+                    );
+                  }}
                   renderTurnExtras={(_group, idx) => {
                     const turn = () => displayedTurns()[idx];
                     const isLast = () => idx === displayedTurns().length - 1;
-                    const asks = () => turn()?.asks ?? [];
-                    const hasPendingAsk = () => asks().some((a) => a.status === "pending");
+                    const allAsks = () => turn()?.asks ?? [];
+                    const afterAsks = () => partitionCliTurnAsks(turn()).afterConclusion;
+                    const hasPendingAsk = () => allAsks().some((a) => a.status === "pending");
                     const showPendingStrip = () =>
                       !isMobileViewport() && !hasPendingAsk() &&
                       isLast() &&
@@ -1865,25 +1970,25 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                       agyPhase() === "error" &&
                       !(turn()?.responses?.length || turn()?.response);
                     return (
-                      <Show when={asks().length > 0 || showPendingStrip() || showErrorNote()}>
+                      <Show when={afterAsks().length > 0 || showPendingStrip() || showErrorNote()}>
                         <div class="cli-turn-extras">
-                          <Show when={asks().length > 0}>
+                          <Show when={afterAsks().length > 0}>
                             <div class="terminal-agy-asks">
-                              <For each={asks()}>
+                              <For each={afterAsks()} keyed={(ask) => ask.id}>
                                 {(ask) => (
                                   <TerminalAgyAskCard
-                                    ask={ask}
+                                    ask={ask()}
                                     cliLabel={cliDisplayName()}
                                     interactive={
                                       (isAgySession() || isCodexSession()) &&
-                                      ask.status === "pending" &&
-                                      activePendingAsk()?.id === ask.id &&
+                                      ask().status === "pending" &&
+                                      activePendingAsk()?.id === ask().id &&
                                       terminalReady() &&
                                       agyPhase() !== "idle" &&
                                       agyPhase() !== "error"
                                     }
-                                    submitting={threadScopedAskId(submittingAskKey()) === ask.id}
-                                    touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask.id}
+                                    submitting={threadScopedAskId(submittingAskKey()) === ask().id}
+                                    touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask().id}
                                     terminalReady={terminalReady()}
                                     agyPhase={agyPhase()}
                                     onSubmit={handleSubmitAsk}
@@ -1995,6 +2100,25 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                       <SessionDelegateBar threadId={props.threadId} />
                     </Show>
                     <Show when={isAgySession()}>
+                      <Show when={isAgyMode()}>
+                        <div class="terminal-agy-model-picker">
+                          <SearchSelect
+                            prefix={switchingAgyModel(props.threadId) ? "切换中" : "模型"}
+                            title={modelLocked() ? "请等待当前轮次结束后切换模型" : "切换当前反重力 CLI 会话的模型"}
+                            value={activeModelId()}
+                            fallbackLabel={agyLiveModelLabel() || agyModelLabel() || "CLI 默认"}
+                            options={modelChoices("antigravity").filter(m => !!m.value).map(m => ({
+                              value: m.value, label: m.name || m.value, title: m.value,
+                            }))}
+                            onOpen={() => void ensureModelOptions("antigravity")}
+                            onChange={model => void pickAgyModel(model)}
+                            disabled={modelLocked()}
+                            searchable
+                            wide
+                            portal
+                          />
+                        </div>
+                      </Show>
                       <TerminalAgyHandoffPicker
                         threadId={props.threadId}
                         currentAccountId={agyAccountId()}
@@ -2046,7 +2170,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                 autoFocus={composerAutoFocus()}
                 autoSendState={autoSendState()}
                 starting={isAgyStarting()}
-                terminalReady={terminalReady()}
+                terminalReady={composerReady()}
                 waitingAsk={composerWaitingAsk()}
                 running={isComposerRunning()}
                 supportsSteer={composerSupportsSteer()}

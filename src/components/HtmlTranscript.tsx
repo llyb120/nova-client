@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, flush, onCleanup, onSettled, untrack } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, flush, onCleanup, onSettled, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { optimisticHandoffs, toggleExpanded, traceThreadSwitchLayoutDone } from "../store";
 import { promptDisplayOf } from "../promptDisplay";
@@ -43,6 +43,7 @@ interface HtmlTranscriptProps {
   loadItems?: (ids: number[]) => Promise<void>;
   historyPager?: { busy: boolean; failed: boolean; load: () => void };
   onBrowseDetail?: () => void;
+  renderTurnBeforeConclusion?: (group: Group, index: number) => JSX.Element;
   renderTurnExtras?: (group: Group, index: number) => JSX.Element;
   ref?: (handle: HtmlTranscriptHandle) => void;
 }
@@ -76,6 +77,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   let observer: ResizeObserver | undefined;
   let width = 0;
   let viewHeight = 0;
+  let viewFloatHeight = 0;
   let windowStart = 0, windowEnd = 0;
   let pinsChanged = true;
   let keepBottom = true;
@@ -112,27 +114,38 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     // Even an unchanged scrollTop write can cancel native trackpad momentum in WebKit.
     if (Math.abs(before - next) > .5) host.scrollTop = next;
     const after = host.scrollTop;
-    if (after !== before || after !== lastTop) expectedTop = lastTop = after;
+    // Only record expectedTop when scrollTop actually moved and will emit a browser scroll event;
+    // otherwise a stale expectedTop or overwritten lastTop can swallow an in-flight user scroll.
+    if (after !== before) expectedTop = lastTop = after;
     lastScrollHeight = sh;
     lastClientHeight = ch;
   }
+
+  const isAtCachedBottom = (top: number, sh: number, ch: number) =>
+    bottomTop >= 0 && Math.abs(top - bottomTop) <= 0.01 && sh === bottomScrollHeight && ch === bottomClientHeight;
 
   function pinToBottom(force = false) {
     const sh = host.scrollHeight;
     const ch = host.clientHeight;
     const max = Math.max(0, sh - ch);
-    if (host.scrollTop === bottomTop && sh === bottomScrollHeight && ch === bottomClientHeight) {
+    if (max <= 0) {
+      bottomTop = 0;
+      bottomScrollHeight = sh;
+      bottomClientHeight = ch;
       if (host.scrollTop !== lastTop) expectedTop = lastTop = host.scrollTop;
       lastScrollHeight = sh;
       lastClientHeight = ch;
       return;
     }
+    if (isAtCachedBottom(host.scrollTop, sh, ch)) {
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
+      return;
+    }
     // At non-integer DPI (e.g. Windows 125%/150%/175%) with a fractional viewport height,
-    // integer `scrollHeight - clientHeight` can sit ~0.6–1px above the browser's true
-    // physical-pixel bottom. Clamping to integer `max` pulls scrollTop back up when already
-    // at the bottom, causing every subsequent downward wheel notch to twitch in a loop.
-    if (!force && max - host.scrollTop <= 1) {
-      if (host.scrollTop !== lastTop) expectedTop = lastTop = host.scrollTop;
+    // integer `scrollHeight - clientHeight` can differ from the browser's true physical-pixel
+    // bottom by up to ~1.5px. Do not force a scrollTop write when already within bottom tolerance.
+    if (!force && max - host.scrollTop <= 2) {
       lastScrollHeight = sh;
       lastClientHeight = ch;
       return;
@@ -145,7 +158,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     bottomClientHeight = ch;
     lastScrollHeight = sh;
     lastClientHeight = ch;
-    if (after !== before || after !== lastTop) expectedTop = lastTop = after;
+    if (after !== before) expectedTop = lastTop = after;
   }
 
   function updateWindow(top: number, force = false) {
@@ -456,9 +469,17 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     } else {
       const { process } = splitTurnBody(group.body, !!group.turn);
       if (group.turn && process.some(it => it.id === itemId)) toggleExpanded(`turn-${group.turn.id}`, true, props.threadId);
-      for (const segment of processSegments(process)) {
-        if (segment.type === "process" && segment.items.some(it => it.id === itemId)) {
-          toggleExpanded(`process-${segment.id}`, true, props.threadId);
+      const segmentPools = typeof group.preAskBodyCount === "number"
+        ? [
+            splitTurnBody(group.body.slice(0, group.preAskBodyCount), true).process,
+            splitTurnBody(group.body.slice(group.preAskBodyCount), !!group.turn).process,
+          ]
+        : [process];
+      for (const pool of segmentPools) {
+        for (const segment of processSegments(pool)) {
+          if (segment.type === "process" && segment.items.some(it => it.id === itemId)) {
+            toggleExpanded(`process-${segment.id}`, true, props.threadId);
+          }
         }
       }
       const item = group.body.find(it => it.id === itemId);
@@ -478,8 +499,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     // to the new max; that is browser clamping, not a user upward scroll.
     const unchanged = Math.abs(top - lastTop) <= 0.01;
     const clamped =
-      (expectedTop !== undefined && top < expectedTop && max - top <= 1.5)
-      || (keepBottom && (sh < lastScrollHeight || ch > lastClientHeight) && top < lastTop && max - top <= 1.5);
+      (expectedTop !== undefined && top < expectedTop && max - top <= 2)
+      || (keepBottom && (sh < lastScrollHeight || ch > lastClientHeight) && top < lastTop && max - top <= 2);
     const user = !unchanged && !clamped && (expectedTop === undefined || Math.abs(top - expectedTop) > 1);
     expectedTop = undefined;
     // Programmatic writes already notified/scheduled their own pass. Native echo
@@ -513,7 +534,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         if (!disposed) updateWindow(host.scrollTop);
       });
     }
-    if ((keepBottom && max - top > 1) || unmeasured.size || measurements.size || match) schedule();
+    if (unmeasured.size || measurements.size || match) schedule();
   }
 
   function browseDetail(event: MouseEvent) {
@@ -539,6 +560,22 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   };
 
   const groupId = (group?: Group) => group?.user?.id ?? group?.body[0]?.id ?? group?.turn?.id;
+  const sameGroupContent = (a: Group, b: Group): boolean => {
+    if (a.preAskBodyCount !== b.preAskBodyCount) return false;
+    if (a.user?.id !== b.user?.id || a.user?.text !== b.user?.text
+      || (a.user?.images?.length ?? 0) !== (b.user?.images?.length ?? 0)) return false;
+    if (a.turn?.id !== b.turn?.id || a.turn?.actualModel !== b.turn?.actualModel
+      || a.turn?.stopReason !== b.turn?.stopReason) return false;
+    if (a.body.length !== b.body.length) return false;
+    for (let i = 0; i < a.body.length; i++) {
+      const x = a.body[i], y = b.body[i];
+      if (x === y) continue;
+      if (x.id !== y.id || x.type !== y.type || !!x.deferred !== !!y.deferred) return false;
+      if ("text" in x && "text" in y && x.text !== y.text) return false;
+      if (x.type === "tool" && y.type === "tool" && (x.status !== y.status || x.title !== y.title)) return false;
+    }
+    return true;
+  };
   const rememberPosition = () => {
     const positions = props.positions;
     if (!positions || !threadId || !previous.length || props.preview) return;
@@ -554,6 +591,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   createEffect(() => [props.groups, props.threadId] as const, ([groups, id]) => {
     const handoff = !!id && !!threadId && optimisticHandoffs.get(id) === threadId;
     const firstContent = (id !== threadId && !handoff) || (!previous.length && groups.length > 0);
+    const prevTotal = heights.total;
     if (id !== threadId && !handoff) {
       rememberPosition();
       heights.reset(groups.length, 240);
@@ -601,13 +639,14 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       for (let i = 0; i < groups.length && !prepended; i++) {
         const old = previous[i], next = groups[i];
         // Keep a growing turn's measured height; replacing history/preview invalidates only changed rows.
-        if (old && old !== next && (old.user?.id !== next.user?.id || old.turn || next.turn)) {
+        if (old && old !== next && !sameGroupContent(old, next) && (old.user?.id !== next.user?.id || old.turn || next.turn)) {
           if (rows.has(i)) unmeasured.add(i);
-          else heights.set(i, 240);
+          else heights.invalidate(i);
         }
       }
-      bottomDirty = true;
+      if (heights.total !== prevTotal) bottomDirty = true;
     }
+    const totalChanged = heights.total !== prevTotal;
     previous = groups;
     threadId = id;
     setRevision(value => value + 1);
@@ -622,7 +661,10 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           readingAnchor = saved;
           setTop(offset(saved.index) + saved.inset);
         }
-        if (keepBottom) pinToBottom(true);
+        // Only force-pin synchronously when switching/loading first content or when known height
+        // already changed; in-place streaming updates wait for RO/layout to measure the real new height
+        // instead of writing a redundant scrollTop against the unchanged pre-measure scrollHeight.
+        if (keepBottom) pinToBottom(firstContent || totalChanged);
         else if (readingAnchor) setTop(offset(readingAnchor.index) + readingAnchor.inset);
         updateWindow(host.scrollTop, firstContent);
         const pending = match;
@@ -638,6 +680,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   onSettled(() => {
     observer = new ResizeObserver(entries => {
       let viewportChanged = false;
+      let hostResized = false;
       for (const entry of entries) {
         const index = rowIndices.get(entry.target);
         if (index !== undefined) {
@@ -646,17 +689,23 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           if (height > 0 && height !== heights.get(index)) measurements.set(index, height);
           unmeasured.delete(index);
         } else if (entry.target === host) {
-          bottomTop = -1;
+          hostResized = true;
           const next = host.clientHeight;
+          const nextFloat = entry.contentRect.height;
           viewportChanged = next !== viewHeight;
+          const floatChanged = Math.abs(nextFloat - viewFloatHeight) > 0.01;
           viewHeight = next;
+          viewFloatHeight = nextFloat;
+          if (viewportChanged || floatChanged) bottomTop = -1;
           if (viewportChanged) bottomDirty = true;
           const gutter = `${host.offsetWidth - host.clientWidth}px`;
           if (host.style.getPropertyValue("--transcript-gutter") !== gutter) host.style.setProperty("--transcript-gutter", gutter);
         }
       }
       // 手机切到另一分屏时隐藏列的宽高都变为 0，不能用零高覆写已测量的历史轮次。
-      if (entries.some(entry => entry.target === space) && space.clientWidth > 0 && Math.abs(width - space.clientWidth) >= 1) {
+      // 只在 host 尺寸变化（含滚动条或容器断点变化）时检查 space.clientWidth，不把 space 挂进
+      // 同一个 ResizeObserver，避免行高变化调用 layout() 改写 space.style.height 反复触发 RO loop。
+      if (hostResized && space.clientWidth > 0 && Math.abs(width - space.clientWidth) >= 1) {
         const anchor = at(host.scrollTop + 32);
         const inset = host.scrollTop - offset(anchor);
         width = space.clientWidth;
@@ -685,10 +734,10 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     host.style.setProperty("--transcript-gutter", `${host.offsetWidth - host.clientWidth}px`);
     width = space.clientWidth;
     viewHeight = host.clientHeight;
+    viewFloatHeight = host.getBoundingClientRect().height;
     lastScrollHeight = host.scrollHeight;
     lastClientHeight = host.clientHeight;
     observer.observe(host);
-    observer.observe(space);
     for (const row of rows.values()) observer.observe(row);
     const hasOffscreenIndex = (index: number | null) =>
       index !== null && (index < windowStart || index >= windowEnd);
@@ -727,9 +776,28 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const markdownAnchor = (event: Event) => {
       const delta = (event as CustomEvent<{ delta: number }>).detail?.delta;
       event.preventDefault();
-      if (Number.isFinite(delta) && !keepBottom && jump === null && !match?.pending) {
-        setTop(host.scrollTop + delta);
-        readingAnchor = detailAnchor = null;
+      const idx = rowIndex(event.target as Node | null);
+      if (jump === null && !match?.pending) {
+        let heightChanged = false;
+        if (idx !== null) {
+          const row = rows.get(idx);
+          const nextHeight = row ? rowHeight(row) : 0;
+          if (nextHeight > 0) heightChanged = heights.set(idx, nextHeight);
+          unmeasured.delete(idx);
+          measurements.delete(idx);
+          if (heightChanged) {
+            if (space) space.style.height = `${heights.total + TOP + BOTTOM}px`;
+            setRevision(value => value + 1);
+          }
+        }
+        if (keepBottom) {
+          if (heightChanged) bottomDirty = true;
+          pinToBottom(heightChanged || bottomDirty);
+          bottomDirty = false;
+        } else if (Number.isFinite(delta)) {
+          setTop(host.scrollTop + delta);
+          readingAnchor = detailAnchor = null;
+        }
       }
       schedule();
     };
@@ -744,7 +812,26 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     host.addEventListener("click", browseDetail, true);
     host.addEventListener("markdown-anchor", markdownAnchor);
     props.ref?.({
-      scrollToBottom() { keepBottom = true; bottomDirty = true; jump = null; detailAnchor = readingAnchor = null; releaseSearch(); pinToBottom(true); updateWindow(host.scrollTop); schedule(); },
+      scrollToBottom() {
+        const alreadyPinned = keepBottom && jump === null && !detailAnchor && !readingAnchor && !searchPinned;
+        keepBottom = true;
+        jump = null;
+        detailAnchor = readingAnchor = null;
+        releaseSearch();
+        const sh = host.scrollHeight, ch = host.clientHeight;
+        const max = Math.max(0, sh - ch);
+        if (
+          alreadyPinned &&
+          (isAtCachedBottom(host.scrollTop, sh, ch) ||
+            (sh === lastScrollHeight && ch === lastClientHeight && max - host.scrollTop <= 2))
+        ) {
+          return;
+        }
+        bottomDirty = true;
+        pinToBottom(true);
+        updateWindow(host.scrollTop);
+        if (unmeasured.size || measurements.size || match) schedule();
+      },
       scrollToGroup,
       revealMatch,
       scrollBy(delta) {
@@ -815,14 +902,29 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       measurements.delete(rowProps.index);
       observer?.unobserve(element);
     });
+    const rowGroup = createMemo(() => props.groups[rowProps.index]);
+    const hasGroup = createMemo(() => !!rowGroup());
+    // Instantiate extra slots once per mounted row so props.groups snapshot updates don't
+    // tear down and remount interactive CLI ask cards or bottom pending bars on every push.
+    const beforeConclusion = createMemo(() => {
+      const render = props.renderTurnBeforeConclusion;
+      if (!render || !hasGroup()) return undefined;
+      return untrack(() => render(rowGroup()!, rowProps.index));
+    });
+    const extra = createMemo(() => {
+      const render = props.renderTurnExtras;
+      if (!render || !hasGroup()) return undefined;
+      return untrack(() => render(rowGroup()!, rowProps.index));
+    });
     return <div ref={element} class="html-transcript-row" data-group-index={rowProps.index}
       style={{ transform: `translateY(${(revision(), offset(rowProps.index))}px)` }}>
-      <Show when={props.groups[rowProps.index]}>
-        <HtmlTurn group={props.groups[rowProps.index]} latest={rowProps.index === props.groups.length - 1} running={props.running} readOnly={props.readOnly}
+      <Show when={hasGroup()}>
+        <HtmlTurn group={rowGroup()!} latest={rowProps.index === props.groups.length - 1} running={props.running} readOnly={props.readOnly}
           preview={props.preview} threadId={props.threadId} loadItems={loadRowItems}
           onHistoryLoadSettled={notifyGate}
           onReturnToCurrent={props.onReturnToCurrent}
-          extra={props.renderTurnExtras?.(props.groups[rowProps.index], rowProps.index)}
+          beforeConclusion={beforeConclusion()}
+          extra={extra()}
           onBrowseDetail={() => { if (keepBottom) return; keepBottom = false; props.onBrowseDetail?.(); schedule(); }} />
       </Show>
     </div>;

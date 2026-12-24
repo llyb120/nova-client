@@ -64,6 +64,34 @@
   min-height: 76px;
   max-height: calc(var(--app-height, 100dvh) * .32);
 }
+/* Shrink the project/model labels before wrapping the send button. Let
+   extra rows (accounts, quotas and active delegation) keep their own space. */
+:root[data-mobile] .home .home-composer .composer-bar:not(:has(
+  > :not(.proj-picker, .sel, .composer-actions), .sdb-active-strip, .vega-trigger
+)) {
+  flex-wrap: nowrap;
+  padding-top: 7px;
+  gap: 5px;
+}
+:root[data-mobile] .home .home-composer .composer-actions { gap: 3px; }
+:root[data-mobile] .home .home-composer .composer-btn { width: 42px; height: 42px; }
+:root[data-mobile] .home .home-composer :is(.pill, .sdb-trigger) { min-height: 40px; }
+:root[data-mobile] :is(.home-composer, .chat-foot) .image-strip {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding-bottom: 6px;
+}
+:root[data-mobile] :is(.home-composer, .chat-foot) .image-chip { flex: none; }
+:root[data-mobile] :is(.home-composer, .chat-foot) .image-remove { width: 28px; height: 28px; }
+@container home-actions (width < 475px) {
+  :root[data-mobile] .home .home-composer .sdb-trigger { width: 40px; }
+  :root[data-mobile] .home .home-composer .composer-bar > :is(.sel.wide, .proj-picker) {
+    flex: 1 1 0;
+    min-width: 52px;
+  }
+  :root[data-mobile] .home .home-composer .pill-prefix { position: absolute; clip-path: inset(50%); }
+}
 :root[data-mobile="1"] .recent {
   overflow: visible;
 }
@@ -246,10 +274,65 @@
   min-height: 44px;
   font-size: 14px;
 }
+.mobile-bar > button:not(.mobile-current) { flex: none; }
 .mobile-bar button:active, .mobile-host:active { background: var(--bg-hover); }
+.mobile-bar .mobile-bot-btn {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.mobile-bar .mobile-bot-btn.is-active {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-light));
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg-panel));
+}
+.mobile-bot-avatar {
+  position: relative;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--on-accent, #fff);
+  background: var(--accent);
+  box-shadow: 0 1px 2px #0002;
+  user-select: none;
+}
+.mobile-bot-avatar.is-empty {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  box-shadow: none;
+}
+.mobile-bot-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 7px;
+  height: 7px;
+  box-sizing: content-box;
+  border-radius: 50%;
+  border: 1.5px solid var(--bg-panel);
+}
+.mobile-bot-dot.is-running { background: var(--accent); }
+.mobile-bot-dot.is-attention { background: var(--amber, var(--yellow, #e07a16)); }
 .mobile-bar .mobile-current {
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 0%;
+  min-width: 44px;
+  overflow: hidden;
   align-items: flex-start;
   flex-direction: column;
   padding-inline: 6px;
@@ -259,10 +342,12 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   max-width: 100%;
 }
 .mobile-title svg { flex: none; color: var(--text-muted); }
 .mobile-current strong, .mobile-host span, .mobile-current small {
+  min-width: 0;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -565,8 +650,65 @@
 }
 .mobile-stage-trigger span { color: var(--text-muted); font-size: 11px; }
 @media (max-width: 380px) {
-  .mobile-bar:has(.mobile-stage-trigger) { padding-inline: 2px; }
-  .mobile-bar:has(.mobile-stage-trigger) button { min-width: 38px; padding-inline: 3px; }
+  .mobile-bar:has(.mobile-stage-trigger, .mobile-bot-btn) { padding-inline: 3px; }
+  .mobile-bar:has(.mobile-stage-trigger, .mobile-bot-btn) > button:not(.mobile-bot-btn):not(.mobile-current) {
+    min-width: 36px;
+    padding-inline: 3px;
+  }
+  .mobile-bar .mobile-bot-btn {
+    width: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+  }
+}
+.mobile-bot-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mobile-bot-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 50px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.mobile-bot-option:active { background: var(--bg-hover); }
+.mobile-bot-option.active {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.mobile-bot-option > svg { flex: none; color: var(--accent); }
+.mobile-bot-option-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mobile-bot-option-body strong,
+.mobile-bot-option-body small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mobile-bot-option-body strong { font-size: 14px; font-weight: 560; }
+.mobile-bot-option-body small { font-size: 12px; color: var(--text-muted); }
+.mobile-bot-option.active .mobile-bot-option-body small { color: var(--accent); }
+.mobile-bot-sheet-actions {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .mobile-chat-backdrop {
   position: fixed;
@@ -660,6 +802,7 @@
 :root[data-mobile] .chat .fate-banner strong { display: none; }
 :root[data-mobile] .chat .fate-banner small { font-size: 10px; letter-spacing: .09em; }
 :root[data-mobile] .chat .fate-banner button { top: 5px; right: 9px; min-height: 38px; }
+:root[data-mobile][data-short-viewport] .chat .fate-banner { display: none; }
 :root[data-mobile][data-theme^="fate-"] .chat-primary .html-turn > .ht-assistant {
   padding: 26px 0 4px 12px;
   background: var(--reply-trim) 38px 12px / 76% 1px no-repeat;

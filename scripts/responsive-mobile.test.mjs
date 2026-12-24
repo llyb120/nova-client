@@ -10,6 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { checkJeanneBattle } from "./jeanne-battle.mjs";
 import { attachWsStream, createStarlinkRelayServer } from "./starlink-web-server.mjs";
 
 const distDir = path.resolve("dist");
@@ -1107,7 +1108,8 @@ async function testMobileHistory(page) {
   assert.equal(await input.inputValue(), "乙的草稿");
   await select(b); // selecting the same tab closes the list, without another detail entry
   await page.waitForFunction(() => !history.state?.novaMobile?.layer);
-  await btn("返回上一页").tap();
+  assert.equal(await btn("返回上一页").count(), 0, "mobile top bar must not render a back button");
+  await page.goBack();
   await active(a);
   await select(b);
   await select(c);
@@ -1343,18 +1345,39 @@ async function testPairedBot(page) {
   assert.ok(!actions().includes("memory"));
   const draft = page.getByLabel("Bot 消息");
   await draft.fill("临时私人草稿");
-  const choose = page.getByLabel("选择 Bot", {exact:true});
-  await choose.selectOption("second-bot");
+  const topBotBtn = page.locator(".mobile-bar .mobile-bot-btn");
+  const expectTopBotIcon = async (botName, expectedPrefix = "切换 Bot（当前：") => {
+    assert.equal(await topBotBtn.locator(".mobile-bot-name").count(), 0, "top-left Bot button must be icon-only without name text");
+    assert.equal((await topBotBtn.innerText()).trim(), Array.from(botName)[0]);
+    const label = await topBotBtn.getAttribute("aria-label");
+    assert.ok(label?.startsWith(expectedPrefix + botName), `unexpected aria-label: ${label}`);
+    assert.equal(await topBotBtn.getAttribute("title"), label);
+    const box = await topBotBtn.boundingBox();
+    assert.ok(box && box.width >= 40 && box.height >= 40, `touch target must be >= 40x40, got ${box?.width}x${box?.height}`);
+  };
+  const switchBotFromTop = async (botName) => {
+    await topBotBtn.tap();
+    await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: botName }).tap();
+  };
+  await expectTopBotIcon("配对助手");
+  await switchBotFromTop("第二助手");
   await page.locator(".bot-history").getByText("第二段聊天").waitFor();
+  await expectTopBotIcon("第二助手");
   assert.equal(await draft.inputValue(),"");
-  await choose.selectOption("host-bot");
+  await switchBotFromTop("配对助手");
   await page.locator(".bot-history").getByText("目标机历史").waitFor();
+  await expectTopBotIcon("配对助手");
   assert.equal(await draft.inputValue(),"临时私人草稿");
   const rect = await page.locator(".bot-panel").boundingBox();
   assert.equal(rect.width, page.viewportSize().width);
   await button("记忆").tap();
   await page.locator(".bot-form section").getByText("测试地区").waitFor();
   assert.ok(actions().includes("memory"));
+  await page.goBack();
+  await page.locator(".bot-tracker").waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".bot-panel").isVisible(), true, "Back inside Bot drawer returns to Bot chat first");
+  await button("记忆").tap();
+  await page.locator(".bot-form section").getByText("测试地区").waitFor();
   await button("返回聊天").tap();
   windowTabs = {...windowTabs,revision:2};
   invalidateWindowTabs();
@@ -1472,7 +1495,25 @@ async function testBotSidebarAndRecovery(page) {
   const chat = page.locator(".bot-history");
   const menu = () => button("打开导航").tap();
   const dismissMenu = () => button("收起导航").tap({ position: { x: page.viewportSize().width - 10, y: 100 } });
-  const choose = page.getByLabel("选择 Bot", { exact: true });
+  const topBotBtn = page.locator(".mobile-bar .mobile-bot-btn");
+  const expectTopBotIcon = async (botName, inPanel = true) => {
+    const prefix = inPanel ? `切换 Bot（当前：${botName}` : `进入最近 Bot：${botName}`;
+    await page.waitForFunction(
+      ([expectedGlyph, expectedPrefix]) => {
+        const el = document.querySelector(".mobile-bar .mobile-bot-btn");
+        return !!el
+          && !el.querySelector(".mobile-bot-name")
+          && el.innerText.trim() === expectedGlyph
+          && (el.getAttribute("aria-label") || "").startsWith(expectedPrefix)
+          && el.getAttribute("title") === el.getAttribute("aria-label");
+      },
+      [Array.from(botName)[0], prefix],
+    );
+  };
+  const switchBotFromTop = async (botName) => {
+    await topBotBtn.tap();
+    await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: botName }).tap();
+  };
   const count = calls.length;
   const actions = (kind, session) => calls.slice(count).filter(([cmd, p]) =>
     cmd === "host_bot_request" && p.action.kind === kind && (!session || p.session === session));
@@ -1514,8 +1555,9 @@ async function testBotSidebarAndRecovery(page) {
     };
     await button("选择 目标机助手").tap();
     await until(() => releaseOld);
-    await choose.selectOption("second-bot");
+    await switchBotFromTop("第二台位");
     await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+    await expectTopBotIcon("第二台位", true);
     releaseOld();
     holdBotReply = undefined;
     const afterSwitch = actions("read").length;
@@ -1524,7 +1566,62 @@ async function testBotSidebarAndRecovery(page) {
     assert.equal(await chat.getByText("目标机独有对话", { exact: true }).count(), 0);
     assert.ok(actions("read").length - afterSwitch <= 3, "stable selection must reuse detail, not restart reads");
 
+    // Exiting Bot mode retains the last-used Bot icon at top-left; long-press shows hint without opening, tap re-enters directly.
     await button("退出 Bot 模式").tap();
+    await expectTopBotIcon("第二台位", false);
+    assert.equal(await page.locator('.mobile-bar button[aria-label="返回上一页"]').count(), 0);
+    await topBotBtn.evaluate(el => {
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", clientX: 20, clientY: 20 }));
+    });
+    await page.locator(".app-toast").filter({ hasText: "进入最近 Bot：第二台位" }).waitFor();
+    await topBotBtn.evaluate(el => {
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "touch", clientX: 20, clientY: 20 }));
+      el.click();
+    });
+    assert.equal(await panes.count(), 0, "long-press hint must not navigate into Bot session");
+    await topBotBtn.tap();
+    await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
+    // System / browser Back exits Bot overlay cleanly back to the underlying session without dead-ends.
+    await page.waitForFunction(() => history.state?.novaMobile?.layer === true);
+    await page.goBack();
+    await panes.waitFor({ state: "hidden" });
+    await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+    await expectTopBotIcon("第二台位", false);
+
+    // Reloading the page restores the persisted last-used Bot ("第二台位") icon at top-left; 320px keeps >=40x40 hit box, vertical centering and non-squeezed title.
+    await page.setViewportSize({ width: 320, height: 780 });
+    await page.reload();
+    await expectTopBotIcon("第二台位", false);
+    const barMetrics = await page.evaluate(() => {
+      const bar = document.querySelector(".mobile-bar");
+      const botBtn = bar.querySelector(".mobile-bot-btn");
+      const avatar = botBtn.querySelector(".mobile-bot-avatar");
+      const navBtn = bar.querySelector('button[aria-label="打开导航"]');
+      const currentTitle = bar.querySelector(".mobile-current");
+      const titleStrong = currentTitle.querySelector("strong");
+      const barRect = bar.getBoundingClientRect();
+      const btnRect = botBtn.getBoundingClientRect();
+      const avatarRect = avatar.getBoundingClientRect();
+      const navRect = navBtn.getBoundingClientRect();
+      const currentRect = currentTitle.getBoundingClientRect();
+      return {
+        overflow: document.documentElement.scrollWidth > innerWidth,
+        btnWidth: btnRect.width,
+        btnHeight: btnRect.height,
+        centerDelta: Math.abs((avatarRect.top + avatarRect.height / 2) - (navRect.top + navRect.height / 2)),
+        barHeight: barRect.height,
+        currentWidth: currentRect.width,
+        titleWhiteSpace: getComputedStyle(titleStrong).whiteSpace,
+      };
+    });
+    assert.equal(barMetrics.overflow, false, "320px mobile bar must not overflow");
+    assert.ok(barMetrics.btnWidth >= 40 && barMetrics.btnHeight >= 40, `320px Bot hit area must stay >=40x40, got ${barMetrics.btnWidth}x${barMetrics.btnHeight}`);
+    assert.ok(barMetrics.centerDelta <= 1, `Bot icon must be vertically centered with mobile bar actions, delta=${barMetrics.centerDelta}`);
+    assert.ok(barMetrics.barHeight <= 60, `320px mobile bar must stay single-line without wrapping, height=${barMetrics.barHeight}`);
+    assert.ok(barMetrics.currentWidth >= 90, `320px session title must not be squeezed, width=${barMetrics.currentWidth}`);
+    assert.equal(barMetrics.titleWhiteSpace, "nowrap");
+    await page.setViewportSize({ width: 390, height: 844 });
+
     const stopped = actions("read").length;
     legacyBots.push({ id: "new-on-host", name: "电脑新 Bot", body: "电脑正文" });
     await menu();
@@ -1532,9 +1629,10 @@ async function testBotSidebarAndRecovery(page) {
     assert.equal(actions("read").length, stopped, "closed panel must not poll details");
     await button("选择 电脑新 Bot").tap();
     await chat.getByText("电脑正文", { exact: true }).waitFor();
+    await expectTopBotIcon("电脑新 Bot", true);
 
     rejectedBotRead = "second-bot";
-    await choose.selectOption("second-bot");
+    await switchBotFromTop("第二台位");
     const error = panes.getByRole("alert");
     await error.getByText(/无法读取目标机 Bot/).waitFor();
     assert.equal(await panes.locator(".bot-loading").count(), 0);
@@ -1545,10 +1643,12 @@ async function testBotSidebarAndRecovery(page) {
     await error.getByRole("button", { name: "重试" }).tap();
     await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
 
-    await button("创建 Bot").tap();
+    await topBotBtn.tap();
+    await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: "创建个人 Bot" }).tap();
     await page.getByLabel("Bot 名称", { exact: true }).fill("网页新 Bot");
     await panes.getByRole("button", { name: "创建", exact: true }).tap();
     await chat.getByText("网页新建正文", { exact: true }).waitFor();
+    await expectTopBotIcon("网页新 Bot", true);
     assert.equal(legacyBots.filter(b => b.name === "网页新 Bot").length, 1);
     await menu();
     await button("选择 网页新 Bot").waitFor();
@@ -1730,6 +1830,124 @@ async function testThemeCache(browser) {
     await page.close();
     server.closeAllConnections();
     server.close();
+  }
+}
+
+async function testMobileFate(browser) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const theme = mockSettings.theme;
+  const errors = [];
+  page.setDefaultTimeout(12000);
+  page.on("pageerror", error => errors.push(error.message));
+  const input = page.locator(".home-composer textarea.composer-input");
+  const back = async selector => {
+    await page.locator(selector).waitFor();
+    await page.waitForFunction(() => history.state?.novaMobile?.layer);
+    await page.goBack();
+    await page.locator(selector).waitFor({ state: "hidden" });
+    await page.waitForFunction(() => !history.state?.novaMobile?.layer);
+  };
+  const checkHome = async () => {
+    await page.locator(".fate-art").evaluate(img => img.decode());
+    assert.equal(await page.locator(".jeanne-menu summary").innerText(), "Ruler/Avenger");
+    assert.equal(await page.locator(".jeanne-switch button").count(), 2);
+    const layout = await page.locator(".home").evaluate(home => {
+      const rect = sel => home.querySelector(sel).getBoundingClientRect();
+      const bar = rect(".composer-bar");
+      const film = rect(".fate-film");
+      const controls = home.querySelectorAll(".jeanne-menu summary,.fate-controls > button,.jeanne-switch button,.composer-actions button");
+      return {
+        within: home.scrollWidth <= home.clientWidth && home.scrollHeight <= home.clientHeight,
+        separate: film.bottom <= rect(".home-composer").top + 1,
+        oneRow: bar.height < 60 && rect(".proj-picker").bottom >= rect(".composer-btn.send").top,
+        tappable: [...controls].every(el => {
+          const r = el.getBoundingClientRect();
+          return r.width >= 40 && r.height >= 40 && r.left >= 0 && r.right <= innerWidth &&
+            el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+        }),
+      };
+    });
+    assert.deepEqual(layout, { within: true, separate: true, oneRow: true, tappable: true });
+  };
+  try {
+    mockSettings.theme = "fate-jeanne";
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
+    await page.locator(".mobile-bar").waitFor();
+    await page.locator(".jeanne-switch").waitFor();
+    await checkHome();
+    await page.locator(".jeanne-menu summary").tap();
+    const choice = page.locator('.jeanne-menu [data-choice^="fate-jeanne"]');
+    assert.equal(await choice.count(), 1);
+    assert.equal(await choice.innerText(), "Ruler/Avenger");
+    assert.equal(await choice.getAttribute("aria-pressed"), "true");
+    await back(".jeanne-menu .home-theme-picker");
+    await page.locator(".fate-history").tap();
+    await back(".home .recent");
+    await page.locator(".fate-expand").tap();
+    await back(".fate-gallery");
+    await input.fill("切换主题时保留");
+    await page.getByRole("button", { name: "黑贞德 · 暗色", exact: true }).tap();
+    await page.locator(".jeanne-page").waitFor();
+    const stage = await page.locator(".jeanne-battle").boundingBox();
+    assert.equal(stage.height, (await page.locator(".home").boundingBox()).height);
+    await checkJeanneBattle(page, "avenger");
+    await back(".jeanne-page");
+    await page.locator('.fate-home[data-scene="jeanne-alter"]').waitFor();
+    for (const [width, height] of [[844, 390], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      // The Starlink resize handler applies visualViewport.height on the next frame.
+      // Hit-test only once the composer has moved into the new viewport.
+      await page.waitForFunction(h => document.documentElement.style.getPropertyValue("--app-height") === h + "px", height);
+      await checkHome();
+    }
+    await page.locator(".jeanne-menu summary").tap();
+    assert.equal(await choice.getAttribute("aria-pressed"), "true");
+    await choice.tap();
+    await page.waitForFunction(() => !history.state?.novaMobile?.layer);
+    assert.equal(await page.locator(".jeanne-switch button").last().getAttribute("aria-pressed"), "true");
+    assert.ok(await page.locator(".jeanne-battle").isHidden());
+    assert.equal(await input.inputValue(), "切换主题时保留");
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator(".home-composer .attach").tap()]);
+    await chooser.setFiles(Array.from({ length: 6 }, (_, n) => ({
+      name: `frame-${n}.png`, mimeType: "image/png", buffer: Buffer.from(DEMO_PNG_BASE64, "base64"),
+    })));
+    await page.locator(".home-composer .image-chip").nth(5).waitFor();
+    const draft = "键盘弹起的多行草稿\n".repeat(9);
+    await input.fill(draft);
+    // Keep the layout viewport tall, like a phone with an overlay keyboard.
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, "height", { configurable: true, value: 268 });
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await page.waitForFunction(() => document.querySelector(".app").clientHeight === 268);
+    const send = await page.locator(".home-composer .send").boundingBox();
+    assert.ok(send.y >= 0 && send.y + send.height <= 268);
+    assert.equal(await input.inputValue(), draft);
+    await page.evaluate(() => {
+      delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await page.locator(".jeanne-switch").waitFor();
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.locator('.fate-home[data-motion="off"]').waitFor();
+    await page.locator(".jeanne-switch button").first().tap();
+    await page.locator('.fate-home[data-scene="jeanne"]').waitFor();
+    assert.equal(await page.locator(".jeanne-battle").isVisible(), false);
+    assert.equal(await input.inputValue(), draft);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "搜索会话", exact: true }).tap();
+    await page.locator(".session-manager-row .session-search-recent-main").first().tap();
+    await page.locator(".chat .fate-banner").waitFor();
+    await page.setViewportSize({ width: 390, height: 395 });
+    await page.locator(".chat .fate-banner").waitFor({ state: "hidden" });
+    await page.locator(".chat-foot .composer").waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator(".chat .fate-banner").waitFor();
+    assert.deepEqual(errors, []);
+    console.log("PASS Starlink Fate portrait, landscape, Back, duel, reduced motion, keyboard and attachments");
+  } finally {
+    mockSettings.theme = theme;
+    await page.close();
   }
 }
 
@@ -2008,7 +2226,7 @@ async function testCompactCli(page) {
   listedThreads = [cli, ...Array.from({ length: 5 }, (_, i) => ({
     ...demoThreadMeta, id: "stage-" + i, title: "阶段 " + "LongTaskTitle".repeat(i + 1), parentThreadId: cli.id,
   }))];
-  windowTabs = hostLayout("busy", 1, [cli], cli);
+  windowTabs = { ...hostLayout("busy", 1, [cli], cli), editSession: "phone", personalBots: 2, personalBotIndex: true };
   liveTerminals = [{ id: "busy-pty", cliKind: "antigravity", threadId: cli.id, running: true }];
   const before = calls.length;
   const original = { ...mockSettings };
@@ -2498,6 +2716,7 @@ try {
     assert.equal(await input.inputValue(), "保留草稿\n");
     await snapshot("wide");
     if (relayServer) {
+      await testMobileFate(browser);
       await testRestoredTabs(page, snapshot);
       await testHostWindowTabs(page);
       await testMobileProgress(page);

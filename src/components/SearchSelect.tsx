@@ -117,7 +117,11 @@ export function SearchSelect(props: {
     return defaultLabel();
   });
 
-  const filtered = createMemo(() => props.options.filter((o) => !o.isDefault));
+  const filtered = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    return props.options.filter(o => !o.isDefault &&
+      (!q || o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q)));
+  });
   /** 收藏绑定到具体强度行（第二屏的「模型 · High」），不再按整个模型收藏 */
   const isFavorite = (o: SelectOption) =>
     !!o.favoriteId && modelFavoriteIds().includes(o.favoriteId);
@@ -177,8 +181,8 @@ export function SearchSelect(props: {
       return { ...row, start };
     });
   });
-  /** 当前可点的模型行：只在第二屏（搜索时第一屏的行是模型名，不是模型） */
-  const visibleModels = createMemo(() => (drill() ? drilledRows().map((r) => r.option) : []));
+  /** 扁平列表可直接选中，分组列表进入第二屏后才有模型行。 */
+  const visibleModels = createMemo(() => !isGrouped() ? filtered() : drill() ? drilledRows().map(r => r.option) : []);
 
   /** 键盘光标所在项；-1 时为 undefined，不影响鼠标路径 */
   const cursorValue = createMemo(() => visibleModels()[cursor()]?.value);
@@ -384,9 +388,9 @@ export function SearchSelect(props: {
                 }
                 if (e.key === "Enter") {
                   // 第二屏：选光标所在模型；第一屏：进入第一个匹配的模型名（搜索只筛第一屏）
-                  const hit = visibleModels()[cursor()];
+                  const hit = visibleModels()[cursor()] ?? (!isGrouped() && visibleModels().length === 1 ? visibleModels()[0] : undefined);
                   if (hit) pick(hit.value);
-                  else if (!drill() && shownGroups().length > 0) setDrill(shownGroups()[0].name);
+                  else if (isGrouped() && !drill() && shownGroups().length > 0) setDrill(shownGroups()[0].name);
                   return;
                 }
                 if (e.key === "Escape") {
@@ -456,7 +460,7 @@ export function SearchSelect(props: {
 
           {/* 扁平模式：未分组的下拉（分支机构等，没有第二屏） */}
           <Show when={!isGrouped()}>
-            <div class="sel-list">
+            <div ref={modelsRef} class="sel-list">
               <Show when={props.allowDefault}>
                 <div
                   class={`sel-item ${props.value === "" ? "active" : ""}`}
@@ -481,7 +485,7 @@ export function SearchSelect(props: {
     <div class={`sel ${props.wide ? "wide" : ""}`} ref={rootRef}>
       <button class="pill" onClick={toggle} title={props.title} disabled={props.disabled}>
         <span class="pill-text">
-          {props.prefix}：{currentLabel()}
+          <span class="pill-prefix">{props.prefix}：</span>{currentLabel()}
         </span>
         <IconChevron size={12} open={opened()} />
       </button>

@@ -65,6 +65,8 @@ export function nativeFixture() {
         case "get_model_options": return { agentKind: "lyra", configOptions: [{ id: "model", options:
           ["test/manual", "test/light", "test/worker", "test/override/variant/high"].map(value => ({ value, name: value })).concat([{value:"test/bad/variant/high", name:"bad", _meta:{"nova.ai/botUnavailable":true}}]) }] };
         case "list_projects": return [{ path: "/synthetic" }];
+        case "get_agy_terminal_prompts":
+        case "get_agy_terminal_turns": return [];
         case "directory_exists": return true;
         case "scratch_dir": return "/synthetic/scratch";
         case "get_relay_status": return { enabled: false, connected: false };

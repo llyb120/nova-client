@@ -258,10 +258,10 @@
 .fate-controls .home-theme-picker button[data-choice="fate-gilgamesh"] {
   color: #e9b957;
 }
-:root[data-theme="fate-saber"] .fate-home {
+:root:is([data-theme="fate-saber"], [data-theme="fate-jeanne"]) .fate-home {
   --gilt: linear-gradient(170deg, #69400a 10%, #995907 42%, #764208 57%, #9d660f);
 }
-:root[data-theme="fate-saber"] .home-theme-picker [data-choice="fate-gilgamesh"] {
+:root:is([data-theme="fate-saber"], [data-theme="fate-jeanne"]) .home-theme-picker [data-choice="fate-gilgamesh"] {
   color: #955409;
 }
 .fate-controls [data-choice="fate-gilgamesh"] span {
@@ -646,7 +646,10 @@
   }
 }
 
-/* Keep all six class choices accessible beside the session controls. */
+/* Keep the combined duel label legible in a split pane. */
+@container painting (max-width: 1010px) {
+  .fate-controls .home-theme-picker button { padding-inline: 7px; }
+}
 @container painting (max-width: 770px) {
   .fate-controls { right: 6px; flex-wrap: wrap; }
   .fate-controls .home-theme-picker button { padding-inline: 6px; }
@@ -654,6 +657,20 @@
 @container painting (max-width: 490px) {
   .fate-controls .home-theme-picker { max-width: 100%; flex-wrap: nowrap; overflow-x: auto; }
   .fate-controls .home-theme-picker button { padding-inline: 3px; flex: none; }
+  .fate-controls > .home-theme-picker [data-choice="fate-gilgamesh"] span { display: none; }
+}
+
+@container painting (max-width: 366px) {
+  .fate-home .fate-controls > .home-theme-picker button:is([data-choice="fate-kiritsugu"], [data-choice="fate-lancer"]) span {
+    display: none;
+  }
+  .fate-home .fate-controls > .home-theme-picker button:is([data-choice="fate-kiritsugu"], [data-choice="fate-lancer"]) svg {
+    display: block;
+  }
+}
+@container painting (max-width: 305px) {
+  .fate-home .fate-controls > .home-theme-picker { gap: 0; padding: 1px; }
+  .fate-home .fate-controls > .home-theme-picker button { padding-inline: 1px; }
 }
 
 /* The cover, film and composer share one measure. Leave room for the
@@ -745,7 +762,7 @@
   justify-content: center;
   font: 600 14px/1.25 var(--fate-serif);
   letter-spacing: .02em;
-  padding: 7px clamp(8px, 1.18cqw, 22px);
+  padding: 7px clamp(6px, .8cqw, 18px);
 }
 .fate-home[data-scene="kiritsugu"] .home-theme-picker button svg {
   display: none;
@@ -780,12 +797,15 @@
   inset: clamp(50px, 8cqh, 92px) calc((100% - var(--kiri-width)) / 2) auto auto;
   border-radius: 6px;
 }
-@container painting (width < 840px) {
+@container painting (width < 960px) {
   .kiri-brand {font-size: clamp(18px, 8cqw, 27px); padding-right: 0}
   .fate-home[data-scene="kiritsugu"] .home-theme-picker button {
-    padding: 7px 8px;
+    padding: 7px 5px;
     font-size: 13px;
   }
+}
+@container painting (710px <= width < 800px) {
+  .fate-home[data-scene="kiritsugu"] .home-theme-picker button { font-size: 12px; padding-inline: 4px; }
 }
 @container painting (width < 710px) {
   .fate-home[data-scene="kiritsugu"]:not(.fate-gallery) .fate-controls {
@@ -832,7 +852,7 @@
 
 @container painting (width < 325px) {
   .fate-home[data-scene="kiritsugu"] .fate-controls .home-theme-picker button {
-    padding-inline: 2px;
+    padding-inline: 1px;
     font-size: 11px;
     gap: 1px;
   }

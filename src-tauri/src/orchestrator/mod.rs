@@ -967,7 +967,7 @@ mod tests {
             set_session_config_in_file(&mut file, target_plan_input, 1800).unwrap();
         assert!(!has_self_planning_stage(&target_plan_cfg));
         assert_eq!(
-            effective_target_role_note(&target_plan_cfg.targets[0].role_note, false),
+            effective_target_role_note(&target_plan_cfg.targets[0], false),
             "接收清晰提示词后自主规划并完成执行。"
         );
 
@@ -994,6 +994,7 @@ mod tests {
         let p1 = build_brief_payload_for_config(Some(&cfg_v1), &active, None).unwrap();
         assert_eq!(p1.revision, 1);
         assert!(p1.enabled);
+        assert_eq!(p1.brief.matches(crate::lyra::prompt::SIMPLE_CODE_RULES).count(), 1);
         assert!(!p1.brief.contains("会话内指挥配置已更新"));
         let p1_json = serde_json::to_value(&p1).unwrap();
         assert_eq!(p1_json["revision"], json!(1));
@@ -1010,6 +1011,7 @@ mod tests {
         let p2 = build_brief_payload_for_config(Some(&cfg_v2), &active, Some(1)).unwrap();
         assert_eq!(p2.revision, 2);
         assert!(p2.enabled);
+        assert!(!p2.brief.contains(crate::lyra::prompt::SIMPLE_CODE_RULES));
         assert!(p2.brief.starts_with("[会话内指挥配置已更新 · 第 2 版]"));
 
         // Even when last_sent is None (fresh reload/tab), rev > 1 marks is_update = true
@@ -1116,6 +1118,7 @@ mod tests {
         assert_eq!(prev1, None);
         assert_eq!(applied1, Some(1));
         assert!(brief1.contains("nova_delegate"));
+        assert_eq!(brief1.matches(crate::lyra::prompt::SIMPLE_CODE_RULES).count(), 1);
         assert!(!brief1.contains("会话内指挥配置已更新"));
 
         // Same revision -> None (dedup)
@@ -1134,6 +1137,7 @@ mod tests {
         assert_eq!(prev2, Some(1));
         assert_eq!(applied2, Some(2));
         assert!(brief2.starts_with("[会话内指挥配置已更新 · 第 2 版]"));
+        assert!(!brief2.contains(crate::lyra::prompt::SIMPLE_CODE_RULES));
         assert!(tracker
             .prefix_if_needed("acp-1", Some(&cfg_v2), &active)
             .is_none());

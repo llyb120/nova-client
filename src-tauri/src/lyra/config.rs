@@ -156,7 +156,7 @@ pub(super) fn boosted_effort(level: &str) -> Option<&'static str> {
     }
 }
 
-fn is_model_config(value: &Value) -> bool {
+pub(super) fn is_model_config(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
@@ -276,6 +276,13 @@ pub(crate) fn bot_effort_matches(variant: &str, level: Option<&str>, supports_ef
     }
 }
 
+fn effort_rank(effort: &str) -> usize {
+    super::backend_migration::EFFORTS
+        .iter()
+        .position(|&e| e == effort)
+        .unwrap_or(super::backend_migration::EFFORTS.len())
+}
+
 /// 模型选择器枚举，与 alkaidModelOptions 输出保持一致。
 pub fn model_options(config: &Value) -> Vec<Value> {
     let mut out = Vec::new();
@@ -310,11 +317,12 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                     .or_else(|| provider.pointer("/options/reasoningEffort"))
                     .and_then(Value::as_str).unwrap_or(""),
             });
-            let variants: Vec<(&String, &Value)> = model
+            let mut variants: Vec<(&String, &Value)> = model
                 .get("variants")
                 .and_then(Value::as_object)
                 .map(|v| v.iter().collect())
                 .unwrap_or_default();
+            variants.sort_by(|(a, _), (b, _)| effort_rank(a).cmp(&effort_rank(b)).then_with(|| a.cmp(b)));
             if variants.is_empty() {
                 out.push(json!({ "value": value, "name": name, "_meta": meta }));
             } else {
@@ -378,11 +386,22 @@ pub fn default_model(config: &Value) -> Result<String, String> {
             selection = effort
                 .map(|effort| format!("{current}/variant/{effort}"))
                 .filter(|candidate| has(candidate))
-                // 自动获取的模型新增档位后仍选同一模型，避免退回整个列表的第一个。
-                .or_else(|| options.iter()
-                    .filter_map(|option| option.get("value").and_then(Value::as_str))
-                    .find(|value| value.starts_with(&format!("{current}/variant/")))
-                    .map(str::to_string));
+                // 自动获取的模型新增档位后仍选同一模型，避免退回整个列表的第一个；有开启思考的档位时不默认落到 none。
+                .or_else(|| {
+                    let prefix = format!("{current}/variant/");
+                    options
+                        .iter()
+                        .filter_map(|option| option.get("value").and_then(Value::as_str))
+                        .filter(|value| value.starts_with(&prefix))
+                        .find(|value| !value.ends_with("/variant/none"))
+                        .or_else(|| {
+                            options
+                                .iter()
+                                .filter_map(|option| option.get("value").and_then(Value::as_str))
+                                .find(|value| value.starts_with(&prefix))
+                        })
+                        .map(str::to_string)
+                });
         }
     }
     let selection = selection

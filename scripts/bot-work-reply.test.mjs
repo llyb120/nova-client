@@ -1,0 +1,87 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { applyReport, buildDependencyContext, line, newBot, workInput } from "../src/bots/conversation.ts";
+
+function receive(answer, { background = true, delayed = false, question = "现在怎么样了？" } = {}) {
+  const bot = newBot({ name: "助手", remember: false });
+  const task = { id: "worker", title: "检查进度", phase: "running", after: 0, linked: true,
+    started: Date.now(), request: "original", background, target: { agentKind: "lyra", model: "test" } };
+  bot.tasks.push(task);
+  line(bot, "user", question, undefined, task.request);
+  if (delayed) line(bot, "user", "再解释一下实现原理");
+  applyReport(bot, task, { id: 1, reason: "end_turn", answer });
+  const reply = bot.lines.at(-1);
+  return { bot, task, reply, text: reply.text };
+}
+
+test("the worker is asked to address the original user and keep details separate", () => {
+  const input = "帮我看看，和昨天相比改善了吗？";
+  const prompt = workInput(input, "只比较同一设备", undefined, true);
+  assert.ok(prompt.includes(input));
+  assert.match(prompt, /仅做只读调查.*答复：.*直接回答.*无法确定.*空一行/);
+  assert.match(workInput(input), /结果：.*直接回答.*验证：.*限制：/);
+});
+
+test("late replies keep the whole answer with the original question and leave diagnostics in the session", () => {
+  const message = "只同步了 18 个文件，还有 2 个没传完。\n等设备重新联网后才能继续。";
+  const { bot, task, reply, text } = receive(
+    "答复：" + message + "\n\n## 技术细节\n结果：扫描通过。\n原因：文件索引已建立。\n限制：最多显示 50 条日志。",
+    { question: "文件都同步了吗？", delayed: true });
+  assert.equal(text, message);
+  assert.equal(reply.replyTo.id, "original");
+  assert.equal(reply.replyTo.snippet, "文件都同步了吗？");
+  assert.equal(task.lastReceipt.result, message);
+  assert.match(buildDependencyContext(bot, [task]), /文件索引已建立/);
+});
+
+test("an incomplete finding, its basis and the missing evidence stay together", () => {
+  const message = "暂时无法确认是否更快。今天平均耗时 2 秒，昨天没有可对比的记录。";
+  for (const marker of ["**答复：** ", "## 答复\n\n", "答案：", "Answer: "]) {
+    const { text } = receive(marker + message + "\n\n| 检查项 | 数量 |\n|---|---|\n| 合计 | 29 |\n结果：查询成功。",
+      { question: "是不是快了 50%？" });
+    assert.equal(text, message);
+  }
+});
+
+test("a short plain-language answer is not overwritten by a later diagnostic verdict", () => {
+  const message = "下载还没有结束。当前完成了 6 项，剩下 2 项。";
+  assert.equal(receive(message + "\n\n## 执行记录\n结果：请求成功。").text, message);
+  assert.equal(receive("答复：" + message + "\n结果：请求成功。").text, message);
+  assert.equal(receive("已开始检查。\n\n答复：" + message + "\n\n结果：请求成功。").text, message);
+});
+
+test("legacy query summaries keep their own comparison and qualification", () => {
+  const { text } = receive([
+    "## 结论", "主要瓶颈在图片加载，首屏慢了 1.2 秒。", "要点：只有首次打开受影响。", "限制：仅测了桌面端。", "",
+    "## 试验明细", "结果：脚本退出码 0。", "原因：脚本没有异常。", "限制：调试输出仅保留一周。",
+  ].join("\n"));
+  assert.equal(text, "主要瓶颈在图片加载，首屏慢了 1.2 秒。\n只有首次打开受影响。\n限制：仅测了桌面端。");
+  const table = "| 设备 | 次数 |\n| --- | --- |\n| 合计 | 19 |\n限制：仅统计本地。";
+  assert.match(receive("结论：检查完成。\n\n" + table).text, /合计 次数 19\n限制：仅统计本地。/);
+});
+
+test("delivery uses the final handoff without importing earlier attempts or tests", () => {
+  const { text, task } = receive([
+    "### 第一次尝试", "失败：找不到目录。", "原因：路径错误。", "验证：失败。", "",
+    "结果：文件已经导出。", "要点：可以从下载列表打开。", "验证：已重新打开文件确认。",
+  ].join("\n"), { background: false });
+  assert.equal(task.phase, "done");
+  assert.equal(text, "文件已经导出。\n可以从下载列表打开。\n验证：已重新打开文件确认。");
+  assert.equal(receive("结果：已生成临时文件。\n\n失败：保存失败。", { background: false }).task.phase, "failed");
+});
+
+test("long qualifications remain intelligible without cutting a sentence in half", () => {
+  const { text } = receive("结论：已列出本地文件。\n限制：" + "仅检查了当前目录。".repeat(23) + "无法读取远端文件。");
+  assert.equal(text, "已列出本地文件。\n限制：无法读取远端文件。");
+  const long = receive("答复：" + "这里只展示概览。".repeat(90) + "\n限制：仅限本地。").text;
+  assert.ok(long.length < 400);
+  assert.match(long, /仅限本地/);
+});
+
+test("replies strip private reasoning, preserve visible text and keep failures and questions distinct", () => {
+  assert.equal(receive("<think>草稿</think>答复：今天休息。").text, "今天休息。");
+  assert.equal(receive("答复：token=synthetic").text, "token=synthetic");
+  assert.throws(() => workInput("token=synthetic"));
+  assert.equal(receive("失败：读取超时").task.phase, "failed");
+  assert.equal(receive("待补充：要看哪个目录？").task.phase, "waiting");
+});

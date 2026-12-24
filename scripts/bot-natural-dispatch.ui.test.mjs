@@ -16,15 +16,33 @@ try {
   await page.route("**/*",r=>new URL(r.request().url()).hostname==="127.0.0.1"?r.continue():r.abort());
   await page.exposeFunction("nativeBotStore",store.run);
   await page.addInitScript(nativeFixture);
+  await page.addInitScript(()=>{
+    const api=window.__TAURI_INTERNALS__, base=api.invoke;
+    api.invoke=async(cmd,a)=>{
+      const result=await base(cmd,a);
+      if(cmd==="get_settings" && sessionStorage.getItem("restore-git")) {
+        result.terminalMenuItems=[{id:"agy1",mode:"antigravity",name:"42 T组",bypassPermissions:false}];
+      }
+      if(cmd==="get_model_options") result.configOptions[0].options.push({
+        value:"test/deepseek-v4.1-flash-1214/variant/high",name:"DeepSeek V4.1 Flash 1214 · High",
+      });
+      return result;
+    };
+  });
   await page.goto(server.resolvedUrls.local[0],{waitUntil:"domcontentloaded"});
   const fileA="app.json", fileB="test.toml", brief="保留原来的超时", accept="现有测试通过";
   const setup=`配置文件是 ${fileA}、${fileB}；${brief}；${accept}。`;
   const action="能把这两个配置文件改一下吗？",advice="这两个配置文件有必要改吗？";
-  await page.evaluate(async({fileA,fileB,brief,accept,action,advice})=>{
+  const installBrain=()=>page.evaluate(async({fileA,fileB,brief,accept,action,advice})=>{
     const api=window.__TAURI_INTERNALS__, base=api.invoke;
     const brains=new Map();
     window.intentPrompts=[];
+    window.answerRetries=[];
     api.invoke=async(cmd,a={})=>{
+      if(cmd==="personal_bot_summarize" && a.input?.includes("滚动条")){
+        window.answerRetries.push(structuredClone(a));
+        return "打开会话后聊天区变窄，长消息会重新换行，滚动条长度也会变化。原来看的消息也跳走了吗？";
+      }
       if(cmd==="create_thread" && a.botBrain){
         const t={...await base(cmd,a),id:crypto.randomUUID(),botBrain:true,items:[]};
         brains.set(t.id,t);return structuredClone(t);
@@ -39,8 +57,29 @@ try {
           push({type:"tool",kind,status:"completed",rawInput});
           push({type:"turn",stopReason:"bot_handoff"});
         };
-        if(input==="持续运行登录检查") {
+        if(input==="查一下文件同步完了没有") {
+          call("bot_dispatch",{action:"start",title:"查看文件同步状态",delivery:"answer"});
+        } else if(input==="查查看我今天一共提交了多少代码") {
+          call("bot_dispatch",{action:"start",title:"统计今日提交代码量",prompt:"持续运行，统计各仓库提交行数"});
+        } else if(input==="涉及到git的操作，一般用deepseek-v4.1-flash-1214做") {
+          call("bot_dispatch",{action:"continue",matter_id:window.gitTask,step_title:"换指定模型重跑提交统计",
+            prompt:"持续运行，按仓库给出明细",executor_hint:"deepseek-v4.1-flash-1214",delivery:"answer"});
+        } else if(input==="再统计一下今天的代码提交量") {
+          call("bot_dispatch",{action:"start",title:"统计今日代码提交量",prompt:"持续运行，重新统计提交行数",executor_hint:"反重力"});
+        } else if(input==="只看nova和vega就行了") {
+          call("bot_dispatch",{action:"start",title:"统计两个仓库的提交量",step_title:"只统计两个仓库",delivery:"answer"});
+        } else if(input==="查下上周各仓库的提交行数") {
+          call("bot_dispatch",{action:"start",title:"上周提交行数",step_title:"按仓库汇总",executor_hint:"反重力",delivery:"answer"});
+        } else if(input==="查一下各项目缓存大小") {
+          call("bot_dispatch",{action:"start",title:"查询缓存大小",step_title:"统计缓存占用",delivery:"answer"});
+        } else if(input==="只看前两个项目") {
+          call("bot_dispatch",{action:"start",title:"前两个项目的缓存",step_title:"只统计前两项",delivery:"answer"});
+        } else if(input==="持续运行登录检查") {
           call("bot_dispatch",{action:"start",title:"登录检查",step_title:"检查登录状态"});
+        } else if(input.includes("滚动条")) {
+          // Even a plausible, well-formed but wrong handoff is not an answer.
+          call("bot_dispatch",{action:"continue",matter_id:window.loginCheck,
+            prompt:"替换滚动组件",reply:"我去重写组件。",delivery:"report"});
         } else if(input==="持续运行索引检查") {
           call("bot_dispatch",{action:"start",title:"索引检查",step_title:"检查索引"});
         } else if(input==="用 Lyra 写一份说明") {
@@ -79,6 +118,7 @@ try {
       return base(cmd,a);
     };
   },{fileA,fileB,brief,accept,action,advice});
+  await installBrain();
   const id=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
     await rt.createBot("自然派单测试",id);
@@ -155,7 +195,7 @@ try {
   },{id,work});
   assert.equal(choices.question.routeChoices.candidates.length,1);
   assert.equal(choices.question.routeChoices.candidates[0].id,remote.workInputs[1].threadId);
-  assert.equal(choices.forwarded.displayText,"继续补上边界测试","a named choice forwards the unresolved goal, not the name");
+  assert.ok(choices.forwarded.displayText.endsWith("继续补上边界测试"),"a named choice forwards the unresolved goal, not the name");
   assert.equal(choices.count,3);
   assert.match(choices.missing.text,/附件/);
   const intent=await page.evaluate(async id=>{
@@ -185,6 +225,26 @@ try {
   assert.equal(intent.explanation,"这是模式介绍。");
   for(const part of ["导出本周数据","CSV","UTF-8"]) assert.ok(intent.work.includes(part),part);
   assert.doesNotMatch(intent.work,/登录检查|使用说明/);
+  const why = "为何点击打开工作会话，bot的滚动条也会改变";
+  await sendDesktop(why,"打开会话后聊天区变窄，长消息会重新换行，滚动条长度也会变化。原来看的消息也跳走了吗？");
+  const discussion = await page.evaluate(async id => {
+    const current=(await import("/src/bots/runtime.ts")).bots().find(b=>b.id===id);
+    const login=current.tasks.find(t=>t.id===window.loginCheck);
+    return { retries:window.answerRetries, first:window.intentPrompts.at(-1).text,
+      question:current.lines.at(-2), phase:login.phase, request:login.request,
+      latest:current.tasks.at(-1).id };
+  }, id);
+  assert.match(discussion.first,/本轮答疑/);
+  assert.equal(discussion.question.text,why);
+  assert.equal(discussion.question.topicTask,undefined);
+  assert.equal(discussion.retries.length,1);
+  assert.match(discussion.retries[0].systemPrompt,/并排显示/);
+  assert.equal(JSON.parse(discussion.retries[0].input).input,why);
+  assert.doesNotMatch(discussion.retries[0].input,/重写组件|替换滚动组件|登录检查|导出本周数据/);
+  assert.equal(discussion.phase,"running");
+  assert.equal(discussion.request,intent.tasks[0].request);
+  assert.equal(discussion.latest,intent.tasks.at(-1).id);
+  console.log("PASS diagnostic question answered after mistaken handoff without opening or steering work");
   const resumed=await page.evaluate(async id=>{
     const rt=await import("/src/bots/runtime.ts");
     const state=()=>rt.bots().find(b=>b.id===id);
@@ -208,6 +268,10 @@ try {
   assert.deepEqual(resumed.task.dependsOn,[resumed.prerequisite]);
   assert.equal(resumed.projected,undefined);
   assert.equal(resumed.pending,undefined);
+  const nextPrompt = await page.evaluate(() => window.intentPrompts.find(p =>
+    p.input === "等登录检查完成后只查日志，不要改代码")?.text);
+  assert.match(nextPrompt,/原来看的消息也跳走了吗/);
+  assert.doesNotMatch(nextPrompt,/我去重写组件/);
   const stop=await page.evaluate(async id=>{
     const rt=await import("/src/bots/runtime.ts");
     const state=()=>rt.bots().find(b=>b.id===id);
@@ -239,6 +303,304 @@ try {
   assert.equal(stop.primary,"running");
   assert.equal(stop.second,"cancelled");
   assert.equal(stop.cancelled,1);
+  const early=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    await rt.createBot("启动中补充",id);
+    const api=window.__TAURI_INTERNALS__,base=api.invoke,from=window.calls.length;
+    const opening=Promise.withResolvers(),ready=Promise.withResolvers();
+    api.invoke=async(cmd,a={})=>{
+      if(cmd==="create_thread" && a.botLink?.botId===id){
+        opening.resolve();
+        await ready.promise;
+      }
+      return base(cmd,a);
+    };
+    try {
+      const first=rt.send(id,"查查看我今天一共提交了多少代码");
+      await opening.promise;
+      const state=()=>rt.bots().find(b=>b.id===id);
+      const phase=state().tasks[0].phase;
+      const next=rt.send(id,"只看nova和vega就行了");
+      for(let i=0;i<100 && window.intentPrompts.at(-1)?.input!=="只看nova和vega就行了";i++)await new Promise(r=>setTimeout(r,10));
+      ready.resolve();
+      await Promise.all([first,next]);
+      return {phase,tasks:state().tasks,calls:window.calls.slice(from)};
+    } finally { ready.resolve();api.invoke=base; }
+  });
+  assert.equal(early.phase,"starting");
+  assert.equal(early.tasks.length,1);
+  assert.equal(early.calls.filter(c=>c.cmd==="cancel_turn").length,0);
+  assert.equal(early.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===early.tasks[0].id).length,2);
+  const git=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    await rt.createBot("事项进度",id);
+    rt.select(id);
+    window.gitState=()=>rt.bots().find(b=>b.id===id);
+    window.gitTask=crypto.randomUUID();
+    await rt.send(id,"查查看我今天一共提交了多少代码",undefined,window.gitTask);
+    return {id,task:window.gitTask};
+  });
+  await page.locator(".bot-panel:visible .bot-matters-trigger").click();
+  const tracker=page.locator(".bot-tracker:visible");
+  await tracker.locator(".bot-matter-row").filter({hasText:"统计今日提交代码量"}).click();
+  await tracker.locator(".bot-track-events li.is-current").waitFor();
+  const model="test/deepseek-v4.1-flash-1214/variant/high";
+  const switched=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    await rt.send(id,"涉及到git的操作，一般用deepseek-v4.1-flash-1214做");
+    const {tasks,memory}=window.gitState();
+    return {tasks,memory,worker:window.calls.find(c=>c.cmd==="send_prompt" && c.threadId===tasks[1]?.id)};
+  },git.id);
+  assert.deepEqual(switched.tasks.map(t=>t.phase),["cancelled","running"]);
+  assert.equal(switched.tasks[1].target.model,model);
+  await tracker.locator(".bot-track-events li.is-current").getByText("换指定模型重跑提交统计").waitFor();
+  await page.evaluate(id=>window.__TAURI_INTERNALS__.invoke("cancel_turn",{threadId:id}),switched.tasks[1].id);
+  await page.waitForFunction(()=>window.gitState().tasks[1]?.phase==="cancelled");
+  // No new Bot message, refresh, back navigation or reopening the matter.
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"已取消");
+  assert.equal(await tracker.locator(".bot-track-events li.is-current").count(),0);
+  assert.equal(await tracker.locator(".bot-track-events li.is-cancelled").count(),2);
+  assert.doesNotMatch(await tracker.locator(".bot-tracker-scroll").innerText(),/正在由|处理中/);
+  assert.match(switched.worker.displayText,/统计今日提交代码量/);
+  assert.match(switched.worker.displayText,/换指定模型重跑提交统计/);
+  assert.match(switched.worker.displayText,/deepseek-v4\.1-flash-1214/);
+  assert.doesNotMatch(switched.worker.displayText,/任务简报|授权|验收标准|历史资料|持续运行/);
+  assert.match(switched.worker.text,/查查看我今天一共提交了多少代码/);
+  assert.match(switched.worker.text,/仅做只读调查/);
+  assert.equal(switched.tasks[1].dispatchedText,switched.worker.displayText);
+  assert.ok(switched.memory.some(m=>m.scope==="Git" && m.value.includes("deepseek-v4.1-flash-1214")));
+  await page.evaluate(async id=>(await import("/src/bots/runtime.ts")).send(id,"再统计一下今天的代码提交量"),git.id);
+  const attempts=await page.evaluate(()=>window.gitState().tasks);
+  assert.deepEqual(attempts.map(t=>t.phase),["cancelled","cancelled","running"]);
+  assert.deepEqual(attempts.map(t=>t.matter.id),[git.task,git.task,git.task]);
+  assert.equal(attempts[2].target.model,model);
+  await tracker.locator(".bot-track-events li.is-current").waitFor();
+  assert.equal(await tracker.locator(".bot-track-events li.is-cancelled").count(),2);
+  await tracker.getByRole("button",{name:"全部事项"}).click();
+  assert.equal(await tracker.locator(".bot-matter-row").count(),1);
+  await tracker.locator(".bot-matter-row").click();
+  await tracker.locator(".bot-track-events li.is-current").waitFor();
+  const appended=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const request=crypto.randomUUID(),threadId=window.gitState().tasks.at(-1).id;
+    const from=window.calls.length;
+    await rt.send(id,"只看nova和vega就行了",undefined,request);
+    await rt.send(id,"只看nova和vega就行了",undefined,request);
+    return {request,threadId,calls:window.calls.slice(from),tasks:window.gitState().tasks};
+  },git.id);
+  assert.equal(appended.tasks.length,3);
+  assert.equal(appended.tasks.at(-1).id,appended.threadId);
+  assert.equal(appended.tasks.at(-1).request,appended.request);
+  assert.equal(appended.calls.filter(c=>c.cmd==="claim_bot_input" && c.threadId===appended.threadId).length,1);
+  assert.deepEqual(appended.calls.filter(c=>c.botLink || c.cmd==="cancel_turn"),[]);
+  const steer=appended.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===appended.threadId);
+  assert.equal(steer.length,1);
+  assert.match(steer[0].text,/只看nova和vega就行了/);
+  assert.doesNotMatch(steer[0].text,/历史资料|持续运行|任务简报/);
+  await page.waitForFunction(()=>window.gitState().tasks.at(-1)?.phase==="done");
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"已完成");
+  assert.equal(await tracker.locator(".bot-track-events li.is-current").count(),0);
+  assert.doesNotMatch(await tracker.locator(".bot-tracker-scroll").innerText(),/正在由|处理中/);
+  await page.evaluate(()=>sessionStorage.setItem("restore-git","1"));
+  await page.reload({waitUntil:"domcontentloaded"});
+  await installBrain();
+  await page.waitForFunction(async()=>!!(await import("/src/store.ts")).state.settings);
+  const restored=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    rt.select(id);
+    await rt.send(id,"查下上周各仓库的提交行数");
+    const bot=rt.bots().find(b=>b.id===id);
+    return {memory:bot.memory,task:bot.tasks.at(-1),count:bot.tasks.length};
+  },git.id);
+  assert.equal(restored.memory.filter(m=>m.scope==="Git").length,1);
+  assert.equal(restored.count,4);
+  assert.notEqual(restored.task.matter.id,git.task);
+  assert.equal(restored.task.target.model,model);
+  const cli=await page.evaluate(async id=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const {registerTerminalQueueDispatcher}=await import("/src/terminalPromptQueue.ts");
+    const {terminalApi,getTerminalGroup}=await import("/src/terminalSessions.ts");
+    const {terminalDraftKey,takeSessionDraft}=await import("/src/promptDraft.ts");
+    const threadId=crypto.randomUUID(),turns=[],sent=[];
+    let phase="working",model="";
+    const switches=[];
+    const api=window.__TAURI_INTERNALS__,base=api.invoke;
+    const bot=()=>rt.bots().find(b=>b.id===id);
+    terminalApi.create=async()=>({cliKind:"antigravity"});
+    api.invoke=async(cmd,args={})=>{
+      if(args.threadId===threadId) {
+        if(cmd==="bot_work_status")return {cursor:0,target:{agentKind:"lyra",model},terminal:"antigravity"};
+        if(cmd==="switch_agy_terminal_model"){
+          switches.push({threadId,session:args.sessionId,model:args.model,phase});
+          model=args.model;
+          return model.includes("helium")?"Gemini 4 Helium (High)":"Gemini 4 Neon (High)";
+        }
+        if(cmd==="get_agy_terminal_turns")return turns;
+        if(cmd==="get_terminal_cli_state")return {phase};
+      }
+      return base(cmd,args);
+    };
+    const dispose=registerTerminalQueueDispatcher(threadId,async(item,steer)=>{
+      sent.push({threadId:item.threadId,text:item.text,steer});
+      return true;
+    });
+    await rt.send(id,"涉及查询的任务，都用42T组做");
+    await rt.send(id,"查一下各项目缓存大小",undefined,threadId);
+    const task=bot().tasks.at(-1);
+    if(task?.id!==threadId || !task?.terminal)throw Error(JSON.stringify([bot().memory,task,bot().lines.at(-1)]));
+    const tab=getTerminalGroup("thread:"+threadId).tabs()[0];
+    await tab.ready;
+    tab.setCliReady(true);
+    const draft=takeSessionDraft(terminalDraftKey(threadId));
+    turns.push({prompt:draft?.text || task.dispatchedText});
+    // A terminal can reconnect after an interruption. Restore its original
+    // live session before the user supplies a narrower scope.
+    phase="idle";
+    tab.setStatus("exited");
+    for(let i=0;i<100 && bot().tasks.at(-1).phase!=="interrupted";i++) await new Promise(r=>setTimeout(r,50));
+    const interrupted=bot().tasks.at(-1).phase;
+    phase="working";
+    tab.setStatus("running");
+    const before=window.calls.length;
+    await rt.send(id,"只看前两个项目");
+    window.terminalCase={id,threadId,turns,sent,dispose,switches,session:tab.id,setPhase:p=>phase=p};
+    return {threadId,sent,interrupted,task:bot().tasks.at(-1),calls:window.calls.slice(before),last:bot().lines.at(-1)};
+  },git.id);
+  assert.equal(cli.interrupted,"interrupted");
+  assert.equal(cli.task.id,cli.threadId);
+  assert.equal(cli.task.menuId,"agy1");
+  assert.equal(cli.sent.length,1,JSON.stringify(cli.last));
+  assert.equal(cli.sent[0].steer,true);
+  assert.match(cli.sent[0].text,/只看前两个项目/);
+  assert.match(cli.last.text,/只统计前两项.*已追加到原工作会话/);
+  assert.deepEqual(cli.calls.filter(c=>c.botLink || c.cmd==="cancel_turn"),[]);
+  const agySwitch=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const {setState}=await import("/src/store.ts");
+    const {setTerminalCliPhase}=await import("/src/terminalCliState.ts");
+    const {clearTerminalPromptDispatched,terminalQueuedPrompts}=await import("/src/terminalPromptQueue.ts");
+    const {id,threadId,turns,sent,dispose,switches,session,setPhase}=window.terminalCase;
+    const bot=()=>rt.bots().find(b=>b.id===id),task=()=>bot().tasks.find(t=>t.id===threadId);
+    const phase=p=>{setPhase(p);setTerminalCliPhase(threadId,p);};
+    const wait=async f=>{for(let i=0;i<150&&!f();i++)await new Promise(r=>setTimeout(r,50));};
+    const models=["gemini-4-helium-high","gemini-4-neon-high"].map(value=>({value,name:value}));
+    setState(s=>{s.modelOptions.antigravity={configOptions:[{id:"model",options:models}]};});
+    const before=window.calls.length;
+    turns.push({prompt:sent[0].text,response:"结果：已统计前两个项目。"});
+    clearTerminalPromptDispatched(threadId);
+    phase("idle");
+    await wait(()=>task().phase==="done");
+    await rt.send(id,"切到 Helium",undefined,crypto.randomUUID(),[],{kind:"task",id:threadId,title:task().title});
+    const first={message:bot().lines.at(-1).text,sent:sent.length};
+    phase("working");
+    await rt.send(id,"用 Neon 继续分析这两个项目");
+    const busy={queued:terminalQueuedPrompts().map(i=>i.agyModel),sent:sent.length,switches:switches.length,message:bot().lines.at(-1).text};
+    phase("idle");
+    await wait(()=>sent.length>1);
+    if(sent[1]){
+      turns.push({prompt:sent[1].text,response:"结果：已完成两个项目的分析。",model:"Gemini 4 Neon (High)"});
+      clearTerminalPromptDispatched(threadId);
+      await wait(()=>task().phase==="done");
+    }
+    dispose();
+    return {session,first,busy,sent,switches,task:task(),calls:window.calls.slice(before).filter(c=>c.botLink||["claim_bot_input","cancel_turn"].includes(c.cmd))};
+  });
+  assert.match(agySwitch.first.message,/已切换到 Gemini 4 Helium/);
+  assert.equal(agySwitch.first.sent,1);
+  assert.deepEqual(agySwitch.busy.queued,["gemini-4-neon-high"],JSON.stringify(agySwitch.busy));
+  assert.equal(agySwitch.busy.sent,1);
+  assert.equal(agySwitch.busy.switches,1);
+  assert.deepEqual(agySwitch.switches,["gemini-4-helium-high","gemini-4-neon-high"].map(model=>({
+    threadId:cli.threadId,session:agySwitch.session,model,phase:"idle",
+  })));
+  assert.equal(agySwitch.sent.length,2);
+  assert.equal(agySwitch.sent[1].threadId,cli.threadId);
+  assert.equal(agySwitch.sent[1].steer,false);
+  assert.match(agySwitch.sent[1].text,/继续分析这两个项目/);
+  assert.deepEqual(agySwitch.calls.map(c=>[c.cmd,c.threadId]),[["claim_bot_input",cli.threadId]]);
+  assert.equal(agySwitch.task.phase,"done",JSON.stringify(agySwitch.task));
+  assert.equal(agySwitch.task.target.model,"gemini-4-neon-high");
+  console.log("PASS Bot switches Antigravity in place on idle and queues a new model for a busy follow-up");
+  // CLI state and transcript are separate IPC snapshots. Simulate a five-minute
+  // job finishing between reads, alongside an old unconfirmed receipt.
+  const lag=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts");
+    const id=crypto.randomUUID(),current=crypto.randomUUID(),legacy=crypto.randomUUID(),notice=crypto.randomUUID();
+    await rt.createBot("同步结果",id);
+    const {lines,...body}=structuredClone(rt.bots().find(b=>b.id===id));
+    const expected=body.revision++,now=Date.now();
+    const text="旧任务 · 已中断\n未找到运行中的轮次或完成记录。请核对工作会话，未自动重发。";
+    const job=(key,phase,title)=>({id:key,request:key,title,phase,terminal:"antigravity",
+      target:{agentKind:"lyra",model:"cli-test"},after:0,started:now-300000,linked:true,
+      dispatchedText:"请核对"+title,matter:{id:key,title}});
+    body.tasks.push({...job(legacy,"interrupted","旧任务"),completedAt:now-20000,updates:[{at:now-20000,stage:"interrupted",text}]},
+      job(current,"running","预览切换"));
+    body.stoppedNotices=[{id:legacy,matterId:legacy,title:"旧任务",phase:"interrupted",at:now-20000}];
+    await window.nativeBotStore({kind:"commit",id,expected,body,changes:[],wake:true,append:[
+      {id:legacy,role:"user",text:"请核对旧任务",topicTask:legacy},
+      {id:notice,role:"assistant",task:legacy,text,workUpdate:"interrupted"},
+      {id:current,role:"user",text:"请核对预览切换",topicTask:current,attachmentCount:1},
+    ]});
+    const api=window.__TAURI_INTERNALS__,base=api.invoke;
+    window.finishPreview=false;
+    window.previewBot=()=>rt.bots().find(b=>b.id===id);
+    api.invoke=async(cmd,args={})=>{
+      if([current,legacy].includes(args.threadId)) {
+        if(cmd==="bot_work_status")return {cursor:0,target:{agentKind:"lyra",model:"cli-test"},terminal:"antigravity"};
+        if(cmd==="get_terminal_cli_state")return {phase:"idle"};
+        if(cmd==="get_agy_terminal_turns")return args.threadId===legacy
+          ? [{prompt:"请核对旧任务",response:"结果：原记录已核对。\n验证：测试通过。",model:"cli-test"},
+             {prompt:"另一个手动任务",response:"结果：不属于旧任务"}]
+          : [{prompt:"请核对预览切换 [Image #1]",model:"cli-test",response:window.finishPreview
+            ? "结果：交付卡片默认显示预览。\n要点：可切回原文，并按版本记住选择。\n验证：构建和 47 项测试通过。\n限制：桌面长文滚动未实测。" : ""}];
+      }
+      return base(cmd,args);
+    };
+    rt.select(id);
+    return {id,current,legacy,notice,from:window.calls.length};
+  });
+  await page.waitForFunction(()=>window.previewBot().tasks[1].phase==="syncing" && window.previewBot().tasks[0].phase==="done");
+  await tracker.locator(".bot-matter-row").filter({hasText:"预览切换"}).click();
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"结果待同步");
+  assert.equal(await tracker.locator(".bot-track-events li.is-current").count(),0);
+  await page.evaluate(()=>{window.finishPreview=true;});
+  await page.waitForFunction(()=>window.previewBot().tasks[1].phase==="done");
+  assert.equal(await tracker.locator(".bot-goal-status").innerText(),"已完成");
+  const checked=await page.evaluate(async({id,from})=>({
+    stored:(await window.nativeBotStore({kind:"read",id})).bot,
+    writes:window.calls.slice(from).filter(c=>c.botLink || ["send_prompt","cancel_turn","claim_bot_input"].includes(c.cmd)),
+  }),lag);
+  assert.deepEqual(checked.writes,[]);
+  assert.equal(checked.stored.stoppedNotices.length,0);
+  assert.equal(checked.stored.lines.length,4);
+  assert.match(checked.stored.lines.find(l=>l.id===lag.notice).text,/原记录已核对/);
+  assert.doesNotMatch(JSON.stringify(checked.stored.lines),/已中断|不属于旧任务/);
+  assert.match(checked.stored.lines.at(-1).text,/默认显示预览[\s\S]*按版本记住选择[\s\S]*47 项测试通过[\s\S]*未实测/);
+  const syncBot = await page.evaluate(async () => {
+    const rt = await import("/src/bots/runtime.ts"), id = crypto.randomUUID();
+    await rt.createBot("同步查询", id);
+    const api = window.__TAURI_INTERNALS__, base = api.invoke;
+    api.invoke = async (cmd, args) => {
+      const result = await base(cmd, args);
+      if (cmd === "bot_work_status" && args.botId === id && result?.report) {
+        result.report.answer = "答复：还有 2 个文件未同步。\n其他 18 个已同步，剩下的需要等设备联网。\n\n## 检查过程\n结果：扫描成功。\n限制：日志仅保留 7 天。";
+      }
+      return result;
+    };
+    return id;
+  });
+  await sendDesktop("查一下文件同步完了没有");
+  const row = page.locator(`[data-bot-pane="${syncBot}"] .bot-msg-row`).filter({ hasText: "还有 2 个文件未同步" });
+  const receipt = row.locator(".bot-assistant");
+  await receipt.waitFor({timeout:12000});
+  assert.match(await receipt.innerText(), /^还有 2 个文件未同步。[\s\S]*18 个已同步，剩下的需要等设备联网/);
+  assert.doesNotMatch(await receipt.innerText(), /答复：|扫描成功|日志仅保留/);
+  assert.ok(await row.getByText("打开工作会话", {exact:false}).isVisible());
+  console.log("PASS the complete user-facing answer stays separate from diagnostic output and links to the work session");
+  console.log("PASS delayed terminal receipt and exact old-record repair without a resend or duplicate bubble");
+  console.log("PASS terminal preset reuse sends a single steer to the active CLI");
+  console.log("PASS same-session correction, replay protection and scoped executor choice across reload");
+  console.log("PASS open matter reflects manual cancellation and a new attempt without reopening");
   console.log("PASS natural stop handles queued, disambiguated and replayed requests without cancelling unrelated work");
   console.log("PASS executor choice retains read-only request, project and prerequisite without exposing host notes");
   console.log("PASS independent work with explicit model, conversational model answer, multi-round clarification and stale matter isolation");

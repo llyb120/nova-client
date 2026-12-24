@@ -1,6 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
-import { selectThemeSeries, setTheme, state } from "../store";
-import { canAccessTheme, getThemeMeta, seriesForTheme, visibleThemeSeries } from "../themes";
+import { selectJeanneDuel, selectThemeSeries, setTheme, state } from "../store";
+import { canAccessTheme, getThemeMeta, JEANNE_DUEL_LABEL, seriesForTheme, visibleThemeSeries } from "../themes";
 import {
   IconBlueprint, IconCheck, IconKidHat, IconNyankoCat, IconOldSword, IconPrism, IconStarlight, IconTwinSwords,
 } from "./icons";
@@ -83,14 +83,22 @@ export function HomeThemePicker() {
         <For each={choices()}>
           {id => {
             const meta = getThemeMeta(id);
+            const duel = id === "fate-jeanne";
+            const title = duel ? JEANNE_DUEL_LABEL : meta.title;
+            const active = () => state.theme === id || (duel && state.theme === "fate-jeanne-alter");
             const Icon = id === "fate-gilgamesh" ? CrownIcon : id === "fate-lancer" ? LanceIcon
               : id === "fate-kiritsugu" ? MasterIcon
+              : duel ? IconTwinSwords
               : meta.mode === "dark" ? IconStarlight : id === "rainbow" ? IconPrism : IconBlueprint;
             return (
-              <button type="button" title={meta.title} data-choice={id}
-                aria-label={series().id === "fate" ? meta.title : undefined} aria-pressed={state.theme === id ? "true" : "false"}
-                onClick={() => { if (state.theme !== id) setTheme(id); }}>
-                <Icon size={14} /><span>{meta.shortLabel}</span>
+              <button type="button" title={title} data-choice={id}
+                aria-label={series().id === "fate" ? title : undefined} aria-pressed={active() ? "true" : "false"}
+                onClick={() => {
+                  if (active()) return;
+                  if (duel) selectJeanneDuel();
+                  else setTheme(id);
+                }}>
+                <Icon size={14} /><span>{duel ? JEANNE_DUEL_LABEL : meta.shortLabel}</span>
               </button>
             );
           }}

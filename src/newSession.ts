@@ -1,5 +1,6 @@
 import { api } from "./ipc";
 import type { SessionDelegateDraft } from "./orchestrator";
+import { rememberPromptDisplay } from "./promptDisplay";
 import { resolveSimpleModeTarget } from "./simpleMode";
 import {
   assertBuiltinPrompt, createRoamingThread, createTerminalThread, createThread,
@@ -63,6 +64,7 @@ export async function startNewSession(
   assertActive?.(); // The Bot may have been stopped while resolving its target scratch directory.
   const quote = seed.quote.trim();
   const prompt = quote ? "<nova_quote>\n" + quote + "\n</nova_quote>\n\n" + input.text.trim() : input.text.trim();
+  const effectiveDisplayText = input.displayText?.trim() || (quote ? input.text.trim() : undefined);
   const { images } = input;
   if (terminalMenuId && terminalMenuId.trim()) {
     if (link && seed.menuRevision !== await menuRevision(terminalMenuId)) {
@@ -78,7 +80,9 @@ export async function startNewSession(
           ...(!basePreset.model?.trim() && seed.model?.trim() ? { model: seed.model.trim() } : {}),
         }
       : basePreset;
-    return createTerminalThread(cwd, preset, { text: quote ? prompt : input.text, images }, delegate, null, link, !!options?.background && preset.mode !== "command");
+    const terminalText = quote ? prompt : input.text;
+    if (effectiveDisplayText) rememberPromptDisplay(terminalText, effectiveDisplayText);
+    return createTerminalThread(cwd, preset, { text: terminalText, images, displayText: effectiveDisplayText }, delegate, null, link, !!options?.background && preset.mode !== "command");
   }
   if (!isSupportedAgentKind(agentKind)) throw Error("此后端已移除，请先选择其他后端后再发送");
   const branch = seed.branch?.trim() ?? "", base = seed.base?.trim() ?? "";

@@ -6,6 +6,7 @@ import {
 import type { Group } from "./components/TurnGroup";
 import type { AgyAgentPhase } from "./components/TerminalAgyConversation";
 import type {
+  AgyAskBlock,
   AgyProcessItem,
   AgyTurn,
   AssistantItem,
@@ -224,7 +225,12 @@ function sameTurnItem(a?: TurnItem, b?: TurnItem): boolean {
 
 function sameCliGroup(a: Group | undefined, b: Group): boolean {
   if (!a) return false;
-  if (!sameUserItem(a.user, b.user) || !sameTurnItem(a.turn, b.turn) || a.body.length !== b.body.length) {
+  if (
+    a.preAskBodyCount !== b.preAskBodyCount ||
+    !sameUserItem(a.user, b.user) ||
+    !sameTurnItem(a.turn, b.turn) ||
+    a.body.length !== b.body.length
+  ) {
     return false;
   }
   for (let i = 0; i < a.body.length; i++) {
@@ -262,17 +268,30 @@ export function cliTurnsToGroups(
       images: imagePathsToPromptImages(turn.images),
     };
 
-    const body: Item[] = [];
+    const { beforeConclusion } = partitionCliTurnAsks(turn);
+    const lastBeforeAskStep =
+      beforeConclusion.length > 0
+        ? beforeConclusion.reduce((max, a) => (a.stepIndex > max ? a.stepIndex : max), -Infinity)
+        : null;
+
+    const preAskItems: Item[] = [];
+    const postAskItems: Item[] = [];
     const processItems = turn.processItems ?? [];
     for (let pIdx = 0; pIdx < processItems.length; pIdx++) {
+      const proc = processItems[pIdx];
       const mapped = processItemToTranscriptItem(
         turn.index,
         pIdx,
-        processItems[pIdx],
+        proc,
         turn.promptTimestamp || 0,
         turnClosed,
       );
-      if (mapped) body.push(mapped);
+      if (!mapped) continue;
+      if (lastBeforeAskStep !== null && (proc.stepIndex ?? 0) <= lastBeforeAskStep) {
+        preAskItems.push(mapped);
+      } else {
+        postAskItems.push(mapped);
+      }
     }
 
     const turnResponses =
@@ -298,23 +317,30 @@ export function cliTurnsToGroups(
         text: resp.text,
         ts: resp.timestamp || turn.responseTimestamp || turn.promptTimestamp || 0,
       };
-      body.push(assistant);
+      const respStep = resp.stepIndex > 0 ? resp.stepIndex : Infinity;
+      if (lastBeforeAskStep !== null && respStep <= lastBeforeAskStep) {
+        preAskItems.push(assistant);
+      } else {
+        postAskItems.push(assistant);
+      }
     }
 
-    if (turnActive && body.length === 0 && !hasPendingAsk) {
+    if (turnActive && postAskItems.length === 0 && !hasPendingAsk) {
       const placeholderId = turn.index * CLI_TURN_ITEM_STRIDE + PROCESS_ITEM_OFFSET + 49_995;
-      const prevPlaceholder =
-        prevGroup?.body.length === 1 && prevGroup.body[0].id === placeholderId
-          ? prevGroup.body[0]
-          : undefined;
+      const prevTail = prevGroup?.body.at(-1);
+      const prevPlaceholder = prevTail?.id === placeholderId ? prevTail : undefined;
       const thinking: ThoughtItem = {
         type: "thought",
         id: placeholderId,
         text: "思考中…",
         ts: turn.promptTimestamp || prevPlaceholder?.ts || Date.now(),
       };
-      body.push(thinking);
+      postAskItems.push(thinking);
     }
+
+    const body: Item[] =
+      lastBeforeAskStep !== null ? [...preAskItems, ...postAskItems] : postAskItems;
+    const preAskBodyCount = lastBeforeAskStep !== null ? preAskItems.length : undefined;
 
     let turnMarker: TurnItem | undefined;
     if (turnClosed && (body.length > 0 || turn.responseTimestamp)) {
@@ -350,6 +376,7 @@ export function cliTurnsToGroups(
       user,
       body,
       turn: turnMarker,
+      ...(preAskBodyCount !== undefined ? { preAskBodyCount } : {}),
     };
     if (prevGroup && sameCliGroup(prevGroup, built)) {
       return prevGroup;
@@ -358,4 +385,42 @@ export function cliTurnsToGroups(
     return built;
   });
   return allReused ? prev : result;
+}
+
+/**
+ * 按时间序切分同一轮内的 `ask_question` 卡片：
+ * - 已完成（已回答 / 已取消）且不晚于本轮最新回复步骤的卡片归入 `beforeConclusion`，
+ *   保证用户作答后 CLI 继续生成的结论始终展示在提问卡片下方，避免被卡片遮挡在底部之上；
+ * - 仍待回答（`pending`）或晚于最后一条回复步骤触发的卡片归入 `afterConclusion`，固定在轮次最底部。
+ */
+export function partitionCliTurnAsks(
+  turn: Pick<AgyTurn, "asks" | "responses" | "response"> | undefined,
+): {
+  beforeConclusion: AgyAskBlock[];
+  afterConclusion: AgyAskBlock[];
+} {
+  const asks = turn?.asks ?? [];
+  if (asks.length === 0) {
+    return { beforeConclusion: [], afterConclusion: [] };
+  }
+  const nonEmptyResponses = (turn?.responses ?? []).filter((r) => !!r.text?.trim());
+  const maxResponseStep =
+    nonEmptyResponses.length > 0
+      ? nonEmptyResponses.reduce((max, r) => (r.stepIndex > max ? r.stepIndex : max), -Infinity)
+      : turn?.response?.trim()
+        ? Infinity
+        : null;
+  const beforeConclusion: AgyAskBlock[] = [];
+  const afterConclusion: AgyAskBlock[] = [];
+  for (const ask of asks) {
+    if (
+      ask.status !== "pending" &&
+      (maxResponseStep === null || ask.stepIndex <= maxResponseStep)
+    ) {
+      beforeConclusion.push(ask);
+    } else {
+      afterConclusion.push(ask);
+    }
+  }
+  return { beforeConclusion, afterConclusion };
 }

@@ -1,3 +1,76 @@
+/* Ruler uses mist blue and pale gold. Alter uses charcoal, garnet and silver. */
+:root[data-theme="fate-jeanne"] {
+  color-scheme: light;
+  --bg: #f4f6f9;
+  --bg-sidebar: #e9eef5;
+  --bg-panel: #fcfbf8;
+  --bg-float: #fffefa;
+  --bg-input: #eff2f7;
+  --bg-code: #e7edf4;
+  --text: #293951;
+  --text-dim: #41536b;
+  --text-muted: #52647b;
+  --text-faint: #58697f;
+  --accent: #385e91;
+  --accent-2: #795d2e;
+  --on-accent: #ffffff;
+  --seal: #80602d;
+  --on-seal: #ffffff;
+  --blue: #365e94;
+  --cyan: #216975;
+  --red: #a3374a;
+  --green: #296952;
+  --violet: #63548a;
+  --yellow: #775820;
+  --tea: #845237;
+  --amber: #805822;
+  --shadow: #283f6120;
+  --backdrop: #23345061;
+  --inset-hi: inset 0 1px #ffffff;
+  --fate-gold: #80612f;
+  --fate-flare: #f9e6b8;
+  --jeanne-edge: #c4a475;
+  --jeanne-ink: #243754;
+  --jeanne-action: linear-gradient(122deg, #e3c995, #f7e7c5 40%, #f0d9ad 69%, #e1c18b);
+  --jeanne-rim: linear-gradient(110deg, #a68c60, #e7d8bc 29%, #c8ad80 50%, #ece0c7 71%, #b69c71);
+  --jeanne-panel: linear-gradient(118deg, #f9f8f5, #fdfcf9 40%, #fbfaf7 68%, #f5f6f8);
+}
+:root[data-theme="fate-jeanne-alter"] {
+  color-scheme: dark;
+  --bg: #1b1b23;
+  --bg-sidebar: #16161d;
+  --bg-panel: #23232c;
+  --bg-float: #2b2a34;
+  --bg-input: #282832;
+  --bg-code: #191920;
+  --text: #e1dfe6;
+  --text-dim: #c8c6d1;
+  --text-muted: #aca9b8;
+  --text-faint: #9f9cad;
+  --accent: #e99b9f;
+  --accent-2: #c2b4d5;
+  --on-accent: #26161f;
+  --seal: #df94a1;
+  --on-seal: #26161f;
+  --blue: #a4bfeb;
+  --cyan: #8ac9d1;
+  --red: #fa9196;
+  --green: #8bceb2;
+  --violet: #c3afe6;
+  --yellow: #e3c28e;
+  --tea: #dbb398;
+  --amber: #e5b382;
+  --shadow: #07070e69;
+  --backdrop: #0c0b12b8;
+  --inset-hi: inset 0 1px #e1dbea0d;
+  --fate-gold: #c9c5d4;
+  --fate-flare: #c16c82;
+  --jeanne-edge: #976473;
+  --jeanne-ink: #fff2ed;
+  --jeanne-action: linear-gradient(122deg, #7d3347, #a14857 40%, #91394f 69%, #783042);
+  --jeanne-rim: linear-gradient(110deg, #9c6577, #60515f 29%, #a27b8c 50%, #564955 71%, #895665);
+  --jeanne-panel: linear-gradient(118deg, #2b2832, #262630 40%, #25252f 68%, #2b2832);
+}
 :root[data-theme="fate-kiritsugu"] {
   color-scheme: dark;
   --bg: #121316;
@@ -329,3 +402,56 @@
   box-shadow: none;
 }
 :root[data-theme="fate-kiritsugu"] .composer-btn.send:disabled:not(.stop) {opacity: .58}
+
+:root[data-theme^="fate-jeanne"] {
+  --bubble-bg: color-mix(in srgb, var(--accent) 12%, var(--bg-panel));
+  --bubble-border: color-mix(in srgb, var(--accent) 22%, transparent);
+  --card-border: color-mix(in srgb, var(--text) 13%, transparent);
+  --jeanne-line: color-mix(in srgb, var(--text) 14%, var(--bg-panel));
+}
+:root[data-theme^="fate-jeanne"] :is(
+  .window-titlebar, .app-left-shell > .titlebar-side.rail-aligned, .pane-titlebar,
+  .global-right-dock-header, .mobile-bar
+) {
+  background: linear-gradient(var(--bg-panel), var(--bg-sidebar));
+  border-bottom-color: var(--jeanne-line);
+}
+:root[data-theme^="fate-jeanne"] .sidebar-rail {
+  background: linear-gradient(165deg, var(--bg-panel), var(--bg-sidebar) 45%);
+  border-right-color: var(--jeanne-line);
+}
+:root[data-theme^="fate-jeanne"] .chat-primary {
+  background: radial-gradient(ellipse at 50% 0, var(--bg-panel), transparent 72%);
+}
+:root[data-theme^="fate-jeanne"] .html-turn .markdown blockquote {
+  border-left-color: var(--jeanne-edge);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--jeanne-edge) 10%, transparent), transparent);
+}
+:root[data-theme^="fate-jeanne"] :is(
+  .composer-btn.send:not(.stop), .new-thread-btn, .jeanne-switch button[aria-pressed="true"],
+  .jeanne-menu .home-theme-picker button[aria-pressed="true"]
+) {
+  background: var(--jeanne-action);
+  color: var(--jeanne-ink);
+  box-shadow: inset 0 0 0 1px var(--jeanne-edge), inset 0 2px #ffffff40, 0 2px 8px var(--shadow);
+}
+:root[data-theme^="fate-jeanne"] :is(.home-composer, .chat-foot .composer) {
+  background: var(--jeanne-panel) padding-box, var(--jeanne-rim) border-box;
+  border-color: transparent;
+  box-shadow: var(--inset-hi), 0 7px 28px -7px var(--shadow);
+}
+:root[data-theme^="fate-jeanne"] :is(.home-composer, .chat-foot .composer):focus-within {
+  border-color: var(--fate-gold);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--jeanne-edge) 20%, transparent), var(--shadow-md);
+}
+:root[data-theme^="fate-jeanne"] .sidebar {
+  background: radial-gradient(ellipse 110% 240px at 0 0, var(--bg-hover), transparent), var(--bg-sidebar);
+}
+:root[data-theme^="fate-jeanne"] .composer-bar { border-top-color: var(--jeanne-line); }
+:root[data-theme^="fate-jeanne"] :is(.composer-bar .pill, .sdb-trigger):not(:hover, [aria-expanded="true"]) {
+  background: var(--bg-input);
+  border-color: var(--jeanne-line);
+}
+:root[data-theme^="fate-jeanne"] .sdb-trigger-icon { color: var(--fate-gold); }
+:root[data-theme^="fate-jeanne"] .composer-input { caret-color: var(--fate-gold); }
+:root[data-theme^="fate-jeanne"] .composer-input::placeholder { color: var(--text-faint); }

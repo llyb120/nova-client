@@ -1,6 +1,28 @@
 use nova_history_store as h;
 use serde_json::{json,Value};
 
+#[test]
+fn user_followups_start_at_last_exact_human_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = h::initialize(root.path()).unwrap();
+    let mut original = thread("review", 0);
+    original["items"] = json!([
+        {"id":1,"type":"user","text":"task"},
+        {"id":2,"type":"user","text":"previous"},
+        {"id":3,"type":"user","text":" task\n"},
+        {"id":4,"type":"assistant","text":"suggestion"},
+        {"id":5,"type":"user","text":"correction","ts":22},
+        {"id":6,"type":"assistant","text":"task"},
+        {"id":7,"type":"user","text":"later"}
+    ]);
+    let tx = db.transaction().unwrap();
+    h::put(&tx, &original).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(h::user_followups(&db, "review", "task", 1).unwrap(), vec![("correction".into(), 22)]);
+    assert!(h::user_followups(&db, "review", "missing", 4).unwrap().is_empty());
+    assert!(h::user_followups(&db, "review", "suggestion", 4).unwrap().is_empty());
+}
+
 fn row(id:usize)->Value{
     json!({"id":if id<2{1}else{id},"ts":1_000_000-id,"type":if id%3==0{"tool"}else if id%3==1{"assistant"}else{"user"},
       "text":if id%3==0{"只在工具中"}else{"中文与 Unicode Sample"},"content":["真实原文"],"toolCallId":"t"})

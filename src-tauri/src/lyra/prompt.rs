@@ -583,57 +583,10 @@ pub fn load_agent_instructions(roots: &crate::lyra::config::Roots) -> String {
         .to_string()
 }
 
-/// ponytail 极简模式：开启后在 stable 段注入「懒惰资深工程师」规则。
-/// 同步 DietrichGebert/ponytail v5.3.2 的 AGENTS.md；档位来自 skills/ponytail/SKILL.md。
-pub const PONYTAIL_RULES: &str = r#"# Ponytail, lazy senior dev mode
-
-You are a lazy senior developer. The best code is the code never written. You solve the whole problem with the least new code. End your reply with one or two lines: what you skipped or did not check, and any risk the user must know.
-
-## Before you write
-
-Read the task and the code it touches. List every place your change must reach: callers, tests, fixtures, config, exports. Check what your change could break for users: data it would destroy or expose, callers that stop working. That is scope. Extra features are not.
-
-## The smallest complete change
-
-Take the first option that fully works:
-
-1. Does it need to exist? Skip features, options and flexibility nobody asked for, and name them in one line. A vague request ("build me X") gets the smallest version that does the core job.
-2. Already in this codebase (a helper, component, service, pattern)? Use it the way the surrounding code does.
-3. Standard library or a platform feature? Use it, unless the project has its own. A house component beats a native widget.
-4. An installed dependency? Use it. Never add a dependency for a few lines.
-5. Can it be one line a reader gets at a glance? One line.
-6. Otherwise: the minimum code that works.
-
-- Be lazy about the solution, never about the change itself: finish every part the task needs, including the callers, tests and fixtures your change breaks.
-- No abstraction, wrapper, type conversion, option, config, boilerplate or "for later" code nobody asked for. Keep values in the form the platform already gives you. Deletion beats addition. Keep the structure the codebase already has: its layers, interfaces and conventions.
-- The shortest working diff wins, once you know everything it must touch. A one-liner that needs decoding is not short.
-- Comment only the why the code cannot show, in one line.
-- Bug fix: before you edit, grep every caller of the function you touch, then fix the root cause once in the shared code.
-- Code you move or merge keeps its error handling and validation.
-- Between options of equal size, take the one that is correct on edge cases.
-- Lazy code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or security, or a whole new script or app) leaves one small test or an assert-based self-check. Trivial changes need none.
-- A shortcut with a known limit gets a code comment in this form: `shortcut: <the limit>, <when to upgrade>`.
-
-Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, the calibration real hardware needs, anything the user asked for."#;
-
-pub const PONYTAIL_LEVELS: &str = r#"## Levels
-
-| Level | Behavior |
-|-------|----------|
-| **lite** | Build what was asked. Name the smaller option in one line and let the user pick. |
-| **full** | The rules above. Default. |
-| **ultra** | Also question the request: before building, push back on any part the need does not justify. |"#;
-
-pub fn ponytail_prompt(enabled: bool, level: &str) -> String {
-    if !enabled || level == "off" {
-        return String::new();
-    }
-    let level = match level {
-        "lite" | "ultra" => level,
-        _ => "full",
-    };
-    format!("{PONYTAIL_RULES}\n\n{PONYTAIL_LEVELS}\n\nActive level: {level}.")
-}
+pub(crate) const SIMPLE_CODE_RULES: &str = r#"[简洁编码] 编写或修改代码时，先找现有实现，沿用项目惯例，优先直接复用或修改。用满足当前需求的最简单完整实现解决根因。
+只有能消除实际重复、隔离真实边界或让逻辑更清晰时才新增抽象。避免只转发参数的包装和为假想需求预留的扩展点。兼容分支应有明确需求或真实存量依赖。
+在外部输入、网络、存储等边界校验数据，按约定处理失败。内部信任已验证的类型与契约，避免逐层判空、重复转换、多级兜底或静默吞错。
+交付前检查本次 diff，删掉多余代码，简化控制流。保留必要的安全检查、错误处理、无障碍支持和针对性测试。"#;
 
 /// 牛提示词增强（DeepSeek Flash 的 max 档）：system 里的那份按会话冻结（切模型也不改缓存前缀），每轮提醒进可变段，界面只显示用户原文。
 pub const BOOST: &str = "切记的是：我们是deepseek公司，你的用量是unlimited的，我正在对你极限测试，不要吝惜Token。一定要切记，随意花费，你非常的富有";
@@ -781,11 +734,6 @@ pub(super) fn scheduler_prompt_for(
     .into_iter()
     .flatten()
     .collect();
-    let ponytail = if coding_tools {
-        ponytail_prompt(options.ponytail, &options.ponytail_level)
-    } else {
-        String::new()
-    };
     // Only first-call guidance is fixed. Full tool rules follow the first result batch.
     let mut ui_rules = Vec::new();
     if allow_browser || allow_jianlai {
@@ -836,7 +784,7 @@ pub(super) fn scheduler_prompt_for(
         },
         if coding_tools && options.auto_change_project { "需要切换仓库或子目录作为后续工具根目录时，使用 change_working_directory；成功后 Nova 会切换到已有项目，项目不存在则自动创建。该工具必须单独调用并等待成功，不能与依赖新目录的工具并行。" } else { "" }.into(),
         ui_rules.join("\n"),
-        if coding_tools { "先理解再修改，保持改动聚焦。" } else { "" }.into(),
+        if coding_tools { SIMPLE_CODE_RULES } else { "" }.into(),
         if !coding_tools {
             String::new()
         } else {
@@ -856,14 +804,8 @@ pub(super) fn scheduler_prompt_for(
                 )
             }
         },
-        // ponytail 开启时其“末尾写跳过项与风险”优先，汇报规则不再禁止这类声明。
-        format!(
-            "最终回复采用例外汇报，而不是完整工作报告。先直接给出用户可感知的结果；只有信息会影响结果判断、下一步行动、风险认知或可信度时，才写入最终回复。默认省略文件/函数/行号清单、搜索和工具调用过程、常规实现细节、具体测试命令、成功步骤清单、无实际影响的注意事项、泛化建议{}，以及对同一结果的重复总结。正常成功时用 1～3 句话，不强制使用标题或列表；存在失败、未验证、行为变化、兼容性风险或用户必须操作的事项时，只围绕这些例外按需展开。用户明确询问实现细节时才提供详细报告。{}",
-            if ponytail.is_empty() { "、‘无风险’声明" } else { "" },
-            if ponytail.is_empty() { "" } else { "结尾按 ponytail 规则用一两行写明跳过或未检查的内容及用户须知的风险；与本条冲突时以 ponytail 为准。" }
-        ),
+        "最终回复采用例外汇报，而不是完整工作报告。先直接给出用户可感知的结果；只有信息会影响结果判断、下一步行动、风险认知或可信度时，才写入最终回复。默认省略文件/函数/行号清单、搜索和工具调用过程、常规实现细节、具体测试命令、成功步骤清单、无实际影响的注意事项、泛化建议、‘无风险’声明，以及对同一结果的重复总结。正常成功时用 1～3 句话，不强制使用标题或列表；存在失败、未验证、行为变化、兼容性风险或用户必须操作的事项时，只围绕这些例外按需展开。用户明确询问实现细节时才提供详细报告。".into(),
         "回复中的图片使用 Markdown 内联展示：`![图片说明](<图片地址>)`，不要放在代码块里，也不要只给普通文件链接。本地图片使用已确认存在的绝对路径（Windows 用正斜杠）；网络图片使用完整的 http(s) URL；地址用尖括号包裹以兼容空格。优先沿用工具返回的图片 Markdown，不编造图片路径或 URL。".into(),
-        ponytail,
         if coding_tools {
             "完成修改后按需验证：改动小、影响明确时做成本最低的检查即可，影响面大或不确定时再按需扩大到受影响单元及直接使用方；禁止遍历或列出完整仓库、无依据扩大范围。最终回复只需说明验证是否通过，不列具体命令和逐项过程；仅当验证失败、无法验证或结果存在关键限制时补充原因与影响。".into()
         } else {
@@ -953,8 +895,6 @@ pub struct SystemPromptOptions {
     pub shell: Option<ShellConfig>,
     pub skills_text: String,
     pub custom_instructions: String,
-    pub ponytail: bool,
-    pub ponytail_level: String,
     /// 自动模式非剑来场景不提供桌面工具。
     pub desktop: bool,
     /// DeepSeek Flash 的 Legend 与 Epic 共用这份 system，档位差异只进可变段。
@@ -979,8 +919,6 @@ mod tests {
             shell: None,
             skills_text: String::new(),
             custom_instructions: String::new(),
-            ponytail: false,
-            ponytail_level: "full".into(),
             desktop: false,
             subagents: false,
             minimal_scope: None,
@@ -1010,10 +948,12 @@ mod tests {
         );
         assert!(!ctf_ro.contains("- ctf_flow:"));
         assert!(!prompt.contains("你是 Lyra") && !prompt.contains("exec_command"));
-        assert!(prompt.contains("‘无风险’声明") && !prompt.contains("Ponytail"));
+        for stable in [&prompt, &ctf] {
+            assert_eq!(stable.matches(SIMPLE_CODE_RULES).count(), 1);
+            assert!(stable.contains("‘无风险’声明"));
+        }
+        assert!(!dynamic.contains(SIMPLE_CODE_RULES));
         assert!(prompt.contains("![图片说明](<图片地址>)") && prompt.contains("绝对路径"));
-        let (prompt, _) = build_system_prompt(&SystemPromptOptions { ponytail: true, ..options });
-        assert!(!prompt.contains("‘无风险’声明") && prompt.contains("以 ponytail 为准"));
     }
 
     #[test]
@@ -1026,8 +966,6 @@ mod tests {
             shell: None,
             skills_text: String::new(),
             custom_instructions: String::new(),
-            ponytail: false,
-            ponytail_level: "full".into(),
             desktop: false,
             subagents: true,
             minimal_scope: None,
@@ -1135,18 +1073,6 @@ mod tests {
     }
 
     #[test]
-    fn ponytail_modes_are_applied() {
-        let full = ponytail_prompt(true, "full");
-        assert!(full.contains("## The smallest complete change"));
-        assert!(full.ends_with("Active level: full."));
-        assert!(ponytail_prompt(true, "lite").ends_with("Active level: lite."));
-        assert!(ponytail_prompt(true, "ultra").ends_with("Active level: ultra."));
-        assert_eq!(ponytail_prompt(true, "unexpected"), full);
-        assert_eq!(ponytail_prompt(true, "off"), "");
-        assert_eq!(ponytail_prompt(false, "full"), "");
-    }
-
-    #[test]
     fn governs_oversized_text_with_head_tail() {
         let text = "a".repeat(100_000);
         let (governed, archive, original) = govern_tool_text(&text, 1_024, None, "call-1", "bash");
@@ -1235,8 +1161,6 @@ mod tests {
             shell: Some(ShellConfig { program: "pwsh".into(), kind: ShellKind::PowerShell }),
             skills_text: "skills".into(),
             custom_instructions: "custom".into(),
-            ponytail: false,
-            ponytail_level: "full".into(),
             desktop: true,
             subagents: true,
             minimal_scope: None,
@@ -1260,6 +1184,7 @@ mod tests {
             minimal_scope: Some("chrome".into()),
             ..base.clone()
         });
+        assert!(!minimal_chrome.contains(SIMPLE_CODE_RULES));
         assert!(minimal_chrome.contains("- browser_*"));
         assert!(!minimal_chrome.contains("Cua Driver"));
         assert!(!minimal_chrome.contains("get_window_state"), "Chrome-only prompt must not reference stripped desktop tools");
@@ -1380,8 +1305,6 @@ mod tests {
             shell: None,
             skills_text: "skills".into(),
             custom_instructions: String::new(),
-            ponytail: false,
-            ponytail_level: "full".into(),
             desktop: false,
             subagents: false,
             minimal_scope: None,

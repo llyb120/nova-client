@@ -1,6 +1,7 @@
 import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
 import { active, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
-import { followUpOnly, referencedId, type RoutingContext } from "./routing.ts";
+import { followUpOnly, narrowsScope, referencedId, type RoutingContext } from "./routing.ts";
+import { matchesOperation, operationPreference } from "./memory.ts";
 
 // A short delegation can refer to a discussion that has no worker yet.
 // Bind it to a verified human turn instead of borrowing a recent matter.
@@ -89,6 +90,7 @@ export function resolveHandoff(
       : [];
   const allMatters = workMatters(bot.tasks);
   const explicitWaitFor: string[] = [];
+  let missingPrerequisite = false;
   for (const rawId of rawWaitIds.slice(0, 6)) {
     const direct = bot.tasks.find(t => t.id === rawId && t.id !== request);
     // The first task and its matter normally share an ID. The ID exposed
@@ -96,15 +98,25 @@ export function resolveHandoff(
     const byMatter = allMatters.find(m => m.id === rawId)?.tasks.filter(t => t.id !== request).at(-1);
     const resolvedTask = byMatter ?? direct;
     if (!resolvedTask) {
-      return { action: "chat", title: "", reply: "没有找到要等待的前置任务，能说明一下要等哪一项吗？" };
+      missingPrerequisite = true;
+      break;
     }
     if (!explicitWaitFor.includes(resolvedTask.id)) explicitWaitFor.push(resolvedTask.id);
   }
 
   // Check if the model explicitly linked this dispatch to an existing matter in this Bot.
   const rawMatterId = typeof p.matter_id === "string" ? p.matter_id.trim() : "";
-  const candidateMatter = rawMatterId && !standalone.test(input)
-    ? allMatters.find(m => m.id === rawMatterId || m.tasks.some(t => t.id === rawMatterId))
+  const preference = operationPreference(input);
+  const correction = preference && !preference.futureOnly && route.previous?.kind === "task" &&
+    ["running", "starting"].includes(route.previous.phase ?? "") && matchesOperation(preference.scope, route.previous.title);
+  const userTarget = !ref && !hasAttachments && !explicitWaitFor.length && !route.named
+    ? route.repeated ?? (narrowsScope(input) || correction || followUpOnly.test(input) ? route.previous : undefined)
+    : undefined;
+  const sameWork = userTarget && bot.tasks.find(t => t.id === userTarget.id);
+  const sameProject = !sameWork?.project || !p.cwd || (typeof p.cwd === "string" && normPath(p.cwd) === normPath(sameWork.project));
+  const candidateId = rawMatterId || (sameProject ? sameWork?.id : undefined);
+  const candidateMatter = candidateId && !standalone.test(input)
+    ? allMatters.find(m => m.id === candidateId || m.tasks.some(t => t.id === candidateId))
     : undefined;
   const explicitRefId = referencedId(ref);
   // Never transfer a missing or contradictory model reference to whatever
@@ -115,17 +127,19 @@ export function resolveHandoff(
     ...(route.choices.length ? { choices: route.choices } : {}),
   });
   const candidateStopped = !!candidateMatter && isStoppedMatter(candidateMatter.tasks);
+  const userMatched = !!sameWork && candidateMatter?.id === taskMatter(sameWork).id;
   const explicitlyTargetsStopped = !!candidateMatter && (
     (!!explicitRefId && (candidateMatter.id === explicitRefId || candidateMatter.tasks.some(t => t.id === explicitRefId)))
     || route.matches.some(m => candidateMatter.id === m.id || candidateMatter.tasks.some(t => t.id === m.id))
-    || retryStoppedIntent.test(input)
+    || userMatched || (retryStoppedIntent.test(input) && route.previous?.id === candidateMatter.tasks.at(-1)?.id)
   );
-  // Never silently attach a new request onto a manually cancelled or interrupted matter.
+  // An explicit retry may add an attempt to the same matter, never revive
+  // the cancelled worker. A new topic still drops the old association.
   const rejectedStoppedContinue = candidateStopped && !explicitlyTargetsStopped;
   const matchedMatter = candidateMatter && !rejectedStoppedContinue ? candidateMatter : undefined;
 
   // If the user didn't explicitly pick a different reference and the model named a valid matter,
-  // route cleanly into that matter's latest task (a brand-new session will still be spawned!).
+  // route cleanly into that matter's latest task.
   const effectiveRoute: RoutingContext = matchedMatter && !explicitRefId
     ? {
         ...route,
@@ -146,8 +160,14 @@ export function resolveHandoff(
   const result = resolveBotDecision({ action, title: input.slice(0, 56) }, "", input, undefined, ref, effectiveRoute, true,
     { independent, readOnly: asksForEvidence || p.delivery === "answer" });
   if (result.action === "chat") return result;
+  // Only real work needs a prerequisite. Don't ask the user to resolve
+  // task metadata from a mistaken handoff on a conversational question.
+  if (missingPrerequisite) {
+    return { action: "chat", title: "", reply: "没有找到要等待的前置任务，能说明一下要等哪一项吗？" };
+  }
   if (!explicitRefId && !standalone.test(input) && rawMatterId) {
     if (!candidateMatter) return unresolved();
+    if (sameWork && !userMatched) return unresolved();
     const contains = (taskId: string) => candidateMatter.tasks.some(t => t.id === taskId);
     if ((route.named && !route.matches.some(m => contains(m.id))) ||
         ((followUpOnly.test(input) || refersBack) && (!route.previous || !contains(route.previous.id)))) return unresolved();
@@ -170,7 +190,7 @@ export function resolveHandoff(
   if (explicitWaitFor.length) {
     result.waitFor = explicitWaitFor;
   } else if (hasWaitForCompletionIntent(input)) {
-    const isUnfinished = (t: Task) => t.id !== request && (active(t) || queued(t) || (t.phase === "waiting" && !t.answeredBy));
+    const isUnfinished = (t: Task) => t.id !== request && (active(t) || queued(t) || t.phase === "syncing" || (t.phase === "waiting" && !t.answeredBy));
     const pendingMatters = allMatters
       .map(matter => ({ matter, latestPending: [...matter.tasks].reverse().find(isUnfinished) }))
       .filter((item): item is { matter: (typeof allMatters)[number]; latestPending: Task } => !!item.latestPending);
@@ -348,6 +368,43 @@ export function resolveHandoff(
     // For modern Dot packets, an unrecognized cwd simply falls back to inferWorkCwd instead of rejecting the task.
   }
   return result;
+}
+
+// A blocked tool call has no usable answer. Only pass the actual question
+// and public context to the text-only retry. The proposed task, executor,
+// prerequisites and dispatch acknowledgement must never become evidence.
+export async function answerDiscussion(
+  bot: Bot, request: string, input: string, topic: string | undefined,
+  answer: (context: string) => Promise<string>,
+): Promise<string | undefined> {
+  if (input.length > 4800 || sensitive(input)) return;
+  const task = bot.tasks.find(t => t.id === topic);
+  const receipt = task && task.lastReceipt?.phase === task.phase ? task.lastReceipt : undefined;
+  const line = bot.lines.find(l => l.id === request);
+  const quote = line?.replyTo?.kind === "message" ? line.replyTo : undefined;
+  const index = quote ? bot.lines.findIndex(l => l.id === quote.id) : -1;
+  const quoted = bot.lines[index];
+  const owner = quoted?.role === "assistant" ? bot.lines[index - 1] : quoted;
+  const context = sources(bot, request, topic).slice(0, 4).reverse()
+    .map(s => ({ role:s.role, text:s.text.slice(0, 300) }));
+  const rawDetail = task ? (task.question || receipt?.result || task.attention || "") : "";
+  const rawVerification = receipt?.verification || "";
+  const focus = task ? {
+    title: publicText(task.title).slice(0, 100), phase:task.phase,
+    detail: !sensitive(rawDetail) ? publicText(rawDetail).slice(0, 500) : "",
+    verification: !sensitive(rawVerification) ? publicText(rawVerification).slice(0, 180) : "",
+  } : undefined;
+  try {
+    const raw = await answer(JSON.stringify({
+      input, context, focus,
+      quote: quoted && owner && !owner.preference && !owner.privateContext && !quoted.privateContext
+        && !quoted.preference && !sensitive(quoted.text) ? publicText(quoted.text).slice(0, 500) : undefined,
+      ...(line?.attachmentCount ? { attachmentCount:line.attachmentCount, readable:false } : {}),
+    }));
+    const text = raw.trim();
+    if (!text || sensitive(text) || /nova-action|delegate_work|^\s*(?:\{|\x60{3}json)|^(?:这次|本次)?没有派发工作[。！! ]*$/i.test(text)) return;
+    return publicText(text).slice(0, 1600) || undefined;
+  } catch { return; }
 }
 
 // Reconsider only a proposed new session when a human topic already exists

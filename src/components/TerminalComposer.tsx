@@ -15,6 +15,7 @@ import {
 import { api } from "../ipc";
 import { clipboardFiles, MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
+import { promptDisplayOf } from "../promptDisplay";
 import { saveSessionDraft, takeSessionDraft, terminalDraftKey } from "../promptDraft";
 import { showToast } from "../store";
 import {
@@ -902,10 +903,11 @@ export function TerminalComposer(props: {
             {(item, index) => {
               const isDispatching = () => !!props.dispatchingQueueIds?.has(item.id);
               const isFailed = () => !!props.failedQueueIds?.has(item.id);
+              const shownQueueText = () => promptDisplayOf(item.text) ?? item.text;
               return (
                 <div class={["prompt-queue-item", { failed: isFailed() }]}>
                   <span class="prompt-queue-index">{index() + 1}</span>
-                  <span class="prompt-queue-text" title={item.text}>{item.text || "附件"}</span>
+                  <span class="prompt-queue-text" title={shownQueueText()}>{shownQueueText() || "附件"}</span>
                   <Show when={item.images.length > 0}>
                     <span class="prompt-history-attach" title={`${item.images.length} 个附件`}>
                       <IconFile size={12} />

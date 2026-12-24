@@ -64,6 +64,14 @@
   --term-bg:#121316; --term-surface-bg:rgba(18, 19, 22, 0.94); --term-fg:#e9e9ea; --term-ime-bg:#303137;
   color-scheme:dark;
 }
+:root[data-theme="fate-jeanne"] .workspace-terminal-surface {
+  --term-bg:#f4f6f9; --term-surface-bg:rgba(244, 246, 249, 0.94); --term-fg:#293951; --term-ime-bg:#e5ebf3;
+  color-scheme:light;
+}
+:root[data-theme="fate-jeanne-alter"] .workspace-terminal-surface {
+  --term-bg:#1b1b23; --term-surface-bg:rgba(27, 27, 35, 0.94); --term-fg:#e1dfe6; --term-ime-bg:#36313e;
+  color-scheme:dark;
+}
 :root[data-theme="fate-saber"] .workspace-terminal-surface {
   --term-bg:#f7f9ff; --term-surface-bg:rgba(247, 249, 255, 0.94); --term-fg:#142e54; --term-ime-bg:#e4edf9;
   color-scheme:light;
@@ -1011,6 +1019,9 @@
   gap: 10px;
   margin-top: 8px;
 }
+.cli-turn-asks-before {
+  margin-bottom: 4px;
+}
 .terminal-composer-attach.terminal-pip-toggle.active {
   background: var(--accent-dim);
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);
@@ -1030,6 +1041,13 @@
 }
 .terminal-agy-workspace.split-open .terminal-composer-bar {
   flex-wrap: wrap;
+}
+.terminal-agy-model-picker {
+  min-width: 88px;
+  max-width: min(240px, 100%);
+}
+.terminal-mobile-options .terminal-agy-model-picker {
+  max-width: 100%;
 }
 .terminal-composer-attach,
 .terminal-composer-fill {

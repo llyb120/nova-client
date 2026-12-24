@@ -147,7 +147,7 @@ try {
           uiItems: structuredClone(t.items),
         });
         window.finishSlowWorker = () => {
-          push({ type: "assistant", text: "扫描完成：\n\n| 目录 | 占用 |\n|---|---|\n| `D:\\code` | 42 GB |\n| `D:\\tmp` | 3 GB |" });
+          push({ type: "assistant", text: "结论：D 盘共占用 45 GB。\n\n| 目录 | 占用 |\n|---|---|\n| `D:\\code` | 42 GB |\n| `D:\\tmp` | 3 GB |" });
           push({ type: "turn", stopReason: "end_turn" });
           t.running = false;
         };
@@ -302,14 +302,14 @@ try {
   assert.doesNotMatch(thirdPrompt.text, /历史开发|hist-1|近期普通 Nova 会话/);
   assert.doesNotMatch(thirdPrompt.text, /【近期对话上下文】/, "persistent brain keeps native history without re-seeding");
 
-  // 4. Async completion delivered seamlessly as normal assistant bubble (no workUpdate, no task link) + memory extracted!
+  // 4. A concise answer links to the full work session and retains its attribution.
   assert.equal(result.afterComplete.tasks[0].phase, "done");
   const doneLine = result.afterComplete.lines.at(-1);
   assert.equal(doneLine.workUpdate, undefined, "completed background reply looks like a natural assistant bubble");
-  assert.equal(doneLine.task, undefined, "completed silent background reply hides '打开工作会话' link");
+  assert.equal(doneLine.task, result.afterComplete.tasks[0].id);
   assert.equal(doneLine.replyTo.id, result.afterHandoff.lines.at(-2).id, "late answer quotes its own request");
-  assert.match(doneLine.text, /42 GB/);
-  assert.match(doneLine.text, /3 GB/);
+  assert.equal(doneLine.text, "D 盘共占用 45 GB。");
+  assert.match(result.afterComplete.tasks[0].dependencyResult, /42 GB[\s\S]*3 GB/);
   assert.doesNotMatch(doneLine.text, /· 完成|验证：未报告/);
   assert.ok(result.afterComplete.memory.some(m => m.key === "常用磁盘" && m.scope === "" && !m.value.includes("`")), "background completion triggers sanitized global memory extraction");
 
@@ -323,7 +323,7 @@ try {
 
   assert.equal(result.afterSlow.lines.at(-1).text, "文件里只有一行。");
   assert.equal(result.afterSlow.brainThreadId, brainId);
-  assert.doesNotMatch(result.prompts.at(-1).text, /42 GB|扫描完成|后台处理|近期普通/);
+  assert.doesNotMatch(result.prompts.at(-1).text, /42 GB|45 GB|扫描完成|后台处理|近期普通/);
   console.log("PASS research handoff, interleaved chat, delayed reply attribution, slow read and mutation safety");
 } finally {
   sqlite.close();

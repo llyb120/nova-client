@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildRouting } from "../src/bots/routing.ts";
 import { buildMattersDigest, focusContext } from "../src/bots/conversation.ts";
-import { resolveHandoff } from "../src/bots/handoff.ts";
+import { answerDiscussion, resolveHandoff } from "../src/bots/handoff.ts";
 
 const task = (id, title, started) => ({
   id, title, started, linked: true, phase: "running", request: id, matter: { id: "m-" + id, title },
@@ -24,6 +24,37 @@ function resolve(input, packet, source = bot, ref) {
 }
 const fresh = { action: "start", title: "生成文档", prompt: "更新 README" };
 const again = { action: "continue", matter_id: "m-a", step_title: "再次核实", delivery: "answer" };
+
+test("a repeated user goal survives a manual stop without merging other dates, projects or ambiguous lookalikes", () => {
+  const work = {...task("g","统计今日提交代码量",Date.now()), phase:"cancelled",project:"/one"};
+  const text = "查查看我今天一共提交了多少代码";
+  const prior = {tasks:[work],lines:[{id:"g",role:"user",text,topicTask:"g"}]};
+  const packet = {action:"start",title:"统计今日代码提交量",step_title:"核实提交量"};
+  for (const input of [text,"再查一下","再统计一下今天的代码提交量","统计今日代码提交量"]) {
+    const result = resolve(input,packet,prior);
+    assert.equal(result.threadId,"g",input);
+    assert.equal(result.matterId,"m-g");
+  }
+  for (const input of ["统计昨天的代码提交量","统计今日代码提交次数","另开任务统计今日代码提交量","统计仓库 A 今天的代码提交量"]) {
+    assert.equal(resolve(input,packet,prior).action,"start",input);
+  }
+  assert.equal(resolve(text,{...packet,cwd:"/two"},prior).action,"start");
+  assert.equal(resolve(text,packet,{...prior,tasks:[work,{...task("other",work.title,Date.now()),project:"/two"}]}).action,"start");
+  assert.equal(resolve(text,packet,{...prior,tasks:[{...work,started:Date.now()-86400000}]}).action,"start");
+});
+
+test("a narrower scope targets the same active or interrupted job, but a change of subject drops it", () => {
+  const text = "只看nova和vega就行了";
+  for (const phase of ["running","interrupted"]) {
+    const prior = {...bot,tasks:[{...login,phase},build]};
+    assert.equal(resolve(text,fresh,prior).threadId,"a");
+    assert.equal(resolve(text,again,prior).threadId,"a");
+    assert.equal(resolve("只看另一个项目的登录记录",fresh,prior).action,"start");
+    const changed = {...prior,lines:[...prior.lines,{id:"switch",role:"user",text:"刚才看了个电影"}]};
+    assert.equal(resolve(text,fresh,changed).action,"start");
+  }
+  assert.equal(resolve(text,fresh,{...bot,tasks:[{...login,phase:"cancelled"}]}).action,"start");
+});
 
 test("an independent goal stays independent even when it names an earlier task or uses a conversational cue", () => {
   for (const text of ["顺便查下另一个项目的构建失败", "用 Codex 给 README 写目录", "参考修登录按钮的做法写份教程"]) {
@@ -61,6 +92,44 @@ test("questions and feedback stay conversational, a second concrete instruction 
   assert.equal(resolve("不要改主界面，只改导出按钮", fresh).action, "start");
   assert.equal(resolve("只查日志，不要改代码", fresh).action, "chat");
   assert.equal(buildRouting(bot, "为何没有创建任务").target?.id, login.id);
+});
+
+test("a rejected handoff returns to the actual question before interpreting worker metadata", () => {
+  const packet = { ...again, reply:"已开始修改。", wait_for:["missing"] };
+  for (const input of ["为何点击打开工作会话，bot的滚动条也会改变", "请问为什么默认值又变了？",
+    "切换标签就回到顶部，这是为什么？", "为什么不能复用会话？不要开新任务", "Why does it jump?"]) {
+    for (const delivery of ["report","answer"]) {
+      const result = resolve(input, {...packet,delivery});
+      assert.equal(result.action,"chat",input);
+      assert.equal(result.needsAnswer,true,input);
+      assert.doesNotMatch(result.reply,/派发|前置任务|已开始修改|登录|构建/);
+      assert.equal(result.choices,undefined);
+    }
+  }
+  assert.equal(resolve("为什么会变？帮我修复它",fresh).action,"start");
+  assert.equal(resolve("查一下切换后是什么原因",again).background,true);
+});
+
+test("answer retry is text-only, scoped to the question and fails closed", async () => {
+  const input="为什么会这样？";
+  const b={tasks:[{...login,lastReceipt:{phase:"done",result:"stale-result"}},build],lines:[
+    ...bot.lines,{id:"secret",role:"user",text:"secret=do-not-send"},
+    {id:"memory",role:"user",text:"私人偏好",preference:true},
+    {id:"answer",role:"assistant",text:"私人回复",privateContext:true},
+    {id:"now",role:"user",text:input},
+  ]};
+  const result=await answerDiscussion(b,"now",input,login.id,async raw=>{
+    const context=JSON.parse(raw);
+    assert.equal(context.input,input);
+    assert.equal(context.focus.title,login.title);
+    assert.doesNotMatch(raw,/私人|do-not-send|stale-result|构建|另一个任务/);
+    return "可能是本地设置发生了变化。";
+  });
+  assert.equal(result,"可能是本地设置发生了变化。");
+  for (const raw of ["", "这次没有派发工作。", "delegate_work", '{"action":"start"}', "token=example", null]) {
+    assert.equal(await answerDiscussion(b,"now",input,undefined,async()=>raw),undefined);
+  }
+  assert.equal(await answerDiscussion(b,"now",input,undefined,async()=>{throw Error("offline");}),undefined);
 });
 
 test("a named progress question stays read only even if the model emits a handoff", () => {

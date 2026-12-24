@@ -224,15 +224,11 @@ pub async fn personal_bot_summarize(
     input: String,
     model: Option<String>,
 ) -> Result<String, String> {
-    let target = match lightweight(&state) {
-        Ok((_, target)) => target,
-        Err(err) => {
-            if let Some(fallback) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                resolve(&state, fallback)?
-            } else {
-                return Err(err);
-            }
-        }
+    // A conversational retry must stay with the Bot's chosen provider.
+    // Background helpers without an explicit model use the lightweight scene.
+    let target = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(selection) => resolve(&state, selection)?,
+        None => lightweight(&state)?.1,
     };
     let msgs = vec![json!({
         "role": "user",
@@ -914,6 +910,18 @@ fn claim_with_adopt(
     Ok(true)
 }
 
+// The conclusion for a query comes first, but workers put delivery and
+// verification at the end. Keep both within the old IPC budget. Never splice
+// across markup that could contain a private block or a tool invocation.
+fn report_excerpt(answer: &str) -> String {
+    if answer.contains('<') || answer.chars().nth(4400).is_none() {
+        return answer.chars().take(4400).collect();
+    }
+    let start = answer.chars().take(3200).collect::<String>();
+    let end = answer.char_indices().rev().nth(1196).unwrap().0;
+    format!("{start}\n…\n{}", &answer[end..])
+}
+
 // Select just the public answer immediately preceding the first new turn marker.
 // Later manual turns must never be misattributed to this request after restart.
 fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
@@ -938,7 +946,7 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
                 let mut payload = json!({
                     "id": id,
                     "reason": stop_reason,
-                    "answer": answer.chars().take(4400).collect::<String>(),
+                    "answer": report_excerpt(answer),
                 });
                 if !error.is_empty() {
                     payload["error"] = json!(error.chars().take(400).collect::<String>());
@@ -951,6 +959,18 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
     None
 }
 
+// Review only the first few human follow-ups to the latest dispatch. A later
+// unrelated conversation, worker output or pasted report is not a correction.
+fn project_followups(store: &crate::threads::ThreadStore, id: &str, expected: &str) -> Vec<Value> {
+    store
+        .user_followups(id, expected, 4)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(text, _)| text.len() <= 960 && !text.contains(['\n', '\r']))
+        .map(|(text, ts)| json!({"text": text.trim(), "at": ts}))
+        .collect()
+}
+
 #[tauri::command]
 pub fn bot_work_status(
     state: State<'_, AppState>,
@@ -958,9 +978,15 @@ pub fn bot_work_status(
     thread_id: String,
     after: u64,
     expected: Option<String>,
+    review_request: Option<String>,
 ) -> Value {
     let store = state.store.lock().unwrap();
-    let Some(thread) = store.get(&thread_id) else {
+    let row = if review_request.is_some() {
+        store.get_metadata(&thread_id)
+    } else {
+        store.get(&thread_id)
+    };
+    let Some(thread) = row else {
         return Value::Null;
     };
     let Some(binding) = thread
@@ -970,8 +996,25 @@ pub fn bot_work_status(
     else {
         return Value::Null;
     };
+    if let Some(request) = review_request {
+        if binding.adopted
+            || binding.requests.last() != Some(&request)
+            || thread.is_roaming_guest()
+            || thread.worktree.is_some()
+            || crate::is_running(&state, thread)
+        {
+            return Value::Null;
+        }
+        let prompts = if thread.terminal_config.is_none() {
+            project_followups(&store, &thread_id, expected.as_deref().unwrap_or_default())
+        } else {
+            vec![]
+        };
+        return json!({"cwd": thread.cwd, "prompts": prompts, "terminal": thread.terminal_config.is_some()});
+    }
     json!({
         "confirmed":binding.confirmed,
+        "cwd": thread.cwd,
         "reasoningEffort":thread.reasoning_effort,
         "running": crate::is_running(&state, thread),
         "cursor": thread.items.last().map(Item::id).unwrap_or_default(),
@@ -986,6 +1029,28 @@ pub fn bot_work_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn correction_evidence_is_bounded_and_excludes_worker_output() {
+        let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        thread.push_user("wrong project".into(), vec![]);
+        thread.push_user("request".into(), vec![]);
+        thread.items.push(Item::Thought { id: 3, text: "private".into(), ts: 0 });
+        thread.push_user("project B".into(), vec![]);
+        thread.push_user("multi\nline".into(), vec![]);
+        thread.push_user("x".repeat(1024), vec![]);
+        thread.push_user("continue".into(), vec![]);
+        thread.push_user("unrelated later request".into(), vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::threads::ThreadStore::load(dir.path().to_path_buf());
+        let id = thread.id.clone();
+        store.threads.push(thread);
+        assert!(project_followups(&store, &id, "other").is_empty());
+        let prompts = project_followups(&store, &id, "request");
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["text"], "project B");
+        assert_eq!(prompts[1]["text"], "continue");
+    }
+
     #[test]
     fn brain_receipts_are_bound_to_the_user_after_the_saved_cursor() {
         let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
@@ -1206,6 +1271,17 @@ mod tests {
             assert_eq!(verify_effort(selection, &target).is_ok(), supported);
         }
         assert!(!config::bot_effort_matches("high", Some("high"), false));
+    }
+
+    #[test]
+    fn long_reports_keep_the_conclusion_and_verification_without_splitting_private_markup() {
+        let answer = format!("结论：12 项\n{}\n结果：已完成\n验证：通过", "明细\n".repeat(2000));
+        let excerpt = report_excerpt(&answer);
+        assert!(excerpt.starts_with("结论：12 项"));
+        assert!(excerpt.ends_with("结果：已完成\n验证：通过"));
+        assert_eq!(excerpt.chars().count(), 4400);
+        let private = format!("{}<think>private</think>", "长".repeat(5000));
+        assert!(!report_excerpt(&private).contains("private"));
     }
 
     #[test]

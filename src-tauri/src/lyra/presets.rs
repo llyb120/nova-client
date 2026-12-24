@@ -347,6 +347,87 @@ fn read_cache(nova_root: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// 合并预设缓存与显式模型：手写字段仍完整覆盖缓存，但当手写条目未显式配置 variants（且未显式禁用思考）时，
+/// 保留缓存（/models + models.dev）解析出的思考档位与推理开关参数，避免默认/手填模型丢失 models.dev 强度。
+fn merge_preset_models(models: &mut Map<String, Value>, explicit: &Map<String, Value>) {
+    for (id, exp) in explicit {
+        let mut merged = exp.clone();
+        if let (Some(cached), Some(exp_obj)) = (models.get(id).and_then(Value::as_object), merged.as_object_mut()) {
+            let cached_has_variants = cached.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+            let exp_has_variants = exp_obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+            let reasoning_disabled = exp_obj.get("reasoning") == Some(&json!(false))
+                || exp_obj.get("options").and_then(|o| o.get("supportsReasoningEffort")) == Some(&json!(false));
+            if cached_has_variants && !exp_has_variants && !reasoning_disabled {
+                if let Some(v) = cached.get("variants") {
+                    exp_obj.insert("variants".into(), v.clone());
+                }
+                if !exp_obj.contains_key("reasoning") {
+                    if let Some(r) = cached.get("reasoning") {
+                        exp_obj.insert("reasoning".into(), r.clone());
+                    }
+                }
+                if let Some(cached_opts) = cached.get("options").and_then(Value::as_object) {
+                    let mut opts = cached_opts.clone();
+                    if let Some(exp_opts) = exp_obj.get("options").and_then(Value::as_object) {
+                        opts.extend(exp_opts.clone());
+                    }
+                    exp_obj.insert("options".into(), Value::Object(opts));
+                }
+            }
+        }
+        models.insert(id.clone(), merged);
+    }
+}
+
+fn enrich_non_preset_tree(node: &mut Value, prefix: &str, cached: Option<&Map<String, Value>>) {
+    let Some(map) = node.as_object_mut() else { return };
+    for (key, value) in map.iter_mut() {
+        let full_id = if prefix.is_empty() { key.clone() } else { format!("{prefix}/{key}") };
+        if !super::config::is_model_config(value) {
+            enrich_non_preset_tree(value, &full_id, cached);
+            continue;
+        }
+        if let Some(cached_entry) = cached.and_then(|c| c.get(&full_id)).and_then(Value::as_object) {
+            if let Some(obj) = value.as_object_mut() {
+                let cached_has_variants = cached_entry.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+                let exp_has_variants = obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+                let reasoning_disabled = obj.get("reasoning") == Some(&json!(false))
+                    || obj.get("options").and_then(|o| o.get("supportsReasoningEffort")) == Some(&json!(false));
+                if cached_has_variants && !exp_has_variants && !reasoning_disabled {
+                    if let Some(v) = cached_entry.get("variants") {
+                        obj.insert("variants".into(), v.clone());
+                    }
+                    if !obj.contains_key("reasoning") {
+                        if let Some(r) = cached_entry.get("reasoning") {
+                            obj.insert("reasoning".into(), r.clone());
+                        }
+                    }
+                    if let Some(cached_opts) = cached_entry.get("options").and_then(Value::as_object) {
+                        let mut opts = cached_opts.clone();
+                        if let Some(exp_opts) = obj.get("options").and_then(Value::as_object) {
+                            opts.extend(exp_opts.clone());
+                        }
+                        obj.insert("options".into(), Value::Object(opts));
+                    }
+                }
+            }
+        }
+        enrich_single_builtin_capability(&full_id, value, true, false);
+    }
+}
+
+fn collect_leaf_model_ids(node: &Value, prefix: &str, out: &mut Vec<String>) {
+    let Some(map) = node.as_object() else { return };
+    for (key, value) in map {
+        let full_id = if prefix.is_empty() { key.clone() } else { format!("{prefix}/{key}") };
+        if super::config::is_model_config(value) {
+            out.push(full_id);
+        } else {
+            collect_leaf_model_ids(value, &full_id, out);
+        }
+    }
+}
+
 /// 补齐预设 provider 的默认值并合并缓存的模型（同步，供 load_config 调用）。
 pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
     let Some(providers) = config.get_mut("provider").and_then(Value::as_object_mut) else {
@@ -362,13 +443,18 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
     for (id, provider) in providers.iter_mut() {
         let explicit = provider["models"].as_object().cloned().unwrap_or_default();
         let Some(preset) = preset_of(provider) else {
+            let cached = cache.pointer(&format!("/{id}/models")).and_then(Value::as_object);
+            if let Some(models_val) = provider.get_mut("models") {
+                enrich_non_preset_tree(models_val, "", cached);
+            }
             super::config::apply_context_rules(provider, &explicit);
             continue;
         };
         if let Some(source) = local_source(preset.id) {
             match resolve_local(provider, source, &env, nova_root) {
                 Ok(mut local) => {
-                    let mut models = cache[id.as_str()]["models"].as_object().cloned().unwrap_or_default();
+                    let cached_models = cache[id.as_str()]["models"].as_object().cloned().unwrap_or_default();
+                    let mut models = cached_models.clone();
                     merge_local_models(&mut models, local["models"].as_object().unwrap());
                     if local["localAuth"] == "claude-code" {
                         let mut explicit = explicit.clone();
@@ -382,6 +468,13 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
                     } else {
                         // 迁移项只声明原模型/档位；不能用这个稀疏定义抹掉目录中的模态和限额。
                         merge_local_models(&mut models, &explicit);
+                    }
+                    if matches!(source, "codex" | "claude-code") {
+                        for (mid, entry) in models.iter_mut() {
+                            if !cached_models.contains_key(mid) {
+                                enrich_single_builtin_capability(mid, entry, true, true);
+                            }
+                        }
                     }
                     // 团队中转路径/预设由服务端 /v2/provider 告知（旧服务端无该接口时沿用 /cc）。
                     if let Some(server) = local["relayServer"].as_str().map(str::to_string) {
@@ -421,7 +514,12 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
             options["baseURL"] = json!(preset.base_url);
         }
         let mut models = cache.pointer(&format!("/{id}/models")).and_then(Value::as_object).cloned().unwrap_or_default();
-        models.extend(explicit.clone());
+        merge_preset_models(&mut models, &explicit);
+        for (mid, entry) in models.iter_mut() {
+            if explicit.contains_key(mid) {
+                enrich_single_builtin_capability(mid, entry, true, false);
+            }
+        }
         if preset.id == "opendesign" {
             align_opendesign_eco(&mut models);
         }
@@ -468,7 +566,56 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
     let mut changed = false;
     let mut errors = Vec::new();
     for (id, provider) in providers {
-        let Some(preset) = preset_of(provider) else { continue };
+        let Some(preset) = preset_of(provider) else {
+            if matches!(provider["preset"].as_str(), Some("antigravity" | "devin"))
+                || matches!(provider["api"].as_str(), Some("antigravity" | "devin"))
+            {
+                continue;
+            }
+            let mut leaf_ids = Vec::new();
+            if let Some(models_val) = provider.get("models") {
+                collect_leaf_model_ids(models_val, "", &mut leaf_ids);
+            }
+            if leaf_ids.is_empty() {
+                continue;
+            }
+            let api_str = provider["api"].as_str().unwrap_or(DEFAULT_API);
+            let models_sig = leaf_ids.join(",");
+            let print = fingerprint(&["18", "manual", api_str, &models_sig]);
+            if !force && cache_fresh(&cache[id.as_str()], &print, now) {
+                continue;
+            }
+            if models_dev.is_none() {
+                if let Ok(meta) = get_json(http, "https://models.dev/api.json", "").await {
+                    models_dev = Some(meta);
+                }
+            }
+            let no_catalog = models_dev.is_none();
+            let data: Vec<Value> = leaf_ids.iter().map(|mid| json!({ "id": mid })).collect();
+            let mut models = convert(&json!({ "data": data }), None, models_dev.as_ref(), "");
+            if api_str != DEFAULT_API {
+                for (mid, model) in &mut models {
+                    if model["reasoning"] == true {
+                        configure_reasoning(
+                            model,
+                            mid,
+                            api_str,
+                            "",
+                            reasoning_catalog_model(models_dev.as_ref(), mid)
+                                .and_then(|info| info["reasoning_options"].as_array()),
+                        );
+                        if model.pointer("/options/supportsThinkingToggle") == Some(&json!(false)) {
+                            if let Some(vars) = model.get_mut("variants").and_then(Value::as_object_mut) {
+                                vars.remove("none");
+                            }
+                        }
+                    }
+                }
+            }
+            cache[id.as_str()] = json!({ "fingerprint": print, "fetchedAt": now, "models": models, "noCatalog": no_catalog });
+            changed = true;
+            continue;
+        };
         let local;
         let provider = if let Some(source) = local_source(preset.id) {
             local = match resolve_local(provider, source, &env, nova_root) {
@@ -522,8 +669,9 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                 }
             }
         } else { String::new() };
-        // 旧缓存仅保留图片输入，且可能缺少 OpenDesign 的推理模型。
-        let print = fingerprint(&["17", preset.id, &base_url, &api_key, &headers, &local_models,
+        // 旧缓存仅保留图片输入，且可能缺少 OpenDesign 的推理模型与内置默认模型强度。
+        let explicit_models_sig = if local_source(preset.id).is_none() { provider["models"].to_string() } else { String::new() };
+        let print = fingerprint(&["18", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
             provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
         if !force && cache_fresh(&cache[id.as_str()], &print, now) {
             continue;
@@ -555,6 +703,24 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
             Ok(models) => {
                 let no_catalog = models_dev.is_none();
                 let mut models = models;
+                if local_source(preset.id).is_none() {
+                    let mut extra_ids = Vec::new();
+                    if let Some(models_val) = provider.get("models") {
+                        collect_leaf_model_ids(models_val, "", &mut extra_ids);
+                    }
+                    let missing: Vec<Value> = extra_ids
+                        .into_iter()
+                        .filter(|mid| !models.contains_key(mid))
+                        .map(|mid| json!({ "id": mid }))
+                        .collect();
+                    if !missing.is_empty() {
+                        let meta = models_dev.as_ref().and_then(|all| all.get(preset.id));
+                        let extra = convert(&json!({ "data": missing }), meta, models_dev.as_ref(), preset.id);
+                        for (mid, entry) in extra {
+                            models.entry(mid).or_insert(entry);
+                        }
+                    }
+                }
                 // 目录没拉到时，降级结果不能抹掉之前缓存里的能力（思考强度等）；按同名模型沿用，短 TTL 后重试。
                 if no_catalog && cache[id.as_str()]["noCatalog"] != true {
                     for (name, model) in models.iter_mut() {
@@ -914,30 +1080,213 @@ async fn fetch_models(
     Ok(convert(&list, Some(&meta), models_dev.as_ref(), preset.id))
 }
 
+const BUILTIN_CAPABILITIES_RAW: &str = include_str!("builtin_model_capabilities.json");
+
+fn builtin_model_capabilities() -> &'static Map<String, Value> {
+    static TABLE: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let parsed: Value = serde_json::from_str(BUILTIN_CAPABILITIES_RAW).expect("valid builtin_model_capabilities.json");
+        parsed
+            .as_object()
+            .expect("builtin_model_capabilities object")
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect()
+    })
+}
+
+fn enrich_single_builtin_capability(id: &str, model: &mut Value, reasoning_only: bool, merge_existing_variants: bool) {
+    let base_id = variant_base(id).unwrap_or(id);
+    let bare = base_id.rsplit('/').next().unwrap_or(base_id).to_ascii_lowercase();
+    if bare.is_empty() {
+        return;
+    }
+    let Some(builtin) = builtin_model_capabilities().get(&bare) else {
+        return;
+    };
+    let Some(obj) = model.as_object_mut() else {
+        return;
+    };
+    if !reasoning_only {
+        if let Some(blimit) = builtin.get("limit").and_then(Value::as_object) {
+            let mut limit = obj.get("limit").and_then(Value::as_object).cloned().unwrap_or_default();
+            if !limit.contains_key("context") {
+                if let Some(ctx) = blimit.get("context") {
+                    limit.insert("context".into(), ctx.clone());
+                }
+            }
+            if !limit.contains_key("output") {
+                if let Some(out) = blimit.get("output") {
+                    limit.insert("output".into(), out.clone());
+                }
+            }
+            if !limit.is_empty() {
+                obj.insert("limit".into(), Value::Object(limit));
+            }
+        }
+        if !obj.contains_key("modalities") {
+            if let Some(mods) = builtin.get("modalities") {
+                obj.insert("modalities".into(), mods.clone());
+            }
+        }
+    }
+    let reasoning_disabled = obj.get("reasoning") == Some(&json!(false))
+        || obj.get("options").and_then(|o| o.get("supportsReasoningEffort")) == Some(&json!(false));
+    if reasoning_disabled {
+        return;
+    }
+    if !obj.contains_key("reasoning") {
+        if let Some(r) = builtin.get("reasoning").filter(|v| v.as_bool() == Some(true) || !reasoning_only) {
+            obj.insert("reasoning".into(), r.clone());
+        }
+    }
+    if let Some(bvars) = builtin.get("variants").and_then(Value::as_object).filter(|v| !v.is_empty()) {
+        let has_variants = obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+        if !has_variants {
+            obj.insert("variants".into(), Value::Object(bvars.clone()));
+        } else if merge_existing_variants {
+            let mut merged = bvars.clone();
+            if let Some(existing) = obj.get("variants").and_then(Value::as_object) {
+                merged.extend(existing.clone());
+            }
+            obj.insert("variants".into(), Value::Object(merged));
+        }
+    }
+    if let Some(bopts) = builtin.get("options").and_then(Value::as_object) {
+        let mut opts = bopts.clone();
+        if let Some(existing) = obj.get("options").and_then(Value::as_object) {
+            opts.extend(existing.clone());
+        }
+        obj.insert("options".into(), Value::Object(opts));
+    }
+    if obj.get("reasoning") == Some(&json!(true))
+        && obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty())
+        && obj.get("options").and_then(|o| o.get("supportsReasoningEffort")).is_none()
+    {
+        let mut opts = obj.get("options").and_then(Value::as_object).cloned().unwrap_or_default();
+        opts.insert("supportsReasoningEffort".into(), json!(true));
+        obj.insert("options".into(), Value::Object(opts));
+    }
+}
+
+fn author_provider_aliases(author: &str) -> &'static [&'static str] {
+    match author {
+        "openai" => &["openai"],
+        "anthropic" => &["anthropic"],
+        "deepseek" | "deepseek-ai" => &["deepseek"],
+        "google" => &["google"],
+        "xai" | "x-ai" => &["xai"],
+        "zhipuai" | "zai" | "z-ai" | "thudm" => &["zhipuai", "zai"],
+        "moonshotai" | "moonshotai-cn" | "moonshot" | "kimi" => &["moonshotai", "moonshotai-cn"],
+        "alibaba" | "alibaba-cn" | "qwen" => &["alibaba", "alibaba-cn"],
+        "minimax" | "minimax-cn" | "minimaxai" => &["minimax", "minimax-cn"],
+        _ => &[],
+    }
+}
+
+fn is_first_party_provider(provider: &str) -> bool {
+    matches!(
+        provider.to_ascii_lowercase().as_str(),
+        "openai" | "anthropic" | "deepseek" | "google" | "xai"
+            | "zhipuai" | "zai" | "moonshotai" | "moonshotai-cn"
+            | "alibaba" | "alibaba-cn" | "minimax" | "minimax-cn"
+    )
+}
+
+fn find_owner_catalog_model<'a>(
+    catalog: &'a Map<String, Value>,
+    owner: &str,
+    ckey: &str,
+    canonical: Option<&str>,
+) -> Option<&'a Value> {
+    let owner_lower = owner.to_ascii_lowercase();
+    let aliases = author_provider_aliases(&owner_lower);
+    let candidates: Vec<&str> = if aliases.is_empty() { vec![owner_lower.as_str()] } else { aliases.to_vec() };
+    for provider_key in candidates {
+        let Some(models) = catalog
+            .get(provider_key)
+            .or_else(|| catalog.iter().find(|(k, _)| k.eq_ignore_ascii_case(provider_key)).map(|(_, v)| v))
+            .and_then(|info| info["models"].as_object())
+        else {
+            continue;
+        };
+        if let Some(exact) = models.get(ckey) {
+            return Some(exact);
+        }
+        if let Some((_, matched)) = models.iter().find(|(k, _)| k.eq_ignore_ascii_case(ckey)) {
+            return Some(matched);
+        }
+        if let Some(canon) = canonical.filter(|s| !s.is_empty()) {
+            if let Some((_, matched)) = models.iter().find(|(_, m)| {
+                m["canonical_model_id"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(canon))
+            }) {
+                return Some(matched);
+            }
+        }
+    }
+    None
+}
+
 /// 中转站模型名可能带厂商前缀；按完整 ID / canonical ID 匹配，优先原厂能力。
 fn catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
-    // ponytail: 每次刷新按模型扫描目录；若目录规模使刷新变慢，再建立 ID 索引。
     let catalog = catalog?.as_object()?;
-    catalog.iter()
-        .flat_map(|(provider, info)| info["models"].as_object().into_iter().flatten()
-            .map(move |(key, model)| (provider, key, model)))
-        .filter_map(|(provider, key, model)| {
+    let target = id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let mut best: Option<((u8, u8), &'a Value)> = None;
+    fn consider<'a>(best: &mut Option<((u8, u8), &'a Value)>, rank: u8, candidate: &'a Value) {
+        let has_opts = candidate["reasoning_options"].as_array().is_some_and(|a| !a.is_empty());
+        let score = (rank, u8::from(!has_opts));
+        if best.is_none_or(|(best_score, _)| score < best_score) {
+            *best = Some((score, candidate));
+        }
+    }
+
+    for (provider, info) in catalog {
+        let Some(models) = info["models"].as_object() else { continue };
+        for (key, model) in models {
             let qualified = format!("{provider}/{key}");
-            let canonical = model["canonical_model_id"].as_str().unwrap_or("");
-            if id.eq_ignore_ascii_case(&qualified) {
-                Some((0, model))
-            } else if id.eq_ignore_ascii_case(key) || id.eq_ignore_ascii_case(canonical) {
-                let native = canonical.split_once('/').is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(provider));
-                // 旧的原厂条目可能没有 canonical 字段；中转条目的 canonical 仍可指回它。
-                let origin = canonical.split_once('/')
-                    .and_then(|(owner, key)| catalog.get(owner)?.get("models")?.get(key));
-                Some((if native || origin.is_some() { 1 } else { 2 }, origin.unwrap_or(model)))
-            } else {
-                None
+            let canonical = model["canonical_model_id"].as_str().unwrap_or("").trim();
+            if target.eq_ignore_ascii_case(&qualified) {
+                consider(&mut best, 0, model);
+            } else if target.eq_ignore_ascii_case(key) || (!canonical.is_empty() && target.eq_ignore_ascii_case(canonical)) {
+                if let Some((owner, ckey)) = canonical.split_once('/') {
+                    let owner_lower = owner.to_ascii_lowercase();
+                    let aliases = author_provider_aliases(&owner_lower);
+                    let native = if aliases.is_empty() {
+                        owner.eq_ignore_ascii_case(provider)
+                    } else {
+                        aliases.iter().any(|a| a.eq_ignore_ascii_case(provider))
+                    };
+                    // 原厂条目可能省略 canonical_model_id 或使用短键（如 deepseek-flash）；顺着 canonical 指回原厂条目。
+                    let origin = if native {
+                        Some(model)
+                    } else {
+                        find_owner_catalog_model(catalog, owner, ckey, Some(canonical))
+                    };
+                    consider(&mut best, if native || origin.is_some() { 1 } else { 2 }, origin.unwrap_or(model));
+                } else {
+                    consider(&mut best, if is_first_party_provider(provider) { 1 } else { 2 }, model);
+                }
             }
-        })
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, model)| model)
+        }
+    }
+
+    if best.is_none_or(|((rank, _), _)| rank > 1) {
+        if let Some((prefix, rest)) = target.split_once('/') {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            let aliases = author_provider_aliases(&prefix_lower);
+            if !aliases.is_empty() && !rest.is_empty() {
+                let canon = format!("{}/{rest}", aliases[0]);
+                if let Some(direct) = find_owner_catalog_model(catalog, &prefix_lower, rest, Some(&canon)) {
+                    consider(&mut best, 1, direct);
+                }
+            }
+        }
+    }
+
+    best.map(|(_, model)| model)
 }
 
 /// 计费/速度/上下文变体对应的原模型 ID。
@@ -978,6 +1327,7 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
         }
     }
     let mut out = Map::new();
+    let mut skip_reasoning_ids = std::collections::HashSet::new();
     for (id, entry) in entries {
         // ponytail: jev-* 是 /systemone 决策模型而非对话模型，按前缀排除；上游加新的非对话模型时再扩充。
         if id.starts_with("jev-") {
@@ -1088,6 +1438,9 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
             .or(entry["reasoning_options"].as_array().filter(|o| !o.is_empty()).map(|_| true))
             .or_else(|| reasoning_info.and_then(|i| i["reasoning"].as_bool()))
             .unwrap_or(!variants.is_empty());
+        if entry["reasoning"].as_bool() == Some(false) {
+            skip_reasoning_ids.insert(id.to_string());
+        }
         if reasoning {
             model["reasoning"] = json!(true);
             configure_reasoning(&mut model, id, api, preset_id, reasoning_options);
@@ -1127,6 +1480,13 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
                     if !model["limit"].is_object() { model["limit"] = json!({}); }
                     model["limit"][key] = value.clone();
                 }
+            }
+        }
+    }
+    if preset_id != "codebuddy" {
+        for (id, model) in out.iter_mut() {
+            if !skip_reasoning_ids.contains(id) {
+                enrich_single_builtin_capability(id, model, false, false);
             }
         }
     }
@@ -1206,7 +1566,9 @@ fn configure_reasoning(model: &mut Value, id: &str, api: &str, preset_id: &str, 
         let effort = capabilities.is_some_and(|c| c.iter().any(|c| c["type"] == "effort"))
             || id == "minimax-m3.1-flash-preview"
             || id.starts_with("minimax-m4");
-        options.insert("supportsThinkingToggle".into(), json!(id == "minimax-m3"));
+        let toggle = id == "minimax-m3"
+            || capabilities.is_some_and(|c| c.iter().any(|c| c["type"] == "toggle"));
+        options.insert("supportsThinkingToggle".into(), json!(toggle));
         options.insert("supportsReasoningEffort".into(), json!(effort));
     }
     if !options.is_empty() { model["options"] = json!(options); }
@@ -2487,5 +2849,217 @@ env_key = "TEST_KEY"
             "models":{"claude-opus-5-5":{"options":{"thinkingFormat":"custom"}}}}), "claude-opus-5-5", &Value::Null, Some(&catalog)).unwrap();
         assert_eq!(imported["provider"]["models"]["claude-opus-5-5"]["options"]["thinkingFormat"], "custom");
         assert_eq!(imported["model"], "claude-opus-5-5/variant/medium");
+    }
+
+    #[test]
+    fn builtin_default_models_fill_models_dev_aligned_efforts_when_catalog_misses() {
+        let list = json!({ "data": [
+            { "id": "gpt-5.3-codex-spark" },
+            { "id": "gpt-5.5" },
+            { "id": "gpt-5.6-sol" },
+            { "id": "gpt-6-astra" },
+            { "id": "gpt-6.1-sol" },
+            { "id": "gpt-6.1-terra" },
+            { "id": "gpt-6.2-sol" },
+            { "id": "grok-4.7" },
+            { "id": "gpt-live-1" },
+            { "id": "gpt-image-2" }
+        ] });
+        let models = convert(&list, None, None, "openai-compatible");
+        for (id, expected) in [
+            ("gpt-5.3-codex-spark", &["low", "medium", "high", "xhigh"][..]),
+            ("gpt-5.5", &["none", "low", "medium", "high", "xhigh"][..]),
+            ("gpt-5.6-sol", &["none", "low", "medium", "high", "xhigh", "max"][..]),
+            ("gpt-6-astra", &["low", "medium", "high", "xhigh", "max"][..]),
+            ("gpt-6.1-sol", &["low", "medium", "high", "xhigh", "max"][..]),
+            ("gpt-6.1-terra", &["none", "low", "medium", "high", "xhigh", "max"][..]),
+            ("gpt-6.2-sol", &["low", "medium", "high", "xhigh", "max"][..]),
+            ("grok-4.7", &["low", "medium", "high", "xhigh"][..]),
+        ] {
+            assert_eq!(models[id]["reasoning"], true, "{id}");
+            let vars = models[id]["variants"].as_object().expect(id);
+            assert_eq!(vars.len(), expected.len(), "{id}: {vars:?}");
+            for &effort in expected {
+                assert_eq!(vars[effort]["reasoningEffort"], effort, "{id}: {effort}");
+            }
+        }
+        assert_eq!(models["gpt-live-1"]["reasoning"], false);
+        assert!(models["gpt-live-1"].get("variants").is_none());
+        assert_eq!(models["gpt-image-2"]["reasoning"], false);
+        assert!(models["gpt-image-2"].get("variants").is_none());
+
+        // Explicit gateway reasoning=false or empty reasoning_options=[] must not be overridden by builtin fallback.
+        let denied = convert(&json!({ "data": [
+            { "id": "gpt-5.5", "reasoning": false },
+            { "id": "grok-4.7", "reasoning": true, "reasoning_options": [] }
+        ] }), None, None, "openai-compatible");
+        assert!(denied["gpt-5.5"].get("variants").is_none());
+        assert!(denied["grok-4.7"].get("variants").is_none());
+    }
+
+    #[test]
+    fn catalog_model_prefers_first_party_skus_without_canonical_and_scopes_vendor_prefixes() {
+        let catalog = json!({
+            "aaa-reseller": { "models": {
+                "gpt-5.2": {
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["none", "minimal", "low", "medium", "high"] }]
+                },
+                "claude-opus-4-6": {
+                    "canonical_model_id": "anthropic/claude-opus-4-6",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["none", "low", "medium", "high", "max"] }]
+                }
+            } },
+            "baseten": { "models": {
+                "deepseek-ai/DeepSeek-V4.1-Flash": {
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["none", "high", "max"] }]
+                }
+            } },
+            "openai": { "models": {
+                "gpt-5.2": {
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["none", "low", "medium", "high", "xhigh"] }]
+                }
+            } },
+            "anthropic": { "models": {
+                "claude-opus-4-6": {
+                    "reasoning": true,
+                    "reasoning_options": [
+                        { "type": "toggle" },
+                        { "type": "effort", "values": ["low", "medium", "high", "max"] },
+                        { "type": "budget_tokens", "min": 1024 }
+                    ]
+                }
+            } },
+            "deepseek": { "models": {
+                "deepseek-flash": {
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "reasoning": true,
+                    "reasoning_options": [
+                        { "type": "toggle" },
+                        { "type": "effort", "values": ["low", "high", "max"] }
+                    ]
+                }
+            } },
+            "zhipuai": { "models": {
+                "glm-5.3": {
+                    "canonical_model_id": "zhipuai/glm-5.3",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low", "high", "max"] }]
+                }
+            } }
+        });
+
+        assert_eq!(
+            catalog_model(Some(&catalog), "gpt-5.2").unwrap()["reasoning_options"][0]["values"],
+            json!(["none", "low", "medium", "high", "xhigh"])
+        );
+        let opus_efforts = catalog_model(Some(&catalog), "claude-opus-4-6").unwrap()["reasoning_options"]
+            .as_array().unwrap().iter().find(|c| c["type"] == "effort").unwrap();
+        assert_eq!(opus_efforts["values"], json!(["low", "medium", "high", "max"]));
+        let ds_efforts = catalog_model(Some(&catalog), "deepseek-ai/DeepSeek-V4.1-Flash").unwrap()["reasoning_options"]
+            .as_array().unwrap().iter().find(|c| c["type"] == "effort").unwrap();
+        assert_eq!(ds_efforts["values"], json!(["low", "high", "max"]));
+        assert_eq!(
+            catalog_model(Some(&catalog), "THUDM/GLM-5.3").unwrap()["reasoning_options"][0]["values"],
+            json!(["low", "high", "max"])
+        );
+        assert!(catalog_model(Some(&catalog), "openai/glm-5.3").is_none());
+        assert!(catalog_model(Some(&catalog), "unknown-vendor/glm-5.3").is_none());
+    }
+
+    #[test]
+    fn expand_preserves_cached_models_dev_variants_on_explicit_and_manual_models_and_orders_efforts() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alkaid")).unwrap();
+        let cache = json!({
+            "compat": { "models": {
+                "gpt-5.4": {
+                    "name": "GPT-5.4",
+                    "reasoning": true,
+                    "options": { "supportsReasoningEffort": true, "supportsThinkingToggle": true },
+                    "variants": {
+                        "none": { "reasoningEffort": "none" },
+                        "low": { "reasoningEffort": "low" },
+                        "medium": { "reasoningEffort": "medium" },
+                        "high": { "reasoningEffort": "high" },
+                        "xhigh": { "reasoningEffort": "xhigh" }
+                    }
+                }
+            } },
+            "manual": { "models": {
+                "openai/gpt-5.4": {
+                    "reasoning": true,
+                    "options": { "supportsReasoningEffort": true, "supportsThinkingToggle": true },
+                    "variants": {
+                        "none": { "reasoningEffort": "none" },
+                        "low": { "reasoningEffort": "low" },
+                        "medium": { "reasoningEffort": "medium" },
+                        "high": { "reasoningEffort": "high" },
+                        "xhigh": { "reasoningEffort": "xhigh" }
+                    }
+                }
+            } }
+        });
+        std::fs::write(cache_path(root.path()), cache.to_string()).unwrap();
+
+        let mut config = json!({
+            "model": "compat/gpt-5.4",
+            "provider": {
+                "compat": {
+                    "preset": "openai-compatible",
+                    "options": { "baseURL": "https://relay.example/v1", "apiKey": "k" },
+                    "models": {
+                        "gpt-5.4": { "name": "My Default GPT-5.4", "limit": { "context": 128000 } }
+                    }
+                },
+                "manual": {
+                    "api": "openai-responses",
+                    "options": { "baseURL": "https://manual.example/v1", "apiKey": "k" },
+                    "models": {
+                        "openai": { "gpt-5.4": { "name": "Nested GPT-5.4" } },
+                        "gpt-6.2-sol": { "name": "Builtin Default" }
+                    }
+                }
+            }
+        });
+
+        expand(&mut config, root.path());
+        assert_eq!(config["provider"]["compat"]["models"]["gpt-5.4"]["name"], "My Default GPT-5.4");
+        assert_eq!(config["provider"]["compat"]["models"]["gpt-5.4"]["limit"]["context"], 128000);
+        assert_eq!(
+            config["provider"]["compat"]["models"]["gpt-5.4"]["variants"]["xhigh"]["reasoningEffort"],
+            "xhigh"
+        );
+        assert_eq!(
+            config["provider"]["manual"]["models"]["openai"]["gpt-5.4"]["variants"]["xhigh"]["reasoningEffort"],
+            "xhigh"
+        );
+        assert_eq!(
+            config["provider"]["manual"]["models"]["gpt-6.2-sol"]["variants"]["max"]["reasoningEffort"],
+            "max"
+        );
+
+        // Verify canonical low-to-high ordering in model_options and non-none default_model fallback.
+        let options = super::super::config::model_options(&config);
+        let compat_values: Vec<&str> = options
+            .iter()
+            .filter_map(|o| o["value"].as_str())
+            .filter(|v| v.starts_with("compat/gpt-5.4/variant/"))
+            .collect();
+        assert_eq!(
+            compat_values,
+            vec![
+                "compat/gpt-5.4/variant/none",
+                "compat/gpt-5.4/variant/low",
+                "compat/gpt-5.4/variant/medium",
+                "compat/gpt-5.4/variant/high",
+                "compat/gpt-5.4/variant/xhigh",
+            ]
+        );
+        assert_eq!(super::super::config::default_model(&config).unwrap(), "compat/gpt-5.4/variant/low");
     }
 }

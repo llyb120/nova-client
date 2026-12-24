@@ -64,10 +64,12 @@ setState(s => {
 });
 
 const [mode, setMode] = createSignal('chat');
+const [threadId, setThreadId] = createSignal('t1');
 const [groups, setGroups] = createSignal(mkGroups(20));
 const [running, setRunning] = createSignal(false);
 const [stick, setStick] = createSignal(true);
 const [showPanel, setShowPanel] = createSignal(false);
+const [cliSlotRev, setCliSlotRev] = createSignal(0);
 let handle;
 let lastScrollTop = 0;
 let userScrollEvents = 0;
@@ -75,8 +77,33 @@ let userScrollEvents = 0;
 window.__jitter = {
   setMode,
   setShowPanel,
+  bumpCliSlotRev() { setCliSlotRev(v => v + 1); },
+  pushFoldedToolToLast() {
+    setGroups(prev => {
+      const next = prev.slice();
+      const last = next[next.length - 1];
+      const nextId = 90000 + last.body.length;
+      next[next.length - 1] = {
+        ...last,
+        body: [
+          { type: 'tool', id: nextId, ts: Date.now(), toolCallId: 'tool-' + nextId, title: 'step ' + nextId, kind: 'read', status: 'completed', content: [], locations: [] },
+          ...last.body,
+        ],
+      };
+      return next;
+    });
+  },
   resetUserScrollCount() { userScrollEvents = 0; },
   userScrollCount() { return userScrollEvents; },
+  switchThread(nextId, count = 24) {
+    setRunning(false);
+    setStick(true);
+    setThreadId(nextId);
+    setGroups(mkGroups(count));
+  },
+  reconcileCloneGroups() {
+    setGroups(prev => structuredClone(prev));
+  },
   startLongMarkdownStream() {
     const base = Array.from({ length: 120 }, (_, i) => '## Section ' + i + '\\n\\n' + ('Detailed content line 中文测试. '.repeat(12)) + '\\n\\n').join('');
     const gs = mkGroups(5);
@@ -141,7 +168,7 @@ render(() => {
           <div class="chat-body">
             <HtmlTranscript
               ref={h => { handle = h; }}
-              threadId="t1"
+              threadId={threadId()}
               groups={groups()}
               permissions={[]}
               running={running()}
@@ -157,6 +184,16 @@ render(() => {
                 lastScrollTop = top;
               }}
               onBrowseDetail={() => setStick(false)}
+              renderTurnBeforeConclusion={(_group, idx) => (
+                <Show when={mode() === "cli" && idx === groups().length - 1}>
+                  <div class="cli-turn-extras cli-turn-asks-before" data-slot-rev={cliSlotRev()}>before-ask</div>
+                </Show>
+              )}
+              renderTurnExtras={(_group, idx) => (
+                <Show when={mode() === "cli" && idx === groups().length - 1}>
+                  <div class="cli-turn-extras" data-extra-rev={cliSlotRev()}>after-extra</div>
+                </Show>
+              )}
             />
           </div>
           <footer class="chat-foot">
@@ -243,6 +280,10 @@ try {
   page.on('pageerror', e => errors.push(e.message));
   await page.addInitScript(() => {
     window.__TAURI_INTERNALS__ = { invoke: async () => null, transformCallback: () => 0, convertFileSrc: (p) => p };
+    window.__roLoopErrors = [];
+    window.addEventListener('error', (ev) => {
+      if (String(ev.message).includes('ResizeObserver')) window.__roLoopErrors.push(ev.message);
+    });
   });
   await page.route('**/*', route => new URL(route.request().url()).origin === `http://127.0.0.1:${port}` ? route.continue() : route.abort());
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
@@ -457,8 +498,94 @@ try {
     await cdp.detach();
   }
 
+  // 8. Switching into a session and wheeling down (including after equivalent group replacement)
+  //    must preserve offscreen estimated heights without scrollHeight collapse or backward scrollTop jumps.
+  await page.evaluate(() => window.__jitter.switchThread('t2', 26));
+  await settle();
+  const afterSwitch = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterSwitch.isAtBottom, true, 'Switched session must land at bottom');
+  // Equivalent replacement of group objects (e.g. snapshot refresh) must not reset unmounted rows to 240px.
+  await page.evaluate(() => {
+    const host = document.querySelector('.html-transcript');
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    window.__switchEvents = [];
+    Object.defineProperty(host, 'scrollTop', {
+      get() { return desc.get.call(this); },
+      set(v) {
+        const before = desc.get.call(this);
+        desc.set.call(this, v);
+        window.__switchEvents.push({ type: 'set', before, req: v, after: desc.get.call(this), sh: host.scrollHeight });
+      },
+      configurable: true,
+    });
+    host.addEventListener('scroll', () => {
+      window.__switchEvents.push({ type: 'scroll', top: desc.get.call(host), sh: host.scrollHeight });
+    }, { passive: true });
+    window.__jitter.reconcileCloneGroups();
+  });
+  await settle();
+  const afterReconcile = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterReconcile.sh, afterSwitch.sh, `Equivalent group replacement changed scrollHeight: ${afterSwitch.sh} -> ${afterReconcile.sh}`);
+  await page.evaluate(() => { window.__switchEvents.length = 0; });
+  await page.mouse.move(560, 320);
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(35);
+  }
+  const wheelAfterSwitch = await page.evaluate(() => ({
+    events: window.__switchEvents.slice(),
+    stats: window.__jitter.stats(),
+  }));
+  const pullBacks = wheelAfterSwitch.events.filter(e => e.type === 'set');
+  assert.equal(pullBacks.length, 0, `Downward wheel after session switch triggered scrollTop writes: ${JSON.stringify(pullBacks)}`);
+  assert.ok(wheelAfterSwitch.stats.top >= afterReconcile.top - 0.01, `Downward wheel after session switch moved backward: ${afterReconcile.top} -> ${wheelAfterSwitch.stats.top}`);
+
+  // 9. CLI worldline: extra slots (beforeConclusion / extra) must keep DOM identity across
+  //    props.groups updates, unchanged-height updates while wheeling down to bottom must not
+  //    force redundant scrollTop writes, and row height changes must never trigger ResizeObserver loops.
+  await page.evaluate(() => {
+    window.__jitter.setMode('cli');
+    window.__jitter.switchThread('t3-cli', 22);
+  });
+  await settle();
+  await page.evaluate(() => {
+    const host = document.querySelector('.html-transcript');
+    host.scrollTop = Math.max(0, host.scrollHeight - host.clientHeight - 360);
+    window.__cliBeforeEl = document.querySelector('.cli-turn-asks-before');
+    window.__cliExtraEl = document.querySelector('.cli-turn-extras:not(.cli-turn-asks-before)');
+    window.__switchEvents.length = 0;
+  });
+  await settle();
+  await page.mouse.move(560, 320);
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(25);
+    await page.evaluate(() => {
+      window.__jitter.pushFoldedToolToLast();
+      window.__jitter.bumpCliSlotRev();
+    });
+    await page.waitForTimeout(25);
+  }
+  await settle();
+  const cliBottom = await page.evaluate(() => ({
+    sameBefore: !!window.__cliBeforeEl && document.querySelector('.cli-turn-asks-before') === window.__cliBeforeEl,
+    sameExtra: !!window.__cliExtraEl && document.querySelector('.cli-turn-extras:not(.cli-turn-asks-before)') === window.__cliExtraEl,
+    sets: window.__switchEvents.filter(e => e.type === 'set'),
+    scrolls: window.__switchEvents.filter(e => e.type === 'scroll'),
+    stats: window.__jitter.stats(),
+    roLoops: window.__roLoopErrors.slice(),
+  }));
+  assert.equal(cliBottom.sameBefore, true, 'CLI renderTurnBeforeConclusion tore down DOM during group updates');
+  assert.equal(cliBottom.sameExtra, true, 'CLI renderTurnExtras tore down DOM during group updates');
+  assert.equal(cliBottom.sets.length, 0, `Unchanged-height CLI updates at bottom triggered redundant scrollTop writes: ${JSON.stringify(cliBottom.sets)}`);
+  for (let i = 1; i < cliBottom.scrolls.length; i++) {
+    assert.ok(cliBottom.scrolls[i].top >= cliBottom.scrolls[i - 1].top - 0.01, `CLI bottom wheel reversed scrollTop: ${cliBottom.scrolls[i - 1].top} -> ${cliBottom.scrolls[i].top}`);
+  }
+  assert.equal(cliBottom.stats.isAtBottom, true, 'CLI bottom wheel did not land at bottom');
+  assert.deepEqual(cliBottom.roLoops, [], `ResizeObserver loop errors occurred: ${JSON.stringify(cliBottom.roLoops)}`);
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity & zero RO loops)');
 } finally {
   await browser.close();
   server.close();

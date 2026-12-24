@@ -675,22 +675,22 @@ pub(crate) fn build_agy_ask_key_steps(
                 if option_count < 9 {
                     steps.push(TerminalKeyStep::Bytes {
                         bytes: digit_bytes(option_count + 1),
-                        delay_after_ms: 130,
+                        delay_after_ms: 150,
                     });
                 } else {
                     push_move_steps(&mut steps, 0, option_count);
                     steps.push(TerminalKeyStep::Bytes {
                         bytes: KEY_ENTER.to_vec(),
-                        delay_after_ms: 130,
+                        delay_after_ms: 150,
                     });
                 }
                 steps.push(TerminalKeyStep::Text {
                     text: custom,
-                    delay_after_ms: 80,
+                    delay_after_ms: 100,
                 });
                 steps.push(TerminalKeyStep::Bytes {
                     bytes: KEY_ENTER.to_vec(),
-                    delay_after_ms: 90,
+                    delay_after_ms: 150,
                 });
             }
             continue;
@@ -718,22 +718,22 @@ pub(crate) fn build_agy_ask_key_steps(
             if option_count < 9 {
                 steps.push(TerminalKeyStep::Bytes {
                     bytes: digit_bytes(option_count + 1),
-                    delay_after_ms: 130,
+                    delay_after_ms: 150,
                 });
             } else {
                 push_move_steps(&mut steps, cursor, option_count);
                 steps.push(TerminalKeyStep::Bytes {
                     bytes: KEY_ENTER.to_vec(),
-                    delay_after_ms: 130,
+                    delay_after_ms: 150,
                 });
             }
             steps.push(TerminalKeyStep::Text {
                 text: custom,
-                delay_after_ms: 80,
+                delay_after_ms: 100,
             });
             steps.push(TerminalKeyStep::Bytes {
                 bytes: KEY_ENTER.to_vec(),
-                delay_after_ms: 90,
+                delay_after_ms: 150,
             });
         } else {
             steps.push(TerminalKeyStep::Bytes {
@@ -1052,15 +1052,15 @@ mod tests {
             vec![
                 TerminalKeyStep::Bytes {
                     bytes: vec![0x33],
-                    delay_after_ms: 130,
+                    delay_after_ms: 150,
                 },
                 TerminalKeyStep::Text {
                     text: "custom\nline".into(),
-                    delay_after_ms: 80,
+                    delay_after_ms: 100,
                 },
                 TerminalKeyStep::Bytes {
                     bytes: KEY_ENTER.to_vec(),
-                    delay_after_ms: 90,
+                    delay_after_ms: 150,
                 },
             ]
         );
@@ -1081,14 +1081,14 @@ mod tests {
             single_custom_large[9],
             TerminalKeyStep::Bytes {
                 bytes: KEY_ENTER.to_vec(),
-                delay_after_ms: 130,
+                delay_after_ms: 150,
             }
         );
         assert_eq!(
             single_custom_large[10],
             TerminalKeyStep::Text {
                 text: "other".into(),
-                delay_after_ms: 80,
+                delay_after_ms: 100,
             }
         );
 
@@ -1146,21 +1146,21 @@ mod tests {
             multi_overflow[12],
             TerminalKeyStep::Bytes {
                 bytes: KEY_ENTER.to_vec(),
-                delay_after_ms: 130,
+                delay_after_ms: 150,
             }
         );
         assert_eq!(
             multi_overflow[13],
             TerminalKeyStep::Text {
                 text: "extra".into(),
-                delay_after_ms: 80,
+                delay_after_ms: 100,
             }
         );
         assert_eq!(
             multi_overflow[14],
             TerminalKeyStep::Bytes {
                 bytes: KEY_ENTER.to_vec(),
-                delay_after_ms: 90,
+                delay_after_ms: 150,
             }
         );
 
@@ -1206,15 +1206,15 @@ mod tests {
                 },
                 TerminalKeyStep::Bytes {
                     bytes: vec![0x33],
-                    delay_after_ms: 130,
+                    delay_after_ms: 150,
                 },
                 TerminalKeyStep::Text {
                     text: "more".into(),
-                    delay_after_ms: 80,
+                    delay_after_ms: 100,
                 },
                 TerminalKeyStep::Bytes {
                     bytes: KEY_ENTER.to_vec(),
-                    delay_after_ms: 90,
+                    delay_after_ms: 150,
                 },
             ]
         );
@@ -1491,5 +1491,69 @@ mod tests {
         assert_eq!(written.first().map(Vec::as_slice), Some(&[0x33][..]));
         assert!(written.iter().any(|b| b.as_slice() == SOFT_NEWLINE));
         assert_eq!(written.last().map(Vec::as_slice), Some(KEY_ENTER));
+    }
+
+    #[tokio::test]
+    async fn first_question_custom_write_in_followed_by_options_advances_in_order() {
+        let questions = vec![
+            sample_question("传参方式", &["CLI 参数", "配置文件"], false),
+            sample_question("目录位置", &["仅创建在 ~/.nova/skills/sql-picker", "仓库内"], false),
+            sample_question("提取策略", &["(Recommended) 查 CLS refer", "精确匹配"], false),
+        ];
+        let submissions = vec![
+            AgyAskSubmissionItem {
+                selected_indices: vec![],
+                custom_text: "看看skill的规范是用什么".into(),
+                skipped: false,
+            },
+            AgyAskSubmissionItem {
+                selected_indices: vec![0],
+                custom_text: String::new(),
+                skipped: false,
+            },
+            AgyAskSubmissionItem {
+                selected_indices: vec![0],
+                custom_text: String::new(),
+                skipped: false,
+            },
+        ];
+        let steps = build_agy_ask_key_steps(&questions, &submissions);
+        assert_eq!(
+            steps,
+            vec![
+                TerminalKeyStep::Bytes {
+                    bytes: vec![0x33],
+                    delay_after_ms: 150,
+                },
+                TerminalKeyStep::Text {
+                    text: "看看skill的规范是用什么".into(),
+                    delay_after_ms: 100,
+                },
+                TerminalKeyStep::Bytes {
+                    bytes: KEY_ENTER.to_vec(),
+                    delay_after_ms: 150,
+                },
+                TerminalKeyStep::Bytes {
+                    bytes: vec![0x31],
+                    delay_after_ms: 85,
+                },
+                TerminalKeyStep::Bytes {
+                    bytes: vec![0x31],
+                    delay_after_ms: 85,
+                },
+            ]
+        );
+        let mut written: Vec<Vec<u8>> = Vec::new();
+        execute_key_steps_with(&steps, true, |bytes| {
+            written.push(bytes.to_vec());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(written.first().map(Vec::as_slice), Some(&[0x33][..]));
+        assert_eq!(written.get(1).map(|b| String::from_utf8_lossy(b)), Some("看看skill的规范是用什么".into()));
+        assert_eq!(written.get(2).map(Vec::as_slice), Some(KEY_ENTER));
+        assert_eq!(written.get(3).map(Vec::as_slice), Some(&[0x31][..]));
+        assert_eq!(written.get(4).map(Vec::as_slice), Some(&[0x31][..]));
     }
 }

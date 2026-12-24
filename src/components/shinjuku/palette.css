@@ -52,7 +52,7 @@
 
 /* 派生色在各自的分屏里计算，不能把某个会话的配色写到根节点。 */
 :root[data-theme="shinjuku"],
-:root[data-theme="shinjuku"] :is(.home, .chat) {
+:root[data-theme="shinjuku"] :is(.home, .chat, .bot-panel) {
   --bg-hover: color-mix(in srgb, var(--accent) 8%, transparent);
   --bg-active: color-mix(in srgb, var(--accent) 15%, transparent);
   --accent-dim: var(--bg-active);

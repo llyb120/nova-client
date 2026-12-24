@@ -43,8 +43,7 @@ pub struct PathArgs {
 struct NoArgs {}
 
 // These fields describe the authorized work, never a target thread ID to mutate.
-// Every dispatch spawns a fresh independent work session and groups it into a
-// matter chain via `matter_id` (verified against the Bot's own matters on the host).
+// The host verifies `matter_id` against this Bot before choosing a session.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DispatchArgs {
@@ -132,7 +131,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "单独调用，异步新开工作会话获取新证据或执行用户要求的工作。已有结论、进度、历史追问优先查记录，要求复查才重新执行。同一目标填 continue + matter_id，独立目标填 start。等待前置任务时填 wait_for。提供 title、step_title、自包含的 prompt 和自然简短的 reply。只读调查用 delivery=\"answer\"。",
+            Self::Delegate => "单独调用，异步交给工作会话获取新证据或执行用户要求的工作。已有结论、进度、历史追问优先查记录，要求复查才重新执行。同一目标填 continue + matter_id，独立目标填 start。等待前置任务时填 wait_for。提供 title、step_title、自包含的 prompt 和自然简短的 reply。只读调查用 delivery=\"answer\"。",
         }
     }
     fn schema(self) -> Value {
@@ -145,13 +144,13 @@ impl Kind {
             }
             Self::Delegate => {
                 json!({"type":"object","properties":{
-                    "action":{"type":"string","enum":["start","continue"],"description":"全新的独立需求、独立 Bug，或旧任务已被用户停止/取消时一律用 start；仅当属于【当前事项列表】中同一具体目标的补充、复查、推进、换执行器或回答追问时才用 continue 并带上 matter_id。"},
-                    "matter_id":{"type":"string","maxLength":120,"description":"归入【当前事项列表】中已有同一目标事项时填入对应 matterId；新建事项留空，不要填入已被用户停止/取消的旧事项 ID。"},
+                    "action":{"type":"string","enum":["start","continue"],"description":"独立需求用 start。同一目标的补充、纠正范围、复查、推进、换执行器或回答追问用 continue 并带上 matter_id。已取消事项仅在用户重述原要求或明确重试时续办。"},
+                    "matter_id":{"type":"string","maxLength":120,"description":"归入【当前事项列表】中已有同一目标事项时填入对应 matterId，新建事项留空。"},
                     "title":{"type":"string","maxLength":80,"description":"简洁的事项总标题（不超过28字，如「排查 Vega 规划、验证与中断」；新建事项必填，续办可沿用原事项标题）。"},
                     "step_title":{"type":"string","maxLength":80,"description":"本次派发这一步的简洁标题（不超过28字，如「定位预审与重复复核」），用于右侧任务链进度节点。"},
-                    "prompt":{"type":"string","maxLength":3200,"description":"发给新工作会话的完整、自包含任务说明（目标、从历史会话查到的背景路径与约束、验收标准）。"},
-                    "reply":{"type":"string","maxLength":600,"description":"立刻发给用户的一句自然简短回执，说明准备怎么查或怎么改。"},
-                    "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，交付改动和验证结果。仅做只读调查并把完整答案发回聊天时用 answer。"},
+                    "prompt":{"type":"string","maxLength":3200,"description":"工作会话的完整任务说明，包括原目标、最新补充、背景路径与约束、验收标准。"},
+                    "reply":{"type":"string","maxLength":600,"description":"用一两句话确认要交付什么和关键范围。用户刚纠正过的地方要明确回应，省略寒暄和执行步骤。"},
+                    "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，概括改动、实际影响、验证和限制。只读调查用 answer，聊天保留结论、关键数字和依据，明细留在工作会话。"},
                     "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
                     "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/CLI预设名/账号/Lyra普通模型（如 Codex、119 N哥、aj、llyb119、DeepSeek V4.1 Flash 1214 或完整 model ID）时填写；务必保留用户指定的具体预设名、账号名或模型名，不要泛化成「反重力」。"},
                     "wait_for":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":120},"description":"当用户要求「等某任务/前置步骤完成后再做这件事」时，填入前置事项的 matterId 或 latestTaskId（来自【当前事项列表】）。填写后系统会登记为等待步骤、不中止前置任务，并在所有前置任务成功完成后自动启动并带入前置结果。"}

@@ -2034,6 +2034,25 @@ impl ThreadStore {
         }
         self.get(id).and_then(|row|search_thread(row,query,max_hits))
     }
+    pub(crate) fn user_followups(&self, id: &str, expected: &str, limit: usize) -> Option<Vec<(String, i64)>> {
+        if expected.trim().is_empty() {
+            return None;
+        }
+        if let Some(h) = &self.history {
+            if h.cold.get(id).is_some_and(|c| matches!(c.source, Source::Db)) {
+                let db = history_db::open(&h.root).ok()?;
+                return history_db::user_followups(&db, id, expected, limit).ok();
+            }
+        }
+        let items = &self.get(id)?.items;
+        let anchor = items.iter().rposition(|item| {
+            matches!(item, Item::User { text, .. } if text.trim() == expected.trim())
+        })?;
+        Some(items[anchor + 1..].iter().filter_map(|item| match item {
+            Item::User { text, ts, .. } => Some((text.clone(), *ts)),
+            _ => None,
+        }).take(limit).collect())
+    }
     pub(crate) fn usage_thread(&self,id:&str)->Option<Thread>{
         let current=self.get_metadata(id)?;
         if let Some(h)=self.history.as_ref(){
