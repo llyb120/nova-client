@@ -16,7 +16,10 @@ import { api } from "../ipc";
 import { agyLevels } from "../agyModel";
 import { isStarlinkActive, starlinkStatus } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
-import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, registerPendingBotRestore, showToast, state, setState, respondPermission } from "../store";
+import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, registerPendingBotRestore, sendPromptTo, showToast, state, setState, respondPermission } from "../store";
+import {
+  executeWithBotRetry, formatActiveBotRetryPhase, isRetryableBotError,
+} from "./retry";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { menuRevision, startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import {
@@ -880,23 +883,93 @@ async function launchWorkSession(params: {
     botId: id, request, input, workText, displayText, profile, images,
     allowSubagents, remember, background, reply, checkStopped, release,
   } = params;
+  const probeWorkStatus = async (work?: Task) => {
+    if (!localBots()) return { ok: false as const, observed: undefined };
+    const targetId = work?.id ?? request;
+    const after = work?.after ?? 0;
+    try {
+      const observed = await bounded(status(id, targetId, after), 3000, "查询工作会话状态超时");
+      return { ok: true as const, observed };
+    } catch {
+      return { ok: false as const, observed: undefined };
+    }
+  };
   const launch = async () => {
+    let createdEmptyThread = false;
+    const isLaunchStopped = () => {
+      try {
+        checkStopped();
+        return stoppingWorkers.has(request);
+      } catch {
+        return true;
+      }
+    };
     try {
       checkStopped();
-      const threadId = await startNewSession(
-        profile,
-        { text: workText, images, displayText },
-        { botId: id, requestId: request, ...(allowSubagents ? { allowSubagents: true } : {}) },
-        () => {
+      const preObserved = await executeWithBotRetry<WorkStatus | null>(
+        async () => {
           checkStopped();
           if (stoppingWorkers.has(request)) throw Error("创建期间已停止");
+          if (createdEmptyThread) {
+            await sendPromptTo(request, workText, images, { displayText });
+            return null;
+          }
+          const threadId = await startNewSession(
+            profile,
+            { text: workText, images, displayText },
+            { botId: id, requestId: request, ...(allowSubagents ? { allowSubagents: true } : {}) },
+            () => {
+              checkStopped();
+              if (stoppingWorkers.has(request)) throw Error("创建期间已停止");
+            },
+            { background: true },
+          );
+          if (threadId !== request) throw Error("会话登记未确认，请查看工作区");
+          return null;
         },
-        { background: true },
+        {
+          target: "work",
+          isCancelled: isLaunchStopped,
+          cancelError: () => {
+            checkStopped();
+            return Error("创建期间已停止");
+          },
+          beforeRetry: async () => {
+            const currentTask = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
+            if (!currentTask || currentTask.phase !== "starting") return { action: "abort" };
+            const probe = await probeWorkStatus(currentTask);
+            // Cannot confirm whether the work session was already created -> never risk duplicate dispatch.
+            if (!probe.ok) return { action: "abort" };
+            if (probe.observed) {
+              if (probe.observed.running || probe.observed.report) {
+                return { action: "resolved", value: probe.observed };
+              }
+              if (!probe.observed.terminal && !probe.observed.roaming && !probe.observed.worktree && probe.observed.cursor === 0) {
+                createdEmptyThread = true;
+                return { action: "retry" };
+              }
+              return { action: "abort" };
+            }
+            // Remote roaming peers may have accepted creation before a relay timeout; do not blindly replay.
+            if (profile.roam) return { action: "abort" };
+            return { action: "retry" };
+          },
+          onRetryStatus: ({ phase }) => {
+            setBotBrainLive(id, { phase });
+            void edit(id, bot => {
+              const work = bot.tasks.find(t => t.request === request);
+              if (!work || work.phase !== "starting") return false;
+              const now = Date.now();
+              work.updatedAt = Math.max(work.updatedAt ?? 0, now);
+              work.updates = [...(work.updates ?? []).slice(-31), { at: now, stage: "starting", text: phase }];
+            }).catch(() => {});
+          },
+        },
       );
-      if (threadId !== request) throw Error("会话登记未确认，请查看工作区");
+      if (!bots().find(b => b.id === id)?.pending) setBotBrainLive(id, undefined);
 
       const currentTask = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
-      const receipt = localBots() && currentTask ? await firstStatus(id, currentTask) : null;
+      const receipt = preObserved ?? (localBots() && currentTask ? await firstStatus(id, currentTask) : null);
       let taskTitle = currentTask?.title ?? input.slice(0, 56);
       await edit(id, bot => {
         const work = bot.tasks.find(t => t.request === request);
@@ -927,10 +1000,12 @@ async function launchWorkSession(params: {
       }
       return true;
     } catch (error) {
+      if (!bots().find(b => b.id === id)?.pending) setBotBrainLive(id, undefined);
       const rawMsg = error instanceof Error ? error.message : String(error);
       const message = publicText(rawMsg).slice(0, 180);
       const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
-      const observed = work && localBots() ? await firstStatus(id, work) : undefined;
+      const probe = work && localBots() ? await probeWorkStatus(work) : { ok: false as const, observed: undefined };
+      const observed = probe.ok ? probe.observed : undefined;
       await edit(id, bot => {
         const t = bot.tasks.find(x => x.request === request);
         if (!t || t.phase !== "starting") return false;
@@ -944,7 +1019,7 @@ async function launchWorkSession(params: {
           t.phase = "running";
           acknowledge(bot, t, reply);
         }
-        else finish(bot, t, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
+        else finish(bot, t, !probe.ok ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       });
       void advanceQueuedTasks(id);
       return true;
@@ -1338,7 +1413,27 @@ async function appendWork(
     } else if (live.running && parent.target.agentKind !== "lyra") {
       enqueuePrompt(threadId, text, images, request);
     } else {
-      await api.sendPrompt(threadId, text, images);
+      await executeWithBotRetry<void>(
+        async () => {
+          checkStopped();
+          await api.sendPrompt(threadId, text, images);
+        },
+        {
+          target: "work",
+          isCancelled: () => {
+            try { checkStopped(); return false; } catch { return true; }
+          },
+          beforeRetry: async () => {
+            const afterSend = await bounded(status(id, threadId, live.cursor, text), 2500, "查询工作会话状态超时").catch(() => undefined);
+            if (!afterSend || afterSend.terminal || afterSend.roaming) return { action: "abort" };
+            if (afterSend.report || afterSend.cursor > live.cursor) return { action: "resolved", value: undefined };
+            return { action: "retry" };
+          },
+          onRetryStatus: ({ phase }) => setBotBrainLive(id, { phase }),
+        },
+      ).finally(() => {
+        if (!bots().find(b => b.id === id)?.pending) setBotBrainLive(id, undefined);
+      });
     }
   } catch (error) {
     // Do not retry a possibly accepted write in another session.
@@ -1897,29 +1992,123 @@ function buildBrainPrompt(
   return parts.join("\n\n");
 }
 
+type ParsedBrainTurnOutcome =
+  | { kind: "incomplete" }
+  | { kind: "reply"; reply: BrainReply }
+  | { kind: "error"; error: Error; fatal: boolean };
+
+function parseBrainTurnItems(fresh: Item[], hasPendingPerm: boolean): ParsedBrainTurnOutcome {
+  const turnIndex = fresh.findIndex(item => item.type === "turn");
+  if (turnIndex < 0) return { kind: "incomplete" };
+  const turn = fresh[turnIndex];
+  const slice = fresh.slice(0, turnIndex);
+  const toolItems = fresh.filter((item): item is Extract<typeof item, { type: "tool" }> => item.type === "tool");
+  const errItem = [...slice].reverse().find(item => item.type === "system" && item.level === "error");
+  if (turn.type === "turn" && /^(cancelled|force_cancelled|aborted)$/.test(turn.stopReason ?? "")) {
+    return { kind: "error", error: Error("对话已停止"), fatal: true };
+  }
+  if (turn.type === "turn" && (turn.stopReason === "needs_confirmation" || hasPendingPerm)) {
+    return { kind: "error", error: Error("这轮仍需在原会话确认，未派发工作"), fatal: true };
+  }
+  if (turn.type === "turn" && turn.stopReason === "bot_handoff") {
+    // Only the host-validated, isolated native call can carry a packet.
+    const call = toolItems.findLast(item => ["bot_dispatch", "bot_ask", "bot_history"].includes(item.kind || "") &&
+      item.status === "completed" && item.id < turn.id);
+    const packet = call?.rawInput;
+    if (!packet || typeof packet !== "object" || Array.isArray(packet)) {
+      return { kind: "error", error: Error("没有收到完整的工作请求"), fatal: false };
+    }
+    // A brain that has already taken an action must not repeat it in another session.
+    if (toolItems.some(item => item.id < turn.id && item !== call && item.status !== "failed" && !isReadOnlyToolItem(item))) {
+      return { kind: "error", error: Error("本轮已有操作，未在其他会话重复执行"), fatal: true };
+    }
+    const fields = packet as Record<string, unknown>;
+    if (call?.kind === "bot_ask" && typeof fields.question === "string") {
+      return {
+        kind: "reply",
+        reply: {
+          question: publicText(fields.question),
+          options: Array.isArray(fields.options) ? fields.options.filter((x): x is string => typeof x === "string") : [],
+          title: typeof fields.title === "string" ? publicText(fields.title).trim().slice(0, 80) : undefined,
+          matterId: typeof fields.matter_id === "string" ? fields.matter_id.trim().slice(0, 120) : undefined,
+        },
+      };
+    }
+    if (call?.kind === "bot_history" && typeof fields.query === "string") {
+      return { kind: "reply", reply: { history: fields.query.trim() } };
+    }
+    if (call?.kind !== "bot_dispatch") {
+      return { kind: "error", error: Error("收到的请求不完整"), fatal: false };
+    }
+    const historyTexts = extractQueryTextsFromTools(toolItems.filter(t => t.id < turn.id));
+    return {
+      kind: "reply",
+      reply: { handoff: true, packet: fields, ...(historyTexts.length ? { historyTexts } : {}) },
+    };
+  }
+  if (turn.type === "turn" && turn.stopReason === "error") {
+    if (errItem && errItem.type === "system") {
+      return { kind: "error", error: Error(errItem.text), fatal: !isRetryableBotError(errItem.text) };
+    }
+    return { kind: "error", error: Error("Bot 执行出错，请稍后重试"), fatal: false };
+  }
+  const answer = finalBrainText(slice);
+  const extractedHistory = extractHistoryMatchesFromTools(toolItems.filter(t => t.id < turn.id));
+  if (answer) {
+    if (turn.type === "turn" && turn.stopReason === "bot_quick_answer") {
+      return {
+        kind: "reply",
+        reply: { quickAnswer: answer, ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}) },
+      };
+    }
+    if (extractedHistory.length) return { kind: "reply", reply: { answer, historyMatches: extractedHistory } };
+    return { kind: "reply", reply: answer };
+  }
+  if (errItem && errItem.type === "system") {
+    return { kind: "error", error: Error(errItem.text), fatal: !isRetryableBotError(errItem.text) };
+  }
+  return { kind: "error", error: Error("Bot 未返回可用的回答"), fatal: false };
+}
+
+function countInternalRetryWarnings(items?: Item[]): number {
+  return (items ?? []).filter(
+    item => item.type === "system" && item.level === "warn" && /正在自动重试/.test(item.text),
+  ).length;
+}
+
 async function waitLyraBrainReply(
   botId: string,
   threadId: string,
   afterItemId: number,
   input: string,
+  retryContext?: { attempt: number; maxRetries: number },
+  preserveLiveOnExit = false,
 ): Promise<BrainReply> {
   let unavailableSince = 0;
   let idleSince = 0;
   let cancelled = false;
+  let seenInternalRetries = 0;
   activeTurnCancels.set(botId, async () => {
     cancelled = true;
     await api.cancelTurn(threadId).catch(() => {});
   });
+  const baseThinkingPhase = retryContext
+    ? formatActiveBotRetryPhase(retryContext.attempt, retryContext.maxRetries)
+    : "思考中…";
+  const baseProcessingPhase = retryContext
+    ? formatActiveBotRetryPhase(retryContext.attempt, retryContext.maxRetries)
+    : "正在处理消息…";
   try {
-    setBotBrainLive(botId, { phase: "思考中…" });
+    setBotBrainLive(botId, { phase: baseThinkingPhase });
     const generation = hostGeneration;
     const started = Date.now();
+    let deadline = started + 60_000;
     while (localBots() && generation === hostGeneration && !cancelled) {
       const pendingPerm = state.permissions.find(p => p.threadId === threadId);
       let phase = pendingPerm
         ? `等待你确认：${pendingPerm.toolCall?.title || "执行操作"}…`
-        : "思考中…";
-      if (Date.now() - started > 60_000) {
+        : baseThinkingPhase;
+      if (Date.now() > deadline) {
         void api.cancelTurn(threadId).catch(() => {});
         throw new MissingTurn("本轮对话超时，请重试");
       }
@@ -1931,6 +2120,11 @@ async function waitLyraBrainReply(
       if (thread === null) throw new MissingTurn("没找到和这条消息对应的回复");
       if (thread) {
         const fresh = thread.items;
+        const internalRetries = countInternalRetryWarnings(fresh);
+        if (internalRetries > seenInternalRetries) {
+          seenInternalRetries = internalRetries;
+          deadline = Math.min(started + 150_000, now + 60_000);
+        }
         const toolItems = fresh.filter((item): item is Extract<typeof item, { type: "tool" }> => item.type === "tool");
         const runningTools = toolItems.filter(t => !/^(completed|failed|error|cancelled)$/i.test(t.status || ""));
         unavailableSince = 0;
@@ -1938,67 +2132,22 @@ async function waitLyraBrainReply(
         const latest = fresh[fresh.length - 1];
         const streamingFinalText = !pendingPerm && runningTools.length === 0 && latest?.type === "assistant" && liveRaw.length > 0;
         const preview = streamingFinalText ? stripLiveActionFence(liveRaw).slice(0, 240) : undefined;
+        const showingInternalRetry = !pendingPerm && !streamingFinalText && runningTools.length === 0
+          && internalRetries > 0 && latest?.type === "system" && latest.level === "warn";
         if (!pendingPerm) {
           phase = streamingFinalText ? "正在回复…"
+            : showingInternalRetry ? `连接波动，正在自动重试（第 ${internalRetries} 次）…`
             : toolItems.some(t => t.kind === "bot_dispatch") ? "正在核对需求…"
             : toolItems.some(t => t.kind === "bot_history" || t.kind === "bot_read_session") ? "正在查询历史会话…"
             : toolItems.some(t => t.kind === "bot_ask") ? "整理确认问题…"
-            : toolItems.length ? "正在查询…" : "正在处理消息…";
+            : toolItems.length ? "正在查询…" : baseProcessingPhase;
         }
         // Keep Bot chat clean: never expose raw tool names/chips or sync-to-async internals.
         setBotBrainLive(botId, { phase, preview });
 
-        const turnIndex = fresh.findIndex(item => item.type === "turn");
-        if (turnIndex >= 0) {
-          const turn = fresh[turnIndex];
-          const slice = fresh.slice(0, turnIndex);
-          const errItem = [...slice].reverse().find(item => item.type === "system" && item.level === "error");
-          if (turn.type === "turn" && /^(cancelled|force_cancelled|aborted)$/.test(turn.stopReason ?? "")) {
-            throw Error("对话已停止");
-          }
-          if (turn.type === "turn" && (turn.stopReason === "needs_confirmation" || pendingPerm)) {
-            throw Error("这轮仍需在原会话确认，未派发工作");
-          }
-          if (turn.type === "turn" && turn.stopReason === "bot_handoff") {
-            // Only the host-validated, isolated native call can carry a packet.
-            const call = toolItems.findLast(item => ["bot_dispatch", "bot_ask", "bot_history"].includes(item.kind || "") &&
-              item.status === "completed" && item.id < turn.id);
-            const packet = call?.rawInput;
-            if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw Error("没有收到完整的工作请求");
-            // A brain that has already taken an action must not repeat it in another session.
-            if (toolItems.some(item => item.id < turn.id && item !== call && item.status !== "failed" && !isReadOnlyToolItem(item))) {
-              throw Error("本轮已有操作，未在其他会话重复执行");
-            }
-            const fields = packet as Record<string, unknown>;
-            if (call?.kind === "bot_ask" && typeof fields.question === "string") {
-              return {
-                question: publicText(fields.question),
-                options: Array.isArray(fields.options) ? fields.options.filter((x): x is string => typeof x === "string") : [],
-                title: typeof fields.title === "string" ? publicText(fields.title).trim().slice(0, 80) : undefined,
-                matterId: typeof fields.matter_id === "string" ? fields.matter_id.trim().slice(0, 120) : undefined,
-              };
-            }
-            if (call?.kind === "bot_history" && typeof fields.query === "string") return { history: fields.query.trim() };
-            if (call?.kind !== "bot_dispatch") throw Error("收到的请求不完整");
-            const historyTexts = extractQueryTextsFromTools(toolItems.filter(t => t.id < turn.id));
-            return { handoff: true, packet: fields, ...(historyTexts.length ? { historyTexts } : {}) };
-          }
-          if (turn.type === "turn" && turn.stopReason === "error") {
-            if (errItem && errItem.type === "system") throw Error(errItem.text);
-            throw Error("Bot 执行出错，请稍后重试");
-          }
-          const answer = finalBrainText(slice);
-          const extractedHistory = extractHistoryMatchesFromTools(toolItems.filter(t => t.id < turn.id));
-          if (answer) {
-            if (turn.type === "turn" && turn.stopReason === "bot_quick_answer") {
-              return { quickAnswer: answer, ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}) };
-            }
-            if (extractedHistory.length) return { answer, historyMatches: extractedHistory };
-            return answer;
-          }
-          if (errItem && errItem.type === "system") throw Error(errItem.text);
-          throw Error("Bot 未返回可用的回答");
-        }
+        const parsed = parseBrainTurnItems(fresh, !!pendingPerm);
+        if (parsed.kind === "reply") return parsed.reply;
+        if (parsed.kind === "error") throw parsed.error;
 
         // The native dispatcher returns before it marks the turn running.
         // Only consecutive confirmed idle snapshots can establish a lost turn.
@@ -2021,7 +2170,7 @@ async function waitLyraBrainReply(
     throw Error(stale);
   } finally {
     activeTurnCancels.delete(botId);
-    setBotBrainLive(botId, undefined);
+    if (!preserveLiveOnExit) setBotBrainLive(botId, undefined);
   }
 }
 
@@ -2075,15 +2224,40 @@ class MissingTurn extends Error {}
 // Shared bound for a tool-free review or answer. A stopped/late response
 // cannot start work or update the conversation after the next turn begins.
 async function toolFreeReply(id: string, input: string, systemPrompt: string, model?: string) {
-  let timer = 0;
-  const stopped = new Promise<string>(resolve => {
-    activeTurnCancels.set(id, async () => resolve(""));
-    timer = window.setTimeout(() => resolve(""), 8_000);
+  let cancelled = false;
+  let cancelSleep: (() => void) | undefined;
+  activeTurnCancels.set(id, async () => {
+    cancelled = true;
+    cancelSleep?.();
   });
   try {
-    return await Promise.race([stopped, invoke<string>("personal_bot_summarize", { systemPrompt, input, model })]);
+    return await executeWithBotRetry<string>(
+      async () => {
+        if (cancelled || stopRequested.get(id)?.stopped) return "";
+        let timer = 0;
+        const attemptAbort = new Promise<never>((_, reject) => {
+          cancelSleep = () => reject(Error("对话已停止"));
+          timer = window.setTimeout(() => reject(Error("摘要请求超时")), 8_000);
+        });
+        try {
+          return await Promise.race([
+            attemptAbort,
+            invoke<string>("personal_bot_summarize", { systemPrompt, input, model }),
+          ]);
+        } finally {
+          window.clearTimeout(timer);
+          cancelSleep = undefined;
+        }
+      },
+      {
+        policy: { maxRetries: 2, baseDelayMs: 600, maxDelayMs: 2_000 },
+        isCancelled: () => cancelled || !!stopRequested.get(id)?.stopped || !localBots(),
+        onRetryStatus: ({ phase }) => setBotBrainLive(id, { phase }),
+      },
+    );
+  } catch {
+    return "";
   } finally {
-    window.clearTimeout(timer);
     activeTurnCancels.delete(id);
   }
 }
@@ -2100,6 +2274,12 @@ async function runBotBrain(
 ): Promise<{ raw: BrainReply; modelLabel: string }> {
   const brain = bot.brain;
   const briefing = parseTurnBriefing(bot);
+  const generation = hostGeneration;
+  const isTurnCancelled = () =>
+    !!stopRequested.get(bot.id)?.stopped || !localBots() || generation !== hostGeneration;
+  const turnCancelError = () =>
+    stopRequested.get(bot.id)?.stopped ? Error("对话已停止") : Error(stale);
+
   const checkpoint = async (threadId: string, after: number, model: string) => {
     if (!await edit(bot.id, b => {
       if (b.pending !== request || brainChanged(bot.brain, b.brain)) return false;
@@ -2114,73 +2294,204 @@ async function runBotBrain(
     if (stopRequested.get(bot.id)?.stopped) throw Error("对话已停止");
   };
 
-  // Native Lyra session engine for both custom Lyra and default lightweight brains
-  let model = "";
-  let reasoningEffort: string | null = null;
-  let modelLabel = "";
-  if (brain?.mode === "lyra" && brain.profile?.model?.trim()) {
-    model = brain.profile.model.trim();
-    reasoningEffort = model.includes("/variant/") ? null : (brain.profile.reasoningEffort?.trim() || null);
-    modelLabel = reasoningEffort ? `${model} · ${reasoningEffort}` : model;
-  } else {
-    model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
-    if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
-    modelLabel = model;
-  }
+  let activeThreadId: string | undefined;
+  let activeAfterItemId = 0;
+  let activePromptText = "";
+  let activeModelLabel = "";
+  let forceFreshBrainThread = false;
 
-  let threadId = bot.brainVersion === CURRENT_BRAIN_VERSION ? bot.brainThreadId : undefined;
-  let afterItemId = 0;
-  let isSeed = false;
-  if (threadId) {
-    const existing = await api.getThread(threadId).catch(error => {
-      if (String(error).includes("线程不存在")) return null;
-      throw error;
-    });
-    const meta = state.threads.find(t => t.id === threadId);
-    const idle = !meta?.running && !meta?.personalWork && (!existing?.items.length || existing.items.at(-1)?.type === "turn");
-    if (
-      existing
-      && existing.agentKind === "lyra"
-      && !existing.terminalThread
-      && idle
-      && (existing.model || "") === model
-      && (existing.reasoningEffort || null) === reasoningEffort
-    ) {
-      afterItemId = existing.items.at(-1)?.id ?? 0;
-      isSeed = existing.items.length === 0;
-    } else {
-      threadId = undefined;
-    }
-  }
-  if (!threadId) {
-    const cwd = brain?.profile?.cwd?.trim()
-      || inferWorkCwdForBot(bot, input)
-      || bot.profile?.cwd?.trim()
-      || bot.cwd?.trim()
-      || await api.scratchDir();
-    const created = await api.createThread(
-      cwd,
-      "lyra",
-      model,
-      "build",
-      reasoningEffort,
-      false,
-      false,
-      null,
-      null,
-      null,
-      undefined,
-      true,
+  try {
+    return await executeWithBotRetry<{ raw: BrainReply; modelLabel: string }>(
+      async ({ retryAttempt, maxRetries }) => {
+        // Native Lyra session engine for both custom Lyra and default lightweight brains
+        let model = "";
+        let reasoningEffort: string | null = null;
+        let modelLabel = "";
+        if (brain?.mode === "lyra" && brain.profile?.model?.trim()) {
+          model = brain.profile.model.trim();
+          reasoningEffort = model.includes("/variant/") ? null : (brain.profile.reasoningEffort?.trim() || null);
+          modelLabel = reasoningEffort ? `${model} · ${reasoningEffort}` : model;
+        } else {
+          model = await invoke<string>("personal_bot_lightweight").catch(e => { throw Error(String(e)); });
+          if (!model || !localBots()) throw Error("请检查目标机「设置 → 场景模型 → 轻量化」");
+          modelLabel = model;
+        }
+        activeModelLabel = modelLabel;
+
+        const latestBot = bots().find(b => b.id === bot.id) ?? bot;
+        let threadId = !forceFreshBrainThread && latestBot.brainVersion === CURRENT_BRAIN_VERSION
+          ? latestBot.brainThreadId
+          : undefined;
+        let afterItemId = 0;
+        let isSeed = false;
+        if (threadId) {
+          const existing = await api.getThread(threadId).catch(error => {
+            if (String(error).includes("线程不存在")) return null;
+            throw error;
+          });
+          const meta = state.threads.find(t => t.id === threadId);
+          const idle = !meta?.running && !meta?.personalWork && (!existing?.items.length || existing.items.at(-1)?.type === "turn");
+          if (
+            existing
+            && existing.agentKind === "lyra"
+            && !existing.terminalThread
+            && idle
+            && (existing.model || "") === model
+            && (existing.reasoningEffort || null) === reasoningEffort
+          ) {
+            afterItemId = existing.items.at(-1)?.id ?? 0;
+            isSeed = existing.items.length === 0;
+          } else {
+            threadId = undefined;
+          }
+        }
+        if (!threadId) {
+          const cwd = brain?.profile?.cwd?.trim()
+            || inferWorkCwdForBot(bot, input)
+            || bot.profile?.cwd?.trim()
+            || bot.cwd?.trim()
+            || await api.scratchDir();
+          const created = await api.createThread(
+            cwd,
+            "lyra",
+            model,
+            "build",
+            reasoningEffort,
+            false,
+            false,
+            null,
+            null,
+            null,
+            undefined,
+            true,
+          );
+          threadId = created.id;
+          isSeed = true;
+          forceFreshBrainThread = false;
+        }
+        activeThreadId = threadId;
+        activeAfterItemId = afterItemId;
+        await checkpoint(threadId, afterItemId, modelLabel);
+        const promptText = buildBrainPrompt(bot, input, isSeed, briefing, extraPacket, request, route, reference);
+        activePromptText = promptText;
+        if (retryAttempt > 0) {
+          setBotBrainLive(bot.id, { phase: formatActiveBotRetryPhase(retryAttempt, maxRetries) });
+        }
+        await api.sendPrompt(threadId, promptText, images);
+        if (stopRequested.get(bot.id)?.stopped) {
+          await api.cancelTurn(threadId).catch(() => {});
+          throw Error("对话已停止");
+        }
+        const raw = await waitLyraBrainReply(
+          bot.id,
+          threadId,
+          afterItemId,
+          input,
+          retryAttempt > 0 ? { attempt: retryAttempt, maxRetries } : undefined,
+          true,
+        );
+        return { raw, modelLabel };
+      },
+      {
+        target: "brain",
+        isCancelled: isTurnCancelled,
+        cancelError: turnCancelError,
+        onRetryStatus: ({ phase }) => setBotBrainLive(bot.id, { phase }),
+        beforeRetry: async () => {
+          if (isTurnCancelled()) return { action: "abort", error: turnCancelError() };
+          // Guard 1: Never retry brain if a work task or work thread for this requestId already exists.
+          const currentBot = bots().find(b => b.id === bot.id);
+          if (!currentBot || currentBot.pending !== request || currentBot.tasks.some(t => t.request === request || t.id === request)) {
+            return { action: "abort" };
+          }
+          const existingWork = await bounded(
+            invoke<WorkStatus | null>("bot_work_status", { botId: bot.id, threadId: request, after: 0 }),
+            2000,
+            "核对工作状态超时",
+          ).catch(() => undefined);
+          if (existingWork !== null && existingWork !== undefined) {
+            return { action: "abort" };
+          }
+
+          // Guard 2: Inspect the active brain turn before rolling back. If a valid completion/handoff
+          // landed right as a poll timeout fired, harvest it directly instead of re-sending.
+          let internalRetries = 0;
+          if (activeThreadId) {
+            const failedThreadId = activeThreadId;
+            const failedAfter = activeAfterItemId;
+            const failedPrompt = activePromptText;
+            const readSnap = () => bounded(
+              invoke<{ running: boolean; items: Item[] } | null>("bot_brain_turn", {
+                threadId: failedThreadId, after: failedAfter, expected: input,
+              }),
+              2000,
+              "读取对话超时",
+            ).catch(() => undefined);
+
+            let snap = await readSnap();
+            internalRetries = countInternalRetryWarnings(snap?.items);
+            if (snap?.items?.length) {
+              const parsed = parseBrainTurnItems(
+                snap.items,
+                state.permissions.some(p => p.threadId === failedThreadId),
+              );
+              if (parsed.kind === "reply") {
+                return { action: "resolved", value: { raw: parsed.reply, modelLabel: activeModelLabel } };
+              }
+              if (parsed.kind === "error" && parsed.fatal) {
+                return { action: "abort", error: parsed.error };
+              }
+            }
+
+            if (snap === undefined || snap?.running) {
+              await api.cancelTurn(failedThreadId).catch(() => {});
+              for (let i = 0; i < 8; i++) {
+                await new Promise(r => window.setTimeout(r, 150));
+                snap = await readSnap();
+                if (snap && !snap.running) break;
+              }
+              internalRetries = Math.max(internalRetries, countInternalRetryWarnings(snap?.items));
+              if (snap?.items?.length) {
+                const parsed = parseBrainTurnItems(
+                  snap.items,
+                  state.permissions.some(p => p.threadId === failedThreadId),
+                );
+                if (parsed.kind === "reply") {
+                  return { action: "resolved", value: { raw: parsed.reply, modelLabel: activeModelLabel } };
+                }
+                if (parsed.kind === "error" && parsed.fatal) {
+                  return { action: "abort", error: parsed.error };
+                }
+              }
+            }
+
+            // Cleanly roll back the failed brain turn so neither ThreadStore nor Rollout JSONL
+            // retains duplicate user prompts across retry attempts.
+            const rolledBack = await bounded(
+              invoke("bot_rollback_brain_turn", {
+                threadId: failedThreadId,
+                afterItemId: failedAfter,
+                userInput: input,
+                promptText: failedPrompt || undefined,
+              }).then(() => true),
+              2500,
+              "回滚对话超时",
+            ).catch(() => false);
+            if (!rolledBack) {
+              forceFreshBrainThread = true;
+            }
+          }
+          activeThreadId = undefined;
+          activePromptText = "";
+          return internalRetries >= 2
+            ? { action: "retry", maxRetriesCap: 1 }
+            : { action: "retry" };
+        },
+      },
     );
-    threadId = created.id;
-    isSeed = true;
+  } finally {
+    setBotBrainLive(bot.id, undefined);
   }
-  await checkpoint(threadId, afterItemId, modelLabel);
-  const promptText = buildBrainPrompt(bot, input, isSeed, briefing, extraPacket, request, route, reference);
-  await api.sendPrompt(threadId, promptText, images);
-  if (stopRequested.get(bot.id)?.stopped) { await api.cancelTurn(threadId).catch(() => {}); throw Error("对话已停止"); }
-  const raw = await waitLyraBrainReply(bot.id, threadId, afterItemId, input);
-  return { raw, modelLabel };
 }
 
 async function stopLocalTurn(id: string) {
@@ -2838,7 +3149,41 @@ export async function sync(id = botId()) {
 
 async function remote<T>(action: Action) {
   const session = remoteSession();
-  try { return await ask<T>(action); }
+  try {
+    if (action.kind === "send") {
+      // Host deduplicates `send` by `action.request` before checking `revision`,
+      // so retrying transient RPC drops with the same request UUID is idempotent.
+      return await executeWithBotRetry<T>(
+        async () => {
+          const currentRevision = getBotView(action.id)?.id === action.id
+            ? getBotView(action.id)!.revision
+            : action.revision;
+          return await ask<T>({ ...action, revision: currentRevision });
+        },
+        {
+          target: "remote",
+          isCancelled: () => !session || session !== remoteSession(),
+          cancelError: () => Error("目标机连接已变化，请重连并核对 Bot 列表后再试"),
+          beforeRetry: async () => {
+            if (!session || session !== remoteSession()) {
+              return { action: "abort", error: Error("目标机连接已变化，请重连并核对 Bot 列表后再试") };
+            }
+            await sync(action.id).catch(() => {});
+            const view = detail();
+            if (view?.id === action.id && (
+              view.pending === action.request
+              || view.inbox?.some(q => q.id === action.request)
+              || view.lines.some(l => l.id === action.request && l.role === "user")
+            )) {
+              return { action: "resolved", value: true as unknown as T };
+            }
+            return { action: "retry" };
+          },
+        },
+      );
+    }
+    return await ask<T>(action);
+  }
   finally {
     if (session && session === remoteSession()) {
       if (action.kind === "create" || action.kind === "remove" || action.kind === "save") void refreshDirectory(true);

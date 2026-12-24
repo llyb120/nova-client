@@ -176,12 +176,76 @@ const RETRYABLE_FRAGMENTS: &[&str] = &[
     "error sending request",
 ];
 
+const NON_RETRYABLE_HTTP_CODES: &[&str] = &[
+    "http 400",
+    "http 401",
+    "http 402",
+    "http 403",
+    "http 404",
+    "http 405",
+    "http 406",
+    "http 409",
+    "http 410",
+    "http 411",
+    "http 413",
+    "http 414",
+    "http 415",
+    "http 422",
+];
+
+const NON_RETRYABLE_FRAGMENTS: &[&str] = &[
+    "model_not_found",
+    "model not found",
+    "does not exist",
+    "unknown model",
+    "unsupported model",
+    "no such model",
+    "模型不存在",
+    "模型配置不可用",
+    "不支持的模型",
+    "invalid_api_key",
+    "invalid api key",
+    "incorrect api key",
+    "authentication_error",
+    "invalid_authentication",
+    "permission_error",
+    "permission_denied",
+    "unauthorized",
+    "forbidden",
+    "insufficient_quota",
+    "billing_hard_limit",
+    "invalid_request_error",
+    "bad request",
+    "unprocessable entity",
+    "validation_error",
+    "invalid request",
+    "invalid parameter",
+    "invalid argument",
+    "参数校验失败",
+    "stop_reason: refusal",
+    "检测到模型输出长段机械重复",
+];
+
+/// 明确的客户端业务/鉴权/模型不存在/参数错误：禁止在 provider / turn 层做无意义重试。
+pub fn is_non_retryable_provider_error(error: &str) -> bool {
+    let message = error.to_lowercase();
+    if message.contains("codebuddy 工具 json 参数无效，未执行工具") {
+        return false;
+    }
+    NON_RETRYABLE_HTTP_CODES
+        .iter()
+        .any(|code| message.contains(code))
+        || NON_RETRYABLE_FRAGMENTS
+            .iter()
+            .any(|fragment| message.contains(fragment))
+}
+
 pub fn is_retryable_provider_error(error: &str) -> bool {
     let message = error.to_lowercase();
-    // refusal 是模型确定性拒答，重试同一请求不会变；交给 scene fallback 或直接结束本轮。
+    // refusal 与确定性 4xx/模型不存在/鉴权失败重试同一请求不会变；交给 scene fallback 或直接结束本轮。
     !is_context_window_error(error)
         && !is_output_length_error(error)
-        && !message.contains("stop_reason: refusal")
+        && !is_non_retryable_provider_error(error)
         && RETRYABLE_FRAGMENTS
             .iter()
             .any(|fragment| message.contains(fragment))
@@ -1124,6 +1188,15 @@ mod tests {
             "provider stream idle timeout: 90s 无增量事件"
         ));
         assert!(!is_retryable_provider_error("invalid api key"));
+        assert!(!is_retryable_provider_error(
+            "Lyra provider 请求失败：HTTP 404 Not Found：{\"error\":{\"code\":\"model_not_found\",\"message\":\"Upstream request failed: model does not exist\"}}"
+        ));
+        assert!(!is_retryable_provider_error("HTTP 401 Unauthorized"));
+        assert!(!is_retryable_provider_error("HTTP 403 Forbidden"));
+        assert!(!is_retryable_provider_error(
+            "Lyra provider 请求失败：HTTP 400 Bad Request：{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Upstream request failed\"}}"
+        ));
+        assert!(!is_retryable_provider_error("模型不存在：gpt-unknown"));
     }
 
     #[test]

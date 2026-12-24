@@ -3348,7 +3348,13 @@ fn parse_responses_object(
 
 /// 传输层瞬时错误（与 prompt::is_retryable_provider_error 互补），turn 循环据此重试。
 pub(crate) fn is_retryable_stream_error(error: &str) -> bool {
-    let message = error.to_ascii_lowercase();
+    if super::prompt::is_non_retryable_provider_error(error)
+        || super::prompt::is_context_window_error(error)
+        || super::prompt::is_output_length_error(error)
+    {
+        return false;
+    }
+    let message = error.to_lowercase();
     [
         "error decoding response body",
         "读取响应流失败",
@@ -5039,6 +5045,13 @@ mod tests {
             "SSE 空闲应交给外层 continuation 重试"
         );
         assert!(!is_retryable_stream_error("HTTP 401 Unauthorized"));
+        assert!(!is_retryable_stream_error("HTTP 403 Forbidden"));
+        assert!(!is_retryable_stream_error(
+            "Lyra provider 请求失败：HTTP 404 Not Found：{\"error\":{\"code\":\"model_not_found\",\"message\":\"Upstream request failed\"}}"
+        ));
+        assert!(!is_retryable_stream_error(
+            "Lyra provider 请求失败：HTTP 400 Bad Request：{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Upstream request failed\"}}"
+        ));
         assert!(!is_retryable_stream_error("provider 错误：invalid request"));
     }
 

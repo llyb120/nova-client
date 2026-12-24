@@ -2333,7 +2333,7 @@ function Conversation(props: {
             <div class="bot-msg-body">{item().text}</div><small>已收到</small>
           </article>
         }</For>
-        <Show when={props.bot.pending}>
+        <Show when={props.bot.pending || live()?.phase}>
           <Show when={live()?.preview}>
             <article class="bot-assistant bot-live-stream" aria-live="polite">
               <div class="bot-msg-body"><Markdown text={live()!.preview!} botReply /></div>
