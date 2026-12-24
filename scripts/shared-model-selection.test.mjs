@@ -243,3 +243,78 @@ test("最近用过的模型排在最前：同组的各家模型一起提前，�
   assert.deepEqual(options.map(o => o.group), ["Sonnet", "Sonnet", "alpha", "Beta"]);
 });
 
+test("同一 provider 下的日期快照/厂商前缀同名模型与重复档位去重，不同 provider 与不同规格保留", () => {
+  const picker = select({}, kinds, efforts.foldEfforts, efforts.splitEffort);
+  const tierEfforts = [
+    ["low", "Low"],
+    ["high", "High"],
+    ["max", "Max"],
+    ["niu-m", "Epic"],
+    ["legend", "Legend"],
+  ];
+  const duplicateChoices = [
+    ...tierEfforts.map(([v, label]) => ({
+      value: `梦嘉/deepseek-v4.1-flash/variant/${v}`,
+      name: `梦嘉 / DeepSeek V4.1 Flash 1214 · ${label}`,
+      _meta: { "codex.ai/supportsImages": true },
+    })),
+    // 重复一遍完全相同的条目
+    {
+      value: "梦嘉/deepseek-v4.1-flash/variant/high",
+      name: "梦嘉 / DeepSeek V4.1 Flash 1214 · High",
+      _meta: { "codex.ai/supportsImages": true },
+    },
+    // 同一 provider 下的 -1214 日期快照与厂商前缀别名
+    ...tierEfforts.map(([v, label]) => ({
+      value: `梦嘉/deepseek-v4.1-flash-1214/variant/${v}`,
+      name: `梦嘉 / DeepSeek V4.1 Flash 1214 · ${label}`,
+      _meta: { "codex.ai/supportsImages": true },
+    })),
+    ...tierEfforts.map(([v, label]) => ({
+      value: `梦嘉/DeepSeek/DEEPSEEK-V4.1-FLASH/variant/${v}`,
+      name: `梦嘉 / DeepSeek V4.1 Flash 1214 · ${label}`,
+      _meta: { "codex.ai/supportsImages": true },
+    })),
+    // 同一 provider 下真正不同的规格 (Fast / Eco) 必须保留
+    {
+      value: "梦嘉/deepseek-v4.1-flash-fast/variant/high",
+      name: "梦嘉 / DeepSeek V4.1 Flash 1214 Fast · High",
+    },
+    {
+      value: "梦嘉/deepseek-v4.1-flash-eco/variant/high",
+      name: "梦嘉 / DeepSeek V4.1 Flash Eco · High",
+    },
+    // 不同 provider 下的同名模型必须保留
+    ...tierEfforts.map(([v, label]) => ({
+      value: `opendesign/deepseek-v4.1-flash/variant/${v}`,
+      name: `OpenDesign / DeepSeek V4.1 Flash 1214 · ${label}`,
+    })),
+  ];
+
+  const folded = picker.models("lyra", false, duplicateChoices, true);
+  const flashParents = folded.filter((o) => o.group === "DeepSeek V4.1 Flash 1214");
+  assert.equal(flashParents.length, 2, "梦嘉与 OpenDesign 各保留一个父项，梦嘉内部不再重复");
+  const mjParent = flashParents.find((o) => o.vendor === "梦嘉");
+  assert.ok(mjParent);
+  assert.equal(mjParent.title, "梦嘉/deepseek-v4.1-flash");
+  assert.deepEqual(
+    mjParent.efforts.map((e) => e.label),
+    tierEfforts.map(([, label]) => `梦嘉 / DeepSeek V4.1 Flash 1214 · ${label}`),
+  );
+  assert.ok(folded.some((o) => o.group === "DeepSeek V4.1 Flash 1214 Fast"));
+  assert.ok(folded.some((o) => o.group === "DeepSeek V4.1 Flash Eco"));
+
+  // 当历史会话正选中日期快照 ID 时，优先保留当前选中项避免选中态丢失
+  const keptDated = picker.models(
+    "lyra",
+    false,
+    duplicateChoices,
+    true,
+    "梦嘉/deepseek-v4.1-flash-1214/variant/high",
+  );
+  const mjKept = keptDated.find((o) => o.group === "DeepSeek V4.1 Flash 1214" && o.vendor === "梦嘉");
+  assert.equal(mjKept.title, "梦嘉/deepseek-v4.1-flash-1214");
+  assert.equal(mjKept.efforts.length, 5);
+});
+
+

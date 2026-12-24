@@ -135,7 +135,140 @@ export function modelOptionsOf(
     ? effortConfig.currentValue
     : undefined;
   const defaultEfforts = new Map<string, string>();
-  const choices = modelChoices(agentKind, source).filter(m => !isolatedDraft || m._meta?.["nova.ai/botUnavailable"] !== true);
+  const rawChoices = modelChoices(agentKind, source).filter(m => !isolatedDraft || m._meta?.["nova.ai/botUnavailable"] !== true);
+  // 去重：先按 value 精确去重（保留字段更完整的一条）；再对 Lyra 同一 provider 下的滚动别名与日期快照/厂商前缀同名条目去重。
+  const byValue = new Map<string, (typeof rawChoices)[number]>();
+  for (const item of rawChoices) {
+    const prev = byValue.get(item.value);
+    if (!prev) {
+      byValue.set(item.value, item);
+    } else {
+      byValue.set(item.value, {
+        ...prev,
+        ...item,
+        name: prev.name || item.name,
+        description: prev.description ?? item.description,
+        _meta: { ...item._meta, ...prev._meta },
+      });
+    }
+  }
+  const uniqueChoices = [...byValue.values()];
+  const choices = (() => {
+    if (agentKind !== "lyra") return uniqueChoices;
+    const stripSnap = (id: string): string | null => {
+      const m10 = /^(.+)-(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(id);
+      if (m10) return m10[1];
+      const m8 = /^(.+)-(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+      if (m8) return m8[1];
+      const m6 = /^(.+)-(2\d|3\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+      if (m6) return m6[1];
+      const m4 = /^(.+)-(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+      if (m4) return m4[1];
+      if (id.length > 7 && id.toLowerCase().endsWith("-latest")) return id.slice(0, -7);
+      return null;
+    };
+    const vendorRe = /^(?:openai|anthropic|deepseek|deepseek-ai|google|xai|x-ai|zhipuai|zai|z-ai|thudm|moonshotai|moonshotai-cn|moonshot|kimi|alibaba|alibaba-cn|qwen|minimax|minimax-cn|minimaxai)\/(.+)$/i;
+    const canonKey = (id: string) => {
+      const v = vendorRe.exec(id)?.[1] ?? id;
+      const base = stripSnap(v) ?? v;
+      return base.toLowerCase().replace(/[_.]/g, "-");
+    };
+    const baseOf = (val: string) => splitEffort(val, true)?.[0] ?? val;
+    const keepBase = keep ? baseOf(keep) : "";
+    const favList = modelFavoriteIds();
+    const isFavBase = (base: string) =>
+      favList.some((fid) => fid === `lyra:${encodeURIComponent(base)}` || fid.startsWith(`lyra:${encodeURIComponent(base + "/variant/")}`));
+    type BaseInfo = {
+      base: string;
+      provider: string;
+      modelId: string;
+      canon: string;
+      normName: string;
+      hasHumanName: boolean;
+      dated: boolean;
+      count: number;
+    };
+    const baseMap = new Map<string, BaseInfo>();
+    for (const c of uniqueChoices) {
+      const base = baseOf(c.value);
+      const slash = base.indexOf("/");
+      if (slash <= 0) continue;
+      const provider = base.slice(0, slash);
+      const modelId = base.slice(slash + 1);
+      if (modelId === "codebuddy" || modelId === "workbuddy") continue;
+      let info = baseMap.get(base);
+      if (!info) {
+        const rawModelName = splitVendor(c.name)[1].trim();
+        const hasHumanName = Boolean(rawModelName) && rawModelName.toLowerCase() !== modelId.toLowerCase();
+        info = {
+          base,
+          provider,
+          modelId,
+          canon: canonKey(modelId),
+          normName: modelNameOf(c.name).toLowerCase(),
+          hasHumanName,
+          dated: stripSnap(modelId) !== null,
+          count: 0,
+        };
+        baseMap.set(base, info);
+      }
+      info.count += 1;
+    }
+    const score = (b: BaseInfo) => [
+      b.base === keepBase ? 1 : 0,
+      isFavBase(b.base) ? 1 : 0,
+      b.hasHumanName ? 1 : 0,
+      b.dated ? 0 : 1,
+      b.modelId.includes("/") ? 0 : 1,
+      b.count,
+    ];
+    const better = (a: BaseInfo, b: BaseInfo) => {
+      const sa = score(a);
+      const sb = score(b);
+      for (let i = 0; i < sa.length; i++) {
+        if (sa[i] !== sb[i]) return sa[i] > sb[i];
+      }
+      return false;
+    };
+    const groups: BaseInfo[] = [];
+    const droppedBases = new Set<string>();
+    for (const info of baseMap.values()) {
+      const idx = groups.findIndex((g) => {
+        if (g.provider !== info.provider) return false;
+        if (g.modelId.toLowerCase() === info.modelId.toLowerCase()) return true;
+        if (g.canon !== info.canon) return false;
+        if (g.hasHumanName && info.hasHumanName) return g.normName === info.normName;
+        if (g.hasHumanName !== info.hasHumanName) return g.dated !== info.dated;
+        return false;
+      });
+      if (idx < 0) {
+        groups.push(info);
+      } else if (better(info, groups[idx])) {
+        droppedBases.add(groups[idx].base);
+        groups[idx] = info;
+      } else {
+        droppedBases.add(info.base);
+      }
+    }
+    const keptChoices = droppedBases.size ? uniqueChoices.filter((c) => !droppedBases.has(baseOf(c.value))) : uniqueChoices;
+    const baseNameMap = new Map<string, string>();
+    for (const c of keptChoices) {
+      const base = baseOf(c.value);
+      if (!baseNameMap.has(base)) baseNameMap.set(base, splitVendor(c.name)[1].trim());
+    }
+    return keptChoices.map((c) => {
+      const base = baseOf(c.value);
+      if (!base.endsWith("-paid")) return c;
+      const siblingBase = base.slice(0, -5);
+      const siblingName = baseNameMap.get(siblingBase);
+      const [vendor, mName] = splitVendor(c.name);
+      if (!siblingName || siblingName.toLowerCase() !== mName.trim().toLowerCase() || /paid/i.test(mName)) return c;
+      const cut = c.name.lastIndexOf(" · ");
+      const effortTail = cut > 0 ? c.name.slice(cut) : "";
+      const prefix = vendor ? `${vendor} / ` : "";
+      return { ...c, name: `${prefix}${mName.trim()} (Paid)${effortTail}` };
+    });
+  })();
   const nativeVariants = agentKind === "lyra" ? undefined : acpVariants(choices);
   // 有 DeepSeek V4.1 Flash 时，旧的 V4 Flash / V4 Pro 都已被取代，不再列出。
   const retiredDeepSeek = choices.some((m) => /deepseek.*v4\.1[-_\s]*flash/i.test(`${m.name} ${m.value}`));

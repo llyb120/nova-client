@@ -113,6 +113,52 @@ export function contextPreview(p: ProviderDraft, id: string, name?: string, cata
   return `${format(inheritsCatalog ? catalogContext : 200_000)}（模型目录／默认）`;
 }
 
+const MODEL_LEAF_KEYS = [
+  "name",
+  "reasoning",
+  "modalities",
+  "limit",
+  "options",
+  "variants",
+  "api",
+  "cost",
+  "localModel",
+];
+
+function flattenRawModels(models: unknown, prefix = ""): Record<string, Record<string, any>> {
+  if (!isObject(models)) return {};
+  const out: Record<string, Record<string, any>> = {};
+  for (const [key, val] of Object.entries(models)) {
+    const fullId = prefix ? `${prefix}/${key}` : key;
+    const obj = isObject(val) ? val : {};
+    if (!Object.keys(obj).length || MODEL_LEAF_KEYS.some((k) => k in obj)) {
+      if (out[fullId]) {
+        out[fullId] = {
+          ...out[fullId],
+          ...obj,
+          ...(isObject(out[fullId].limit) || isObject(obj.limit)
+            ? { limit: { ...(isObject(out[fullId].limit) ? out[fullId].limit : {}), ...(isObject(obj.limit) ? obj.limit : {}) } }
+            : {}),
+          ...(isObject(out[fullId].options) || isObject(obj.options)
+            ? { options: { ...(isObject(out[fullId].options) ? out[fullId].options : {}), ...(isObject(obj.options) ? obj.options : {}) } }
+            : {}),
+        };
+      } else {
+        out[fullId] = obj;
+      }
+    } else {
+      for (const [childId, childObj] of Object.entries(flattenRawModels(obj, fullId))) {
+        if (out[childId]) {
+          out[childId] = { ...out[childId], ...childObj };
+        } else {
+          out[childId] = childObj;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export function modelDraft(id: string, raw: Record<string, any>): ModelDraft {
   const options = isObject(raw.options) ? raw.options : {};
   return {
@@ -153,8 +199,8 @@ export function providerDraft(id: string, raw: Record<string, any>): ProviderDra
     contextRules,
     headers: toKv(options.headers),
     fields: fieldsOf(options, raw.preset === "codebuddy" || raw.preset === "workbuddy" ? [...OPTION_KEYS, "codebuddySource"] : OPTION_KEYS),
-    models: Object.entries(isObject(raw.models) ? raw.models : {}).map(([mid, m]) =>
-      modelDraft(mid, isObject(m) ? m : {}),
+    models: Object.entries(flattenRawModels(raw.models)).map(([mid, m]) =>
+      modelDraft(mid, m),
     ),
     raw,
   };

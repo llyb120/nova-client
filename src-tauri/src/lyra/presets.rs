@@ -347,32 +347,150 @@ fn read_cache(nova_root: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// 合并预设缓存与显式模型：手写字段仍完整覆盖缓存，但当手写条目未显式配置 variants（且未显式禁用思考）时，
-/// 保留缓存（/models + models.dev）解析出的思考档位与推理开关参数，避免默认/手填模型丢失 models.dev 强度。
+/// 剥离模型 ID 末尾的日期快照后缀（-YYYY-MM-DD / -YYYYMMDD / -YYMMDD / -MMDD）。
+pub(super) fn strip_date_snapshot_suffix(id: &str) -> Option<&str> {
+    let bytes = id.as_bytes();
+    let len = bytes.len();
+    let valid_mmdd = |mm: &[u8], dd: &[u8]| -> bool {
+        if mm.len() != 2 || dd.len() != 2 || !mm.iter().all(u8::is_ascii_digit) || !dd.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        let m = (mm[0] - b'0') * 10 + (mm[1] - b'0');
+        let d = (dd[0] - b'0') * 10 + (dd[1] - b'0');
+        (1..=12).contains(&m) && (1..=31).contains(&d)
+    };
+    let valid_yyyy = |yyyy: &[u8]| -> bool {
+        yyyy.len() == 4 && yyyy[0] == b'2' && yyyy[1] == b'0' && yyyy[2..].iter().all(u8::is_ascii_digit)
+    };
+    if len > 11 {
+        let cut = len - 11;
+        let tail = &bytes[cut..];
+        if tail[0] == b'-' && tail[5] == b'-' && tail[8] == b'-'
+            && valid_yyyy(&tail[1..5]) && valid_mmdd(&tail[6..8], &tail[9..11])
+        {
+            return Some(&id[..cut]);
+        }
+    }
+    if len > 9 {
+        let cut = len - 9;
+        let tail = &bytes[cut..];
+        if tail[0] == b'-' && valid_yyyy(&tail[1..5]) && valid_mmdd(&tail[5..7], &tail[7..9]) {
+            return Some(&id[..cut]);
+        }
+    }
+    if len > 7 {
+        let cut = len - 7;
+        let tail = &bytes[cut..];
+        if tail[0] == b'-' && tail[1..3].iter().all(u8::is_ascii_digit) {
+            let yy = (tail[1] - b'0') * 10 + (tail[2] - b'0');
+            if (20..=39).contains(&yy) && valid_mmdd(&tail[3..5], &tail[5..7]) {
+                return Some(&id[..cut]);
+            }
+        }
+    }
+    if len > 5 {
+        let cut = len - 5;
+        let tail = &bytes[cut..];
+        if tail[0] == b'-' && valid_mmdd(&tail[1..3], &tail[3..5]) {
+            return Some(&id[..cut]);
+        }
+    }
+    None
+}
+
+/// 将可能是嵌套树结构的 `provider.models` 拍平为叶子模型表；同路径同时存在嵌套与平铺项时按后写/平铺优先合并字段。
+pub(super) fn flatten_model_map(node: &Value) -> Map<String, Value> {
+    fn walk(node: &Value, prefix: &str, out: &mut Map<String, Value>) {
+        let Some(map) = node.as_object() else { return };
+        for (key, value) in map {
+            let full_id = if prefix.is_empty() { key.clone() } else { format!("{prefix}/{key}") };
+            if super::config::is_model_config(value) {
+                if let (Some(existing), Some(incoming)) = (out.get_mut(&full_id).and_then(Value::as_object_mut), value.as_object()) {
+                    for (field, val) in incoming {
+                        if let (Some( dst), Some(src)) = (existing.get_mut(field).and_then(Value::as_object_mut), val.as_object()) {
+                            dst.extend(src.clone());
+                        } else {
+                            existing.insert(field.clone(), val.clone());
+                        }
+                    }
+                } else {
+                    out.insert(full_id, value.clone());
+                }
+            } else {
+                walk(value, &full_id, out);
+            }
+        }
+    }
+    let mut out = Map::new();
+    walk(node, "", &mut out);
+    out
+}
+
+fn backfill_cached_model_fields(exp_obj: &mut Map<String, Value>, cached: &Map<String, Value>) {
+    for inherited_key in ["api", "modalities"] {
+        if !exp_obj.contains_key(inherited_key) {
+            if let Some(val) = cached.get(inherited_key) {
+                exp_obj.insert(inherited_key.into(), val.clone());
+            }
+        }
+    }
+    if let Some(cached_limit) = cached.get("limit").and_then(Value::as_object) {
+        let mut limit = exp_obj.get("limit").and_then(Value::as_object).cloned().unwrap_or_default();
+        for key in ["context", "output"] {
+            if !limit.contains_key(key) {
+                if let Some(val) = cached_limit.get(key) {
+                    limit.insert(key.into(), val.clone());
+                }
+            }
+        }
+        if !limit.is_empty() {
+            exp_obj.insert("limit".into(), Value::Object(limit));
+        }
+    }
+    let cached_has_variants = cached.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+    let exp_has_variants = exp_obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+    let reasoning_disabled = exp_obj.get("reasoning") == Some(&json!(false))
+        || exp_obj.get("options").and_then(|o| o.get("supportsReasoningEffort")) == Some(&json!(false));
+    if cached_has_variants && !exp_has_variants && !reasoning_disabled {
+        if let Some(v) = cached.get("variants") {
+            exp_obj.insert("variants".into(), v.clone());
+        }
+        if !exp_obj.contains_key("reasoning") {
+            if let Some(r) = cached.get("reasoning") {
+                exp_obj.insert("reasoning".into(), r.clone());
+            }
+        }
+        if let Some(cached_opts) = cached.get("options").and_then(Value::as_object) {
+            let mut opts = cached_opts.clone();
+            if let Some(exp_opts) = exp_obj.get("options").and_then(Value::as_object) {
+                opts.extend(exp_opts.clone());
+            }
+            exp_obj.insert("options".into(), Value::Object(opts));
+        }
+    }
+}
+
+/// 合并预设缓存与显式模型：手写字段始终优先覆盖缓存（保留自定义显示名、限额、选项），
+/// 同时消除嵌套/平铺或仅大小写不同的重复键，并在手写条目未显式禁用思考或自定义 variants 时补齐缓存能力。
 fn merge_preset_models(models: &mut Map<String, Value>, explicit: &Map<String, Value>) {
     for (id, exp) in explicit {
+        let matched_cache_key = if models.contains_key(id) {
+            Some(id.clone())
+        } else {
+            models
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(id) && !explicit.contains_key(*k))
+                .cloned()
+        };
         let mut merged = exp.clone();
-        if let (Some(cached), Some(exp_obj)) = (models.get(id).and_then(Value::as_object), merged.as_object_mut()) {
-            let cached_has_variants = cached.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
-            let exp_has_variants = exp_obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
-            let reasoning_disabled = exp_obj.get("reasoning") == Some(&json!(false))
-                || exp_obj.get("options").and_then(|o| o.get("supportsReasoningEffort")) == Some(&json!(false));
-            if cached_has_variants && !exp_has_variants && !reasoning_disabled {
-                if let Some(v) = cached.get("variants") {
-                    exp_obj.insert("variants".into(), v.clone());
-                }
-                if !exp_obj.contains_key("reasoning") {
-                    if let Some(r) = cached.get("reasoning") {
-                        exp_obj.insert("reasoning".into(), r.clone());
-                    }
-                }
-                if let Some(cached_opts) = cached.get("options").and_then(Value::as_object) {
-                    let mut opts = cached_opts.clone();
-                    if let Some(exp_opts) = exp_obj.get("options").and_then(Value::as_object) {
-                        opts.extend(exp_opts.clone());
-                    }
-                    exp_obj.insert("options".into(), Value::Object(opts));
-                }
+        if let (Some(cache_key), Some(exp_obj)) = (&matched_cache_key, merged.as_object_mut()) {
+            if let Some(cached) = models.get(cache_key).and_then(Value::as_object) {
+                backfill_cached_model_fields(exp_obj, cached);
+            }
+        }
+        if let Some(cache_key) = matched_cache_key {
+            if &cache_key != id {
+                models.remove(&cache_key);
             }
         }
         models.insert(id.clone(), merged);
@@ -387,7 +505,12 @@ fn enrich_non_preset_tree(node: &mut Value, prefix: &str, cached: Option<&Map<St
             enrich_non_preset_tree(value, &full_id, cached);
             continue;
         }
-        if let Some(cached_entry) = cached.and_then(|c| c.get(&full_id)).and_then(Value::as_object) {
+        let cached_entry = cached.and_then(|c| {
+            c.get(&full_id)
+                .or_else(|| c.iter().find(|(k, _)| k.eq_ignore_ascii_case(&full_id)).map(|(_, v)| v))
+                .and_then(Value::as_object)
+        });
+        if let Some(cached_entry) = cached_entry {
             if let Some(obj) = value.as_object_mut() {
                 let cached_has_variants = cached_entry.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
                 let exp_has_variants = obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
@@ -441,7 +564,7 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
     let cache = read_cache(nova_root);
     let env = super::config::process_env();
     for (id, provider) in providers.iter_mut() {
-        let explicit = provider["models"].as_object().cloned().unwrap_or_default();
+        let explicit = flatten_model_map(&provider["models"]);
         let Some(preset) = preset_of(provider) else {
             let cached = cache.pointer(&format!("/{id}/models")).and_then(Value::as_object);
             if let Some(models_val) = provider.get_mut("models") {
@@ -528,18 +651,39 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
     }
 }
 
-/// OpenDesign 的 eco 是同族 `deepseek-v4.1-flash` 的廉价后端，上游目录却没给它任何能力
+/// OpenDesign 的 eco（及 eco-1214 等日期快照）是同族 `deepseek-v4.1-flash` 的廉价后端，上游目录却没给它任何能力
 /// （连 name 都空，也没有图片模态），于是被当成纯文本模型、附件图片被换掉。整条按 v4.1-flash
 /// 对齐，只留它自己的名字；缓存的与手写的条目都适用。
 fn align_opendesign_eco(models: &mut Map<String, Value>) {
-    let Some(base) = models.get("deepseek-v4.1-flash").cloned() else { return };
-    let Some(eco) = models.get_mut("deepseek-v4.1-flash-eco") else { return };
-    let name = match eco.get("name").and_then(Value::as_str) {
-        Some(name) if !name.trim().is_empty() => name.to_string(),
-        _ => "DeepSeek V4.1 Flash Eco".to_string(),
+    let Some(base) = models
+        .get("deepseek-v4.1-flash")
+        .or_else(|| {
+            models.iter().find_map(|(k, v)| {
+                (strip_date_snapshot_suffix(k) == Some("deepseek-v4.1-flash")).then_some(v)
+            })
+        })
+        .cloned()
+    else {
+        return;
     };
-    *eco = base;
-    eco["name"] = json!(name);
+    let eco_keys: Vec<String> = models
+        .keys()
+        .filter(|k| {
+            k.eq_ignore_ascii_case("deepseek-v4.1-flash-eco")
+                || strip_date_snapshot_suffix(k)
+                    .is_some_and(|b| b.eq_ignore_ascii_case("deepseek-v4.1-flash-eco"))
+        })
+        .cloned()
+        .collect();
+    for key in eco_keys {
+        let Some(eco) = models.get_mut(&key) else { continue };
+        let name = match eco.get("name").and_then(Value::as_str) {
+            Some(name) if !name.trim().is_empty() && !name.eq_ignore_ascii_case(&key) => name.to_string(),
+            _ => "DeepSeek V4.1 Flash Eco".to_string(),
+        };
+        *eco = base.clone();
+        eco["name"] = json!(name);
+    }
 }
 
 fn fingerprint(parts: &[&str]) -> String {
@@ -3061,5 +3205,147 @@ env_key = "TEST_KEY"
             ]
         );
         assert_eq!(super::super::config::default_model(&config).unwrap(), "compat/gpt-5.4/variant/low");
+    }
+
+    #[test]
+    fn expand_and_model_options_deduplicate_same_provider_snapshots_and_nested_overrides_preserving_custom_fields() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alkaid")).unwrap();
+        let ds_variants = json!({
+            "low": { "reasoningEffort": "low" },
+            "high": { "reasoningEffort": "high" },
+            "max": { "reasoningEffort": "max" }
+        });
+        let cache = json!({
+            "梦嘉": { "models": {
+                "deepseek-v4.1-flash": {
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "reasoning": true,
+                    "modalities": { "input": ["text", "image"] },
+                    "limit": { "context": 1_048_000, "output": 128_000 },
+                    "options": { "supportsReasoningEffort": true, "supportsThinkingToggle": true },
+                    "variants": ds_variants
+                },
+                "deepseek-v4.1-flash-1214": {
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "reasoning": true,
+                    "modalities": { "input": ["text", "image"] },
+                    "limit": { "context": 1_048_000, "output": 32_000 },
+                    "options": { "supportsReasoningEffort": true, "supportsThinkingToggle": true },
+                    "variants": ds_variants
+                },
+                "deepseek-v4.1-flash-eco": { "limit": { "context": 1_048_000, "output": 128_000 } },
+                "deepseek-v4.1-flash-eco-1214": { "limit": { "context": 1_048_000, "output": 32_000 } },
+                "deepseek/deepseek-r1": {
+                    "name": "DeepSeek-R1",
+                    "reasoning": true,
+                    "variants": { "high": { "reasoningEffort": "high" } }
+                },
+                "deepseek/deepseek-r1-0528": {
+                    "name": "DeepSeek-R1-0528",
+                    "reasoning": true,
+                    "variants": { "high": { "reasoningEffort": "high" } }
+                },
+                "openai/gpt-5.4": {
+                    "name": "GPT-5.4",
+                    "reasoning": true,
+                    "modalities": { "input": ["text", "image"] },
+                    "limit": { "context": 272_000, "output": 128_000 },
+                    "options": { "supportsReasoningEffort": true },
+                    "variants": { "low": { "reasoningEffort": "low" }, "high": { "reasoningEffort": "high" } }
+                }
+            } },
+            "opendesign": { "models": {
+                "deepseek-v4.1-flash": {
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "reasoning": true,
+                    "modalities": { "input": ["text", "image"] },
+                    "variants": ds_variants
+                },
+                "deepseek-v4.1-flash-1214": {
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "reasoning": true,
+                    "modalities": { "input": ["text", "image"] },
+                    "variants": ds_variants
+                }
+            } }
+        });
+        std::fs::write(cache_path(root.path()), cache.to_string()).unwrap();
+
+        let mut config = json!({
+            "provider": {
+                "梦嘉": {
+                    "name": "梦嘉",
+                    "preset": "opendesign",
+                    "options": { "baseURL": "https://relay.example/v1", "apiKey": "k" },
+                    "models": {
+                        "OpenAI": {
+                            "GPT-5.4": { "name": "我的 GPT-5.4" }
+                        }
+                    }
+                },
+                "opendesign": {
+                    "preset": "opendesign",
+                    "options": { "apiKey": "k2" }
+                }
+            }
+        });
+
+        expand(&mut config, root.path());
+        let options = super::super::config::model_options(&config);
+
+        // 1. 同一 provider (梦嘉) 下 deepseek-v4.1-flash 与 deepseek-v4.1-flash-1214 只出一组 5 档位
+        let mj_flash: Vec<&str> = options
+            .iter()
+            .filter_map(|o| o["name"].as_str())
+            .filter(|n| n.starts_with("梦嘉 / DeepSeek V4.1 Flash 1214 · "))
+            .collect();
+        assert_eq!(
+            mj_flash,
+            vec![
+                "梦嘉 / DeepSeek V4.1 Flash 1214 · Low",
+                "梦嘉 / DeepSeek V4.1 Flash 1214 · High",
+                "梦嘉 / DeepSeek V4.1 Flash 1214 · Max",
+                "梦嘉 / DeepSeek V4.1 Flash 1214 · Epic",
+                "梦嘉 / DeepSeek V4.1 Flash 1214 · Legend",
+            ]
+        );
+
+        // 2. Eco 与 Eco-1214 对齐后也只出一组，不残留裸 deepseek-v4.1-flash-eco-1214
+        let mj_eco: Vec<&str> = options
+            .iter()
+            .filter_map(|o| o["name"].as_str())
+            .filter(|n| n.starts_with("梦嘉 / DeepSeek V4.1 Flash Eco · ") || n.contains("eco-1214"))
+            .collect();
+        assert_eq!(mj_eco.len(), 5);
+        assert!(mj_eco.iter().all(|n| n.starts_with("梦嘉 / DeepSeek V4.1 Flash Eco · ")));
+
+        // 3. 不同 provider (OpenDesign) 的同名模型完整保留；同 provider 真正不同的模型 (R1 vs R1-0528) 完整保留
+        assert_eq!(
+            options.iter().filter(|o| o["name"].as_str().is_some_and(|n| n.starts_with("OpenDesign / DeepSeek V4.1 Flash 1214 · "))).count(),
+            5
+        );
+        assert!(options.iter().any(|o| o["name"] == "梦嘉 / DeepSeek-R1 · High"));
+        assert!(options.iter().any(|o| o["name"] == "梦嘉 / DeepSeek-R1-0528 · High"));
+
+        // 4. 嵌套 + 大小写不同的手写模型合并到单一条目，保留手写显示名与缓存的视觉模态/强度
+        let mj_gpt: Vec<&Value> = options
+            .iter()
+            .filter(|o| o["name"].as_str().is_some_and(|n| n.contains("GPT-5.4")))
+            .collect();
+        assert_eq!(mj_gpt.len(), 2);
+        assert_eq!(mj_gpt[0]["name"], "梦嘉 / 我的 GPT-5.4 · Low");
+        assert_eq!(mj_gpt[0]["_meta"]["codex.ai/supportsImages"], true);
+        assert_eq!(mj_gpt[0]["_meta"]["contextWindow"], 272_000);
+
+        // 5. 历史会话已保存带日期快照的 ID 时，resolve_model 仍可正常解析
+        let resolved_dated = super::super::config::resolve_model(
+            &config,
+            Some("梦嘉/deepseek-v4.1-flash-1214/variant/high"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved_dated.model.id, "deepseek-v4.1-flash-1214");
+        assert_eq!(resolved_dated.thinking_level.as_deref(), Some("high"));
     }
 }

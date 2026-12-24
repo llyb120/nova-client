@@ -283,19 +283,238 @@ fn effort_rank(effort: &str) -> usize {
         .unwrap_or(super::backend_migration::EFFORTS.len())
 }
 
+fn strip_known_vendor_prefix(id: &str) -> &str {
+    let Some((prefix, rest)) = id.split_once('/') else {
+        return id;
+    };
+    if rest.is_empty() {
+        return id;
+    }
+    if matches!(
+        prefix.to_ascii_lowercase().as_str(),
+        "openai"
+            | "anthropic"
+            | "deepseek"
+            | "deepseek-ai"
+            | "google"
+            | "xai"
+            | "x-ai"
+            | "zhipuai"
+            | "zai"
+            | "z-ai"
+            | "thudm"
+            | "moonshotai"
+            | "moonshotai-cn"
+            | "moonshot"
+            | "kimi"
+            | "alibaba"
+            | "alibaba-cn"
+            | "qwen"
+            | "minimax"
+            | "minimax-cn"
+            | "minimaxai"
+    ) {
+        rest
+    } else {
+        id
+    }
+}
+
+fn is_dated_or_latest_id(id: &str) -> bool {
+    super::presets::strip_date_snapshot_suffix(id).is_some()
+        || (id.len() > 7 && id[id.len() - 7..].eq_ignore_ascii_case("-latest"))
+}
+
+fn canonical_provider_model_key(id: &str) -> String {
+    let stripped = strip_known_vendor_prefix(id);
+    let base = if stripped.len() > 7 && stripped[stripped.len() - 7..].eq_ignore_ascii_case("-latest") {
+        &stripped[..stripped.len() - 7]
+    } else {
+        super::presets::strip_date_snapshot_suffix(stripped).unwrap_or(stripped)
+    };
+    base.chars()
+        .map(|c| match c {
+            '_' | '.' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn norm_model_display_name(name: &str) -> String {
+    name.to_lowercase()
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn explicit_human_name<'a>(id: &str, model: &'a Value) -> Option<&'a str> {
+    model
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(id))
+}
+
+fn merge_duplicate_model_value(winner: &mut Value, other: &Value, prefer_other: bool) {
+    let (Some(win_obj), Some(other_obj)) = (winner.as_object_mut(), other.as_object()) else {
+        return;
+    };
+    for (key, val) in other_obj {
+        match win_obj.get_mut(key) {
+            None => {
+                win_obj.insert(key.clone(), val.clone());
+            }
+            Some(existing) => {
+                if let (Some(dst), Some(src)) = (existing.as_object_mut(), val.as_object()) {
+                    for (sub_k, sub_v) in src {
+                        if prefer_other || !dst.contains_key(sub_k) {
+                            dst.insert(sub_k.clone(), sub_v.clone());
+                        }
+                    }
+                } else if prefer_other {
+                    *existing = val.clone();
+                }
+            }
+        }
+    }
+}
+
+fn deduped_model_entries(
+    provider_id: &str,
+    provider: &Value,
+    selected_base: Option<&str>,
+) -> Vec<(String, Value)> {
+    // 1. 先合并完全相同 ID（如同时存在嵌套树与平铺键）的条目，后写覆盖前写并补齐缺失字段。
+    let mut exact: Vec<(String, Value)> = Vec::new();
+    for (id, val) in model_entries(provider) {
+        if let Some((_, existing)) = exact.iter_mut().find(|(eid, _)| eid == &id) {
+            merge_duplicate_model_value(existing, val, true);
+        } else {
+            exact.push((id, val.clone()));
+        }
+    }
+
+    let entry_score = |id: &str, model: &Value| -> (bool, bool, bool, bool, bool, usize, u64) {
+        let full = format!("{provider_id}/{id}");
+        let is_selected = selected_base.is_some_and(|sel| sel == full);
+        let not_local_alias = model.get("localModel").is_none();
+        let has_human_name = explicit_human_name(id, model).is_some();
+        let is_undated = !is_dated_or_latest_id(id);
+        let is_unprefixed = !id.contains('/');
+        let variant_count = model
+            .get("variants")
+            .and_then(Value::as_object)
+            .map_or(0, Map::len);
+        let output_limit = model
+            .pointer("/limit/output")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        (
+            is_selected,
+            not_local_alias,
+            has_human_name,
+            is_undated,
+            is_unprefixed,
+            variant_count,
+            output_limit,
+        )
+    };
+
+    let are_same_provider_duplicates = |id_a: &str, model_a: &Value, id_b: &str, model_b: &Value| -> bool {
+        if matches!(id_a, "codebuddy" | "workbuddy") || matches!(id_b, "codebuddy" | "workbuddy") {
+            return false;
+        }
+        if id_a.eq_ignore_ascii_case(id_b) {
+            return true;
+        }
+        let ctx_a = model_a.pointer("/limit/context").and_then(Value::as_u64).unwrap_or(200_000);
+        let ctx_b = model_b.pointer("/limit/context").and_then(Value::as_u64).unwrap_or(200_000);
+        let disp_a = norm_model_display_name(model_a.get("name").and_then(Value::as_str).unwrap_or(id_a));
+        let disp_b = norm_model_display_name(model_b.get("name").and_then(Value::as_str).unwrap_or(id_b));
+        if (model_a.get("localModel").and_then(Value::as_str) == Some(id_b)
+            || model_b.get("localModel").and_then(Value::as_str) == Some(id_a))
+            && ctx_a == ctx_b
+            && disp_a == disp_b
+        {
+            return true;
+        }
+        if canonical_provider_model_key(id_a) != canonical_provider_model_key(id_b) {
+            return false;
+        }
+        match (explicit_human_name(id_a, model_a), explicit_human_name(id_b, model_b)) {
+            (Some(na), Some(nb)) => norm_model_display_name(na) == norm_model_display_name(nb),
+            (Some(_), None) | (None, Some(_)) => is_dated_or_latest_id(id_a) != is_dated_or_latest_id(id_b),
+            (None, None) => false,
+        }
+    };
+
+    // 2. 合并同一 provider 下的滚动别名与日期快照/厂商前缀别名（如 deepseek-v4.1-flash 与 deepseek-v4.1-flash-1214）。
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for (id, model) in exact {
+        if let Some((existing_id, existing_model)) = out
+            .iter_mut()
+            .find(|(eid, emodel)| are_same_provider_duplicates(eid, emodel, &id, &model))
+        {
+            if entry_score(&id, &model) > entry_score(existing_id, existing_model) {
+                let mut next = model;
+                merge_duplicate_model_value(&mut next, existing_model, false);
+                *existing_id = id;
+                *existing_model = next;
+            } else {
+                merge_duplicate_model_value(existing_model, &model, false);
+            }
+        } else {
+            out.push((id, model));
+        }
+    }
+    // 3. 同一 provider 下 `-paid` 付费规格与基础规格同名时（含旧缓存），补齐 ` (Paid)` 区分而非合并删除。
+    let base_names: std::collections::HashMap<String, String> = out
+        .iter()
+        .filter_map(|(id, m)| {
+            m.get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| (id.to_ascii_lowercase(), n.to_string()))
+        })
+        .collect();
+    for (id, model) in &mut out {
+        let Some(base_id) = id.strip_suffix("-paid") else { continue };
+        let Some(base_name) = base_names.get(&base_id.to_ascii_lowercase()) else { continue };
+        let paid_name = model.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if !paid_name.is_empty()
+            && paid_name.eq_ignore_ascii_case(base_name)
+            && !paid_name.to_ascii_lowercase().contains("paid")
+        {
+            model["name"] = json!(format!("{paid_name} (Paid)"));
+        }
+    }
+    out
+}
+
 /// 模型选择器枚举，与 alkaidModelOptions 输出保持一致。
 pub fn model_options(config: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let Some(providers) = config.get("provider").and_then(Value::as_object) else {
         return out;
     };
+    let selected_base = config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|s| s.split_once("/variant/").map_or(s, |(base, _)| base));
+    let mut seen_values = std::collections::HashSet::new();
     for (provider_id, provider) in providers {
         let filter = model_filter(provider);
-        for (model_id, model) in model_entries(provider) {
+        for (model_id, model) in deduped_model_entries(provider_id, provider, selected_base) {
             if !filter.is_empty() && !filter.iter().any(|k| model_id.to_lowercase().contains(k) || model.get("name").and_then(Value::as_str).is_some_and(|n| n.to_lowercase().contains(k))) {
                 continue;
             }
-            let model_name = model.get("name").and_then(Value::as_str).unwrap_or(&model_id);
+            let model_name = model
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&model_id);
             let value = format!("{provider_id}/{model_id}");
             let name = format!(
                 "{} / {model_name}",
@@ -324,10 +543,14 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 .unwrap_or_default();
             variants.sort_by(|(a, _), (b, _)| effort_rank(a).cmp(&effort_rank(b)).then_with(|| a.cmp(b)));
             if variants.is_empty() {
-                out.push(json!({ "value": value, "name": name, "_meta": meta }));
+                if seen_values.insert(value.to_ascii_lowercase()) {
+                    out.push(json!({ "value": value, "name": name, "_meta": meta }));
+                }
             } else {
+                let mut seen_efforts = std::collections::HashSet::new();
                 for (variant, variant_config) in variants {
                     if is_deepseek_flash(&model_id) && boosted_effort(variant).is_some() { continue; }
+                    if !seen_efforts.insert(variant.to_ascii_lowercase()) { continue; }
                     let label = variant_config
                         .get("name")
                         .and_then(Value::as_str)
@@ -336,25 +559,31 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                     let mut meta = meta.clone();
                     let level = variant_config.get("reasoningEffort").and_then(Value::as_str)
                         .or_else(|| meta["nova.ai/defaultReasoningEffort"].as_str());
-                    let supported = compat_flag(model, provider, "supportsReasoningEffort").unwrap_or(true);
+                    let supported = compat_flag(&model, provider, "supportsReasoningEffort").unwrap_or(true);
                     if !bot_effort_matches(variant, level, supported) {
                         meta["nova.ai/botUnavailable"] = json!(true);
                     }
-                    out.push(json!({
-                        "value": format!("{value}/variant/{variant}"),
-                        "name": format!("{name} · {label}"),
-                        "_meta": meta,
-                    }));
+                    let option_value = format!("{value}/variant/{variant}");
+                    if seen_values.insert(option_value.to_ascii_lowercase()) {
+                        out.push(json!({
+                            "value": option_value,
+                            "name": format!("{name} · {label}"),
+                            "_meta": meta,
+                        }));
+                    }
                 }
             }
             // Epic / Legend = max 档 + 牛提示词（Legend 另外无条件开放并行分身），只在能落到 max 的 DeepSeek Flash 上出现。
             if is_deepseek_flash(&model_id) {
                 for variant in ["niu-m", "legend"] {
-                    out.push(json!({
-                        "value": format!("{value}/variant/{variant}"),
-                        "name": format!("{name} · {}", variant_label(variant)),
-                        "_meta": meta,
-                    }));
+                    let option_value = format!("{value}/variant/{variant}");
+                    if seen_values.insert(option_value.to_ascii_lowercase()) {
+                        out.push(json!({
+                            "value": option_value,
+                            "name": format!("{name} · {}", variant_label(variant)),
+                            "_meta": meta,
+                        }));
+                    }
                 }
             }
         }

@@ -133,13 +133,18 @@ export function foldEfforts(
 ): SelectOption[] {
   const parts = (raw: string) => nativeVariants.get(raw) ?? splitEffort(raw, lyra);
   const out: SelectOption[] = [];
+  const bareSeen = new Set<string>();
   const parents = new Map<string, SelectOption>();
+  const effortSets = new Map<string, Set<string>>();
   for (const option of flat) {
     const raw = option.title!;
     const split = parts(raw);
     if (!split) {
-      // 裸模型与其强度项并存时由父项代表
-      if (!parents.has(raw)) out.push(option);
+      // 裸模型与其强度项并存时由父项代表；相同裸模型重复出现时只留一次
+      if (!parents.has(raw) && !bareSeen.has(raw)) {
+        bareSeen.add(raw);
+        out.push(option);
+      }
       continue;
     }
     const [base, effort] = split;
@@ -155,10 +160,17 @@ export function foldEfforts(
         efforts: [],
       };
       parents.set(base, parent);
+      effortSets.set(base, new Set());
       const bare = out.findIndex((o) => o.title === base);
       if (bare >= 0) out.splice(bare, 1, parent);
       else out.push(parent);
+    } else if (option.vision && !parent.vision) {
+      parent.vision = true;
     }
+    const seenEfforts = effortSets.get(base)!;
+    const effortKey = effort.toLowerCase();
+    if (seenEfforts.has(effortKey)) continue;
+    seenEfforts.add(effortKey);
     if (effort === "default") parent.value = option.value;
     // 行在第二屏展开显示，label 必须自带强度后缀才能区分同一模型的各档
     parent.efforts!.push({ ...option, label: cut > 0 ? option.label : `${option.label} · ${effort}` });

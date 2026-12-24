@@ -223,6 +223,29 @@ fn default_model<'a>(catalog: &'a [Value], options: &Value) -> Result<&'a str, S
 pub(super) async fn models(options: &Value, force: bool) -> Result<Map<String, Value>, String> {
     let catalog = catalog(&provider::local_api_client(), options, force).await?;
     let mut models: Map<String, Value> = catalog.iter().filter_map(|m| m["id"].as_str().map(|id| (id.into(), convert(m)))).collect();
+    let paid_ids: Vec<String> = models
+        .keys()
+        .filter(|id| id.ends_with("-paid"))
+        .cloned()
+        .collect();
+    for paid_id in paid_ids {
+        let Some(base_id) = paid_id.strip_suffix("-paid") else { continue };
+        let next_name = {
+            let base_name = models.get(base_id).and_then(|m| m["name"].as_str()).map(str::trim).unwrap_or("");
+            let paid_name = models.get(&paid_id).and_then(|m| m["name"].as_str()).map(str::trim).unwrap_or("");
+            if !base_name.is_empty()
+                && base_name.eq_ignore_ascii_case(paid_name)
+                && !paid_name.to_ascii_lowercase().contains("paid")
+            {
+                Some(format!("{paid_name} (Paid)"))
+            } else {
+                None
+            }
+        };
+        if let (Some(next_name), Some(entry)) = (next_name, models.get_mut(&paid_id)) {
+            entry["name"] = json!(next_name);
+        }
+    }
     let default = default_model(&catalog, options)?;
     let mut model = models[default].clone();
     model["name"] = json!("CodeBuddy（默认模型）"); models.insert("codebuddy".into(), model);
