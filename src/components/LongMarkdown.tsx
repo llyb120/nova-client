@@ -93,11 +93,21 @@ export function LongMarkdown(props: {
     // A parent jump/search may precede the browser's scroll event. Never undo it.
     if (Math.abs(root.scrollTop - anchorScrollTop) > 1) { rememberAnchor(); return; }
     const atBottom = bottom || (root.scrollHeight - root.clientHeight - root.scrollTop <= 2);
-    const delta = atBottom ? Math.max(0, root.scrollHeight - root.clientHeight - root.scrollTop)
-      : anchor?.element.isConnected ? anchor.element.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset : 0;
-    if (atBottom || Math.abs(delta) > .5) {
-      const event = new CustomEvent<MarkdownAnchorDetail>("markdown-anchor", { bubbles: true, cancelable: true, detail: { delta } });
-      if (host.dispatchEvent(event) && Math.abs(delta) > .5) root.scrollTop += delta;
+    const anchorDelta = anchor?.element.isConnected
+      ? anchor.element.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset
+      : 0;
+    if (atBottom || Math.abs(anchorDelta) > .5) {
+      const event = new CustomEvent<MarkdownAnchorDetail>("markdown-anchor", {
+        bubbles: true,
+        cancelable: true,
+        detail: { delta: anchorDelta },
+      });
+      if (host.dispatchEvent(event)) {
+        const fallbackDelta = atBottom
+          ? Math.max(0, root.scrollHeight - root.clientHeight - root.scrollTop)
+          : anchorDelta;
+        if (Math.abs(fallbackDelta) > .5) root.scrollTop += fallbackDelta;
+      }
     }
     rememberAnchor();
   }

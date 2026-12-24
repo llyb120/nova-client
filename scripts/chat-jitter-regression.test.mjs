@@ -693,8 +693,103 @@ try {
   assert.equal(shrinkClamp.landed.stick, true, 'Clamping onto shorter tail turns must re-engage stickToBottom');
   assert.equal(shrinkClamp.afterFollow.isAtBottom, true, 'Subsequent growth after bottom shrink clamp must stay pinned');
 
+  // 12. CLI worldline streaming upward-scroll lock:
+  //     - Once user scrolls UP during streaming (large wheel, subtle 1.5px upward wheel/LongMarkdown,
+  //       or 1.6px upward scrollbar drag right after pinToBottom without wheel), auto-stick MUST stay OFF.
+  //     - Scrolling partway down MUST NOT re-engage auto-stick.
+  //     - Only scrolling all the way back to bottom re-engages auto-stick.
+  await page.evaluate(() => {
+    window.__jitter.setMode('cli');
+    window.__jitter.switchThread('t4-cli-stream-up', 18);
+    window.__jitter.scrollToBottom();
+  });
+  await settle();
+  // (12a) Immediate upward scrollbar drag (-1.6px, no wheel event) right after pinToBottom sets expectedTop.
+  const noWheelDrag = await page.evaluate(async () => {
+    const host = document.querySelector('.html-transcript');
+    const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    window.__jitter.growClosedLastAssistant('\n\n触发钉底设置 expectedTop。');
+    await new Promise(r => setTimeout(r, 0));
+    const pinnedTop = nativeDesc.get.call(host);
+    nativeDesc.set.call(host, pinnedTop - 1.6);
+    host.dispatchEvent(new Event('scroll'));
+    await Promise.resolve();
+    const afterDrag = window.__jitter.stats();
+    window.__jitter.growClosedLastAssistant('\n\n' + Array.from({ length: 6 }, (_, i) => '上拖滚动条后的新流式段落 ' + i).join('\n\n'));
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    return { pinnedTop, afterDrag, afterStream: window.__jitter.stats() };
+  });
+  assert.equal(noWheelDrag.afterDrag.stick, false, '1.6px upward scrollbar drag right after pinToBottom must detach stickToBottom');
+  assert.equal(noWheelDrag.afterStream.stick, false, 'Streaming after 1.6px upward scrollbar drag must not re-engage stickToBottom');
+  assert.ok(Math.abs(noWheelDrag.afterStream.top - noWheelDrag.afterDrag.top) <= 1, `Streaming yanked upward-dragged scrollTop: ${noWheelDrag.afterDrag.top} -> ${noWheelDrag.afterStream.top}`);
+
+  // (12b) Large upward wheel -> stream -> partial downward wheel (still off-bottom) -> stream -> full wheel back to bottom -> stream.
+  await page.evaluate(() => window.__jitter.scrollToBottom());
+  await settle();
+  await page.mouse.move(560, 320);
+  await page.mouse.wheel(0, -360);
+  await settle();
+  const up360 = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(up360.stick, false, 'Upward wheel during CLI streaming must detach stickToBottom');
+  await page.evaluate(() => window.__jitter.growClosedLastAssistant('\n\n' + Array.from({ length: 5 }, (_, i) => '上滚后的流式段落 ' + i).join('\n\n')));
+  await settle();
+  const afterStreamUp = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterStreamUp.stick, false, 'Streaming while scrolled up must keep stickToBottom off');
+  assert.ok(Math.abs(afterStreamUp.top - up360.top) <= 1, `Streaming while scrolled up moved scrollTop: ${up360.top} -> ${afterStreamUp.top}`);
+
+  // Partial downward wheel (+140px, still well above bottom) must NOT re-engage stickToBottom.
+  await page.mouse.wheel(0, 140);
+  await settle();
+  const partialDown = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(partialDown.stick, false, 'Partial downward wheel away from bottom must not re-engage stickToBottom');
+  await page.evaluate(() => window.__jitter.growClosedLastAssistant('\n\n' + Array.from({ length: 5 }, (_, i) => '半途下滚后的流式段落 ' + i).join('\n\n')));
+  await settle();
+  const afterStreamPartial = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterStreamPartial.stick, false, 'Streaming after partial downward wheel must keep stickToBottom off');
+  assert.ok(Math.abs(afterStreamPartial.top - partialDown.top) <= 1, `Streaming after partial downward wheel moved scrollTop: ${partialDown.top} -> ${afterStreamPartial.top}`);
+
+  // Wheeling all the way back to bottom MUST re-engage auto-stick.
+  for (let i = 0; i < 12; i++) {
+    await page.mouse.wheel(0, 200);
+    await page.waitForTimeout(16);
+  }
+  await settle();
+  const backAtBottom = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(backAtBottom.stick, true, 'Wheeling back to bottom must re-engage stickToBottom');
+  assert.equal(backAtBottom.isAtBottom, true, 'Wheeling back to bottom must land at bottom');
+  await page.evaluate(() => window.__jitter.growClosedLastAssistant('\n\n' + Array.from({ length: 4 }, (_, i) => '滚回底部后恢复自动吸底段落 ' + i).join('\n\n')));
+  await settle();
+  const followResumed = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(followResumed.stick, true, 'Resumed bottom follow must stay active on new output');
+  assert.equal(followResumed.isAtBottom, true, 'Resumed bottom follow must track new output to bottom');
+
+  // (12c) LongMarkdown (>32KB) subtle 1.5px upward wheel must not be dragged downward by LongMarkdown bottom-anchor fallback.
+  const lmBase = await page.evaluate(() => window.__jitter.startLongMarkdownStream());
+  await page.waitForTimeout(180);
+  await page.evaluate(() => window.__jitter.scrollToBottom());
+  await settle();
+  const lmDetached = await page.evaluate(async () => {
+    const host = document.querySelector('.html-transcript');
+    const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    const startTop = nativeDesc.get.call(host);
+    host.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, bubbles: true }));
+    nativeDesc.set.call(host, startTop - 1.5);
+    host.dispatchEvent(new Event('scroll'));
+    await new Promise(requestAnimationFrame);
+    return window.__jitter.stats();
+  });
+  assert.equal(lmDetached.stick, false, 'LongMarkdown 1.5px upward wheel must detach stickToBottom');
+  await page.evaluate(t => window.__jitter.appendLastAssistant(t + '\n\n## 新增流式章节\n\n' + '上滚后超长 Markdown 流式追加绝不吸回底部。'.repeat(24)), lmBase);
+  await page.waitForTimeout(220);
+  await settle();
+  const lmAfterAppend = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(lmAfterAppend.stick, false, 'LongMarkdown streaming after 1.5px upward wheel must keep stickToBottom off');
+  assert.ok(Math.abs(lmAfterAppend.top - lmDetached.top) <= 1, `LongMarkdown streaming dragged upward-scrolled viewport down: ${lmDetached.top} -> ${lmAfterAppend.top}`);
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity, zero RO loops & zero bottom bounce)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity, zero RO loops, zero bottom bounce & upward-scroll detach lock)');
 } finally {
   await browser.close();
   server.close();
