@@ -92,11 +92,12 @@ export function LongMarkdown(props: {
     if (!root) return;
     // A parent jump/search may precede the browser's scroll event. Never undo it.
     if (Math.abs(root.scrollTop - anchorScrollTop) > 1) { rememberAnchor(); return; }
-    const delta = bottom ? Math.max(0, root.scrollHeight - root.clientHeight - root.scrollTop)
+    const atBottom = bottom || (root.scrollHeight - root.clientHeight - root.scrollTop <= 2);
+    const delta = atBottom ? Math.max(0, root.scrollHeight - root.clientHeight - root.scrollTop)
       : anchor?.element.isConnected ? anchor.element.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset : 0;
-    if (Math.abs(delta) > .5) {
+    if (atBottom || Math.abs(delta) > .5) {
       const event = new CustomEvent<MarkdownAnchorDetail>("markdown-anchor", { bubbles: true, cancelable: true, detail: { delta } });
-      if (host.dispatchEvent(event)) root.scrollTop += delta;
+      if (host.dispatchEvent(event) && Math.abs(delta) > .5) root.scrollTop += delta;
     }
     rememberAnchor();
   }
@@ -304,8 +305,9 @@ export function LongMarkdown(props: {
       for (const change of changes) {
         const entry = byElement.get(change.target);
         if (!entry?.mounted) continue;
+        const prevHeight = entry.height;
         measure(entry, change.borderBoxSize[0]?.blockSize);
-        changed = true;
+        if (Math.abs(entry.height - prevHeight) > .5) changed = true;
       }
       if (changed) { indexHeights(); restoreAnchor(); }
     });

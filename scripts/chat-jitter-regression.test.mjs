@@ -127,6 +127,28 @@ window.__jitter = {
       return next;
     });
   },
+  growClosedLastAssistant(extra) {
+    setGroups(prev => {
+      const next = prev.slice();
+      const last = next[next.length - 1];
+      const idx = last.body.findIndex(item => item.type === 'assistant');
+      const body = last.body.slice();
+      if (idx >= 0) body[idx] = { ...body[idx], text: body[idx].text + extra };
+      next[next.length - 1] = { ...last, body };
+      return next;
+    });
+  },
+  appendShortTailGroups(count = 4) {
+    setGroups(prev => {
+      const base = prev.length * 10 + 5000;
+      const tail = Array.from({ length: count }, (_, k) => ({
+        user: { type: 'user', id: base + k * 3 + 1, ts: 3000 + k, text: 'ok ' + k },
+        body: [{ type: 'assistant', id: base + k * 3 + 2, ts: 3000 + k, text: '收到。' }],
+        turn: { type: 'turn', id: base + k * 3 + 3, ts: 3000 + k, durationMs: 120, stopReason: 'end' },
+      }));
+      return [...prev, ...tail];
+    });
+  },
   scrollToBottom() {
     setStick(true);
     handle?.scrollToBottom();
@@ -145,6 +167,7 @@ window.__jitter = {
       ch: host.clientHeight,
       sh: host.scrollHeight,
       rowTop: rr ? rr.top - hr.top : null,
+      rowBottomRel: rr ? rr.bottom - hr.bottom : null,
       overshoot: host.scrollHeight - host.scrollTop - host.clientHeight,
     };
   },
@@ -584,8 +607,94 @@ try {
   assert.equal(cliBottom.stats.isAtBottom, true, 'CLI bottom wheel did not land at bottom');
   assert.deepEqual(cliBottom.roLoops, [], `ResizeObserver loop errors occurred: ${JSON.stringify(cliBottom.roLoops)}`);
 
+  // 10. CLI worldline bottom bounce regression A:
+  //     When compositor wheel advances scrollTop to physical bottom between back-to-back CLI
+  //     updates (before main-thread onScroll runs), stale readingAnchor must NEVER yank
+  //     scrollTop backward up from the bottom, and stickToBottom must re-engage cleanly.
+  await page.mouse.wheel(0, -260);
+  await settle();
+  const detachedBeforeRace = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(detachedBeforeRace.stick, false, 'Upward wheel should detach stick before compositor bottom race');
+  const raceResult = await page.evaluate(async () => {
+    const host = document.querySelector('.html-transcript');
+    const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    window.__switchEvents.length = 0;
+    // Update #1 while scrolled up ~260px captures readingAnchor and schedules rAF(layout).
+    window.__jitter.pushFoldedToolToLast();
+    await new Promise(r => setTimeout(r, 0));
+    // Compositor wheel reaches physical bottom ahead of main-thread scroll event.
+    nativeDesc.set.call(host, host.scrollHeight);
+    const bottomReached = nativeDesc.get.call(host);
+    // Update #2 arrives before onScroll; must not pull scrollTop back to the pre-wheel anchor.
+    window.__jitter.pushFoldedToolToLast();
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    return {
+      bottomReached,
+      events: window.__switchEvents.slice(),
+      stats: window.__jitter.stats(),
+    };
+  });
+  const backwardSets = raceResult.events.filter(e => e.type === 'set' && e.after < e.before - 0.5);
+  assert.equal(backwardSets.length, 0, `Stale readingAnchor yanked bottom wheel scroll backward: ${JSON.stringify(backwardSets)}`);
+  assert.ok(raceResult.stats.top >= raceResult.bottomReached - 0.5, `Scroll bounced upward after reaching bottom: ${raceResult.bottomReached} -> ${raceResult.stats.top}`);
+  assert.equal(raceResult.stats.isAtBottom, true, 'Compositor bottom arrival should remain at bottom');
+  assert.equal(raceResult.stats.stick, true, 'Compositor bottom arrival should re-engage stickToBottom');
+
+  // 11. CLI worldline bottom bounce regression B & C:
+  //     - Bottom turn growth via parent microtask scrollToBottom() must commit row height + 16px
+  //       BOTTOM padding atomically in ONE scrollTop write (never overshooting to 0px bottom gap
+  //       then snapping 16px back up on layout()).
+  //     - Scrolling down into unmeasured shorter tail turns that clamp onto the real bottom must
+  //       synchronize both internal keepBottom and parent stickToBottom without split-brain.
+  const atomicGrow = await page.evaluate(async () => {
+    window.__switchEvents.length = 0;
+    window.__jitter.growClosedLastAssistant('\n\n新增底部段落一，检查单次原子钉底无 16px 二次回弹。\n\n新增底部段落二。');
+    await new Promise(r => setTimeout(r, 0));
+    const afterMicrotask = window.__jitter.stats();
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    return {
+      sets: window.__switchEvents.filter(e => e.type === 'set'),
+      afterMicrotask,
+      afterSettle: window.__jitter.stats(),
+    };
+  });
+  assert.equal(atomicGrow.sets.length, 1, `Bottom turn growth wrote scrollTop ${atomicGrow.sets.length} times (double-snap bounce): ${JSON.stringify(atomicGrow.sets)}`);
+  assert.ok(Math.abs(atomicGrow.afterMicrotask.rowBottomRel - atomicGrow.afterSettle.rowBottomRel) <= 1, `Bottom row bounced vertically between microtask and layout: ${atomicGrow.afterMicrotask.rowBottomRel} -> ${atomicGrow.afterSettle.rowBottomRel}`);
+
+  // Scroll to top, append short unmeasured turns while offscreen, then fast-scroll into bottom clamp.
+  await page.mouse.wheel(0, -500);
+  await settle();
+  await page.evaluate(() => {
+    const host = document.querySelector('.html-transcript');
+    Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop').set.call(host, 0);
+  });
+  await settle();
+  await page.evaluate(() => window.__jitter.appendShortTailGroups(4));
+  await settle();
+  const shrinkClamp = await page.evaluate(async () => {
+    const host = document.querySelector('.html-transcript');
+    const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    nativeDesc.set.call(host, Math.max(0, host.scrollHeight - host.clientHeight - 40));
+    host.dispatchEvent(new Event('scroll'));
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    const landed = window.__jitter.stats();
+    window.__jitter.growClosedLastAssistant('\n\n收缩钳位到底后继续追加内容仍保持吸底。');
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    return { landed, afterFollow: window.__jitter.stats() };
+  });
+  assert.equal(shrinkClamp.landed.isAtBottom, true, 'Clamping onto shorter tail turns must land at bottom');
+  assert.equal(shrinkClamp.landed.stick, true, 'Clamping onto shorter tail turns must re-engage stickToBottom');
+  assert.equal(shrinkClamp.afterFollow.isAtBottom, true, 'Subsequent growth after bottom shrink clamp must stay pinned');
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity & zero RO loops)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity, zero RO loops & zero bottom bounce)');
 } finally {
   await browser.close();
   server.close();

@@ -96,7 +96,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   let focused: number | null = null;
   let selected: [number, number] | null = null;
   let detailAnchor: { element: HTMLElement; offset: number } | null = null;
-  let readingAnchor: { index: number; inset: number } | null = null;
+  let readingAnchor: { index: number; inset: number; top: number; explicit?: boolean } | null = null;
   let match: { itemId: number; query: string; pending: boolean } | null = null;
   let markedElement: HTMLElement | null = null;
   let searchPinned = false;
@@ -270,18 +270,34 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     if (!(viewHeight > 0) || windowLoading()) return false;
     const median = heights.sampleMedian(viewHeight * 4);
     if (median == null) return false;
-    const index = props.positions && !keepBottom && heights.length ? at(host.scrollTop + 32) : -1;
-    const inset = index >= 0 ? host.scrollTop - offset(index) : 0;
+    const currentTop = host.scrollTop;
+    const index = props.positions && !keepBottom && heights.length ? at(currentTop + 32) : -1;
+    const inset = index >= 0 ? currentTop - offset(index) : 0;
     if (!heights.reestimate(median)) return false;
-    if (index >= 0 && !readingAnchor) readingAnchor = { index, inset };
+    if (index >= 0 && !readingAnchor) readingAnchor = { index, inset, top: currentTop, explicit: true };
     return true;
   }
 
-  function layout() {
-    frame = 0;
-    if (disposed || !host) return;
-    const anchor = readingAnchor?.index ?? at(host.scrollTop + 32);
-    const anchorOffset = readingAnchor?.inset ?? host.scrollTop - offset(anchor);
+  function syncInFlightUserScroll() {
+    if (!host || keepBottom || jump !== null || detailAnchor || match?.pending) return;
+    const top = host.scrollTop;
+    const anchorMoved = readingAnchor !== null && !readingAnchor.explicit && top > readingAnchor.top + 0.5;
+    const topMoved = top > lastTop + 0.5 && (expectedTop === undefined || Math.abs(top - expectedTop) > 1);
+    if (!anchorMoved && !topMoved) return;
+    expectedTop = undefined;
+    if (readingAnchor && !readingAnchor.explicit) readingAnchor = null;
+    const sh = host.scrollHeight;
+    const ch = host.clientHeight;
+    const max = Math.max(0, sh - ch);
+    keepBottom = resolveUserScrollStick(lastTop, top, max);
+    lastTop = top;
+    lastScrollHeight = sh;
+    lastClientHeight = ch;
+    lastReportedTop = top;
+    props.onScroll?.(top, max, true);
+  }
+
+  function commitPendingMeasurements(): boolean {
     let changed = false;
     // ResizeObserver supplies measured sizes. Newly mounted or toggled rows need
     // a pre-paint measurement; ordinary scrolling never remeasures them.
@@ -294,7 +310,23 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       changed = heights.set(index, height) || changed;
     }
     measurements.clear();
-    if (changed) flush(() => setRevision(value => value + 1));
+    if (changed) {
+      if (space) space.style.height = `${heights.total + TOP + BOTTOM}px`;
+      flush(() => setRevision(value => value + 1));
+    }
+    return changed;
+  }
+
+  function layout() {
+    frame = 0;
+    if (disposed || !host) return;
+    syncInFlightUserScroll();
+    const prevTop = host.scrollTop;
+    const prevSh = lastScrollHeight;
+    const anchor = readingAnchor?.index ?? at(prevTop + 32);
+    const anchorOffset = readingAnchor?.inset ?? prevTop - offset(anchor);
+    const hadAnchor = readingAnchor !== null;
+    const changed = commitPendingMeasurements();
     if (jump !== null) {
       setTop(offset(jump) - 20);
       if (rows.has(jump)) jump = null;
@@ -304,7 +336,24 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     } else if (keepBottom) {
       pinToBottom(changed || bottomDirty);
       bottomDirty = false;
-    } else if (changed || readingAnchor) setTop(offset(anchor) + Math.min(anchorOffset, heights.get(anchor) - 1));
+      if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
+    } else if (changed || hadAnchor) {
+      const sh = host.scrollHeight;
+      const ch = host.clientHeight;
+      const max = Math.max(0, sh - ch);
+      if (changed && sh < prevSh && prevTop >= max - 2 && max - host.scrollTop <= 2) {
+        keepBottom = true;
+        bottomDirty = false;
+        pinToBottom(false);
+        if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
+        lastReportedTop = host.scrollTop;
+        props.onScroll?.(host.scrollTop, max, false);
+        props.onScroll?.(host.scrollTop, max, true);
+      } else {
+        setTop(offset(anchor) + Math.min(anchorOffset, heights.get(anchor) - 1));
+        if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
+      }
+    }
     readingAnchor = null;
     markMatch();
     updateWindow(host.scrollTop);
@@ -495,21 +544,28 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const sh = host.scrollHeight;
     const ch = host.clientHeight;
     const max = Math.max(0, sh - ch);
-    // Content shrinking or viewport growing while pinned to bottom clamps scrollTop
-    // to the new max; that is browser clamping, not a user upward scroll.
-    const unchanged = Math.abs(top - lastTop) <= 0.01;
+    const prevTop = lastTop;
+    // Content shrinking or viewport growing clamps scrollTop to the new max;
+    // that is browser boundary clamping, not a user upward scroll.
+    const unchanged = Math.abs(top - prevTop) <= 0.01;
     const clamped =
       (expectedTop !== undefined && top < expectedTop && max - top <= 2)
-      || (keepBottom && (sh < lastScrollHeight || ch > lastClientHeight) && top < lastTop && max - top <= 2);
+      || ((sh < lastScrollHeight || ch > lastClientHeight) && top < prevTop && max - top <= 2);
     const user = !unchanged && !clamped && (expectedTop === undefined || Math.abs(top - expectedTop) > 1);
     expectedTop = undefined;
     // Programmatic writes already notified/scheduled their own pass. Native echo
     // must not duplicate that work (keyboard scrolling also gets this event).
     if (!user) {
+      const landedAtBottom = clamped && !keepBottom && prevTop >= max - 2;
+      if (landedAtBottom) keepBottom = true;
       lastTop = top;
       lastScrollHeight = sh;
       lastClientHeight = ch;
-      if (clamped || Math.abs(top - lastReportedTop) > 0.01) {
+      if (landedAtBottom) {
+        lastReportedTop = top;
+        props.onScroll?.(top, max, false);
+        props.onScroll?.(top, max, true);
+      } else if (clamped || Math.abs(top - lastReportedTop) > 0.01) {
         lastReportedTop = top;
         props.onScroll?.(top, max, false);
       }
@@ -610,9 +666,11 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       setSession({});
       setVisible([]);
     } else {
+      if (host) syncInFlightUserScroll();
       if (host && !keepBottom && !readingAnchor && heights.length) {
-        const index = at(host.scrollTop + 32);
-        readingAnchor = { index, inset: host.scrollTop - offset(index) };
+        const currentTop = host.scrollTop;
+        const index = at(currentTop + 32);
+        readingAnchor = { index, inset: currentTop - offset(index), top: currentTop };
       }
       const prepended = !props.preview && previous.length && groups.length > previous.length
         && groupId(previous[0]) !== groupId(groups[0]);
@@ -629,7 +687,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
               heights.set(i,saved.height);
             }
           }
-          readingAnchor = { index, inset: readingAnchor.inset };
+          readingAnchor = { index, inset: readingAnchor.inset, top: host ? host.scrollTop : readingAnchor.top, explicit: true };
           jump = detailAnchor = null;
           measurements.clear();
           for (const mounted of rows.keys()) unmeasured.add(mounted);
@@ -638,10 +696,11 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       heights.resize(groups.length);
       for (let i = 0; i < groups.length && !prepended; i++) {
         const old = previous[i], next = groups[i];
-        // Keep a growing turn's measured height; replacing history/preview invalidates only changed rows.
-        if (old && old !== next && !sameGroupContent(old, next) && (old.user?.id !== next.user?.id || old.turn || next.turn)) {
+        // Keep an unmounted growing turn's measured height; mounted rows re-measure on content change,
+        // while replacing history/preview invalidates only changed offscreen rows.
+        if (old && old !== next && !sameGroupContent(old, next)) {
           if (rows.has(i)) unmeasured.add(i);
-          else heights.invalidate(i);
+          else if (old.user?.id !== next.user?.id || old.turn || next.turn) heights.invalidate(i);
         }
       }
       if (heights.total !== prevTotal) bottomDirty = true;
@@ -658,14 +717,18 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         const saved = firstContent && id && groups.length && !props.preview && props.positions?.get(id);
         if (saved && groupId(groups[saved.index]) === saved.itemId) {
           keepBottom = false;
-          readingAnchor = saved;
-          setTop(offset(saved.index) + saved.inset);
+          const targetTop = offset(saved.index) + saved.inset;
+          setTop(targetTop);
+          readingAnchor = { index: saved.index, inset: saved.inset, top: host.scrollTop, explicit: true };
         }
         // Only force-pin synchronously when switching/loading first content or when known height
         // already changed; in-place streaming updates wait for RO/layout to measure the real new height
         // instead of writing a redundant scrollTop against the unchanged pre-measure scrollHeight.
         if (keepBottom) pinToBottom(firstContent || totalChanged);
-        else if (readingAnchor) setTop(offset(readingAnchor.index) + readingAnchor.inset);
+        else if (readingAnchor) {
+          setTop(offset(readingAnchor.index) + readingAnchor.inset);
+          readingAnchor.top = host.scrollTop;
+        }
         updateWindow(host.scrollTop, firstContent);
         const pending = match;
         if (pending?.pending) queueMicrotask(() => {
@@ -778,6 +841,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       event.preventDefault();
       const idx = rowIndex(event.target as Node | null);
       if (jump === null && !match?.pending) {
+        const prevTop = host.scrollTop;
         let heightChanged = false;
         if (idx !== null) {
           const row = rows.get(idx);
@@ -794,8 +858,10 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           if (heightChanged) bottomDirty = true;
           pinToBottom(heightChanged || bottomDirty);
           bottomDirty = false;
+          if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
         } else if (Number.isFinite(delta)) {
           setTop(host.scrollTop + delta);
+          if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
           readingAnchor = detailAnchor = null;
         }
       }
@@ -813,14 +879,20 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     host.addEventListener("markdown-anchor", markdownAnchor);
     props.ref?.({
       scrollToBottom() {
+        flush();
+        const prevTop = host.scrollTop;
         const alreadyPinned = keepBottom && jump === null && !detailAnchor && !readingAnchor && !searchPinned;
         keepBottom = true;
         jump = null;
         detailAnchor = readingAnchor = null;
         releaseSearch();
+        const tail = heights.length - 1;
+        if (tail >= 0 && rows.has(tail)) unmeasured.add(tail);
+        const changed = (unmeasured.size > 0 || measurements.size > 0) && commitPendingMeasurements();
         const sh = host.scrollHeight, ch = host.clientHeight;
         const max = Math.max(0, sh - ch);
         if (
+          !changed &&
           alreadyPinned &&
           (isAtCachedBottom(host.scrollTop, sh, ch) ||
             (sh === lastScrollHeight && ch === lastClientHeight && max - host.scrollTop <= 2))
@@ -829,6 +901,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         }
         bottomDirty = true;
         pinToBottom(true);
+        bottomDirty = false;
+        if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
         updateWindow(host.scrollTop);
         if (unmeasured.size || measurements.size || match) schedule();
       },
