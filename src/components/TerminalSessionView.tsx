@@ -1920,7 +1920,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                   onReturnToCurrent={enableBottomFollow}
                   onScroll={(top, max, user) => {
                     if (user) {
-                      setStickToBottom(resolveUserScrollStick(lastScrollTop, top, max));
+                      setStickToBottom((prev) => resolveUserScrollStick(lastScrollTop, top, max, prev));
                     }
                     lastScrollTop = top;
                   }}

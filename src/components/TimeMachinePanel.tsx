@@ -105,7 +105,7 @@ export function TimeMachinePanel(props: {
     expectedTrackTop = undefined;
     // 内容缩短时浏览器会把 scrollTop 钳位到新底部；这不是用户上滚，保持原来的跟随状态。
     const clampedToBottom = lastTrackTop > max && max - top <= 2;
-    if (!clampedToBottom) followLatest = resolveUserScrollStick(lastTrackTop, top, max);
+    if (!clampedToBottom) followLatest = resolveUserScrollStick(lastTrackTop, top, max, followLatest);
     lastTrackTop = top;
   };
 

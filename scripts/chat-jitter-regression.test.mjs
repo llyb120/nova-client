@@ -202,7 +202,7 @@ render(() => {
               onScroll={(top, max, user) => {
                 if (user) {
                   userScrollEvents++;
-                  setStick(resolveUserScrollStick(lastScrollTop, top, max));
+                  setStick(prev => resolveUserScrollStick(lastScrollTop, top, max, prev));
                 }
                 lastScrollTop = top;
               }}
@@ -788,8 +788,159 @@ try {
   assert.equal(lmAfterAppend.stick, false, 'LongMarkdown streaming after 1.5px upward wheel must keep stickToBottom off');
   assert.ok(Math.abs(lmAfterAppend.top - lmDetached.top) <= 1, `LongMarkdown streaming dragged upward-scrolled viewport down: ${lmDetached.top} -> ${lmAfterAppend.top}`);
 
+  // 13. Ordinary Lyra live streaming + downward mouse wheel at bottom:
+  //     - Continuous downward wheel at bottom during active 60fps Markdown streaming must NEVER
+  //       oscillate or drop stickToBottom (including when compositor subpixel max clamps ~0.6-0.8px
+  //       below main-thread integer max or when streaming DOM grows ahead of ResizeObserver).
+  //     - Smooth downward wheel within one wheel notch of bottom during active streaming must lock
+  //       cleanly onto bottom without repeated up/down rowBottomRel twitching.
+  //     - Explicit upward wheel still detaches immediately, and partial downward wheel well above
+  //       bottom keeps stickToBottom off.
+  await page.evaluate(() => {
+    window.__jitter.setMode('chat');
+    window.__jitter.switchThread('t5-lyra-bottom-wheel', 18);
+  });
+  await settle();
+  const lyraStreamSeed = await page.evaluate(() => {
+    const base = '好的，开始普通 Lyra 流式输出：\n\n' + '初始流式内容用于贴底测试。'.repeat(10);
+    window.__jitter.appendLastAssistant(base);
+    return base;
+  });
+  // Turn running=true for active Lyra Markdown rAF reveal
+  await page.evaluate(() => {
+    window.__jitter.scrollToBottom();
+  });
+  await settle();
+
+  // (13a) Subpixel compositor clamp (-0.75px) on downward wheel + pre-RO DOM growth during downward wheel while pinned.
+  const subpixelAndPreRo = await page.evaluate(async (seed) => {
+    const host = document.querySelector('.html-transcript');
+    const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    let text = seed + '\n\n第一段流式新增内容，确保触发钉底。';
+    window.__jitter.appendLastAssistant(text);
+    await new Promise(r => setTimeout(r, 40));
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    const pinnedTop = nativeDesc.get.call(host);
+
+    // Simulate downward wheel where compositor physical-pixel max sits 0.75px below main-thread pinnedTop:
+    host.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+    nativeDesc.set.call(host, pinnedTop - 0.75);
+    host.dispatchEvent(new Event('scroll'));
+    await Promise.resolve();
+    const afterSubpixelClamp = window.__jitter.stats();
+
+    // Simulate streaming DOM growing +48px ahead of ResizeObserver while downward wheel advances scrollTop +10px:
+    const lastRow = [...host.querySelectorAll('.html-transcript-row[data-group-index]')].at(-1);
+    const preRoGrow = document.createElement('div');
+    preRoGrow.style.height = '48px';
+    lastRow.appendChild(preRoGrow);
+    const preTop = nativeDesc.get.call(host);
+    host.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+    nativeDesc.set.call(host, preTop + 10);
+    host.dispatchEvent(new Event('scroll'));
+    preRoGrow.remove();
+    await new Promise(requestAnimationFrame);
+    const afterPreRoDownScroll = window.__jitter.stats();
+
+    text += '\n\n' + '继续流式输出验证吸底未丢失。'.repeat(12);
+    window.__jitter.appendLastAssistant(text);
+    await new Promise(r => setTimeout(r, 60));
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    return { afterSubpixelClamp, afterPreRoDownScroll, afterMoreStream: window.__jitter.stats(), text };
+  }, lyraStreamSeed);
+  assert.equal(subpixelAndPreRo.afterSubpixelClamp.stick, true, 'Compositor subpixel clamp on downward wheel falsely detached stickToBottom');
+  assert.equal(subpixelAndPreRo.afterPreRoDownScroll.stick, true, 'Downward wheel while streaming DOM grew ahead of ResizeObserver falsely detached stickToBottom');
+  assert.equal(subpixelAndPreRo.afterMoreStream.stick, true, 'Subsequent Lyra streaming after downward wheel lost stickToBottom');
+  assert.equal(subpixelAndPreRo.afterMoreStream.isAtBottom, true, 'Subsequent Lyra streaming after downward wheel ended off-bottom');
+
+  // (13b) Continuous live Lyra streaming + smooth downward wheel near/at bottom must not twitch back and forth.
+  const liveWheelResult = await page.evaluate(async () => {
+    const base = window.__jitter.startLongMarkdownStream().slice(0, 2400);
+    window.__jitter.appendLastAssistant(base);
+    window.__jitter.scrollToBottom();
+    await new Promise(r => setTimeout(r, 60));
+    await new Promise(requestAnimationFrame);
+    const host = document.querySelector('.html-transcript');
+    const nativeDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+
+    // Start live Lyra streaming chunks every 35ms (triggers Markdown live rAF reveal)
+    let cur = base;
+    let step = 0;
+    const timer = setInterval(() => {
+      step++;
+      cur += `\n第 ${step} 行普通 Lyra 实时流式输出内容，自动折行持续推高底部高度。`;
+      window.__jitter.appendLastAssistant(cur);
+    }, 35);
+    await new Promise(r => setTimeout(r, 180));
+
+    // Nudge 18px above bottom (inside bottom region), then roll smooth downward wheel notches continuously!
+    host.dispatchEvent(new WheelEvent('wheel', { deltaY: -24, bubbles: true }));
+    nativeDesc.set.call(host, nativeDesc.get.call(host) - 18);
+    host.dispatchEvent(new Event('scroll'));
+    await new Promise(r => setTimeout(r, 20));
+
+    const paintedRowBots = [];
+    const paintedTops = [];
+    let sampling = true;
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => {
+      if (!sampling) return;
+      const s = window.__jitter.stats();
+      paintedTops.push(s.top);
+      if (s.rowBottomRel !== null) paintedRowBots.push(s.rowBottomRel);
+    };
+    const sampleTick = () => {
+      if (!sampling) return;
+      ch.port2.postMessage(0);
+      requestAnimationFrame(sampleTick);
+    };
+    requestAnimationFrame(sampleTick);
+
+    for (let i = 0; i < 8; i++) {
+      host.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+      host.scrollBy({ top: 120, behavior: 'smooth' });
+      await new Promise(r => setTimeout(r, 45));
+    }
+    await new Promise(r => setTimeout(r, 160));
+    clearInterval(timer);
+    sampling = false;
+    await new Promise(requestAnimationFrame);
+    return { paintedTops, paintedRowBots, finalStats: window.__jitter.stats() };
+  });
+  for (let i = 1; i < liveWheelResult.paintedTops.length; i++) {
+    assert.ok(
+      liveWheelResult.paintedTops[i] >= liveWheelResult.paintedTops[i - 1] - 0.5,
+      `Lyra streaming bottom downward wheel reversed scrollTop: ${liveWheelResult.paintedTops[i - 1]} -> ${liveWheelResult.paintedTops[i]}`,
+    );
+  }
+  let rowBotFlips = 0, prevBotDir = 0;
+  for (let i = 1; i < liveWheelResult.paintedRowBots.length; i++) {
+    const d = liveWheelResult.paintedRowBots[i] - liveWheelResult.paintedRowBots[i - 1];
+    if (Math.abs(d) > 2) {
+      const dir = d > 0 ? 1 : -1;
+      if (prevBotDir !== 0 && dir !== prevBotDir) rowBotFlips++;
+      prevBotDir = dir;
+    }
+  }
+  assert.equal(rowBotFlips, 0, `Lyra streaming bottom downward wheel twitched rowBottomRel ${rowBotFlips} times: ${JSON.stringify(liveWheelResult.paintedRowBots)}`);
+  assert.equal(liveWheelResult.finalStats.stick, true, 'Lyra streaming bottom downward wheel failed to stay pinned');
+  assert.equal(liveWheelResult.finalStats.isAtBottom, true, 'Lyra streaming bottom downward wheel ended off-bottom');
+
+  // (13c) While running=true, upward wheel (-360px) detaches immediately and partial downward wheel (+120px) well above bottom stays detached.
+  await page.mouse.move(560, 320);
+  await page.mouse.wheel(0, -360);
+  await settle();
+  const lyraUp = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(lyraUp.stick, false, 'Upward wheel during live Lyra streaming must detach stickToBottom');
+  await page.mouse.wheel(0, 120);
+  await settle();
+  const lyraPartialDown = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(lyraPartialDown.stick, false, 'Partial downward wheel well above bottom during live Lyra streaming must not re-engage stickToBottom');
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity, zero RO loops, zero bottom bounce & upward-scroll detach lock)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity, zero RO loops, zero bottom bounce, upward-scroll detach lock & Lyra live streaming bottom downward wheel stability)');
 } finally {
   await browser.close();
   server.close();

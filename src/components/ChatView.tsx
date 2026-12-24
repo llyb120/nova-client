@@ -773,7 +773,7 @@ export function ChatView(props: ChatViewProps = {}) {
               onReturnToCurrent={returnToCurrentTimeline}
               onScroll={(top, max, user) => {
                 if (user) {
-                  setStickToBottom(resolveUserScrollStick(lastScrollTop, top, max));
+                  setStickToBottom((prev) => resolveUserScrollStick(lastScrollTop, top, max, prev));
                   if (top < lastScrollTop && top <= 56) loadPage("before",true);
                 }
                 lastScrollTop = top;
