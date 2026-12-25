@@ -1120,6 +1120,90 @@ export interface UsageStats {
   legacyPricingPending: boolean;
 }
 
+export type StorageGroupId =
+  | "terminalProfiles"
+  | "browserAndAutomation"
+  | "worktrees"
+  | "sessionsAndHistory"
+  | "configSkillsAndMemory"
+  | "tempAndOther";
+
+export interface StorageSubGroup {
+  id: string;
+  bytes: number;
+}
+
+export interface StorageGroup {
+  id: StorageGroupId;
+  bytes: number;
+  breakdown?: StorageSubGroup[];
+  openPath?: string | null;
+  worktreeCount?: number | null;
+  unlinkedWorktreeCount?: number | null;
+}
+
+export type StorageCategory =
+  | "headlessBrowserCache"
+  | "terminalLogs"
+  | "agyRuntimeCache"
+  | "staleAutomationDrivers"
+  | "staleAgyPatchedBinaries"
+  | "orphanSessionDerived"
+  | "expiredScreenshots"
+  | "expiredCodeIndex"
+  | "modelOptionsCache"
+  | "agyOrphanConversations"
+  | "browserComponentCache"
+  | "activeCodeIndex"
+  | "currentAgyPatchedBinary"
+  | "emptySessionTrash"
+  | "staleStagedUpdates";
+
+export type StorageBlockedReason =
+  | "browserInUse"
+  | "terminalInUse"
+  | "sessionRunning"
+  | "updateInProgress"
+  | "indexIncomplete";
+
+export interface StorageCategoryStats {
+  id: StorageCategory;
+  cleanableBytes: number;
+  fileCount: number;
+  itemCount?: number | null;
+  blockedBytes: number;
+  blockedReason?: StorageBlockedReason | null;
+}
+
+export interface StorageOverview {
+  totalBytes: number;
+  dataDirPath: string;
+  scratchDirPath?: string | null;
+  downloadsDirPath?: string | null;
+  groups: StorageGroup[];
+  categories: StorageCategoryStats[];
+  scannedAt: number;
+  incomplete: boolean;
+}
+
+export interface StorageCategoryResult {
+  id: StorageCategory;
+  removedBytes: number;
+  removedFiles: number;
+  skippedFiles: number;
+  failedFiles: number;
+  blockedReason?: StorageBlockedReason | null;
+  error?: string | null;
+}
+
+export interface StorageCleanupResult {
+  removedBytes: number;
+  removedFiles: number;
+  skippedFiles: number;
+  failedFiles: number;
+  categories: StorageCategoryResult[];
+}
+
 export type UpdateOp =
   | { t: "upsert"; item: Item }
   | { t: "remove"; itemId: number }

@@ -1813,6 +1813,57 @@ impl ThreadTrashStore {
             .collect()
     }
 
+    /// 回收站文件在磁盘上是否完整可读（文件不存在视为空且完整；读取或 JSON 解析失败视为不完整）。
+    pub fn is_disk_file_intact(&self) -> bool {
+        if !self.path.exists() {
+            return true;
+        }
+        fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|json| serde_json::from_str::<ThreadTrashFile>(&json).ok())
+            .is_some()
+    }
+
+    pub fn file_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn entries_meta(&self) -> Vec<(String, i64)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.thread.id.clone(), entry.trashed_at))
+            .collect()
+    }
+
+    pub fn entries_iter_threads(&self) -> impl Iterator<Item = &Thread> {
+        self.entries.iter().map(|entry| &entry.thread)
+    }
+
+    /// 定向永久删除确认范围内的回收站会话：先持久化更新后的回收站文件，失败时原样回滚。
+    pub fn purge_confirmed(
+        &mut self,
+        max_trashed_at: Option<i64>,
+        protected_ids: &HashSet<String>,
+    ) -> Result<Vec<Thread>, String> {
+        let (purged, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|entry| {
+                !protected_ids.contains(&entry.thread.id)
+                    && max_trashed_at.map_or(true, |limit| entry.trashed_at <= limit)
+            });
+        if purged.is_empty() {
+            self.entries = kept;
+            return Ok(Vec::new());
+        }
+        self.entries = kept;
+        if let Err(error) = self.save() {
+            self.entries.extend(purged);
+            self.entries.sort_by_key(|e| e.trashed_at);
+            return Err(format!("写入会话回收站失败：{error}"));
+        }
+        Ok(purged.into_iter().map(|entry| entry.thread).collect())
+    }
+
     /// 回收站内停留满同一个保留周期后才彻底清除，返回需要一并删除工作目录的会话。
     pub fn purge_expired(&mut self, now: i64, hours: u32) -> Vec<Thread> {
         let (expired, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
@@ -1843,6 +1894,7 @@ struct HistoryRuntime {
     cold: HashMap<String,Cold>,
     committed_ids: Arc<Mutex<HashSet<String>>>,
     inventory: Option<Inventory>,
+    damaged_files: usize,
     live_paging: Mutex<HashMap<String,String>>,
     _profile_lock: Arc<history_native::ProfileLock>,
 }
@@ -1912,12 +1964,13 @@ impl ThreadStore {
         let history_native::OpenHistory{lock,mut rows,cold,inventory}=history_native::open(&data_dir)?;
         let known=rows.iter().map(|t|t.id.clone()).collect();
         for t in &mut rows{normalize_history_paths(t);}
+        let damaged_files = inventory.damaged_count();
         let mut store=Self{
             dir:data_dir.join("threads"),threads:rows,writer:Arc::new(Mutex::new(0)),
             revision:std::sync::atomic::AtomicU64::new(0),dirty:Arc::new(Mutex::new(DirtyThreads::default())),
             save_notify:Arc::new(Notify::new()),history:Some(HistoryRuntime{
                 _profile_lock:lock,root:data_dir,cold,committed_ids:Arc::new(Mutex::new(known)),
-                inventory:Some(inventory),live_paging:Mutex::new(HashMap::new()),
+                inventory:Some(inventory),damaged_files,live_paging:Mutex::new(HashMap::new()),
             }),
         };
         if !store.purge_ephemeral().is_empty(){store.save();}
@@ -2195,6 +2248,16 @@ impl ThreadStore {
             .collect();
         threads.sort_by_key(|thread| thread.created_at);
         threads
+    }
+
+    /// 是否存在未能加载进内存的损坏旧历史文件（存在时禁止基于内存集合推断孤儿数据）。
+    pub(crate) fn has_unreadable_history(&self) -> bool {
+        if self.history.as_ref().is_some_and(|h| h.damaged_files > 0) {
+            return true;
+        }
+        self.indexed_ids()
+            .into_iter()
+            .any(|id| self.get_metadata(&id).is_none())
     }
 
     /// 磁盘上存在的会话索引 id（含无法读入内存的），供衍生数据对账时保守保留。

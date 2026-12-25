@@ -800,6 +800,25 @@ fn marker_path(app: &AppHandle) -> Option<PathBuf> {
     Some(crate::nova_data_dir(app).join("update-staged.json"))
 }
 
+pub(crate) fn compiled_channel_name() -> &'static str {
+    update_channel()
+}
+
+pub(crate) fn read_staged_dir_readonly(data_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(data_dir.join("update-staged.json")).ok()?;
+    let marker: StagedMarker = serde_json::from_str(&text).ok()?;
+    let trimmed = marker.dir.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+pub(crate) fn is_update_operation_in_progress() -> bool {
+    UPDATE_OPERATION_LOCK.try_lock().is_err()
+}
+
+pub(crate) fn try_lock_update_operation() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    UPDATE_OPERATION_LOCK.try_lock().ok()
+}
+
 fn read_marker(app: &AppHandle) -> Option<StagedMarker> {
     let path = marker_path(app)?;
     let text = std::fs::read_to_string(path).ok()?;

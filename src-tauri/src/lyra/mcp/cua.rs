@@ -8,11 +8,13 @@ use std::io::{Read, Write};
 
 include!(concat!(env!("OUT_DIR"), "/cua_payload.rs"));
 
-fn install(root: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn current_driver_dir_name() -> String {
     let fork_tag: String = FORK_COMMIT.chars().take(8).collect();
-    let dir = root
-        .join("drivers")
-        .join(format!("cua-{VERSION}-{fork_tag}-{}", std::env::consts::ARCH));
+    format!("cua-{VERSION}-{fork_tag}-{}", std::env::consts::ARCH)
+}
+
+fn install(root: &Path) -> std::io::Result<PathBuf> {
+    let dir = root.join("drivers").join(current_driver_dir_name());
     if !dir.is_absolute() {
         return Err(std::io::Error::other("Nova 数据目录必须为绝对路径"));
     }

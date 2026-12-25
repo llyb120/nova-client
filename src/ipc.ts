@@ -47,6 +47,9 @@ import type {
   TimeMachineRestoreResult,
   TimeMachineTimeline,
   TimeMachineTrainingDigest,
+  StorageCategory,
+  StorageCleanupResult,
+  StorageOverview,
   UpdateInfo,
   UsageStats,
   WorktreeRecord,
@@ -630,5 +633,10 @@ export const api = {
     invoke<string[]>("remove_thread_team_skill", { threadId, name }),
   getAutomationMcpStatus: () => invoke<AutomationMcpStatus>("get_automation_mcp_status"),
   regenerateAutomationMcpToken: () => invoke<AutomationMcpStatus>("regenerate_automation_mcp_token"),
-
+  scanStorage: () => invoke<StorageOverview>("scan_storage"),
+  cleanStorage: (categories: StorageCategory[], maxTrashedAt?: number | null) =>
+    invoke<StorageCleanupResult>("clean_storage", {
+      categories,
+      ...(maxTrashedAt != null ? { maxTrashedAt } : {}),
+    }),
 };

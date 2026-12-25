@@ -57,6 +57,7 @@ import {
   IconX,
 } from "./icons";
 import UsageStatsPanel from "./UsageStatsPanel";
+import StoragePanel from "./StoragePanel";
 import { LyraConfigPanel } from "./LyraConfigPanel";
 import { ProjectPicker } from "./ProjectPicker";
 import VaultPop from "./VaultPop";
@@ -196,6 +197,7 @@ export type SettingsTab =
   | "worktree"
   | "skills"
   | "env"
+  | "storage"
   | "about"
   | "usage";
 
@@ -214,6 +216,7 @@ const TABS: { id: SettingsTab; name: string; group: string }[] = [
   { id: "starlink", name: "Starlink", group: "工具与协作" },
   { id: "advanced", name: "高级选项", group: "高级" },
   { id: "env", name: "环境变量", group: "高级" },
+  { id: "storage", name: "存储空间", group: "" },
   { id: "usage", name: "用量统计", group: "" },
   { id: "about", name: "关于", group: "" },
 ];
@@ -4988,6 +4991,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </span>
               </div>
             </section>
+          </Show>
+
+          {/* ===== 存储空间 ===== */}
+          <Show when={tab() === "storage"}>
+            <StoragePanel onNavigateTab={(nextTab) => setTab(nextTab)} />
           </Show>
 
           {/* ===== 用量统计 ===== */}

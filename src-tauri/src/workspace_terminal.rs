@@ -613,8 +613,54 @@ pub struct TerminalManager {
     agy_states: Arc<Mutex<HashMap<String, AgySessionState>>>,
     /// 同一 thread 的 terminal_create 串行化：避免并发重复拉起 `agy --resume`。
     creating_threads: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// 终端创建与存储清理互斥：读锁允许并发启动终端，写锁在无活跃终端时保护 profile/日志清理。
+    storage_gate: Arc<tokio::sync::RwLock<()>>,
 }
 impl TerminalManager {
+    pub(crate) fn active_terminal_snapshot(&self) -> (HashSet<String>, bool) {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = HashSet::with_capacity(map.len());
+        let mut any_live = false;
+        for (id, session) in map.iter() {
+            ids.insert(id.clone());
+            if !session.is_closed() {
+                any_live = true;
+            }
+        }
+        drop(map);
+        let any_agy_running = self
+            .agy_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| s.phase.is_running());
+        let creating_now = self.storage_gate.try_write().is_err();
+        (ids, any_live || any_agy_running || creating_now)
+    }
+
+    pub(crate) fn try_lock_storage_maintenance(
+        &self,
+    ) -> Option<(tokio::sync::OwnedRwLockWriteGuard<()>, HashSet<String>, bool)> {
+        let guard = self.storage_gate.clone().try_write_owned().ok()?;
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = HashSet::with_capacity(map.len());
+        let mut any_live = false;
+        for (id, session) in map.iter() {
+            ids.insert(id.clone());
+            if !session.is_closed() {
+                any_live = true;
+            }
+        }
+        drop(map);
+        let any_agy_running = self
+            .agy_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| s.phase.is_running());
+        Some((guard, ids, any_live || any_agy_running))
+    }
+
     pub(crate) async fn lock_thread_create(&self, thread_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = self.creating_threads.lock().unwrap_or_else(|e| e.into_inner());
@@ -7624,6 +7670,7 @@ async fn create_terminal_pty(
     let remote_resume = matches!(launch, Launch::Starlink(_));
     uuid::Uuid::parse_str(&id).map_err(|_| "无效的终端标识")?;
     let size = size(cols, rows)?;
+    let _storage_read = manager.storage_gate.read().await;
     let channel_id = Some(on_event.id());
     let is_remote = is_remote_channel(&app, on_event.id());
     // 同一 thread 的创建串行化；已有存活 PTY 时只接上新视图，绝不重复拉起 `agy --resume`。

@@ -136,6 +136,7 @@ pub(crate) fn read_full(root:&Path,id:&str,source:&Source)->Result<Thread,String
     Ok(row)
 }
 impl Inventory{
+    pub(crate) fn damaged_count(&self)->usize{self.damaged}
     fn unchanged(&self,root:&Path)->Result<bool,String>{
         let mut files=live_files(root)?;
         let aggregate=root.join("threads.json");

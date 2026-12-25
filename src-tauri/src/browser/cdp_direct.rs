@@ -6633,6 +6633,33 @@ pub(crate) fn stop_headless(app: &AppHandle) {
     *mgr.notice.lock().unwrap() = None;
 }
 
+pub(crate) fn is_headless_in_use(app: &AppHandle) -> bool {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else {
+        return false;
+    };
+    mgr.start.try_lock().is_err() || !mgr.threads.lock().unwrap().is_empty()
+}
+
+/// 在与无头浏览器启动互斥的前提下确认无活跃会话，停掉闲置进程后对 profile 目录执行维护任务。
+pub(crate) async fn with_idle_headless_profile_lock<F, R>(app: &AppHandle, f: F) -> Result<R, ()>
+where
+    F: FnOnce(&Path) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let Some(mgr) = app.try_state::<HeadlessManager>() else {
+        return Err(());
+    };
+    let _start_guard = mgr.start.lock().await;
+    if !mgr.threads.lock().unwrap().is_empty() {
+        return Err(());
+    }
+    stop_headless(app);
+    let profile = mgr.profile.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&profile))
+        .await
+        .map_err(|_| ())
+}
+
 pub(crate) fn bind_thread(app: &AppHandle, thread_id: &str, owner: &str) {
     let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
     let mut threads = mgr.threads.lock().unwrap();

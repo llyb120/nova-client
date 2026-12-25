@@ -458,6 +458,15 @@ pub fn ensure_patched_copy(source: &Path, cache_root: &Path) -> Result<PreparedB
     }
 }
 
+/// 返回当前配置的 agy 二进制对应的补丁缓存目录名（如 `agy-<len>-<mtime>`），只读不触发补丁生成。
+pub fn current_patched_dir_name(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    let name = if trimmed.is_empty() { "agy" } else { trimmed };
+    let resolved = crate::acp::resolve_program_on_path(name)?;
+    let (len, modified_secs) = fingerprint(&resolved)?;
+    Some(format!("agy-{len}-{modified_secs}"))
+}
+
 /// 按设置里的配置（裸命令名或绝对路径）解析 agy 并准备补丁副本。
 pub fn prepare_configured_copy(
     configured: &str,

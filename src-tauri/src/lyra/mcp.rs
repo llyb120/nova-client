@@ -45,6 +45,7 @@ mod cua;
 #[path = "mcp/http.rs"]
 mod http;
 pub use configuration::{config_from_root, validate_config};
+pub(crate) use cua::current_driver_dir_name as current_cua_driver_dir_name;
 
 pub const TOOL_NAME: &str = "mcp";
 const MAX_WIRE_BYTES: usize = 1024 * 1024;

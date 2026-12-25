@@ -5,6 +5,7 @@ use serde::{Serialize,Deserialize};
 use serde_json::{json,Value};
 use std::{fs,path::Path};
 
+pub use rusqlite;
 pub use rusqlite::TransactionBehavior;
 pub const DIR:&str="session-history";
 pub const DB:&str="history.sqlite";

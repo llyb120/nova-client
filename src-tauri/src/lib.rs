@@ -42,6 +42,7 @@ mod signature;
 mod skills;
 mod sleep_inhibitor;
 mod starlink;
+mod storage;
 mod sys_notify;
 mod team_skills;
 mod threads;
@@ -388,27 +389,37 @@ fn run_session_auto_cleanup(app: &tauri::AppHandle) -> usize {
 
 static SESSION_CLEANUP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+pub(crate) struct SessionCleanupGuard;
+
+impl SessionCleanupGuard {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        SESSION_CLEANUP_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SessionCleanupGuard {
+    fn drop(&mut self) {
+        SESSION_CLEANUP_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 /// 清理含回收站整体重写、世界线 GC 与 session 文件扫描等重同步 IO，首次开启时可能积压
 /// 大量过期会话：必须在后台 blocking 线程执行，且并发只允许一个实例（重复触发直接跳过）。
 fn spawn_session_auto_cleanup(app: tauri::AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
-        if SESSION_CLEANUP_IN_FLIGHT.swap(true, Ordering::Acquire) {
+        let Some(_guard) = SessionCleanupGuard::try_acquire() else {
             return;
-        }
-        struct Done;
-        impl Drop for Done {
-            fn drop(&mut self) {
-                SESSION_CLEANUP_IN_FLIGHT.store(false, Ordering::Release);
-            }
-        }
-        let _done = Done;
+        };
         run_session_auto_cleanup(&app);
     });
 }
 
 /// 是否有任意会话正在运行（本地后端、漫游 guest、被别人漫游的 host 均算）。
 /// 静默升级的前置条件之一：没有任何会话在跑才允许自动替换重启。
-fn any_session_running(state: &AppState) -> bool {
+pub(crate) fn any_session_running(state: &AppState) -> bool {
     let store = state.store.lock().unwrap();
     store.threads.iter().any(|t| is_running(state, t))
 }
@@ -2945,14 +2956,14 @@ fn collect_deletable_thread_ids(
     delete_set.into_iter().collect()
 }
 
-fn valid_lyra_session_id(id: &str) -> bool {
+pub(crate) fn valid_lyra_session_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
-fn cleanup_lyra_session_files(
+pub(crate) fn cleanup_lyra_session_files(
     data_dir: &Path,
     removed: &[Thread],
     retained_session_ids: &HashSet<String>,
@@ -3000,7 +3011,7 @@ fn cleanup_lyra_session_files(
 
 /// 从 session 文件名还原 session id；只识别 Lyra 自己写的几类文件（含中断轨迹
 /// checkpoint 的原子写入临时文件），其余（logs/ 目录、未知文件）一律不动。
-fn lyra_session_file_id(name: &str) -> Option<&str> {
+pub(crate) fn lyra_session_file_id(name: &str) -> Option<&str> {
     [
         ".pending.pending.tmp",
         ".slim.json",
@@ -3016,7 +3027,7 @@ fn lyra_session_file_id(name: &str) -> Option<&str> {
         .filter(|id| valid_lyra_session_id(id))
 }
 
-fn file_is_expired(path: &Path, now: i64, hours: u32) -> bool {
+pub(crate) fn file_is_expired(path: &Path, now: i64, hours: u32) -> bool {
     let modified_ms = path
         .metadata()
         .and_then(|meta| meta.modified())
@@ -6349,7 +6360,9 @@ pub fn run() {
             import_antigravity_accounts_content,
             export_codex_accounts_content,
             import_codex_accounts_content,
-            session_diagnostics::export_thread_diagnostics_bytes
+            session_diagnostics::export_thread_diagnostics_bytes,
+            storage::scan_storage,
+            storage::clean_storage
         ]);
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| match client.maybe_forward_invoke(invoke) {
                 Ok(()) => true,
