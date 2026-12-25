@@ -1344,7 +1344,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     return sent;
   };
 
-  const handleComposerSend = (
+  const handleComposerSend = async (
     payload: string,
     submit: boolean,
     attachments?: TerminalSendAttachments,
@@ -1352,7 +1352,14 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     if (submit && isCliSession()) {
       releaseTerminalPromptQueue(props.threadId);
     }
-    return sendPayloadToTerminal(payload, submit, attachments);
+    const hasAttachments =
+      (attachments?.nativeImagePaths?.length ?? 0) > 0 ||
+      (attachments?.fallbackPaths?.length ?? 0) > 0;
+    const sent = await sendPayloadToTerminal(payload, submit, attachments);
+    if (sent && submit && isCliSession() && (hasAttachments || !isAgySlashUiCommand(payload))) {
+      enableBottomFollow();
+    }
+    return sent;
   };
 
   const isStageCommand = (rawText: string): boolean => STAGE_COMMAND_PATTERN.test(rawText);
@@ -1393,6 +1400,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           showToast("未确认写入终端，已保留草稿");
           return false;
         }
+        if (isCliSession()) enableBottomFollow();
       }
     }
     try {
@@ -1666,47 +1674,6 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           basePrev,
         )
       : [];
-  });
-
-  // 轮次、进度、提问卡片状态或回复实际变化时保持吸底跟随（仅同一会话内内容变化触发，切换会话或阶段转 idle 不重复强写 scrollTop）。
-  createEffect(() => {
-    const tid = props.threadId;
-    const groups = cliGroups();
-    const turns = displayedTurns();
-    const lastTurn = turns[turns.length - 1];
-    const asksSig = (lastTurn?.asks ?? []).map((a) => `${a.id}:${a.status}`).join(",");
-    const last = groups[groups.length - 1];
-    const lastBody = last?.body[last.body.length - 1];
-    const lastTextLen = lastBody && "text" in lastBody ? (lastBody as { text: string }).text.length : 0;
-    const lastBodyId = lastBody?.id ?? -1;
-    const lastBodyStatus = lastBody && "status" in lastBody ? (lastBody.status ?? "") : "";
-    const preAskCount = last?.preAskBodyCount ?? -1;
-    return [
-      tid,
-      groups.length,
-      last?.body.length ?? 0,
-      last?.turn?.id ?? -1,
-      lastTextLen,
-      asksSig,
-      lastBodyId,
-      lastBodyStatus,
-      preAskCount,
-    ] as const;
-  }, (next, prev) => {
-    if (!prev || prev[0] !== next[0] || prev[1] === 0) return;
-    if (
-      next[1] === prev[1] &&
-      next[2] === prev[2] &&
-      next[3] === prev[3] &&
-      next[4] === prev[4] &&
-      next[5] === prev[5] &&
-      next[6] === prev[6] &&
-      next[7] === prev[7] &&
-      next[8] === prev[8]
-    ) {
-      return;
-    }
-    scheduleBottomPin();
   });
 
   createEffect(
@@ -2195,7 +2162,9 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                 onEnqueue={(text, images) => enqueueTerminalPrompt(props.threadId, text, images)}
                 onWithdrawQueued={(item) => removeTerminalQueuedPrompt(item.id)}
                 onSendQueuedNow={(item, steerNow) => {
-                  void dispatchTerminalQueuedPrompt(item, steerNow);
+                  void dispatchTerminalQueuedPrompt(item, steerNow).then((sent) => {
+                    if (sent && !steerNow) enableBottomFollow();
+                  });
                 }}
               />
             </footer>

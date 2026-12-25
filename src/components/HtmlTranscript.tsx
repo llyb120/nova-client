@@ -81,6 +81,12 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   let windowStart = 0, windowEnd = 0;
   let pinsChanged = true;
   let keepBottom = true;
+  let syncWheelListener: (() => void) | undefined;
+  const setKeepBottom = (next: boolean) => {
+    if (keepBottom === next) return;
+    keepBottom = next;
+    syncWheelListener?.();
+  };
   let lastUserDirection: -1 | 0 | 1 = 0;
   let lastDownWheelAt = 0;
   let bottomDirty = true;
@@ -346,7 +352,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       }
       expectedTop = undefined;
       lastUserDirection = -1;
-      keepBottom = false;
+      setKeepBottom(false);
       if (readingAnchor && !readingAnchor.explicit) readingAnchor = null;
       lastTop = top;
       lastScrollHeight = sh;
@@ -359,7 +365,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     lastUserDirection = 1;
     const prevTop = readingAnchor && !readingAnchor.explicit ? Math.min(lastTop, readingAnchor.top) : lastTop;
     if (readingAnchor && !readingAnchor.explicit) readingAnchor = null;
-    keepBottom = resolveUserScrollStick(prevTop, top, max, keepBottom);
+    setKeepBottom(resolveUserScrollStick(prevTop, top, max, keepBottom));
     lastTop = top;
     lastScrollHeight = sh;
     lastClientHeight = ch;
@@ -413,7 +419,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       const ch = host.clientHeight;
       const max = Math.max(0, sh - ch);
       if (lastUserDirection >= 0 && changed && sh < prevSh && prevTop >= max - 2 && max - host.scrollTop <= 2) {
-        keepBottom = true;
+        setKeepBottom(true);
         bottomDirty = false;
         pinToBottom(false);
         if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
@@ -573,7 +579,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     releaseSearch();
     lastDownWheelAt = 0;
     lastUserDirection = -1;
-    keepBottom = false;
+    setKeepBottom(false);
     detailAnchor = readingAnchor = null;
     jump = index;
     setTop(offset(index) - 20);
@@ -638,7 +644,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     if (!user) {
       if (downWheelClamped) recordCompositorBottom(top, sh, ch);
       const landedAtBottom = clamped && !keepBottom && lastUserDirection >= 0 && prevTop >= max - 2;
-      if (landedAtBottom) keepBottom = true;
+      if (landedAtBottom) setKeepBottom(true);
       lastTop = top;
       lastScrollHeight = sh;
       lastClientHeight = ch;
@@ -655,7 +661,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     bottomDirty = false;
     if (top < prevTop - 0.01) lastUserDirection = -1;
     else if (top > prevTop + 0.01) lastUserDirection = 1;
-    keepBottom = resolveUserScrollStick(prevTop, top, max, keepBottom);
+    setKeepBottom(resolveUserScrollStick(prevTop, top, max, keepBottom));
     jump = null;
     detailAnchor = readingAnchor = null;
     releaseSearch();
@@ -739,7 +745,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       unmeasured.clear();
       windowStart = windowEnd = 0;
       pinsChanged = true;
-      keepBottom = true;
+      setKeepBottom(true);
       lastUserDirection = 0;
       lastDownWheelAt = 0;
       bottomDirty = true;
@@ -803,7 +809,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         if (space) space.style.height = `${heights.total + TOP + BOTTOM}px`;
         const saved = firstContent && id && groups.length && !props.preview && props.positions?.get(id);
         if (saved && groupId(groups[saved.index]) === saved.itemId) {
-          keepBottom = false;
+          setKeepBottom(false);
           lastUserDirection = -1;
           const targetTop = offset(saved.index) + saved.inset;
           setTop(targetTop);
@@ -812,8 +818,9 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         // Only force-pin synchronously when switching/loading first content or when known height
         // already changed; in-place streaming updates wait for RO/layout to measure the real new height
         // instead of writing a redundant scrollTop against the unchanged pre-measure scrollHeight.
-        if (keepBottom) pinToBottom(firstContent || totalChanged);
-        else if (readingAnchor) {
+        if (keepBottom) {
+          if (firstContent || totalChanged) pinToBottom(true);
+        } else if (readingAnchor) {
           setTop(offset(readingAnchor.index) + readingAnchor.inset);
           readingAnchor.top = host.scrollTop;
         }
@@ -930,6 +937,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const markdownAnchor = (event: Event) => {
       const delta = (event as CustomEvent<{ delta: number }>).detail?.delta;
       event.preventDefault();
+      syncInFlightUserScroll();
       const idx = rowIndex(event.target as Node | null);
       if (jump === null && !match?.pending) {
         const prevTop = host.scrollTop;
@@ -965,54 +973,65 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       schedule();
     };
     const clearDownWheel = () => { lastDownWheelAt = 0; };
+    const nestedScrollConsumesWheel = (target: EventTarget | null, deltaY: number): boolean => {
+      let el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+      while (el && el !== host) {
+        if (el instanceof HTMLElement && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1) {
+          const style = getComputedStyle(el);
+          if (/(?:auto|scroll|overlay)/.test(style.overflowY)) {
+            const canScroll = deltaY < 0
+              ? el.scrollTop > 0.5
+              : el.scrollHeight - el.clientHeight - el.scrollTop > 0.5;
+            if (canScroll || style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") {
+              return true;
+            }
+          }
+        }
+        el = el.parentElement;
+      }
+      return false;
+    };
     const wheel = (event: WheelEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+      if ((event.shiftKey && event.deltaX === 0) || Math.abs(event.deltaX) > Math.abs(event.deltaY) || event.deltaY === 0) return;
+      if (nestedScrollConsumesWheel(event.target, event.deltaY)) return;
+      syncInFlightUserScroll();
       if (event.deltaY < 0) {
         lastDownWheelAt = 0;
         expectedTop = undefined;
         lastUserDirection = -1;
-        keepBottom = false;
+        setKeepBottom(false);
         if (host.scrollTop > lastTop) {
           lastTop = lastReportedTop = host.scrollTop;
           const sh = host.scrollHeight, ch = host.clientHeight;
           props.onScroll?.(host.scrollTop, Math.max(0, sh - ch), false);
         }
         props.onBrowseDetail?.();
-      } else if (event.deltaY > 0) {
-        lastDownWheelAt = performance.now();
-        lastUserDirection = 1;
-        const sh = host.scrollHeight, ch = host.clientHeight;
-        const max = Math.max(0, sh - ch);
-        const wheelDeltaPx =
-          event.deltaMode === 1
-            ? event.deltaY * 16
-            : event.deltaMode === 2
-              ? event.deltaY * (ch || 1)
-              : event.deltaY;
-        if (!keepBottom) {
-          if (max - host.scrollTop <= 2) {
-            keepBottom = true;
-            lastTop = lastReportedTop = host.scrollTop;
-            props.onScroll?.(host.scrollTop, max, false);
-            props.onScroll?.(host.scrollTop, max, true);
-          } else if (props.running && max - host.scrollTop <= wheelDeltaPx + 2) {
-            keepBottom = true;
-            const tail = heights.length - 1;
-            if (tail >= 0 && rows.has(tail)) unmeasured.add(tail);
-            if (unmeasured.size > 0 || measurements.size > 0) commitPendingMeasurements();
-            bottomDirty = true;
-            pinToBottom(true);
-            bottomDirty = false;
-            lastTop = lastReportedTop = host.scrollTop;
-            const settledMax = maxScroll();
-            props.onScroll?.(host.scrollTop, settledMax, false);
-            props.onScroll?.(host.scrollTop, settledMax, true);
-          }
-        }
+        return;
+      }
+      lastDownWheelAt = performance.now();
+      lastUserDirection = 1;
+      if (keepBottom) {
+        if (event.cancelable) event.preventDefault();
+        return;
+      }
+      const sh = host.scrollHeight, ch = host.clientHeight;
+      const max = Math.max(0, sh - ch);
+      if (max - host.scrollTop <= 2) {
+        setKeepBottom(true);
+        lastTop = lastReportedTop = host.scrollTop;
+        props.onScroll?.(host.scrollTop, max, false);
+        props.onScroll?.(host.scrollTop, max, true);
+        schedule();
       }
     };
-    // No preventDefault: keep trackpad/wheel scrolling on the compositor, even
-    // when a newly visible Markdown row is being mounted on the main thread.
-    host.addEventListener("wheel", wheel, { passive: true });
+    // Keep free-browsing wheel passive so compositor fast-path scrolling never blocks on
+    // the main thread (see 92a5a09); only attach a cancelable listener while pinned to bottom.
+    syncWheelListener = () => {
+      host.removeEventListener("wheel", wheel);
+      host.addEventListener("wheel", wheel, { passive: !keepBottom });
+    };
+    syncWheelListener();
     host.addEventListener("pointerdown", clearDownWheel, { passive: true });
     document.addEventListener("selectionchange", selectionChanged);
     document.addEventListener("focusin", focusChanged);
@@ -1023,7 +1042,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         flush();
         const prevTop = host.scrollTop;
         const alreadyPinned = keepBottom && jump === null && !detailAnchor && !readingAnchor && !searchPinned;
-        keepBottom = true;
+        setKeepBottom(true);
         lastUserDirection = 0;
         jump = null;
         detailAnchor = readingAnchor = null;
@@ -1077,6 +1096,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       document.removeEventListener("selectionchange", selectionChanged);
       document.removeEventListener("focusin", focusChanged);
       host.removeEventListener("click", browseDetail, true);
+      syncWheelListener = undefined;
       host.removeEventListener("wheel", wheel);
       host.removeEventListener("pointerdown", clearDownWheel);
       host.removeEventListener("markdown-anchor", markdownAnchor);
@@ -1146,7 +1166,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           onReturnToCurrent={props.onReturnToCurrent}
           beforeConclusion={beforeConclusion()}
           extra={extra()}
-          onBrowseDetail={() => { if (keepBottom) return; lastUserDirection = -1; keepBottom = false; props.onBrowseDetail?.(); schedule(); }} />
+          onBrowseDetail={() => { if (keepBottom) return; lastUserDirection = -1; setKeepBottom(false); props.onBrowseDetail?.(); schedule(); }} />
       </Show>
     </div>;
   }

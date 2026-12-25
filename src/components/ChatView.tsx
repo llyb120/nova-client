@@ -366,21 +366,6 @@ export function ChatView(props: ChatViewProps = {}) {
   };
   onCleanup(stopUsageRoll);
 
-  // 流式内容变化后请求一次绘制前钉底；自由浏览时 pinBottom 会直接退出。
-  // 仅在同一会话内发生实际增量/权限卡变化时触发，切换会话的首次定位由 HtmlTranscript 独占完成。
-  createEffect(() => {
-    const id = threadId();
-    const items = view.items();
-    const len = items.length;
-    const last = items[len - 1];
-    const lastTextLen = last && "text" in last ? (last as { text: string }).text.length : 0;
-    return [id, len, last?.id ?? -1, lastTextLen, permissions().length] as const;
-  }, (next, prev) => {
-    if (!prev || prev[0] !== next[0] || prev[1] === 0) return;
-    if (next[1] === prev[1] && next[2] === prev[2] && next[3] === prev[3] && next[4] === prev[4]) return;
-    scheduleBottomPin();
-  });
-
   onSettled(() => {
     const scrollUpKeys = new Set(["ArrowUp", "PageUp", "Home"]);
     const scrollDownKeys = new Set(["ArrowDown", "PageDown", "End"]);
