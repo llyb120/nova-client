@@ -38,13 +38,13 @@ import { setTerminalCliPhase } from "../terminalCliState";
 import type { Item, PromptImage, PermissionRequest, ThreadMeta } from "../types";
 import { missingTerminalReceipt, projectTerminal } from "./terminalStatus";
 import { replyText, workSummary } from "./workReply";
-import { buildRouting, clarificationReference, isExecutorClarificationChoice, pendingRouteChoice, referencedId, routePacket, narrowsScope, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
+import { buildRouting, clarificationReference, isExecutorClarificationChoice, pendingRouteChoice, pendingRouteChoiceRequestId, referencedId, routePacket, narrowsScope, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
-  active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, discussionOnly, evaluateDependencies, focusContext,
-  hasWaitForCompletionIntent, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
-  queued, sensitive, stopped, stripLiveActionFence, unfinished, workInput, workMatters, workUpdate,
+  abandonFollowUp, active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, clearFollowUps, discussionOnly, evaluateDependencies, focusContext,
+  followUpTitle, hasAdditiveAppealCue, hasWaitForCompletionIntent, isAbandonFollowUpInput, isSubstantiveAppeal, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
+  queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, unfinished, upsertFollowUp, workInput, workMatters, workUpdate,
   missingRecord, retireLegacyCoordination, taskMatter,
-  type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type ReplyTarget, type Task, type WorkStatus,
+  type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type MatterFollowUp, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
 export const OPEN_BOT_IDS_STORAGE_KEY = "nova.bot.openIds";
@@ -585,8 +585,14 @@ function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null
     return {kind: "task", id: task.id, title: publicText(task.title).slice(0, 100), phase: task.phase};
   }
   const line = reply.kind === "message" && (bot.lines.find(l => l.id === reply.id) ?? (historical?.id===reply.id ? historical : null));
-  if (!line) throw Error(stale);
-  return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
+  if (line) {
+    return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
+  }
+  const tracked = reply.kind === "message" ? bot.followUps?.find(f => f.request === reply.id) : undefined;
+  if (tracked) {
+    return {kind: "message", id: tracked.request, role: "user", snippet: publicText(tracked.title).slice(0, 120)};
+  }
+  throw Error(stale);
 }
 
 function buildInferenceContext(bot: Bot, input: string, decisionCwd?: string): ExecutorInferenceContext {
@@ -1231,6 +1237,94 @@ export async function cancelQueuedTask(id: string, taskId: string) {
   await remote<boolean>({ kind: "cancel", id, revision: revisionOf(id), task: taskId });
 }
 
+function findReferencedFollowUp(
+  bot: Pick<Bot, "followUps" | "lines">,
+  reference?: ReplyTarget,
+  quoted?: ChatLine | null,
+  originalId?: string,
+  choiceRequestId?: string,
+): MatterFollowUp | undefined {
+  if (!bot.followUps?.length) return undefined;
+  const candidates = [
+    originalId,
+    choiceRequestId,
+    reference?.kind === "message" ? reference.id : undefined,
+    quoted?.role === "assistant" ? (quoted.askSource ?? quoted.retryRequest ?? quoted.routeChoices?.request) : undefined,
+  ];
+  for (const id of candidates) {
+    if (!id) continue;
+    const hit = bot.followUps.find(f => f.request === id || f.question === id);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function recordUnresolvedAppeal(
+  bot: Pick<Bot, "followUps" | "lines" | "tasks">,
+  requestId: string,
+  reason: "failed" | "stopped",
+  fallbackText?: string,
+  fallbackAt?: number,
+) {
+  if (bot.tasks.some(t => t.request === requestId || t.priorRequests?.includes(requestId))) return;
+  const entry = bot.lines.find(l => l.id === requestId && l.role === "user");
+  if (entry?.preference) return;
+  const ref = entry?.replyTo;
+  const quoted = ref?.kind === "message" ? bot.lines.find(l => l.id === ref.id) : undefined;
+  const existing = findReferencedFollowUp(bot, ref, quoted);
+  if (existing) {
+    upsertFollowUp(bot, {
+      request: existing.request,
+      at: existing.at,
+      reason,
+      question: existing.question,
+    });
+    return;
+  }
+  const rawText = entry?.text ?? fallbackText ?? "";
+  if (!isSubstantiveAppeal(rawText)) return;
+  upsertFollowUp(bot, {
+    request: requestId,
+    rawText,
+    at: entry?.at ?? fallbackAt ?? Date.now(),
+    reason,
+  });
+}
+
+async function markFollowUpLocal(id: string, lineId: string, revision?: number) {
+  if (!localBots()) return false;
+  if (typeof lineId !== "string" || !lineId.trim()) throw Error(stale);
+  const cleanId = lineId.trim();
+  const current = bots().find(b => b.id === id) ?? await storage.read(id);
+  if (!current) throw Error(stale);
+  if (revision !== undefined) checkRevision(current, revision);
+  const target = current.lines.find(l => l.id === cleanId) ?? await storage.line(id, cleanId);
+  if (!target || target.id !== cleanId || target.role !== "user" || target.preference) {
+    throw Error("只能将你发送的普通消息标为关注。");
+  }
+  const title = followUpTitle(target.text);
+  if (!title) throw Error("该消息包含敏感内容或无有效正文，无法标为关注。");
+  const saved = await edit(id, bot => {
+    if (revision !== undefined) checkRevision(bot, revision);
+    if (bot.tasks.some(t => t.request === cleanId || t.priorRequests?.includes(cleanId))) {
+      throw Error("该消息已关联到工作事项。");
+    }
+    upsertFollowUp(bot, {
+      request: target.id,
+      rawText: target.text,
+      at: target.at ?? Date.now(),
+      reason: "mentioned",
+    });
+  });
+  if (!saved) throw Error(stale);
+  return true;
+}
+
+export async function markFollowUp(id: string, lineId: string) {
+  if (localBots()) return markFollowUpLocal(id, lineId);
+  await remote<boolean>({ kind: "mark_followup", id, revision: revisionOf(id), line: lineId });
+}
+
 // Only a host-resolved user command gets here. A model-supplied matter ID
 // must never grant permission to interrupt a session.
 async function stopOwnedWork(id: string, request: string, target: Task) {
@@ -1312,6 +1406,7 @@ async function appendWork(
   id: string, parent: Task, request: string, input: string, images: PromptImage[],
   stepTitle: string | undefined, checkStopped: () => void, intendedCwd?: string,
   agy?: { model: string; only: boolean },
+  resolvedFollowUpIds: readonly (string | undefined)[] = [],
 ) {
   const threadId = parent.id;
   const live = await status(id, threadId, parent.after);
@@ -1354,6 +1449,7 @@ async function appendWork(
       if (bot.pending !== request) return false;
       delete bot.pending;
       delete bot.pendingExecutor;
+      clearFollowUps(bot, [request, ...resolvedFollowUpIds]);
       const entry = bot.lines.find(l => l.id === request);
       if (entry) entry.topicTask = threadId;
       line(bot, "assistant", "原会话已切换到 " + label + "。", threadId);
@@ -1393,8 +1489,10 @@ async function appendWork(
     delete task.dependencyResult;
     delete task.question;
     delete task.questionSkipped;
+    delete task.followUpDismissed;
     delete bot.pending;
     delete bot.pendingExecutor;
+    clearFollowUps(bot, [request, ...resolvedFollowUpIds]);
     bot.selected = threadId;
     const entry = bot.lines.find(l => l.id === request && l.role === "user");
     if (entry) entry.topicTask = threadId;
@@ -1475,6 +1573,7 @@ async function dispatchSingleTask(
   replyTo?: ReplyTarget,
   fallbackExecutorInput?: string,
   chosenExecutor?: string,
+  followUpOrigin?: { rootId: string; rootText?: string; rootAt?: number; resolvedIds: readonly (string | undefined)[] },
 ) {
   const turn = stopRequested.get(id);
   const snapshot = bots().find(b => b.id === id);
@@ -1538,6 +1637,16 @@ async function dispatchSingleTask(
         askPurpose: "executor",
         ...(parent ? { topicTask: parent.id } : {}),
       });
+      const entry = bot.lines.find(l => l.id === request && l.role === "user");
+      upsertFollowUp(bot, {
+        request: followUpOrigin?.rootId ?? request,
+        ...(followUpOrigin && followUpOrigin.rootText === undefined
+          ? {}
+          : { rawText: followUpOrigin?.rootText ?? input }),
+        at: followUpOrigin?.rootAt ?? entry?.at ?? Date.now(),
+        reason: "question",
+        question: askLine.id,
+      });
       bot.pendingExecutor = { question: askLine.id, input, decision };
       bot.context.push({ role: "assistant", content: amb.question });
     });
@@ -1561,13 +1670,18 @@ async function dispatchSingleTask(
   if (agy && (parent?.projectReview || (decision.cwd && normPath(decision.cwd) !== normPath(source?.cwd || parent?.project)))) {
     throw Error("目标项目已变化，请先确认要继续的反重力会话。");
   }
+  const resolvedFollowUpIds = [
+    request,
+    decision.resolvedRequest,
+    ...(followUpOrigin?.resolvedIds ?? []),
+  ];
   if (parent && (sameExecutor || sameAgy) && parent.linked && !parent.adopted && !parent.approval && !parent.supersededBy &&
       !decision.waitFor?.length && (agy || (!restart && !KEEP_PRIOR_RUNNING_RE.test(input))) &&
       (sameAgy || narrowing || background === !!parent.background) &&
       !launches.has(parent.id) && !stoppingWorkers.has(parent.id) &&
       (parent.phase === "running" || (sameAgy && ["done", "interrupted", "syncing"].includes(parent.phase)) ||
         (narrowing && ["done", "interrupted", "starting", "syncing", "corrected"].includes(parent.phase)))) {
-    const append = appendWork(id, parent, request, input, images, decision.stepTitle, checkStopped, profile?.cwd ?? cwd, agy);
+    const append = appendWork(id, parent, request, input, images, decision.stepTitle, checkStopped, profile?.cwd ?? cwd, agy, resolvedFollowUpIds);
     launches.set(parent.id, append);
     try {
       if (await append) return true;
@@ -1598,6 +1712,15 @@ async function dispatchSingleTask(
       delete bot.pending;
       line(bot, "assistant", depState.reason);
       bot.lines[bot.lines.length - 1].chatModel = model;
+      const entry = bot.lines.find(l => l.id === request && l.role === "user");
+      upsertFollowUp(bot, {
+        request: followUpOrigin?.rootId ?? request,
+        ...(followUpOrigin && followUpOrigin.rootText === undefined
+          ? {}
+          : { rawText: followUpOrigin?.rootText ?? input }),
+        at: followUpOrigin?.rootAt ?? entry?.at ?? Date.now(),
+        reason: "failed",
+      });
       bot.context.push({ role: "assistant", content: depState.reason });
     });
     return true;
@@ -1625,6 +1748,15 @@ async function dispatchSingleTask(
       const answer = "还没有可用的工作模型或 AI CLI。请先在 Nova 设置中配置，原请求已保留。";
       line(bot, "assistant", answer);
       Object.assign(bot.lines[bot.lines.length - 1], { chatModel: model, configureWork: true });
+      const entry = bot.lines.find(l => l.id === request && l.role === "user");
+      upsertFollowUp(bot, {
+        request: followUpOrigin?.rootId ?? request,
+        ...(followUpOrigin && followUpOrigin.rootText === undefined
+          ? {}
+          : { rawText: followUpOrigin?.rootText ?? input }),
+        at: followUpOrigin?.rootAt ?? entry?.at ?? Date.now(),
+        reason: "failed",
+      });
       bot.context.push({ role: "assistant", content: answer });
       return;
     }
@@ -1638,6 +1770,15 @@ async function dispatchSingleTask(
     if (committedDepState?.status === "blocked") {
       line(bot, "assistant", committedDepState.reason);
       bot.lines[bot.lines.length - 1].chatModel = model;
+      const entry = bot.lines.find(l => l.id === request && l.role === "user");
+      upsertFollowUp(bot, {
+        request: followUpOrigin?.rootId ?? request,
+        ...(followUpOrigin && followUpOrigin.rootText === undefined
+          ? {}
+          : { rawText: followUpOrigin?.rootText ?? input }),
+        at: followUpOrigin?.rootAt ?? entry?.at ?? Date.now(),
+        reason: "failed",
+      });
       bot.context.push({ role: "assistant", content: committedDepState.reason });
       return;
     }
@@ -1694,6 +1835,7 @@ async function dispatchSingleTask(
       };
       bot.tasks.push(task);
       bot.selected = task.id;
+      clearFollowUps(bot, resolvedFollowUpIds);
       const entry = bot.lines.find(item => item.id === request && item.role === "user");
       if (entry) entry.topicTask = task.id;
       const custom = shortAcknowledgement(decision.reply);
@@ -1743,10 +1885,12 @@ async function dispatchSingleTask(
     if (answered) {
       answered.answeredBy = task.id;
       delete answered.questionSkipped;
+      delete answered.followUpDismissed;
       answered.updatedAt = Math.max(answered.updatedAt ?? 0, started);
     }
     bot.tasks.push(task);
     bot.selected = task.id;
+    clearFollowUps(bot, resolvedFollowUpIds);
     const entry = bot.lines.find(item => item.id === request && item.role === "user");
     if (entry) entry.topicTask = task.id;
     bot.context.push({ role: "assistant", content: JSON.stringify({ action: decision.action, matterId: task.matter?.id, title, stepTitle }) });
@@ -2506,6 +2650,7 @@ async function stopLocalTurn(id: string) {
     await edit(id, bot => {
       if (bot.pending !== pending) return false;
       delete bot.pending;
+      recordUnresolvedAppeal(bot, pending, "stopped");
       line(bot, "assistant", "已停止本轮回复。");
     }).catch(notifyError);
   }
@@ -2627,6 +2772,7 @@ async function sendLocal(
       if (revision !== undefined) checkRevision(b, revision);
       if (b.pending !== pending || b.inbox?.some(q => q.id === requestId)) return false;
       delete b.pending;
+      recordUnresolvedAppeal(b, pending, "stopped");
       line(b, "user", input, undefined, requestId);
       line(b, "assistant", "已停止本轮回复。");
     });
@@ -2976,6 +3122,75 @@ async function sendLocal(
           lastLine.privateContext = true;
         }
         bot.context.push({ role: "assistant", content: quickAnswer ? "已反馈目标机快查结果。" : reply.reply });
+        const choiceOriginId = pendingRouteChoiceRequestId(bot, request, routeTarget)
+          ?? (namedChoice ? pendingRouteChoiceRequestId(bot, request, route.matches[0]) : undefined);
+        const trackedOrigin = findReferencedFollowUp(bot, reference, quoted, original?.id, choiceOriginId);
+        const rootId = trackedOrigin?.request ?? original?.id ?? choiceOriginId ?? request;
+        const rootAt = trackedOrigin?.at ?? original?.at ?? entry?.at ?? Date.now();
+        const rootRawText = trackedOrigin && rootId === trackedOrigin.request
+          ? undefined
+          : (original?.text ?? choice?.text ?? namedChoice?.text ?? input);
+        if (reply.form) {
+          upsertFollowUp(bot, {
+            request: rootId,
+            ...(rootRawText !== undefined ? { rawText: rootRawText } : {}),
+            at: rootAt,
+            reason: "question",
+            question: lastLine.id,
+          });
+        } else if (reply.choices?.length) {
+          upsertFollowUp(bot, {
+            request: rootId,
+            ...(rootRawText !== undefined ? { rawText: rootRawText } : {}),
+            at: rootAt,
+            reason: "choice",
+          });
+        } else if (isAbandonFollowUpInput(input)) {
+          if (trackedOrigin) {
+            abandonFollowUp(bot, trackedOrigin.request);
+          } else if (reference?.kind === "message") {
+            abandonFollowUp(bot, reference.id);
+          } else if (entry) {
+            const entryIdx = bot.lines.findIndex(l => l.id === entry.id);
+            const earlierLines = entryIdx > 0 ? bot.lines.slice(0, entryIdx) : [];
+            const prevUserIdx = earlierLines.findLastIndex(l => l.role === "user" && !l.preference);
+            const prevUser = prevUserIdx >= 0 ? earlierLines[prevUserIdx] : undefined;
+            const immediateOpen = prevUser && bot.followUps?.find(
+              f => f.request === prevUser.id && ["question", "choice", "failed", "stopped"].includes(f.reason),
+            );
+            const trailingOpenAsk = prevUserIdx >= 0
+              ? earlierLines.slice(prevUserIdx + 1).findLast(
+                  l => !l.task && !!l.askForm && !l.askForm.skipped && !bot.skippedAsks?.includes(l.id),
+                )
+              : undefined;
+            if (immediateOpen) {
+              abandonFollowUp(bot, immediateOpen.request);
+            } else if (trailingOpenAsk) {
+              abandonFollowUp(bot, trailingOpenAsk.askSource || trailingOpenAsk.id);
+            }
+          }
+        } else if (
+          shouldTrackChatFollowUp({
+            input,
+            reply: reply.reply,
+            preference: !!entry?.preference,
+            privateContext: !!entry?.privateContext || !!lastLine.privateContext,
+            statusOnly: !!route.statusOnly || !!progress,
+            hasHistoryMatches: !!historyMatches?.length,
+          })
+        ) {
+          const boundTaskId = lastLine.topicTask ?? (reference ? referencedId(reference) : undefined);
+          const boundTask = boundTaskId ? bot.tasks.find(t => t.id === boundTaskId) : undefined;
+          if (!boundTask || hasAdditiveAppealCue(input)) {
+            const targetId = trackedOrigin ? trackedOrigin.request : request;
+            upsertFollowUp(bot, {
+              request: targetId,
+              ...(trackedOrigin ? {} : { rawText: input }),
+              at: trackedOrigin ? trackedOrigin.at : (entry?.at ?? Date.now()),
+              reason: "mentioned",
+            });
+          }
+        }
       });
       if (!quickAnswer && !progress && !userLine?.preference && snapshot.remember) {
         void maybeExtractMemories(id, request, input, reply.reply);
@@ -2997,8 +3212,25 @@ async function sendLocal(
     }
     const dispatchReference = decision.action === "continue" && decision.resolved?.kind === "session"
       ? userReference(snapshot, decision.resolved) : reference;
+    const choiceOriginId = pendingRouteChoiceRequestId(snapshot, request, routeTarget)
+      ?? (namedChoice ? pendingRouteChoiceRequestId(snapshot, request, route.matches[0]) : undefined);
+    const priorTracked = findReferencedFollowUp(snapshot, reference, quoted, original?.id, choiceOriginId);
+    const rootOriginId = priorTracked?.request ?? original?.id ?? choiceOriginId ?? request;
+    const followUpOrigin = {
+      rootId: rootOriginId,
+      rootText: priorTracked && rootOriginId === priorTracked.request ? undefined : (original?.text ?? workRequest),
+      rootAt: priorTracked?.at ?? original?.at ?? userLine?.at,
+      resolvedIds: [
+        request,
+        priorTracked?.request,
+        original?.id,
+        choiceOriginId,
+        reference?.kind === "message" ? reference.id : undefined,
+        quoted?.role === "assistant" ? (quoted.askSource ?? quoted.retryRequest ?? quoted.routeChoices?.request) : undefined,
+      ],
+    };
     return await dispatchSingleTask(id, request, workRequest, model, release, decision, override, images, dispatchReference,
-      clarification?.request, clarificationExecutorReply ? input : undefined);
+      clarification?.request, clarificationExecutorReply ? input : undefined, followUpOrigin);
   } catch (error) {
     if (!durable) throw error;
     if (!localBots() || turn.generation !== hostGeneration) return true;
@@ -3016,6 +3248,7 @@ async function sendLocal(
         else finish(bot, task, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       } else if (bot.pending === request) {
         delete bot.pending;
+        recordUnresolvedAppeal(bot, request, stopped ? "stopped" : "failed", input);
         const detail = message.replace(/(?:[，,。！!]+未派发工作)?[。！!]*$/, "");
         line(bot, "assistant", stopped ? "已停止本轮回复。" : detail + (discussionOnly(input, true) ? "。" : "。未派发工作。"));
         if (!stopped) bot.lines[bot.lines.length - 1].retryRequest = request;
@@ -3036,7 +3269,9 @@ function drainInbox(id: string) {
     await edit(id, b => {
       if (b.inbox?.[0]?.id !== next.id) return false;
       b.inbox.shift();
+      const now = Date.now();
       line(b, "user", next.text, undefined, next.id, next.replyTo);
+      recordUnresolvedAppeal(b, next.id, "failed", next.text, now);
       line(b, "assistant", reason);
       b.lines[b.lines.length - 1].retryRequest = next.id;
     });
@@ -3095,6 +3330,7 @@ async function serve(a: Action) {
     case "memory": return memoryPage(b, a.search, a.offset);
     case "remove": return removeLocal(a.id, a.revision);
     case "cancel": return cancelQueuedLocal(a.id, a.task, a.revision);
+    case "mark_followup": return markFollowUpLocal(b.id, a.line, a.revision);
 
     case "send": {
       if (typeof a.request !== "string" || !requestPattern.test(a.request) ||
@@ -3400,6 +3636,7 @@ async function recoverPending(bot: Bot) {
     if (b.pending !== request || busy.has(bot.id)) return false;
     delete b.pending;
     if (b.tasks.some(t => t.request === request)) return;
+    recordUnresolvedAppeal(b, request, "failed", source?.text, source?.at);
     line(b, "assistant", "没能确认这条消息的处理结果，未派发工作。");
     if (source) b.lines[b.lines.length - 1].retryRequest = request;
   });

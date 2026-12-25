@@ -1377,8 +1377,35 @@ try {
   assert.equal(afterSkipCounts.prompts, beforeSkipCounts.prompts, "skipping must not send any prompt");
   assert.equal(afterSkipCounts.userLines, beforeSkipCounts.userLines, "skipping must not append a user chat message");
   assert.equal(afterSkipCounts.questionSkipped, true);
-  await skipTracker.locator('.bot-track-row[data-work-status="done"]').waitFor({ state: "visible" });
+  const skippedMatterRow = skipTracker.locator('.bot-track-row[data-work-status="followup"]');
+  await skippedMatterRow.waitFor({ state: "visible" });
+  assert.match(await skippedMatterRow.innerText(), /关注/);
+  assert.match(await skippedMatterRow.innerText(), /已跳过补充/);
   assert.equal(await skipPane.locator(".bot-nav-badge.is-waiting").count(), 0);
+
+  // Filter drawer: skipped-supplement matter appears in "需要关注", NOT in "已完成"; dismissing turns it to "skipped".
+  await skipTracker.getByRole("button", { name: "筛选事项" }).click();
+  await skipTracker.locator(".bot-matters-filters").getByRole("button", { name: "已完成", exact: true }).click();
+  assert.equal(await skipTracker.locator(".bot-track-row").count(), 0, "skipped matter must never appear under 已完成");
+  await skipTracker.locator(".bot-matters-filters").getByRole("button", { name: "需要关注", exact: true }).click();
+  assert.equal(await skipTracker.locator('.bot-track-row[data-work-status="followup"]').count(), 1);
+  await skipTracker.locator(".bot-matters-filters").getByRole("button", { name: "全部", exact: true }).click();
+
+  // Detail view shows 关注 + 已跳过补充 and supports "不再关注" -> data-work-status="skipped" (never falsely "done").
+  await skippedMatterRow.click();
+  await skipTracker.locator(".bot-tracker-goal .bot-followup-badge").waitFor({ state: "visible" });
+  assert.equal(await skipTracker.locator(".bot-goal-status").innerText(), "已跳过补充");
+  await skipTracker.locator(".is-followup-box").getByRole("button", { name: "不再关注", exact: true }).click();
+  await skipTracker.locator('.bot-goal-status.is-skipped').waitFor({ state: "visible" });
+  assert.equal(await skipTracker.locator(".bot-tracker-goal .bot-followup-badge").count(), 0);
+  await skipTracker.getByRole("button", { name: "全部事项" }).click();
+  await skipTracker.locator('.bot-track-row[data-work-status="skipped"]').waitFor({ state: "visible" });
+  await skipTracker.locator(".bot-matters-filters").getByRole("button", { name: "需要关注", exact: true }).click();
+  assert.equal(await skipTracker.locator(".bot-track-row").count(), 0, "dismissed skipped matter leaves 需要关注");
+  await skipTracker.locator(".bot-matters-filters").getByRole("button", { name: "已完成", exact: true }).click();
+  assert.equal(await skipTracker.locator(".bot-track-row").count(), 0, "dismissed skipped matter still never enters 已完成");
+  await skipTracker.locator(".bot-matters-filters").getByRole("button", { name: "全部", exact: true }).click();
+  await skipTracker.getByRole("button", { name: "筛选事项" }).click();
 
   // Bot conversation continues normally without being stuck waiting on the skipped question.
   await skipBox.fill("在吗");
@@ -1401,13 +1428,318 @@ try {
       answeredBy: st.tasks[0].answeredBy,
       secondId: st.tasks[1].id,
       questionSkipped: st.tasks[0].questionSkipped,
+      followUpDismissed: st.tasks[0].followUpDismissed,
       dispatchedText: st.tasks[1].dispatchedText,
     };
   });
   assert.equal(supplementState.answeredBy, supplementState.secondId);
   assert.equal(supplementState.questionSkipped, undefined);
+  assert.equal(supplementState.followUpDismissed, undefined);
   assert.match(supplementState.dispatchedText, /改用 JSON 格式/);
-  console.log("PASS pending supplement card skip, preserve question, chat continuation, and reopen supplement");
+  console.log("PASS pending supplement card skip, followup/skipped status, filter exclusion from done, and reopen supplement");
+
+  // 10) Standalone follow-ups ("用户曾经说过的事情，没有下文了"):
+  //     pre-dispatch skipped ask, deferred plan discussion, pre-dispatch failure, >32-line pagination,
+  //     manual "标为关注" on paged-in history, "继续跟进" -> dispatch resolution, and "不再关注" across reload.
+  const followBot = await page.evaluate(async () => {
+    const api = window.__TAURI_INTERNALS__, base = api.invoke;
+    const rt = await import("/src/bots/runtime.ts");
+    const followBrains = new Map();
+    api.invoke = async (cmd, a = {}) => {
+      if (cmd === "create_thread" && a.botBrain) {
+        const t = await base(cmd, a);
+        followBrains.set(t.id, t);
+        return structuredClone(t);
+      }
+      if (cmd === "get_thread" && followBrains.has(a.threadId)) {
+        return structuredClone(followBrains.get(a.threadId));
+      }
+      if (cmd === "send_prompt" && followBrains.has(a.threadId)) {
+        const t = followBrains.get(a.threadId);
+        const input = a.text.split("【用户消息】\n").at(-1);
+        const push = item => t.items.push({ id: t.items.length + 1, ...item });
+        push({ type: "user", text: a.text });
+        if (input === "导出月度账单") {
+          push({ type: "tool", kind: "bot_ask", status: "completed", rawInput: { question: "导出 PDF 还是 CSV？", options: ["PDF", "CSV"] } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else if (input === "导出季度汇总") {
+          push({ type: "tool", kind: "bot_ask", status: "completed", rawInput: { question: "包含子部门吗？", options: ["包含", "不含"] } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else if (input === "算了，不用了") {
+          push({ type: "assistant", text: "好的，这项先不处理。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        } else if (input === "登录页改造先聊聊方案，之后再实施") {
+          push({ type: "assistant", text: "可以先拆分表单校验与错误提示两步，确认后我再派单。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        } else if (input === "怎么实现 Excel 导出？") {
+          push({ type: "assistant", text: "可以使用 exceljs 流式写出工作簿。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        } else if (input === "请给我解释一下这次修改的实现细节") {
+          push({ type: "assistant", text: "本次主要拆分了表单校验和错误提示两层组件。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        } else if (input === "这个任务后面还要支持批量导出") {
+          push({ type: "assistant", text: "记下了，后续可以在列表页增加批量导出入口。" });
+          push({ type: "turn", stopReason: "end_turn" });
+        } else if (input === "帮我排查支付回调异常") {
+          push({ type: "system", level: "error", text: "模拟派单前网关异常" });
+          push({ type: "turn", stopReason: "error" });
+        } else if (input === "补充移动端适配") {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "continue", title: "多步跨会话事项" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        } else {
+          push({ type: "tool", kind: "bot_dispatch", status: "completed", rawInput: { action: "start", title: "登录页改造实施" } });
+          push({ type: "turn", stopReason: "bot_handoff" });
+        }
+        return;
+      }
+      return base(cmd, a);
+    };
+    const bid = crypto.randomUUID();
+    await rt.createBot("待跟进助手", bid);
+    const rev = rt.bots().find(b => b.id === bid).revision;
+    await rt.saveBot({ name: "待跟进助手", remember: false }, bid, rev);
+    rt.select(bid);
+    rt.setMattersOpen(true);
+    window.followBotState = () => rt.bots().find(b => b.id === bid);
+    return bid;
+  });
+  const fPane = page.locator(`.bot-panel[data-bot-pane="${followBot}"]`);
+  await fPane.waitFor({ state: "visible" });
+  const fHistory = fPane.locator(".bot-history");
+  const fTracker = fPane.locator(".bot-tracker");
+  const fBox = fPane.getByLabel("Bot 消息", { exact: true });
+  const sendFollow = async text => {
+    await fBox.fill(text);
+    await fBox.press("Enter");
+  };
+
+  // (a) Pre-dispatch ask_user: while open, shown in "待你确认" only (not duplicated in "待跟进").
+  await sendFollow("导出月度账单");
+  await fHistory.getByText("导出 PDF 还是 CSV？", { exact: true }).waitFor({ state: "visible" });
+  assert.match(await fTracker.innerText(), /待你确认/);
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 0, "open pre-dispatch question must not duplicate in 待跟进");
+  // Skipping pre-dispatch ask moves original user appeal into "待跟进" with 关注 + 已跳过确认, and clears urgent waiting badge.
+  await fHistory.locator(".bot-ask-form").getByRole("button", { name: "跳过", exact: true }).click();
+  const billFollowRow = fTracker.locator(".is-followup-item").filter({ hasText: "导出月度账单" });
+  await billFollowRow.waitFor({ state: "visible" });
+  assert.match(await billFollowRow.innerText(), /关注/);
+  assert.match(await billFollowRow.innerText(), /已跳过确认/);
+  assert.equal(await fPane.locator(".bot-nav-badge.is-waiting").count(), 0);
+
+  // (a2) Abandoning a standalone pre-dispatch question ("算了，不用了") closes 待你确认, removes followUp, and clears .is-waiting!
+  await sendFollow("导出季度汇总");
+  await fHistory.getByText("包含子部门吗？", { exact: true }).waitFor({ state: "visible" });
+  assert.equal(await fPane.locator(".bot-nav-badge.is-waiting").count(), 1);
+  assert.match(await fTracker.innerText(), /待你确认/);
+  await sendFollow("算了，不用了");
+  await fHistory.getByText("好的，这项先不处理。", { exact: true }).waitFor({ state: "visible" });
+  assert.equal(await fPane.locator(".bot-nav-badge.is-waiting").count(), 0, "abandoning pre-dispatch ask must clear urgent waiting badge");
+  assert.doesNotMatch(await fTracker.innerText(), /待你确认/);
+  assert.equal(await fTracker.locator(".is-followup-item").filter({ hasText: "导出季度汇总" }).count(), 0,
+    "abandoned pre-dispatch ask must not linger as a skipped follow-up");
+
+  // (b) Deferred plan discussion automatically enters "待跟进" (关注 + 尚未跟进), while pure knowledge Q&A does not.
+  await sendFollow("登录页改造先聊聊方案，之后再实施");
+  await fHistory.getByText(/可以先拆分表单校验/).waitFor({ state: "visible" });
+  const planFollowRow = fTracker.locator(".is-followup-item").filter({ hasText: "登录页改造先聊聊方案，之后再实施" });
+  await planFollowRow.waitFor({ state: "visible" });
+  assert.match(await planFollowRow.innerText(), /关注/);
+  assert.match(await planFollowRow.innerText(), /尚未跟进/);
+
+  await sendFollow("怎么实现 Excel 导出？");
+  await fHistory.getByText(/可以使用 exceljs/).waitFor({ state: "visible" });
+  assert.equal(await fTracker.locator(".is-followup-item").filter({ hasText: "怎么实现 Excel 导出" }).count(), 0);
+
+  // (c) Pre-dispatch failure on a concrete appeal enters "待跟进" with 关注 + 未能派发.
+  await sendFollow("帮我排查支付回调异常");
+  const failFollowRow = fTracker.locator(".is-followup-item").filter({ hasText: "帮我排查支付回调异常" });
+  await failFollowRow.waitFor({ state: "visible" });
+  assert.match(await failFollowRow.innerText(), /未能派发/);
+  assert.equal(await fPane.locator(".bot-nav-badge").innerText(), "3");
+
+  // (d) Seed an older historical user turn + 36 filler messages so original lines page out of the 32-line window.
+  const olderManualLineId = await page.evaluate(async bid => {
+    const rt = await import("/src/bots/runtime.ts");
+    const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === bid));
+    const expected = body.revision++;
+    const manualId = crypto.randomUUID();
+    const append = [
+      { id: manualId, role: "user", at: Date.now() + 1, text: "顺便检查一下旧版归档链接兼容性" },
+      { id: crypto.randomUUID(), role: "assistant", at: Date.now() + 2, text: "收到，记下了。" },
+      ...Array.from({ length: 36 }, (_, i) => ({
+        id: crypto.randomUUID(),
+        role: i % 2 === 0 ? "user" : "assistant",
+        at: Date.now() + 10 + i,
+        text: `分页填充对话 ${i}`,
+      })),
+    ];
+    await window.nativeBotStore({ kind: "commit", id: bid, body, expected, changes: [], append, wake: false });
+    rt.select(bid);
+    return { manualId, nextRev: expected + 1 };
+  }, followBot);
+  await page.waitForFunction(rev => window.followBotState()?.revision === rev, olderManualLineId.nextRev);
+  // Even with >36 new messages committed (only 32 lines loaded in memory), all 3 unresolved followUps remain visible in 待跟进!
+  assert.equal(await page.evaluate(() => window.followBotState().lines.length), 32);
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 3);
+
+  // (e) Load older chat history in UI and manually click "标为关注" on the paged-in historical user message.
+  while (await fHistory.locator(`[data-line-id="${olderManualLineId.manualId}"]`).count() === 0) {
+    await fHistory.getByRole("button", { name: "显示更早的消息" }).click();
+  }
+  const olderRow = fHistory.locator(`[data-line-id="${olderManualLineId.manualId}"]`);
+  await olderRow.locator(".bot-user").click();
+  await olderRow.getByRole("button", { name: "标为关注", exact: true }).click();
+  const manualFollowRow = fTracker.locator(".is-followup-item").filter({ hasText: "顺便检查一下旧版归档链接兼容性" });
+  await manualFollowRow.waitFor({ state: "visible" });
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 4);
+  assert.equal(await fPane.locator(".bot-nav-badge").innerText(), "4");
+
+  // (f) Click "继续跟进" on the paged-out plan follow-up: quotes original appeal without auto-sending; sending resolves it into a real Task!
+  await planFollowRow.getByRole("button", { name: "继续跟进", exact: true }).click();
+  await fPane.locator(".bot-reply-banner").filter({ hasText: "登录页改造先聊聊方案" }).waitFor({ state: "visible" });
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 4, "clicking 继续跟进 must not clear follow-up before dispatch");
+  await sendFollow("按刚才聊的方案开始实施");
+  await page.waitForFunction(() => window.followBotState().tasks.length === 1);
+  assert.equal(await fTracker.locator(".is-followup-item").filter({ hasText: "登录页改造先聊聊方案" }).count(), 0,
+    "dispatched follow-up must be removed from standalone followUps so only the Task matter remains");
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 3);
+
+  // (f2) Replying to an existing Task: ordinary explanation follow-up does NOT add a followUp, while explicit deferred new requirement DOES!
+  const dispatchedTask = await page.evaluate(() => window.followBotState().tasks[0]);
+  await page.evaluate(async ({ bid, task }) => {
+    const rt = await import("/src/bots/runtime.ts");
+    await rt.send(bid, "请给我解释一下这次修改的实现细节", undefined, crypto.randomUUID(), [], {
+      kind: "task",
+      id: task.id,
+      title: task.title,
+      phase: task.phase,
+    });
+  }, { bid: followBot, task: dispatchedTask });
+  await fHistory.getByText(/本次主要拆分了表单校验/).waitFor({ state: "visible" });
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 3, "ordinary explanation on existing task must not create followUp");
+
+  await page.evaluate(async ({ bid, task }) => {
+    const rt = await import("/src/bots/runtime.ts");
+    await rt.send(bid, "这个任务后面还要支持批量导出", undefined, crypto.randomUUID(), [], {
+      kind: "task",
+      id: task.id,
+      title: task.title,
+      phase: task.phase,
+    });
+  }, { bid: followBot, task: dispatchedTask });
+  await fHistory.getByText(/列表页增加批量导出入口/).waitFor({ state: "visible" });
+  await fTracker.locator(".is-followup-item").filter({ hasText: "这个任务后面还要支持批量导出" }).waitFor({ state: "visible" });
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 4);
+  await fTracker.locator(".is-followup-item").filter({ hasText: "这个任务后面还要支持批量导出" }).getByRole("button", { name: "不再关注", exact: true }).click();
+  await page.waitForFunction(() => window.followBotState().followUps?.length === 3);
+
+  // (f3) Multi-step matter where Step 1's threadUpdatedAt is newer than Step 2 (skipped waiting):
+  //      Detail view's "继续跟进" and "不再关注" MUST both target Step 2 (the actual skipped step)!
+  const multiStepIds = await page.evaluate(async bid => {
+    const rt = await import("/src/bots/runtime.ts");
+    const storeMod = await import("/src/store.ts");
+    const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === bid));
+    const expected = body.revision++;
+    const now = Date.now();
+    const step1Id = "11111111-1111-4111-8111-111111111111";
+    const step2Id = "22222222-2222-4222-8222-222222222222";
+    const matter = { id: step1Id, title: "多步跨会话事项" };
+    body.tasks.push(
+      {
+        id: step1Id,
+        request: step1Id,
+        title: matter.title,
+        stepTitle: "第一步已完成",
+        matter,
+        phase: "done",
+        target: { agentKind: "lyra", model: "test/work" },
+        after: 1,
+        started: now - 5000,
+        updatedAt: now - 4000,
+        completedAt: now - 4000,
+        linked: true,
+      },
+      {
+        id: step2Id,
+        request: step2Id,
+        title: matter.title,
+        stepTitle: "第二步跳过补充",
+        matter,
+        phase: "waiting",
+        question: "需要同时更新移动端吗？",
+        questionSkipped: true,
+        target: { agentKind: "lyra", model: "test/work" },
+        after: 1,
+        started: now - 3000,
+        updatedAt: now - 2000,
+        linked: true,
+      },
+    );
+    await window.nativeBotStore({ kind: "commit", id: bid, body, expected, changes: [], append: [], wake: false });
+    // Make Step 1's workspace thread updatedAt NEWER than Step 2's updatedAt!
+    storeMod.setState(s => {
+      s.threads.push(
+        { id: step1Id, title: "第一步会话", cwd: "/synthetic", updatedAt: now + 9000, running: false, agentKind: "lyra", model: "test/work" },
+        { id: step2Id, title: "第二步会话", cwd: "/synthetic", updatedAt: now - 2000, running: false, agentKind: "lyra", model: "test/work" },
+      );
+    });
+    rt.select(bid);
+    return { step1Id, step2Id, nextRev: expected + 1 };
+  }, followBot);
+  await page.waitForFunction(rev => window.followBotState()?.revision === rev, multiStepIds.nextRev);
+  const multiRow = fTracker.locator(`.bot-matter-row[data-matter-id="${multiStepIds.step1Id}"]`);
+  await multiRow.waitFor({ state: "visible" });
+  assert.equal(await multiRow.getAttribute("data-work-status"), "followup");
+  await multiRow.click();
+  await fTracker.locator(".is-followup-box").getByRole("button", { name: "不再关注", exact: true }).click();
+  await fTracker.locator(".bot-goal-status.is-skipped").waitFor({ state: "visible" });
+  const dismissedStep = await page.evaluate(s2 => window.followBotState().tasks.find(t => t.id === s2)?.followUpDismissed, multiStepIds.step2Id);
+  assert.equal(dismissedStep, true, "不再关注 in detail must target the exact skipped step even when an earlier step has newer threadUpdatedAt");
+  // Reset followUpDismissed on step2 to also prove "继续跟进" targets step2Id (setting step2.answeredBy on dispatch)!
+  const resetRev = await page.evaluate(async ({ bid, s2 }) => {
+    const rt = await import("/src/bots/runtime.ts");
+    const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === bid));
+    const expected = body.revision++;
+    delete body.tasks.find(t => t.id === s2).followUpDismissed;
+    await window.nativeBotStore({ kind: "commit", id: bid, body, expected, changes: [], append: [], wake: false });
+    rt.select(bid);
+    return expected + 1;
+  }, { bid: followBot, s2: multiStepIds.step2Id });
+  await page.waitForFunction(rev => window.followBotState()?.revision === rev, resetRev);
+  await fTracker.locator(".is-followup-box").getByRole("button", { name: "继续跟进", exact: true }).click();
+  await fPane.locator(".bot-reply-banner").filter({ hasText: "多步跨会话事项" }).waitFor({ state: "visible" });
+  await sendFollow("补充移动端适配");
+  await page.waitForFunction(s2 => !!window.followBotState().tasks.find(t => t.id === s2)?.answeredBy, multiStepIds.step2Id);
+  await fTracker.getByRole("button", { name: "全部事项" }).click();
+
+  // (g) Click "不再关注" on "导出月度账单" -> removed immediately; search matches remaining follow-ups; reload preserves remaining followUps!
+  await billFollowRow.getByRole("button", { name: "不再关注", exact: true }).click();
+  await page.waitForFunction(() => window.followBotState().followUps?.length === 2);
+  assert.equal(await fTracker.locator(".is-followup-item").filter({ hasText: "导出月度账单" }).count(), 0);
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 2);
+
+  await fTracker.getByRole("button", { name: "筛选事项" }).click();
+  const fSearch = fTracker.getByLabel("搜索事项", { exact: true });
+  await fSearch.fill("未能派发");
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 1);
+  assert.match(await fTracker.locator(".is-followup-item").innerText(), /排查支付回调异常/);
+  await fSearch.fill("");
+  await fTracker.locator(".bot-matters-filters").getByRole("button", { name: "已完成", exact: true }).click();
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 0);
+  await fTracker.locator(".bot-matters-filters").getByRole("button", { name: "需要关注", exact: true }).click();
+  assert.equal(await fTracker.locator(".is-followup-item").count(), 2);
+  await fTracker.locator(".bot-matters-filters").getByRole("button", { name: "全部", exact: true }).click();
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(async () => !!(await import("/src/store.ts")).state.settings);
+  const reloadedFollowPane = page.locator(`.bot-panel[data-bot-pane="${followBot}"]`);
+  await reloadedFollowPane.waitFor({ state: "visible" });
+  assert.equal(await reloadedFollowPane.locator(".bot-tracker .is-followup-item").count(), 2);
+  assert.equal(await reloadedFollowPane.locator(".bot-tracker .is-followup-item").filter({ hasText: "导出月度账单" }).count(), 0);
+  assert.equal(await reloadedFollowPane.locator(".bot-tracker .is-followup-item").filter({ hasText: "导出季度汇总" }).count(), 0);
+  assert.doesNotMatch(await reloadedFollowPane.locator(".bot-tracker").innerText(), /待你确认/);
+  assert.equal(await reloadedFollowPane.locator(".bot-nav-badge.is-waiting").count(), 0);
+  console.log("PASS standalone follow-ups: pre-dispatch skip, deferred chat, failure, >32-line pagination, manual mark on older history, continue-to-task resolution, search/filter, dismiss, and reload persistence");
 
   console.log("PASS reload after handoff and before worker creation");
   console.log("PASS pending inbox, inline question, history isolation, delayed worker, fresh CLI session, grouped timeline");

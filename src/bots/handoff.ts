@@ -307,6 +307,7 @@ export function resolveHandoff(
     const prior = scope.find(s => s.role === "user");
     if (!prior || prior.text !== lastUser?.text.slice(0, 1800) || prior.text.length < 4 ||
         investigateDiscussion.test(prior.text) || adoptPlan.test(prior.text)) return ask();
+    result.resolvedRequest = lastUser.id;
     discussion.push("上轮用户原话：" + prior.text.slice(0, 500));
     if (adopts) {
       const suggestion = scope[0]?.role === "assistant" ? scope[0].text : undefined;

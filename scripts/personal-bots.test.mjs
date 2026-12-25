@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appendInput, applyReport, buildDependencyContext, buildMattersDigest, decide, finish, forget, latestMatterTask, line, matterActivityTime, newBot, publicText, questionForm, remember, stripLiveActionFence, taskActivityTime, workInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
+  abandonFollowUp, appendInput, applyReport, buildDependencyContext, buildMattersDigest, clearFollowUps, decide, finish, followUpReasonLabels, followUpTitle, forget, hasAdditiveAppealCue, isAbandonFollowUpInput, isSubstantiveAppeal, latestMatterTask, line, matterActivityTime, newBot, normalizeFollowUps, publicText, questionForm, remember, shouldTrackChatFollowUp, stripLiveActionFence, taskActivityTime, upsertFollowUp, workInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
 import { changeBot, snapshot } from "../src/bots/exchange.ts";
 import {
@@ -502,4 +502,131 @@ test("skip_ask marks pending supplement card as skipped, clears waiting attentio
   const view = snapshot([b], b.id).bot;
   assert.ok(view.skippedAsks?.includes(askLine.id));
   assert.ok(view.skippedAsks?.includes("paged-out-ask-id"));
+  assert.equal(view.followUps?.find(f => f.request === execReq)?.reason, "skipped");
+  assert.equal(view.followUps?.find(f => f.request === execReq)?.title, "换个执行器跑");
+});
+
+test("shouldTrackChatFollowUp and followUps lifecycle cover positive/negative chat cases, privacy, task dismissal and pagination", () => {
+  const longTailTodo = "背景说明：当前报表接口的分页、排序、权限过滤和列配置都已经按最新设计稿核对完毕并在线上灰度运行了两天，各项耗时指标均稳定在预期范围内，日志无异常告警；后面再增加批量导出功能";
+  assert.ok(longTailTodo.length > 85, `expected >85 chars, got ${longTailTodo.length}`);
+  assert.ok(!followUpTitle(longTailTodo).includes("批量导出"), "72-char display title truncates before the tail todo");
+
+  const positives = [
+    "后面再给订单列表加一个 Excel 导出功能",
+    "登录页改造先聊聊方案，之后再实施",
+    "帮我修复登录失败的问题",
+    "这个功能后面还要支持批量删除",
+    "先记个待办，支付模块需要重构",
+    "登录页改造先别动手，我们先聊聊方案",
+    "先不修改登录页面，后面再实施。",
+    longTailTodo,
+  ];
+  for (const input of positives) {
+    assert.equal(shouldTrackChatFollowUp({ input, reply: "好的，我们可以按这个思路先梳理。" }), true, `expected follow-up for: ${input}`);
+    assert.equal(isSubstantiveAppeal(input), true, `expected substantive appeal for: ${input}`);
+  }
+
+  const negatives = [
+    { input: "你好" },
+    { input: "在吗" },
+    { input: "谢谢" },
+    { input: "先别改" },
+    { input: "以后再说" },
+    { input: "先聊聊" },
+    { input: "不需要修改登录页面。" },
+    { input: "不需要后面再修改登录页面。" },
+    { input: "后面还要支持批量导出吗？" },
+    { input: "后面还要支持批量导出吗" },
+    { input: "需要修改登录页面么" },
+    { input: "不用帮我修复这个问题" },
+    { input: "请给我解释一下这次修改的实现细节" },
+    { input: "怎么实现 Excel 导出？" },
+    { input: "为什么登录会失败？" },
+    { input: "昨天做了哪些工作？" },
+    { input: "当前任务进度怎么样了？" },
+    { input: "以后 Git 操作默认用 Codex", preference: true },
+    { input: "查一下统计会话", privateContext: true },
+    { input: "帮我修复登录失败的问题", hasHistoryMatches: true },
+    { input: "帮我整理以下文字：第一行、第二行", reply: "已整理：\n1. 第一行\n2. 第二行" },
+    { input: "算了，不用了" },
+  ];
+  for (const item of negatives) {
+    assert.equal(shouldTrackChatFollowUp(item), false, `expected NO follow-up for: ${JSON.stringify(item)}`);
+  }
+  assert.equal(isSubstantiveAppeal("不需要修改登录页面。"), false);
+  assert.equal(isSubstantiveAppeal("不需要后面再修改登录页面。"), false);
+  assert.equal(isSubstantiveAppeal("后面还要支持批量导出吗？"), false);
+  assert.equal(isSubstantiveAppeal("后面还要支持批量导出吗"), false);
+  assert.equal(hasAdditiveAppealCue("后面还要支持批量导出吗？"), false);
+  assert.equal(hasAdditiveAppealCue("后面还要支持批量导出吗"), false);
+  assert.equal(hasAdditiveAppealCue("不需要后面再修改登录页面。"), false);
+  assert.equal(isSubstantiveAppeal("请给我解释一下这次修改的实现细节"), false);
+  assert.equal(hasAdditiveAppealCue("请给我解释一下这次修改的实现细节"), false);
+  assert.equal(hasAdditiveAppealCue("这个任务后面还要支持批量导出"), true);
+  assert.equal(isAbandonFollowUpInput("算了，不用了"), true);
+  assert.equal(isAbandonFollowUpInput("后面再做导出"), false);
+
+  // Privacy: sensitive text is rejected BEFORE truncation; <think> blocks are stripped.
+  const longWithTailSecret = "帮我排查订单导出异常 ".repeat(8) + "sk-abcdefghijklmnopqrstuvwxyz123456";
+  assert.equal(followUpTitle(longWithTailSecret), undefined);
+  assert.equal(followUpTitle("<think>内部推理</think>后面再支持批量导入"), "后面再支持批量导入");
+
+  const b = newBot(settings);
+  assert.equal(upsertFollowUp(b, { request: "r-secret", rawText: longWithTailSecret, at: 100, reason: "mentioned" }), false);
+  assert.equal(b.followUps, undefined);
+
+  // Create & deduplicate standalone follow-ups across >32 paged-out lines.
+  assert.equal(upsertFollowUp(b, { request: "r-1", rawText: "后面再给订单列表加一个 Excel 导出功能", at: 1000, reason: "mentioned" }), true);
+  assert.equal(upsertFollowUp(b, { request: "r-2", rawText: "导出每周统计", at: 2000, reason: "question", question: "q-2" }), true);
+  // Updating reason without re-passing rawText keeps original title & timestamp.
+  assert.equal(upsertFollowUp(b, { request: "r-2", reason: "skipped", question: "q-2" }), true);
+  assert.equal(b.followUps.find(f => f.request === "r-2")?.title, "导出每周统计");
+  assert.equal(b.followUps.find(f => f.request === "r-2")?.reason, "skipped");
+  assert.equal(followUpReasonLabels.skipped, "已跳过确认");
+
+  for (let i = 0; i < 45; i++) line(b, "user", `普通消息 ${i}`);
+  const snap1 = snapshot([b], b.id).bot;
+  assert.equal(snap1.lines.length, 32);
+  assert.equal(snap1.followUps?.length, 2);
+
+  // Dismissing standalone follow-up removes it; invalid/repeated dismiss throws stale.
+  changeBot(b, { kind: "dismiss_followup", request: "r-1" });
+  assert.deepEqual(b.followUps.map(f => f.request), ["r-2"]);
+  assert.throws(() => changeBot(b, { kind: "dismiss_followup", request: "r-1" }));
+  assert.throws(() => changeBot(b, { kind: "dismiss_followup", request: "", task: "" }));
+
+  // Once a request lands in a Task (either request or priorRequests), normalizeFollowUps/upsertFollowUp drops the standalone entry.
+  const waitingTask = { ...task(), id: "t-2", request: "r-3", priorRequests: ["r-2"], started: 3000, updatedAt: 3000, phase: "waiting", question: "目标目录？", questionSkipped: true };
+  b.tasks.push(waitingTask);
+  assert.deepEqual(normalizeFollowUps(b.followUps, b.tasks), []);
+  assert.equal(snapshot([b], b.id).bot.followUps, undefined);
+
+  // Task-level dismiss_followup sets followUpDismissed on exact skipped waiting task only, without mutating phase, answeredBy, questionSkipped, or updatedAt.
+  const siblingDoneTask = { ...task(), id: "t-2-older", matter: { id: "m-multi", title: "多步事项" }, started: 2500, updatedAt: 2500, phase: "done" };
+  waitingTask.matter = { id: "m-multi", title: "多步事项" };
+  b.tasks.unshift(siblingDoneTask);
+  assert.throws(() => changeBot(b, { kind: "dismiss_followup", task: "t-2-older" }), "non-skipped sibling step must not be accepted as dismiss target");
+  changeBot(b, { kind: "dismiss_followup", task: "t-2" });
+  assert.equal(waitingTask.followUpDismissed, true);
+  assert.equal(waitingTask.phase, "waiting");
+  assert.equal(waitingTask.questionSkipped, true);
+  assert.equal(waitingTask.updatedAt, 3000);
+
+  // Abandoning a standalone pre-dispatch question closes askForm + adds skippedAsks + deletes followUps without creating a skipped followUp.
+  const abReq = line(b, "user", "导出年度报表");
+  const abAskId = line(b, "assistant", "用 PDF 还是 Excel？");
+  Object.assign(b.lines.at(-1), { askForm: questionForm(["PDF", "Excel"]), askSource: abReq });
+  upsertFollowUp(b, { request: abReq, rawText: "导出年度报表", at: 4000, reason: "question", question: abAskId });
+  assert.equal(abandonFollowUp(b, abReq), true);
+  assert.equal(b.lines.find(l => l.id === abAskId)?.askForm?.skipped, true);
+  assert.ok(b.skippedAsks?.includes(abAskId));
+  assert.equal(b.followUps, undefined);
+
+  // A subsequent new waiting question or finish() resets followUpDismissed cleanly.
+  finish(b, waitingTask, "waiting", "新的补充问题？");
+  assert.equal(waitingTask.questionSkipped, undefined);
+  assert.equal(waitingTask.followUpDismissed, undefined);
+
+  clearFollowUps(b, ["r-2"]);
+  assert.equal(b.followUps, undefined);
 });

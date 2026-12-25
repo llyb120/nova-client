@@ -110,7 +110,7 @@ fn parse(mut payload: Value, session: uuid::Uuid) -> Reply {
         Some(
             "read" | "index" | "create" | "approval" | "respond_approval" | "stop_turn"
             | "history" | "tasks" | "memory" | "forget" | "remember" | "select" | "skip_ask"
-            | "remove" | "cancel",
+            | "mark_followup" | "dismiss_followup" | "remove" | "cancel",
         ) => 8192,
         Some("save") => 128 * 1024,
         Some("send") => 12 * 1024 * 1024,
@@ -168,7 +168,7 @@ mod tests {
         let index = json!({"session":session.to_string(),"action":{"kind":"index"}});
         assert!(parse(index.clone(), session).is_ok());
         assert!(parse(index, uuid::Uuid::new_v4()).is_err());
-        for kind in ["respond_approval", "stop_turn", "skip_ask"] {
+        for kind in ["respond_approval", "stop_turn", "skip_ask", "mark_followup", "dismiss_followup"] {
             assert!(parse(
                 json!({"session":session.to_string(),"action":{"kind":kind,"id":"b1"}}),
                 session

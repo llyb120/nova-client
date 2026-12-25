@@ -105,3 +105,27 @@ test("snapshot exposes per-Bot brain config, brainThreadId and matterNotes", () 
   assert.equal(snap.bot.brainThreadId, "brain-thread-1");
   assert.equal(snap.bot.matterNotes?.m1?.summary, "已完成第一阶段");
 });
+
+test("Starlink snapshot projects safe followUps across 32-line pagination and enforces dismiss_followup revision & target boundaries", () => {
+  const b = fixture("FollowBot");
+  b.followUps = [
+    { request: "req-old", title: "<think>hidden</think>登录页改造先聊聊方案", at: 1200, reason: "mentioned" },
+    { request: "req-secret", title: "包含密钥 sk-abcdefghijklmnopqrstuvwxyz123456", at: 1300, reason: "failed" },
+  ];
+  for (let i = 0; i < 40; i++) {
+    b.lines.push({ id: `m-${i}`, role: "user", text: `chat ${i}`, at: 2000 + i });
+  }
+  const snap = snapshot([b], b.id);
+  assert.equal(snap.bot.lines.length, 32);
+  assert.deepEqual(snap.bot.followUps, [
+    { request: "req-old", title: "登录页改造先聊聊方案", at: 1200, reason: "mentioned" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(snap), /hidden|sk-abcdefghijklmnopqrstuvwxyz/);
+
+  const staleRev = b.revision;
+  changeBot(b, { kind: "dismiss_followup", request: "req-old" });
+  b.revision++;
+  assert.throws(() => checkRevision(b, staleRev));
+  assert.equal(snapshot([b], b.id).bot.followUps, undefined);
+  assert.throws(() => changeBot(b, { kind: "dismiss_followup", task: "non-existent" }));
+});

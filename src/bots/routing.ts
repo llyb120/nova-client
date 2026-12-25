@@ -170,7 +170,7 @@ export const sessionTitleMatches = (title: string, named: string) => normalize(t
 
 // An option belongs to one unanswered request. Autonomous receipts may land
 // in between, but another human message (even on the same topic) expires it.
-export function pendingRouteChoice(bot: Pick<Bot, "lines">, request: string, target?: RouteChoice) {
+export function pendingRouteChoiceRequestId(bot: Pick<Bot, "lines">, request: string, target?: RouteChoice): string | undefined {
   if (!target) return;
   const end = bot.lines.findIndex(l => l.id === request && l.role === "user");
   if (end <= 0) return;
@@ -180,7 +180,16 @@ export function pendingRouteChoice(bot: Pick<Bot, "lines">, request: string, tar
   const original = earlier[index];
   const choice = earlier.slice(index + 1).findLast(l => l.role === "assistant" && l.routeChoices)?.routeChoices;
   if (!choice || choice.stop || choice.request !== original.id || !choice.candidates.some(c => c.id === target.id && c.kind === target.kind)) return;
-  return { text:original.text, needsFiles:!!choice.hasAttachments };
+  return original.id;
+}
+
+export function pendingRouteChoice(bot: Pick<Bot, "lines">, request: string, target?: RouteChoice) {
+  const reqId = pendingRouteChoiceRequestId(bot, request, target);
+  if (!reqId) return;
+  const original = bot.lines.find(l => l.id === reqId && l.role === "user");
+  if (!original) return;
+  const choice = bot.lines.findLast(l => l.role === "assistant" && l.routeChoices?.request === reqId)?.routeChoices;
+  return { text: original.text, needsFiles: !!choice?.hasAttachments };
 }
 
 function matchesAskOption(line: ChatLine, input: string) {

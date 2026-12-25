@@ -12,7 +12,7 @@ import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 import {
   available, botId, bots, cancelQueuedTask, change, closeBotPane, collapsed, createBot, creatingPane, directory,
   focusBot, getBotLive, getBotView, lastUsedBot, lastUsedBotId, localBots, localDirectoryReady, storedUserLine,
-  localUnread, loadLocalHistory, mattersOpen, notifyError, openBotIds, openCreateBotPane, panel, reconcileLastUsedBotWithDirectory,
+  localUnread, loadLocalHistory, markFollowUp, mattersOpen, notifyError, openBotIds, openCreateBotPane, panel, reconcileLastUsedBotWithDirectory,
   rehydrateLastUsedBotId, rehydrateMattersOpen, removeBot, clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select,
   send, setBotId, setCollapsed, setCreatingPane, setMattersOpen, setPanel, stopBotTurn, sync, toggleBotPane, watchBots, watchRemote,
 } from "../bots/runtime";
@@ -27,8 +27,8 @@ import { isMobileViewport, mobileNavOpen } from "../responsive";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { matching, type memoryPage, type View } from "../bots/exchange";
 import {
-  active, latestMatterTask, matterActivityTime, missingRecord, phases, queued, sensitive, taskActivityTime, taskMatter, unfinished, workMatters, workStatusLabel,
-  type AskForm, type BotBrainConfig, type BrainMode, type ChatLine, type ReplyTarget, type Task,
+  active, followUpReasonLabels, latestMatterTask, matterActivityTime, missingRecord, normalizeFollowUps, phases, queued, sensitive, taskActivityTime, taskMatter, unfinished, workMatters, workStatusLabel,
+  type AskForm, type BotBrainConfig, type BrainMode, type ChatLine, type MatterFollowUp, type ReplyTarget, type Task,
 } from "../bots/conversation";
 import { formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket } from "../bots/matterTime";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
@@ -466,6 +466,13 @@ const CheckIcon = () => (
 const ExternalArrowIcon = () => (
   <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M7 17 17 7M9 7h8v8" />
+  </svg>
+);
+
+const FollowUpFlagIcon = (props: { size?: number }) => (
+  <svg width={props.size ?? 14} height={props.size ?? 14} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M5 3v18" />
+    <path d="M5 4h12l-2.6 4.5L17 13H5" />
   </svg>
 );
 
@@ -957,6 +964,27 @@ function openQuestions(bot: View) {
   return bot.lines.filter(l => l.askForm && !l.askForm.skipped && !skipped.has(l.id) && !replied.has(l.id) && !l.task);
 }
 
+function standaloneOpenQuestions(bot: View) {
+  return openQuestions(bot)
+    .filter(q => !q.topicTask || !bot.tasks.some(t => t.id === q.topicTask))
+    .slice()
+    .reverse()
+    .sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+}
+
+function standaloneFollowUps(bot: View): MatterFollowUp[] {
+  const clean = normalizeFollowUps(bot.followUps, bot.tasks);
+  if (!clean.length) return [];
+  const openAskIds = new Set(openQuestions(bot).map(q => q.id));
+  const pendingIds = new Set([
+    ...(bot.pending ? [bot.pending] : []),
+    ...(bot.inbox ?? []).map(m => m.id),
+  ]);
+  return clean
+    .filter(f => !pendingIds.has(f.request) && !(f.question && openAskIds.has(f.question)))
+    .sort((a, b) => b.at - a.at);
+}
+
 const missingResultText = "还没收到本轮结果。请打开工作会话核对，未重复执行。";
 function taskSummaryText(task: Task): string {
   if (task.phase === "syncing") return "正在核对本轮工作记录，未重复执行。";
@@ -980,7 +1008,16 @@ function taskSummaryText(task: Task): string {
   return phases[task.phase];
 }
 
-type MatterStatusKind = "running" | "queued" | "attention" | "done" | "cancelled" | "error" | "corrected";
+type MatterStatusKind =
+  | "running"
+  | "queued"
+  | "attention"
+  | "followup"
+  | "skipped"
+  | "done"
+  | "cancelled"
+  | "error"
+  | "corrected";
 
 function workNotice(l: ChatLine, task?: Task, skipped = false) {
   // A corrected notice may have paged out of the writable tail. Project the
@@ -1006,7 +1043,7 @@ function workNotice(l: ChatLine, task?: Task, skipped = false) {
   return { kind, label: stage === "done" ? "已完成" : label, title, body: title ? l.text.slice(head.length + 1) : l.text };
 }
 
-function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: MatterStatusKind } {
+function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: MatterStatusKind; task?: Task } {
   const hasOpenAsk = openQuestions(bot).some(q => tasks.some(t => t.id === q.topicTask));
   const hasPermission = tasks.some(t => t.approval || waiting().includes(t.id) || state.permissions.some(p => p.threadId === t.id));
   const hasUnansweredWaiting = tasks.some(t => t.phase === "waiting" && !t.answeredBy && !t.questionSkipped);
@@ -1021,6 +1058,13 @@ function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: M
     return { label: "等待前置", kind: "queued" };
   }
   const latest = latestMatterTask(tasks);
+  if (latest.phase === "waiting" && latest.questionSkipped && !latest.answeredBy) {
+    return {
+      label: workStatusLabel(latest),
+      kind: latest.followUpDismissed ? "skipped" : "followup",
+      task: latest,
+    };
+  }
   if (latest.phase === "corrected") return { label: phases.corrected, kind: "corrected" };
   if (latest.phase === "failed" || latest.phase === "interrupted") {
     return { label: workStatusLabel(latest), kind: "error" };
@@ -1073,13 +1117,8 @@ function DotRightSidebar(props: {
 
   const matters = createMemo(() => workMatters(props.bot.tasks, activityContext()));
   const incoming = createMemo(() => pendingMessages(props.bot));
-  const standaloneQuestions = createMemo(() =>
-    openQuestions(props.bot)
-      .filter(q => !q.topicTask || !props.bot.tasks.some(t => t.id === q.topicTask))
-      .slice()
-      .reverse()
-      .sort((a, b) => (b.at ?? 0) - (a.at ?? 0)),
-  );
+  const standaloneQuestions = createMemo(() => standaloneOpenQuestions(props.bot));
+  const allFollowUps = createMemo(() => standaloneFollowUps(props.bot));
   const hasAttention = createMemo(() =>
     openQuestions(props.bot).length > 0
     || matters().some(m => resolveMatterStatus(props.bot, m.tasks).kind === "attention"),
@@ -1094,15 +1133,30 @@ function DotRightSidebar(props: {
     return matters().find(m => m.id === id || m.tasks.some(t => t.id === id));
   });
 
+  const filteredFollowUps = createMemo(() => {
+    if (filter() === "active" || filter() === "done") return [];
+    const q = search().trim().toLowerCase();
+    return allFollowUps().filter(item => {
+      if (!q) return true;
+      const reasonText = followUpReasonLabels[item.reason] || "";
+      return `${item.title} ${reasonText} 关注 待跟进`.toLowerCase().includes(q);
+    });
+  });
+
   const filteredMatters = createMemo(() => {
     const q = search().trim().toLowerCase();
     return matters().filter(m => {
       const st = resolveMatterStatus(props.bot, m.tasks);
       if (filter() === "active" && st.kind !== "running" && st.kind !== "queued") return false;
-      if (filter() === "waiting" && !["attention", "error", "corrected"].includes(st.kind)) return false;
+      if (filter() === "waiting" && !["attention", "followup", "error", "corrected"].includes(st.kind)) return false;
       if (filter() === "done" && st.kind !== "done") return false;
       if (q) {
-        const hay = [m.title, ...m.tasks.map(t => `${t.stepTitle || ""} ${t.title} ${t.lastReceipt?.result || ""}`)].join(" ").toLowerCase();
+        const hay = [
+          m.title,
+          st.label,
+          st.kind === "followup" ? "关注 待跟进" : "",
+          ...m.tasks.map(t => `${t.stepTitle || ""} ${t.title} ${t.lastReceipt?.result || ""}`),
+        ].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1207,7 +1261,12 @@ function DotRightSidebar(props: {
         <div class="bot-tracker-scroll">
           <header class="bot-tracker-goal">
             <h3>{matter().title}</h3>
-            <span class={["bot-goal-status", "is-" + status().kind]}>{status().label}</span>
+            <div class="bot-goal-status-row">
+              <Show when={status().kind === "followup"}>
+                <span class="bot-followup-badge"><FollowUpFlagIcon size={11} />关注</span>
+              </Show>
+              <span class={["bot-goal-status", "is-" + status().kind]}>{status().label}</span>
+            </div>
             <Show when={latestSummary()}>
               <p class="bot-goal-summary">
                 <Show when={latestTs() > 0}>
@@ -1218,6 +1277,32 @@ function DotRightSidebar(props: {
               </p>
             </Show>
           </header>
+
+          <Show when={status().kind === "followup" && status().task}>{followTask =>
+            <div class="bot-matter-attention-box is-followup-box">
+              <div class="bot-followup-detail-copy">
+                <span class="bot-attention-tag">关注 · 尚未完结</span>
+                <strong>此前跳过了待补充问题，事项暂未继续推进。</strong>
+              </div>
+              <div class="bot-followup-actions">
+                <button
+                  type="button"
+                  class="bot-followup-act is-primary"
+                  onClick={() => props.onReply({
+                    kind: "task",
+                    id: followTask().id,
+                    title: matter().title,
+                    phase: followTask().phase,
+                  })}
+                >继续跟进</button>
+                <button
+                  type="button"
+                  class="bot-followup-act"
+                  onClick={() => void change(props.bot.id, { kind: "dismiss_followup", task: followTask().id }).catch(notifyError)}
+                >不再关注</button>
+              </div>
+            </div>
+          }</Show>
 
           <Show when={matterPermissions().length > 0}>
             <div class="bot-matter-attention-box">
@@ -1280,7 +1365,8 @@ function DotRightSidebar(props: {
             <For each={visibleSteps()} keyed={step => `${step.id}:${step.started}`}>{step => {
               const isRunning = () => active(step());
               const isQueued = () => queued(step());
-              const showClock = () => isQueued() || step().phase === "syncing" || step().phase === "corrected";
+              const isSkippedStep = () => step().phase === "waiting" && !!step().questionSkipped && !step().answeredBy;
+              const showClock = () => isQueued() || step().phase === "syncing" || step().phase === "corrected" || isSkippedStep();
               const isAttention = () =>
                 (step().phase === "waiting" && !step().answeredBy && !step().questionSkipped)
                 || !!step().approval
@@ -1310,7 +1396,9 @@ function DotRightSidebar(props: {
                 <li
                   class={{
                     "is-current": isRunning(),
-                    "is-queued": showClock(),
+                    "is-queued": isQueued() || step().phase === "syncing" || step().phase === "corrected",
+                    "is-followup": !isRunning() && !isQueued() && isSkippedStep() && !step().followUpDismissed,
+                    "is-skipped": !isRunning() && !isQueued() && isSkippedStep() && !!step().followUpDismissed,
                     "is-attention": !isRunning() && !isQueued() && isAttention(),
                     "is-error": !isRunning() && !isQueued() && isError(),
                     "is-cancelled": !isRunning() && !isQueued() && isCancelled(),
@@ -1511,12 +1599,77 @@ function DotRightSidebar(props: {
                   </div>
                 </Show>
 
+                {/* Unfollowed appeals ("用户曾经说过但没有下文的事") */}
+                <Show when={filteredFollowUps().length > 0}>
+                  <section class="bot-date-group" aria-label="待跟进事项">
+                    <div class="bot-date-heading">
+                      <span>待跟进</span>
+                      <span class="bot-date-count">{filteredFollowUps().length}</span>
+                    </div>
+                    <For each={filteredFollowUps()} keyed={item => item.request}>{item => {
+                      const reasonLabel = () => followUpReasonLabels[item().reason];
+                      const timeText = () => formatMatterTime(item().at);
+                      const fullTimeText = () => formatMatterFullTime(item().at);
+                      const replyToOrigin = () => props.onReply({
+                        kind: "message",
+                        id: item().request,
+                        role: "user",
+                        snippet: item().title.slice(0, 100),
+                      });
+                      return (
+                        <div
+                          class="bot-matter-row bot-track-row is-followup-item"
+                          data-followup-id={item().request}
+                          data-work-status="followup"
+                          onClick={e => {
+                            if (e.target instanceof Element && e.target.closest("button")) return;
+                            replyToOrigin();
+                          }}
+                        >
+                          <span class="bot-matter-thumb is-followup" aria-hidden="true">
+                            <FollowUpFlagIcon size={16} />
+                          </span>
+                          <div class="bot-matter-info">
+                            <div class="bot-matter-top">
+                              <strong class="bot-matter-title">{item().title}</strong>
+                              <Show when={timeText()}>
+                                <time
+                                  class="bot-matter-time"
+                                  datetime={new Date(item().at).toISOString()}
+                                  title={fullTimeText()}
+                                >{timeText()}</time>
+                              </Show>
+                            </div>
+                            <div class="bot-matter-sub">
+                              <span class="bot-followup-badge"><FollowUpFlagIcon size={10.5} />关注</span>
+                              {" "}
+                              <span class="bot-matter-status is-followup">{reasonLabel()}</span>
+                            </div>
+                            <div class="bot-followup-actions">
+                              <button
+                                type="button"
+                                class="bot-followup-act is-primary"
+                                onClick={replyToOrigin}
+                              >继续跟进</button>
+                              <button
+                                type="button"
+                                class="bot-followup-act"
+                                onClick={() => void change(props.bot.id, { kind: "dismiss_followup", request: item().request }).catch(notifyError)}
+                              >不再关注</button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }}</For>
+                  </section>
+                </Show>
+
                 {/* Date-grouped Matters List (今天 / 昨天 / 更早) */}
                 <For each={groupedMatters()} keyed={group => group.label} fallback={
-                  <Show when={incoming().length === 0 && standaloneQuestions().length === 0}>
+                  <Show when={incoming().length === 0 && standaloneQuestions().length === 0 && filteredFollowUps().length === 0}>
                     <div class="bot-sidebar-empty">
-                      <strong>{matters().length > 0 ? "没有匹配的事项" : "暂无事项"}</strong>
-                      <p>{matters().length > 0 ? "试试切换筛选条件或清空搜索词。" : `在左侧和 ${props.bot.name} 沟通，所有需要执行的工作都会自动派单并按需求归类到这里。`}</p>
+                      <strong>{matters().length > 0 || allFollowUps().length > 0 ? "没有匹配的事项" : "暂无事项"}</strong>
+                      <p>{matters().length > 0 || allFollowUps().length > 0 ? "试试切换筛选条件或清空搜索词。" : `在左侧和 ${props.bot.name} 沟通，所有需要执行的工作都会自动派单并按需求归类到这里。`}</p>
                     </div>
                   </Show>
                 }>{group =>
@@ -1540,7 +1693,8 @@ function DotRightSidebar(props: {
                         >
                           <span class={["bot-matter-thumb", "is-" + st().kind]} aria-hidden="true">
                             <Show when={st().kind === "running"}><span class="bot-thumb-spinner" /></Show>
-                            <Show when={st().kind === "queued"}><IconClock size={15} /></Show>
+                            <Show when={st().kind === "queued" || st().kind === "skipped"}><IconClock size={15} /></Show>
+                            <Show when={st().kind === "followup"}><FollowUpFlagIcon size={16} /></Show>
                             <Show when={st().kind === "attention" || st().kind === "error"}><IconAlertCircle size={21} /></Show>
                             <Show when={st().kind === "corrected"}><IconFolder size={18} /></Show>
                             <Show when={st().kind === "done"}><IconCheck size={14} /></Show>
@@ -1561,6 +1715,10 @@ function DotRightSidebar(props: {
                               </Show>
                             </div>
                             <div class="bot-matter-sub">
+                              <Show when={st().kind === "followup"}>
+                                <span class="bot-followup-badge"><FollowUpFlagIcon size={10.5} />关注</span>
+                                {" "}
+                              </Show>
                               <span class={["bot-matter-status", "is-" + st().kind]}>{st().label}</span>
                               <Show when={summary()}>
                                 {" · "}{summary().slice(0, 120)}
@@ -2134,47 +2292,76 @@ function Conversation(props: {
               data-line-id={l().id}
             >
               <Show when={l().role === "user"}>
-                <div class="bot-user-stack">
-                  <Show when={previews().length > 0}>
-                    <div class="bot-user-images">
-                      <For each={previews()}>{src =>
-                        <img class="bot-user-image" src={src} alt="上传图片" />
-                      }</For>
-                    </div>
-                  </Show>
-                  <div class="bot-user-bubble-line">
-                    <div class="bot-user-actions">
-                      <button
-                        type="button"
-                        class="bot-msg-action bot-reply-btn"
-                        aria-label="回复"
-                        title="引用回复此消息"
-                        onClick={() => {
-                          const cur = l();
-                          pickReply({ kind: "message", id: cur.id, role: cur.role, snippet: cur.text.slice(0, 120), task: cur.task ?? cur.topicTask });
-                        }}
-                      ><ReplyIcon /></button>
-                    </div>
-                    <article
-                      tabindex={0}
-                      onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l().id); } if (e.key === "Escape") setReplyMenu(""); }}
-                      class={["bot-user", { "bot-show-actions": replyMenu() === l().id }]}
-                      onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l().id); }}
-                      onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l().id ? "" : l().id); }}
-                    >
-                      <Show when={l().replyTo}>{ref =>
-                        <div class="bot-quote-ref">
-                          {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
-                            ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
+                {(() => {
+                  const isFollowed = () => !!props.bot.followUps?.some(f => f.request === l().id);
+                  const canToggleFollowUp = () => {
+                    const cur = l();
+                    if (isFollowed()) return true;
+                    if (cur.preference || props.bot.pending === cur.id) return false;
+                    if (props.bot.tasks.some(t => t.request === cur.id || t.priorRequests?.includes(cur.id))) return false;
+                    return !sensitive(cur.text) && !!cur.text.trim();
+                  };
+                  return (
+                    <div class="bot-user-stack">
+                      <Show when={previews().length > 0}>
+                        <div class="bot-user-images">
+                          <For each={previews()}>{src =>
+                            <img class="bot-user-image" src={src} alt="上传图片" />
+                          }</For>
                         </div>
-                      }</Show>
-                      <div class="bot-msg-body">{l().text}</div>
-                      <Show when={!!l().attachmentCount && previews().length === 0}>
-                        <div class="bot-attach-pill">📎 {l().attachmentCount} 个附件</div>
                       </Show>
-                    </article>
-                  </div>
-                </div>
+                      <div class="bot-user-bubble-line">
+                        <div class={["bot-user-actions", { "has-followed": isFollowed() }]}>
+                          <Show when={canToggleFollowUp()}>
+                            <button
+                              type="button"
+                              class={["bot-msg-action", "bot-followup-toggle", { "is-followed": isFollowed() }]}
+                              aria-label={isFollowed() ? "取消关注" : "标为关注"}
+                              aria-pressed={isFollowed() ? "true" : "false"}
+                              title={isFollowed() ? "已标为关注（点击取消关注）" : "标为关注（放入事项待跟进）"}
+                              onClick={() => {
+                                const cur = l();
+                                if (isFollowed()) {
+                                  void change(id, { kind: "dismiss_followup", request: cur.id }).catch(notifyError);
+                                } else {
+                                  void markFollowUp(id, cur.id).catch(notifyError);
+                                }
+                              }}
+                            ><FollowUpFlagIcon size={13} /></button>
+                          </Show>
+                          <button
+                            type="button"
+                            class="bot-msg-action bot-reply-btn"
+                            aria-label="回复"
+                            title="引用回复此消息"
+                            onClick={() => {
+                              const cur = l();
+                              pickReply({ kind: "message", id: cur.id, role: cur.role, snippet: cur.text.slice(0, 120), task: cur.task ?? cur.topicTask });
+                            }}
+                          ><ReplyIcon /></button>
+                        </div>
+                        <article
+                          tabindex={0}
+                          onKeyDown={e => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setReplyMenu(l().id); } if (e.key === "Escape") setReplyMenu(""); }}
+                          class={["bot-user", { "bot-show-actions": replyMenu() === l().id }]}
+                          onContextMenu={e => { if (window.getSelection()?.toString()) return; e.preventDefault(); setReplyMenu(l().id); }}
+                          onClick={e => { if (e.target instanceof Element && !e.target.closest("button, input, select, textarea, label") && !window.getSelection()?.toString()) setReplyMenu(replyMenu() === l().id ? "" : l().id); }}
+                        >
+                          <Show when={l().replyTo}>{ref =>
+                            <div class="bot-quote-ref">
+                              {ref().kind === "message" && props.bot.lines.find(m => m.id === ref().id)?.askForm
+                                ? props.bot.lines.find(m => m.id === ref().id)?.text : replyLabel(ref(), props.bot.name)}
+                            </div>
+                          }</Show>
+                          <div class="bot-msg-body">{l().text}</div>
+                          <Show when={!!l().attachmentCount && previews().length === 0}>
+                            <div class="bot-attach-pill">📎 {l().attachmentCount} 个附件</div>
+                          </Show>
+                        </article>
+                      </div>
+                    </div>
+                  );
+                })()}
               </Show>
 
               <Show when={l().role === "assistant"}>
@@ -2537,7 +2724,12 @@ function BotPane(props: { id: string; single: boolean; fullStage: boolean }) {
   const displayName = () => bot()?.name || directory().find(d => d.id === props.id)?.name || "Bot";
   const matterCount = createMemo(() => {
     const b = bot();
-    return b ? workMatters(b.tasks).length + pendingMessages(b).length + openQuestions(b).filter(q => !q.topicTask).length : 0;
+    return b
+      ? workMatters(b.tasks).length
+        + pendingMessages(b).length
+        + standaloneOpenQuestions(b).length
+        + standaloneFollowUps(b).length
+      : 0;
   });
   const memoryCount = createMemo(() => {
     const b = localBots() && bots().find(row => row.id === props.id);

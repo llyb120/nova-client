@@ -139,6 +139,7 @@ export type Task = {
   sourceNotes?: string;
   answeredBy?: string;
   questionSkipped?: boolean;
+  followUpDismissed?: boolean;
   project?: string;
   /** Last human correction reviewed for this dispatch. Never retain its prompt. */
   projectReview?: { request: string; at: number; scope?: string };
@@ -160,6 +161,31 @@ export type BotSettings = {
   /** Read legacy Bot settings on upgrade. New profiles use the Home composer. */
   worker?: WorkTarget; cwd?: string;
 };
+export type MatterFollowUpReason =
+  | "question"
+  | "skipped"
+  | "choice"
+  | "failed"
+  | "stopped"
+  | "mentioned";
+
+export type MatterFollowUp = {
+  request: string;
+  title: string;
+  at: number;
+  reason: MatterFollowUpReason;
+  question?: string;
+};
+
+export const followUpReasonLabels: Record<MatterFollowUpReason, string> = {
+  question: "待你确认",
+  skipped: "已跳过确认",
+  choice: "尚未选择会话",
+  failed: "未能派发",
+  stopped: "回复已停止",
+  mentioned: "尚未跟进",
+};
+
 export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
   selected?: string; pending?: string; context: Packet[];
@@ -187,6 +213,8 @@ export type Bot = BotSettings & MemoryBook & {
   stoppedNotices?: { id: string; matterId: string; title: string; phase: "cancelled" | "interrupted"; at: number }[];
   /** Bounded list of skipped askForm line IDs so paged-out questions stay skipped. */
   skippedAsks?: string[];
+  /** Unresolved user appeals that have not yet landed in a Task, survived across 32-line pagination. */
+  followUps?: MatterFollowUp[];
 };
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string; cwd?: string;
@@ -636,8 +664,8 @@ export function appendInput(
 
 export type Decision =
   | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string; needsAnswer?: true }
-  | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice; waitFor?: string[] }
-  | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string; waitFor?: string[] };
+  | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice; waitFor?: string[]; resolvedRequest?: string }
+  | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string; waitFor?: string[]; resolvedRequest?: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {
   if (typeof v !== "string") return undefined;
@@ -740,6 +768,266 @@ export const discussionOnly = (input: string, readOnly: boolean) => {
   return discussion || /^(?:你好|嗨|hi|hello|谢谢|早上好|晚安)[！!.。~ ]*$/i.test(input) ||
     /(?:有(?:没有)?必要|值不值得|是否值得|该不该|要不要|合适(?:吗|么)|可行(?:吗|么)|怎么样|should (?:i|we)\b|is it worth\b)[^，,。；;！!？?\n]*[？?。 ]*$/i.test(input);
 };
+
+const TRIVIAL_FOLLOWUP_CHAT_RE = /^(?:你好|您好|嗨|哈喽|在吗|在不在|早|早安|晚安|好的?|行|可以|收到|明白|了解|知道了|谢谢|多谢|感谢|嗯+|哦+|ok|okay|yes|no|thanks|hi|hello)[！!。.~？?\s]*$/i;
+const ABANDON_FOLLOWUP_RE = /^(?:(?:这个|这件事|那件事|那个|刚才那个|它)[，,\s]*)?(?:(?:算了|不用了|不需要了|不用做了|不做了|别做了|先不做了|取消吧|作废|不再需要)[，,。！!？?\s]*)+$/i;
+const INLINE_TEXT_DELIVERY_RE = /^(?:(?:请|帮我|麻烦|给我)\s*)*(?:整理|润色|翻译|改写|缩写|扩写|总结|概括)(?:一下|下)?(?:以下|下面|这段|上述|这些)(?:文字|话|内容|文本|段落|句子)/i;
+const EXPLANATION_REQUEST_RE = /^(?:(?:请你|请|帮我|麻烦|能否|可以)\s*)*(?:给我\s*)?(?:解释|说明|讲讲|讲解|介绍|聊聊|说说|分析)(?:一下|下)?/i;
+const DEFERRED_APPEAL_RE = /(?:(?:后面|后续|回头|稍后|晚点|待会|以后|下次|抽空|有空)\s*(?:再|得|要|还要|需要|记得|顺便|帮我|把|给)|(?:先)?(?:记个|记一下|记下|列个|加个)\s*(?:待办|事项|todo\b|备忘)|(?:之后|后面|确认后|定下来后|聊完|讨论完)\s*(?:再)?(?:实施|实现|动手|修改|开发|执行|落地)|先(?:只)?(?:聊聊|讨论|看看|规划|设计|梳理|评估)(?:一下|下)?[\s\S]{0,20}(?:方案|思路|架构|做法|怎么改|怎么修)|先(?:别|不|不要)(?:真的|实际|马上|立刻)?(?:动手|改|写|实施|执行)[\s\S]{0,16}(?:先)?(?:聊聊|讨论|看看|规划))/i;
+const NEGATED_DEFERRED_SEGMENT_RE = /(?:不需要|无需|不必|不用|没必要|(?:^|[^先暂])(?:不要|别))/;
+const QUESTION_SEGMENT_RE = /(?:[?？]\s*$|(?:吗|么)[，,。；;！!？?\s]*$|(?:什么|哪(?:个|些|里|儿)?|谁|几|多少|怎么|如何|为什么|为啥|为何)[^，,。；;！!？?\n]*(?:呢)[，,。；;！!？?\s]*$|(?:要不要|需不需要|是否|有没有必要|该不该|好不好|行不行|能不能|可不可以))/;
+const ADDITIVE_APPEAL_RE = /(?:(?:另外|此外|顺便|还有|以及|同时)[，,\s]*(?:还要|还需要|得|再|也|帮我|请)?[\s\S]{0,16}(?:修复|修改|实现|开发|新增|添加|加上|加个|加一个|支持|优化|重构|排查|导出|生成|清理|迁移|补上|补充)|(?:还要|还需要|再加|新增|另外加)(?:一个|个|一项)?[\s\S]{1,36})/i;
+const NEGATED_ACTION_CLAUSE_RE = /(?:不需要|无需|不必|不用|不要|别|勿|没让你|先别|先不|暂不|暂时不)/;
+const POSITIVE_ACTION_CLAUSE_RE = /(?:请你|请|帮我|麻烦|需要|得|还要|还得|顺便|把|给|只)[\s\S]{0,24}(?:修复|修改|实现|开发|新增|添加|加上|加个|加一个|支持|优化|重构|排查|调查|定位|处理|解决|导出|生成|清理|迁移|升级|适配|接入|补上|补充)/;
+const ACTION_STRIP_RE = /(?:请你|请|帮我|麻烦|需要|得|还要|还得|顺便|把|给|只|修复|修改|实现|开发|新增|添加|加上|加个|加一个|支持|优化|重构|排查|调查|定位|处理|解决|导出|生成|清理|迁移|升级|适配|接入|补上|补充)/gi;
+
+const splitFollowUpSegments = (text: string) =>
+  (text.match(/[^，,。；;！!？?\n]+[，,。；;！!？?]?/g) ?? [text]).map(s => s.trim()).filter(Boolean);
+
+function hasConcreteSubject(cleaned: string, stripShell: RegExp): boolean {
+  const core = cleaned
+    .replace(stripShell, " ")
+    .replace(/(?:这个|那个|这件事|那件事|它|功能|事情|问题|一下|一下子|吧|呢|啊|呀|了|的)/g, " ")
+    .replace(/[^\u4e00-\u9fffa-z0-9]+/gi, " ")
+    .trim();
+  const cjk = (core.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const words = (core.match(/[a-z0-9]{3,}/gi) ?? []).length;
+  return cjk >= 2 || words >= 1;
+}
+
+function cleanFollowUpInput(raw: string): string | undefined {
+  if (typeof raw !== "string" || sensitive(raw)) return undefined;
+  const cleaned = publicText(raw)
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || sensitive(cleaned)) return undefined;
+  return cleaned.slice(0, 4000);
+}
+
+export function followUpTitle(raw: string): string | undefined {
+  return cleanFollowUpInput(raw)?.slice(0, 72);
+}
+
+export function isAbandonFollowUpInput(input: string): boolean {
+  return ABANDON_FOLLOWUP_RE.test(input.trim());
+}
+
+export function hasDeferredAppealCue(input: string): boolean {
+  const text = cleanFollowUpInput(input);
+  if (!text || !DEFERRED_APPEAL_RE.test(text)) return false;
+  const hasPositiveDeferredSegment = splitFollowUpSegments(text).some(seg =>
+    !QUESTION_SEGMENT_RE.test(seg)
+    && !NEGATED_DEFERRED_SEGMENT_RE.test(seg)
+    && DEFERRED_APPEAL_RE.test(seg),
+  );
+  if (!hasPositiveDeferredSegment) return false;
+  return hasConcreteSubject(
+    text,
+    /(?:后面|后续|回头|稍后|晚点|待会|以后|下次|抽空|有空|再说|再看|再做|先记个待办|记个待办|先记一下|记一下|待办|事项|备忘|todo|先别动手|先不动手|先别改|先不改|先不修改|我们先|先只|先聊聊|先讨论|先规划|先看看|方案|思路|架构|做法|之后再实施|后面再实施|之后再做|再实施|再实现)/gi,
+  );
+}
+
+export function hasAdditiveAppealCue(input: string): boolean {
+  if (hasDeferredAppealCue(input)) return true;
+  const text = cleanFollowUpInput(input);
+  if (!text || QUESTION_SEGMENT_RE.test(text) || EXPLANATION_REQUEST_RE.test(text)) return false;
+  return splitFollowUpSegments(text).some(c =>
+    !QUESTION_SEGMENT_RE.test(c)
+    && !NEGATED_ACTION_CLAUSE_RE.test(c)
+    && ADDITIVE_APPEAL_RE.test(c)
+    && hasConcreteSubject(c, /(?:另外|此外|顺便|还有|以及|同时|还要|还需要|再加|新增|另外加|一个|一项)/gi),
+  );
+}
+
+export function shouldTrackChatFollowUp(params: {
+  input: string;
+  reply?: string;
+  preference?: boolean;
+  privateContext?: boolean;
+  statusOnly?: boolean;
+  hasHistoryMatches?: boolean;
+}): boolean {
+  if (params.preference || params.privateContext || params.statusOnly || params.hasHistoryMatches) return false;
+  const text = cleanFollowUpInput(params.input);
+  if (!text) return false;
+  if (
+    isProgressQuestion(text)
+    || isDirectStop(text)
+    || reactionOnly.test(text)
+    || isAbandonFollowUpInput(text)
+    || TRIVIAL_FOLLOWUP_CHAT_RE.test(text)
+  ) {
+    return false;
+  }
+  if (INLINE_TEXT_DELIVERY_RE.test(text) && !!params.reply?.trim()) return false;
+  if (hasDeferredAppealCue(text)) return true;
+  if (
+    QUESTION_SEGMENT_RE.test(text)
+    || pureQuestionPrefix.test(text)
+    || EXPLANATION_REQUEST_RE.test(text)
+    || /(?:为什么|为啥|为何|怎么回事|什么原因|是什么|有什么区别|(?:昨天|今天|上周|本周|最近|之前|刚才).{0,12}(?:做了哪些|干了什么|有哪些工作|完成了什么))/i.test(text)
+  ) {
+    return false;
+  }
+  return splitFollowUpSegments(text).some(c =>
+    !QUESTION_SEGMENT_RE.test(c)
+    && !NEGATED_ACTION_CLAUSE_RE.test(c)
+    && POSITIVE_ACTION_CLAUSE_RE.test(c)
+    && hasConcreteSubject(c, ACTION_STRIP_RE),
+  );
+}
+
+export function isSubstantiveAppeal(input: string): boolean {
+  if (shouldTrackChatFollowUp({ input })) return true;
+  const text = cleanFollowUpInput(input);
+  if (!text || QUESTION_SEGMENT_RE.test(text)) return false;
+  if (
+    isProgressQuestion(text)
+    || isDirectStop(text)
+    || reactionOnly.test(text)
+    || isAbandonFollowUpInput(text)
+    || TRIVIAL_FOLLOWUP_CHAT_RE.test(text)
+    || pureQuestionPrefix.test(text)
+    || EXPLANATION_REQUEST_RE.test(text)
+  ) {
+    return false;
+  }
+  return splitFollowUpSegments(text).some(c =>
+    !QUESTION_SEGMENT_RE.test(c)
+    && !NEGATED_ACTION_CLAUSE_RE.test(c)
+    && workWords.test(c)
+    && hasConcreteSubject(c, /(?:请你|请|帮我|麻烦|去|再|重新)/gi),
+  );
+}
+
+export function normalizeFollowUps(
+  items: readonly MatterFollowUp[] | undefined,
+  tasks?: readonly Task[],
+): MatterFollowUp[] {
+  if (!Array.isArray(items) || !items.length) return [];
+  const taskRequests = new Set<string>();
+  if (tasks?.length) {
+    for (const t of tasks) {
+      taskRequests.add(t.request);
+      if (t.priorRequests) for (const r of t.priorRequests) taskRequests.add(r);
+    }
+  }
+  const byRequest = new Map<string, MatterFollowUp>();
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const request = typeof raw.request === "string" ? raw.request.trim() : "";
+    if (!request || taskRequests.has(request)) continue;
+    if (typeof raw.reason !== "string" || !Object.hasOwn(followUpReasonLabels, raw.reason)) continue;
+    const title = followUpTitle(raw.title);
+    const at = validTimestamp(raw.at);
+    if (!title || !at) continue;
+    const question = typeof raw.question === "string" && raw.question.trim() ? raw.question.trim() : undefined;
+    byRequest.set(request, {
+      request,
+      title,
+      at,
+      reason: raw.reason as MatterFollowUpReason,
+      ...(question ? { question } : {}),
+    });
+  }
+  return [...byRequest.values()];
+}
+
+export function clearFollowUps(
+  bot: Pick<Bot, "followUps">,
+  ids: Iterable<string | undefined>,
+): boolean {
+  if (!bot.followUps?.length) return false;
+  const targetIds = new Set<string>();
+  for (const id of ids) {
+    if (typeof id === "string" && id) targetIds.add(id);
+  }
+  if (!targetIds.size) return false;
+  const next = bot.followUps.filter(f => !targetIds.has(f.request) && !(f.question && targetIds.has(f.question)));
+  if (next.length === bot.followUps.length) return false;
+  if (next.length) bot.followUps = next;
+  else delete bot.followUps;
+  return true;
+}
+
+/** Close any open standalone askForm linked to a request/question AND remove its followUp record. */
+export function abandonFollowUp(
+  bot: Pick<Bot, "followUps" | "lines" | "skippedAsks" | "pendingExecutor">,
+  targetId: string,
+): boolean {
+  const clean = targetId.trim();
+  if (!clean) return false;
+  const matched = (bot.followUps ?? []).filter(f => f.request === clean || f.question === clean);
+  const requestIds = new Set<string>([clean, ...matched.map(m => m.request)]);
+  const questionIds = new Set<string>();
+  for (const m of matched) {
+    if (m.question) questionIds.add(m.question);
+  }
+  for (const l of bot.lines) {
+    if (!l.task && l.askForm && (l.id === clean || (l.askSource && requestIds.has(l.askSource)))) {
+      questionIds.add(l.id);
+      if (l.askSource) requestIds.add(l.askSource);
+    }
+  }
+  let closedAsk = false;
+  for (const qid of questionIds) {
+    const entry = bot.lines.find(l => l.id === qid && l.askForm && !l.task);
+    if (entry?.askForm && !entry.askForm.skipped) {
+      entry.askForm = { ...entry.askForm, skipped: true };
+      closedAsk = true;
+    }
+    if (!bot.skippedAsks?.includes(qid)) {
+      bot.skippedAsks = [...(bot.skippedAsks ?? []).slice(-63), qid];
+      closedAsk = true;
+    }
+    if (bot.pendingExecutor?.question === qid) {
+      delete bot.pendingExecutor;
+      closedAsk = true;
+    }
+  }
+  const cleared = clearFollowUps(bot, [...requestIds, ...questionIds]);
+  return cleared || closedAsk;
+}
+
+export function upsertFollowUp(
+  bot: Pick<Bot, "followUps" | "tasks">,
+  entry: {
+    request: string;
+    rawText?: string;
+    at?: number;
+    reason: MatterFollowUpReason;
+    question?: string;
+  },
+): boolean {
+  const request = entry.request.trim();
+  if (!request) return false;
+  if (bot.tasks.some(t => t.request === request || t.priorRequests?.includes(request))) {
+    clearFollowUps(bot, [request, entry.question]);
+    return false;
+  }
+  const list = normalizeFollowUps(bot.followUps, bot.tasks);
+  const existingIdx = list.findIndex(f => f.request === request);
+  const existing = existingIdx >= 0 ? list[existingIdx] : undefined;
+  const title = entry.rawText !== undefined
+    ? followUpTitle(entry.rawText)
+    : existing?.title;
+  if (!title) return false;
+  const at = validTimestamp(entry.at) || existing?.at || Date.now();
+  const question = entry.question?.trim() || undefined;
+  const record: MatterFollowUp = {
+    request,
+    title,
+    at,
+    reason: entry.reason,
+    ...(question ? { question } : {}),
+  };
+  if (existingIdx >= 0) list[existingIdx] = record;
+  else list.push(record);
+  bot.followUps = list;
+  return true;
+}
 
 export function stripLiveActionFence(raw: string): string {
   const cleaned = publicText(raw);
@@ -940,6 +1228,7 @@ export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string
 export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string) {
   delete task.attention;
   delete task.questionSkipped;
+  delete task.followUpDismissed;
   task.phase = phase;
   const now = Date.now();
   task.updatedAt = Math.max(validTimestamp(task.updatedAt), now);

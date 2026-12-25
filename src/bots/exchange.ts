@@ -2,11 +2,14 @@
 // deliberately not a serialization of the stored Bot or its prompt.
 import type { SessionProfile } from "../newSession";
 import type { PromptImage } from "../types";
-import { forget, remember, type Bot, type BotSettings, type ReplyTarget, type Task } from "./conversation.ts";
+import {
+  abandonFollowUp, forget, normalizeFollowUps, remember, upsertFollowUp,
+  type Bot, type BotSettings, type ReplyTarget, type Task,
+} from "./conversation.ts";
 import { memoryKinds, type Kind } from "./memory.ts";
 
 export type View = Pick<Bot, "id" | "revision" | "name" | "remember" | "allowSubagents" | "profile" | "brain" | "brainThreadId" |
-  "matterNotes" | "worker" | "cwd" | "lines" | "tasks" | "selected" | "pending" | "inbox" | "skippedAsks">;
+  "matterNotes" | "worker" | "cwd" | "lines" | "tasks" | "selected" | "pending" | "inbox" | "skippedAsks" | "followUps">;
 export type LiveStatus = {
   phase?: string;
   preview?: string;
@@ -16,6 +19,8 @@ export type Entry = Pick<View, "id" | "name">;
 export type Change =
   | { kind: "select"; task?: string }
   | { kind: "skip_ask"; line: string; task?: string }
+  | { kind: "dismiss_followup"; request: string; task?: never }
+  | { kind: "dismiss_followup"; task: string; request?: never }
   | { kind: "remember"; key: string; value: string; options: { kind: Kind; scope: string; expectedVersion?: number; expiresAt?: number } }
   | { kind: "forget"; key: string; scope: string; version: number };
 type Scoped = { id: string; revision: number };
@@ -27,7 +32,7 @@ export type Action =
   | { kind: "approval"; id: string; task: string }
   | { kind: "respond_approval"; id: string; requestKey: string; optionId: string }
   | { kind: "stop_turn"; id: string }
-  | (Scoped & (Change | { kind: "cancel"; task: string } | { kind: "remove" }
+  | (Scoped & (Change | { kind: "cancel"; task: string } | { kind: "mark_followup"; line: string } | { kind: "remove" }
     | { kind: "send"; text: string; override?: SessionProfile; request: string; images: PromptImage[]; replyTo?: ReplyTarget }
     | { kind: "memory"; search: string; offset: number }
     | { kind: "history" | "tasks"; before: number }));
@@ -62,9 +67,46 @@ export function changeBot(b: Bot, action: Change) {
         const latestWaiting = b.lines.findLast(l => l.task === task.id && l.workUpdate === "waiting");
         if (!latestWaiting || latestWaiting.id === action.line) {
           task.questionSkipped = true;
+          delete task.followUpDismissed;
           task.updatedAt = Math.max(task.updatedAt ?? 0, Date.now());
         }
+      } else if (!targetId) {
+        const tracked = b.followUps?.find(f => f.question === action.line || (entry?.askSource && f.request === entry.askSource));
+        if (tracked) {
+          upsertFollowUp(b, {
+            request: tracked.request,
+            at: tracked.at,
+            reason: "skipped",
+            question: action.line,
+          });
+        } else if (entry?.askSource) {
+          const src = b.lines.find(l => l.id === entry.askSource && l.role === "user" && !l.preference);
+          if (src) {
+            upsertFollowUp(b, {
+              request: src.id,
+              rawText: src.text,
+              at: src.at ?? Date.now(),
+              reason: "skipped",
+              question: entry.id,
+            });
+          }
+        }
       }
+      return;
+    }
+    case "dismiss_followup": {
+      const reqId = typeof action.request === "string" ? action.request.trim() : "";
+      const taskId = typeof action.task === "string" ? action.task.trim() : "";
+      if (!!reqId === !!taskId) throw Error(stale);
+      if (reqId) {
+        if (!abandonFollowUp(b, reqId)) throw Error(stale);
+        return;
+      }
+      const targetTask = b.tasks.find(t => t.id === taskId);
+      if (!targetTask || targetTask.phase !== "waiting" || !targetTask.questionSkipped || targetTask.answeredBy) {
+        throw Error(stale);
+      }
+      targetTask.followUpDismissed = true;
       return;
     }
     case "remember": {
@@ -112,9 +154,11 @@ export function snapshot(bots: Bot[], id: string, revision?: number) {
   const links = new Set(recent.map(l => l.task));
   const visible = tasks.filter((t, i) => i >= tasks.length - 32 || t.id === selected || links.has(t.id) ||
     ["queued","running","waiting","starting","cancelling","syncing"].includes(t.phase));
+  const cleanFollowUps = normalizeFollowUps(b.followUps, tasks);
   const bot: View = { id: b.id, revision: b.revision, name, profile, brain, brainThreadId, matterNotes, worker, cwd, remember,
     ...(allowSubagents ? { allowSubagents: true } : {}),
     ...(b.skippedAsks?.length ? { skippedAsks: b.skippedAsks } : {}),
+    ...(cleanFollowUps.length ? { followUps: cleanFollowUps } : {}),
     selected, pending, ...(b.inbox?.length ? { inbox: b.inbox } : {}), lines: recent, tasks: visible.map(taskView) };
   return { index, bot, lineCount: lines.length, taskCursor: Math.max(0, tasks.length - 32) };
 }

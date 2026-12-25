@@ -779,7 +779,7 @@
 .bot-date-heading {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: .04em;
@@ -791,6 +791,21 @@
   height: 1px;
   flex: 1;
   background: var(--bot-hairline);
+}
+
+.bot-date-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--amber, #de8519) 62%, var(--text));
+  background: color-mix(in srgb, var(--amber, #de8519) 14%, transparent);
 }
 
 .bot-panel .bot-matter-row {
@@ -852,9 +867,15 @@
   font-weight: 700;
 }
 
-.bot-matter-thumb.is-cancelled {
+.bot-matter-thumb.is-cancelled,
+.bot-matter-thumb.is-skipped {
   background: color-mix(in srgb, var(--text) 7%, transparent);
   color: color-mix(in srgb, var(--text) 52%, transparent);
+}
+
+.bot-matter-thumb.is-followup {
+  background: color-mix(in srgb, var(--amber, #de8519) 15%, transparent);
+  color: color-mix(in srgb, var(--amber, #de8519) 72%, var(--text));
 }
 
 .bot-thumb-spinner {
@@ -957,8 +978,64 @@
   font-weight: 550;
 }
 
-.bot-matter-status.is-cancelled {
+.bot-matter-status.is-cancelled,
+.bot-matter-status.is-skipped {
   color: var(--bot-muted);
+}
+
+.bot-matter-status.is-followup {
+  color: color-mix(in srgb, var(--amber, #de8519) 56%, var(--text));
+  font-weight: 550;
+}
+
+.bot-followup-badge {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 3px;
+  padding: 1px 6.5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--amber, #de8519) 64%, var(--text));
+  background: color-mix(in srgb, var(--amber, #de8519) 15%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber, #de8519) 28%, transparent);
+}
+
+.bot-panel .bot-matter-row.is-followup-item {
+  cursor: pointer;
+}
+
+.bot-followup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.bot-panel .bot-followup-act {
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-weight: 550;
+  border-radius: 999px;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.bot-panel .bot-followup-act:hover:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+}
+
+.bot-panel .bot-followup-act.is-primary {
+  color: color-mix(in srgb, var(--amber, #de8519) 66%, var(--text));
+  background: color-mix(in srgb, var(--amber, #de8519) 14%, transparent);
+}
+
+.bot-panel .bot-followup-act.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--amber, #de8519) 22%, transparent);
 }
 
 .bot-sidebar-empty {
@@ -1046,6 +1123,14 @@
   color: var(--text);
 }
 
+.bot-goal-status-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .bot-goal-status {
   display: inline-block;
   font-size: 12.5px;
@@ -1053,7 +1138,8 @@
   color: var(--text-muted);
 }
 
-.bot-goal-status.is-attention {
+.bot-goal-status.is-attention,
+.bot-goal-status.is-followup {
   color: var(--amber, #d96b10);
   font-weight: 600;
 }
@@ -1068,8 +1154,21 @@
   font-weight: 550;
 }
 
-.bot-goal-status.is-cancelled {
+.bot-goal-status.is-cancelled,
+.bot-goal-status.is-skipped {
   color: color-mix(in srgb, var(--text) 58%, transparent);
+}
+
+.bot-followup-detail-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bot-followup-detail-copy strong {
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.45;
 }
 
 .bot-panel .bot-goal-summary {
@@ -1171,7 +1270,8 @@
   background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 
-.bot-track-events li.is-attention {
+.bot-track-events li.is-attention,
+.bot-track-events li.is-followup {
   background: color-mix(in srgb, var(--amber, #e07a16) 8%, transparent);
 }
 
@@ -1216,9 +1316,16 @@
   font-weight: 800;
 }
 
-.bot-track-events li.is-cancelled .bot-track-marker {
+.bot-track-events li.is-cancelled .bot-track-marker,
+.bot-track-events li.is-skipped .bot-track-marker {
   background: color-mix(in srgb, var(--text) 18%, var(--bg-panel));
   color: color-mix(in srgb, var(--text) 68%, transparent);
+}
+
+.bot-track-events li.is-followup .bot-track-marker {
+  background: color-mix(in srgb, var(--amber, #de8519) 20%, var(--bg-panel));
+  color: color-mix(in srgb, var(--amber, #de8519) 72%, var(--text));
+  border: 1px solid color-mix(in srgb, var(--amber, #de8519) 42%, transparent);
 }
 
 .bot-track-events li.is-queued .bot-track-marker {
@@ -1799,7 +1906,8 @@
 /* Shared status language for the receipt and its activity row. Use a
    persistent marker and label so neither color nor motion is required. */
 .bot-panel [data-work-status="error"] { --notice-color: var(--red, #d94c4c); }
-.bot-panel [data-work-status="attention"] { --notice-color: var(--amber, #de8519); }
+.bot-panel [data-work-status="attention"],
+.bot-panel [data-work-status="followup"] { --notice-color: var(--amber, #de8519); }
 .bot-panel [data-work-status="corrected"] { --notice-color: var(--blue); }
 .bot-panel [data-work-status="done"] { --notice-color: var(--green); }
 .bot-panel [data-work-status="cancelled"],
@@ -1818,7 +1926,7 @@
   }
 }
 
-.bot-panel :is(.bot-assistant, .bot-matter-row):is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]) {
+.bot-panel :is(.bot-assistant, .bot-matter-row):is([data-work-status="error"], [data-work-status="attention"], [data-work-status="followup"], [data-work-status="corrected"]) {
   background: color-mix(in srgb, var(--notice-color) 8%, var(--bg-panel));
   border-color: transparent;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--notice-color) 20%, transparent);
@@ -1827,16 +1935,16 @@
 .bot-history .bot-assistant:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]) {
   padding: 11px 15px;
 }
-.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]) {
+.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="followup"], [data-work-status="corrected"]) {
   margin-block: 3px;
 }
-.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"]):hover {
+.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="followup"], [data-work-status="corrected"]):hover {
   background: color-mix(in srgb, var(--notice-color) 18%, transparent);
 }
-.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="corrected"])::before {
+.bot-panel .bot-matter-row:is([data-work-status="error"], [data-work-status="attention"], [data-work-status="followup"], [data-work-status="corrected"])::before {
   display: none;
 }
-.bot-panel .bot-matter-thumb:is(.is-error, .is-attention, .is-corrected, .is-done) {
+.bot-panel .bot-matter-thumb:is(.is-error, .is-attention, .is-followup, .is-corrected, .is-done) {
   color: color-mix(in srgb, var(--notice-color) 68%, var(--text));
   background: color-mix(in srgb, var(--notice-color) 15%, transparent);
 }
@@ -1894,6 +2002,28 @@
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s ease;
+}
+
+.bot-user-actions.has-followed {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.bot-user-actions.has-followed > :not(.is-followed) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bot-msg-row:hover .bot-user-actions.has-followed > :not(.is-followed),
+.bot-msg-row:focus-within .bot-user-actions.has-followed > :not(.is-followed),
+.bot-msg-row.bot-show-actions .bot-user-actions.has-followed > :not(.is-followed) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.bot-panel .bot-msg-action.is-followed {
+  color: color-mix(in srgb, var(--amber, #de8519) 68%, var(--text));
+  background: color-mix(in srgb, var(--amber, #de8519) 13%, transparent);
 }
 
 .bot-msg-links {
