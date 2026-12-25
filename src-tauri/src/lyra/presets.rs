@@ -1337,53 +1337,130 @@ fn is_first_party_provider(provider: &str) -> bool {
     )
 }
 
+enum OwnerCatalogLookup<'a> {
+    Hit(&'a Value),
+    Ambiguous,
+    Miss,
+}
+
+fn present_model_name(entry: &Value) -> Option<&str> {
+    entry["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| entry["display_name"].as_str().filter(|s| !s.trim().is_empty()))
+}
+
 fn find_owner_catalog_model<'a>(
     catalog: &'a Map<String, Value>,
     owner: &str,
     ckey: &str,
     canonical: Option<&str>,
-) -> Option<&'a Value> {
+) -> OwnerCatalogLookup<'a> {
     let owner_lower = owner.to_ascii_lowercase();
     let aliases = author_provider_aliases(&owner_lower);
     let candidates: Vec<&str> = if aliases.is_empty() { vec![owner_lower.as_str()] } else { aliases.to_vec() };
-    for provider_key in candidates {
-        let Some(models) = catalog
+    let provider_models = |provider_key: &str| -> Option<&'a Map<String, Value>> {
+        catalog
             .get(provider_key)
             .or_else(|| catalog.iter().find(|(k, _)| k.eq_ignore_ascii_case(provider_key)).map(|(_, v)| v))
             .and_then(|info| info["models"].as_object())
-        else {
-            continue;
-        };
-        if let Some(exact) = models.get(ckey) {
-            return Some(exact);
-        }
-        if let Some((_, matched)) = models.iter().find(|(k, _)| k.eq_ignore_ascii_case(ckey)) {
-            return Some(matched);
-        }
-        if let Some(canon) = canonical.filter(|s| !s.is_empty()) {
-            if let Some((_, matched)) = models.iter().find(|(_, m)| {
-                m["canonical_model_id"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(canon))
-            }) {
-                return Some(matched);
+    };
+    if !ckey.is_empty() {
+        let mut deprecated_exact = None;
+        for provider_key in &candidates {
+            let Some(models) = provider_models(provider_key) else { continue };
+            let exact = models
+                .get(ckey)
+                .or_else(|| models.iter().find(|(k, _)| k.eq_ignore_ascii_case(ckey)).map(|(_, m)| m));
+            if let Some(exact) = exact {
+                if exact["status"].as_str() != Some("deprecated") {
+                    return OwnerCatalogLookup::Hit(exact);
+                }
+                if deprecated_exact.is_none() {
+                    deprecated_exact = Some(exact);
+                }
             }
         }
+        if let Some(exact) = deprecated_exact {
+            return OwnerCatalogLookup::Hit(exact);
+        }
     }
-    None
+    if let Some(canon) = canonical.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut seen_ptrs = std::collections::HashSet::new();
+        let mut matches: Vec<(usize, String, &'a Value)> = Vec::new();
+        for (idx, provider_key) in candidates.iter().enumerate() {
+            let Some(models) = provider_models(provider_key) else { continue };
+            if !seen_ptrs.insert(std::ptr::from_ref(models)) {
+                continue;
+            }
+            for (k, m) in models {
+                if m["canonical_model_id"]
+                    .as_str()
+                    .is_some_and(|c| c.trim().eq_ignore_ascii_case(canon))
+                {
+                    matches.push((idx, k.to_ascii_lowercase(), m));
+                }
+            }
+        }
+        if !matches.is_empty() {
+            let active: Vec<(usize, String, &'a Value)> = matches
+                .iter()
+                .filter(|(_, _, m)| m["status"].as_str() != Some("deprecated"))
+                .cloned()
+                .collect();
+            let pool = if active.is_empty() { &matches } else { &active };
+            let distinct_keys: std::collections::HashSet<&str> =
+                pool.iter().map(|(_, k, _)| k.as_str()).collect();
+            let distinct_providers: std::collections::HashSet<usize> =
+                pool.iter().map(|(idx, _, _)| *idx).collect();
+            let same_mirror_key = distinct_keys.len() == 1 && distinct_providers.len() == pool.len();
+            return if pool.len() == 1 || same_mirror_key {
+                OwnerCatalogLookup::Hit(pool[0].2)
+            } else {
+                OwnerCatalogLookup::Ambiguous
+            };
+        }
+    }
+    OwnerCatalogLookup::Miss
 }
 
-/// 中转站模型名可能带厂商前缀；按完整 ID / canonical ID 匹配，优先原厂能力。
-fn catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+/// 中转站模型名可能带厂商前缀；按完整 ID / canonical ID 匹配，优先原厂能力，同时保留精确 ID 对应名称。
+fn catalog_model_with_name<'a>(
+    catalog: Option<&'a Value>,
+    id: &str,
+) -> Option<(&'a Value, Option<&'a str>)> {
     let catalog = catalog?.as_object()?;
     let target = id.trim();
     if target.is_empty() {
         return None;
     }
-    let mut best: Option<((u8, u8), &'a Value)> = None;
-    fn consider<'a>(best: &mut Option<((u8, u8), &'a Value)>, rank: u8, candidate: &'a Value) {
+    let mut best: Option<((u8, u8, u8), &'a Value, Option<&'a str>)> = None;
+    let mut fallback_exact: Option<((u8, u8), &'a str)> = None;
+
+    fn record_exact_name<'a>(
+        fallback_exact: &mut Option<((u8, u8), &'a str)>,
+        rank: u8,
+        candidate: &'a Value,
+        exact_name: Option<&'a str>,
+    ) {
+        let Some(name) = exact_name else { return };
         let has_opts = candidate["reasoning_options"].as_array().is_some_and(|a| !a.is_empty());
         let score = (rank, u8::from(!has_opts));
-        if best.is_none_or(|(best_score, _)| score < best_score) {
-            *best = Some((score, candidate));
+        if fallback_exact.is_none_or(|(best_score, _)| score < best_score) {
+            *fallback_exact = Some((score, name));
+        }
+    }
+
+    fn consider<'a>(
+        best: &mut Option<((u8, u8, u8), &'a Value, Option<&'a str>)>,
+        rank: u8,
+        candidate: &'a Value,
+        exact_name: Option<&'a str>,
+    ) {
+        let has_opts = candidate["reasoning_options"].as_array().is_some_and(|a| !a.is_empty());
+        let score = (rank, u8::from(!has_opts), u8::from(exact_name.is_none()));
+        if best.is_none_or(|(best_score, _, _)| score < best_score) {
+            *best = Some((score, candidate, exact_name));
         }
     }
 
@@ -1393,8 +1470,11 @@ fn catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> 
             let qualified = format!("{provider}/{key}");
             let canonical = model["canonical_model_id"].as_str().unwrap_or("").trim();
             if target.eq_ignore_ascii_case(&qualified) {
-                consider(&mut best, 0, model);
-            } else if target.eq_ignore_ascii_case(key) || (!canonical.is_empty() && target.eq_ignore_ascii_case(canonical)) {
+                let own_name = present_model_name(model);
+                record_exact_name(&mut fallback_exact, 0, model, own_name);
+                consider(&mut best, 0, model, own_name);
+            } else if target.eq_ignore_ascii_case(key) {
+                let own_name = present_model_name(model);
                 if let Some((owner, ckey)) = canonical.split_once('/') {
                     let owner_lower = owner.to_ascii_lowercase();
                     let aliases = author_provider_aliases(&owner_lower);
@@ -1403,34 +1483,79 @@ fn catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> 
                     } else {
                         aliases.iter().any(|a| a.eq_ignore_ascii_case(provider))
                     };
-                    // 原厂条目可能省略 canonical_model_id 或使用短键（如 deepseek-flash）；顺着 canonical 指回原厂条目。
-                    let origin = if native {
-                        Some(model)
+                    if native {
+                        record_exact_name(&mut fallback_exact, 1, model, own_name);
+                        consider(&mut best, 1, model, own_name);
                     } else {
-                        find_owner_catalog_model(catalog, owner, ckey, Some(canonical))
-                    };
-                    consider(&mut best, if native || origin.is_some() { 1 } else { 2 }, origin.unwrap_or(model));
+                        // 原厂条目可能省略 canonical_model_id 或使用短键（如 deepseek-flash）；顺着 canonical 指回唯一原厂条目借用能力，保留精确 ID 自身名称。
+                        let origin = match find_owner_catalog_model(catalog, owner, ckey, Some(canonical)) {
+                            OwnerCatalogLookup::Hit(origin) => Some(origin),
+                            _ => None,
+                        };
+                        let rank = if origin.is_some() { 1 } else { 2 };
+                        let resolved = origin.unwrap_or(model);
+                        record_exact_name(&mut fallback_exact, rank, resolved, own_name);
+                        consider(&mut best, rank, resolved, own_name);
+                    }
                 } else {
-                    consider(&mut best, if is_first_party_provider(provider) { 1 } else { 2 }, model);
+                    let rank = if is_first_party_provider(provider) { 1 } else { 2 };
+                    record_exact_name(&mut fallback_exact, rank, model, own_name);
+                    consider(&mut best, rank, model, own_name);
+                }
+            } else if !canonical.is_empty() && target.eq_ignore_ascii_case(canonical) {
+                if let Some((owner, ckey)) = canonical.split_once('/') {
+                    let owner_lower = owner.to_ascii_lowercase();
+                    let aliases = author_provider_aliases(&owner_lower);
+                    let native = if aliases.is_empty() {
+                        owner.eq_ignore_ascii_case(provider)
+                    } else {
+                        aliases.iter().any(|a| a.eq_ignore_ascii_case(provider))
+                    };
+                    match find_owner_catalog_model(catalog, owner, ckey, Some(canonical)) {
+                        OwnerCatalogLookup::Hit(origin) => consider(&mut best, 1, origin, None),
+                        OwnerCatalogLookup::Miss
+                            if !native && model["status"].as_str() != Some("deprecated") =>
+                        {
+                            consider(&mut best, 2, model, None);
+                        }
+                        _ => {}
+                    }
+                } else if model["status"].as_str() != Some("deprecated") {
+                    consider(
+                        &mut best,
+                        if is_first_party_provider(provider) { 1 } else { 2 },
+                        model,
+                        None,
+                    );
                 }
             }
         }
     }
 
-    if best.is_none_or(|((rank, _), _)| rank > 1) {
+    if best.is_none_or(|((rank, _, _), _, _)| rank > 1) {
         if let Some((prefix, rest)) = target.split_once('/') {
             let prefix_lower = prefix.to_ascii_lowercase();
             let aliases = author_provider_aliases(&prefix_lower);
             if !aliases.is_empty() && !rest.is_empty() {
                 let canon = format!("{}/{rest}", aliases[0]);
-                if let Some(direct) = find_owner_catalog_model(catalog, &prefix_lower, rest, Some(&canon)) {
-                    consider(&mut best, 1, direct);
+                if let OwnerCatalogLookup::Hit(direct) =
+                    find_owner_catalog_model(catalog, &prefix_lower, rest, Some(&canon))
+                {
+                    consider(&mut best, 1, direct, None);
                 }
             }
         }
     }
 
-    best.map(|(_, model)| model)
+    let (_, best_model, best_exact_name) = best?;
+    let resolved_name = best_exact_name
+        .or_else(|| fallback_exact.map(|(_, name)| name))
+        .or_else(|| present_model_name(best_model));
+    Some((best_model, resolved_name))
+}
+
+fn catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    catalog_model_with_name(catalog, id).map(|(model, _)| model)
 }
 
 /// 计费/速度/上下文变体对应的原模型 ID。
@@ -1478,7 +1603,13 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
             continue;
         }
         let provider_info = known.and_then(|m| m.get(id));
-        let info = provider_info.or_else(|| catalog_model(catalog, id));
+        let (info, catalog_name) = match provider_info {
+            Some(info) => (Some(info), present_model_name(info)),
+            None => match catalog_model_with_name(catalog, id) {
+                Some((info, name)) => (Some(info), name),
+                None => (None, None),
+            },
+        };
         // Lyra 是 agent，不支持工具调用的模型（深度研究、数学等）选了也用不了。
         let tool_call = entry["supported_parameters"].as_array().map(|p| p.iter().any(|v| v == "tools"))
             // OpenDesign 可能只列推理参数；没列 tools 表示未知，而不是明确不支持。
@@ -1512,7 +1643,7 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
         if api != DEFAULT_API {
             model["api"] = json!(api);
         }
-        if let Some(name) = entry["name"].as_str().or_else(|| info.and_then(|i| i["name"].as_str())) {
+        if let Some(name) = present_model_name(entry).or(catalog_name) {
             model["name"] = json!(name);
         }
         let metadata = if preset_id == "opendesign" { &entry["metadata"] } else { &null };
@@ -3113,6 +3244,245 @@ env_key = "TEST_KEY"
         );
         assert!(catalog_model(Some(&catalog), "openai/glm-5.3").is_none());
         assert!(catalog_model(Some(&catalog), "unknown-vendor/glm-5.3").is_none());
+    }
+
+    #[test]
+    fn catalog_model_disambiguates_deprecated_canonical_aliases_and_keeps_exact_id_names() {
+        let ds_opts = json!([
+            { "type": "toggle" },
+            { "type": "effort", "values": ["low", "high", "max"] }
+        ]);
+        // BTreeMap 按键名字典序遍历：专门放入早于 `deepseek-flash` 的 `deepseek-0-vision-exp`
+        // 与晚于它的 `deepseek-v4-flash-vision-exp` / `deepseek-v4-flash`，确保不依赖字典序。
+        let catalog = json!({
+            "amd": { "models": {
+                "DeepSeek-V4.1-Flash": {
+                    "name": "DeepSeek V4.1 Flash (AMD Stale)",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1017",
+                    "modalities": { "input": ["text", "image"] },
+                    "reasoning": true,
+                    "reasoning_options": [{
+                        "type": "effort",
+                        "values": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+                    }]
+                }
+            } },
+            "tencent-tokenhub": { "models": {
+                "deepseek-v4.1-flash-1214": {
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "modalities": { "input": ["text", "image"] },
+                    "reasoning": true,
+                    "reasoning_options": [{
+                        "type": "effort",
+                        "values": ["none", "low", "medium", "high", "max"]
+                    }]
+                }
+            } },
+            "channel-rolling": { "models": {
+                "deepseek-v4.1-flash": {
+                    "name": "DeepSeek V4.1 Flash",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "modalities": { "input": ["text", "image"] },
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["none", "low", "high"] }]
+                },
+                "nameless-1214": {
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "reasoning": true
+                }
+            } },
+            "deepseek": { "models": {
+                "deepseek-0-vision-exp": {
+                    "name": "DeepSeek V4 Flash Vision Exp (Early Key)",
+                    "status": "deprecated",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "modalities": { "input": ["text", "image"] },
+                    "interleaved": { "field": "reasoning_content" },
+                    "reasoning": true,
+                    "reasoning_options": ds_opts
+                },
+                "deepseek-flash": {
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "modalities": { "input": ["text", "image"] },
+                    "interleaved": { "field": "reasoning_content" },
+                    "reasoning": true,
+                    "reasoning_options": ds_opts
+                },
+                "deepseek-v4-flash-vision-exp": {
+                    "name": "DeepSeek V4 Flash Vision Exp",
+                    "status": "deprecated",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "modalities": { "input": ["text", "image"] },
+                    "interleaved": { "field": "reasoning_content" },
+                    "reasoning": true,
+                    "reasoning_options": ds_opts
+                },
+                "deepseek-v4-flash": {
+                    "name": "DeepSeek V4 Flash",
+                    "status": "deprecated",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "modalities": { "input": ["text", "image"] },
+                    "interleaved": { "field": "reasoning_content" },
+                    "reasoning": true,
+                    "reasoning_options": ds_opts
+                }
+            } }
+        });
+
+        let list = json!({
+            "data": [
+                { "id": "deepseek-v4.1-flash" },
+                { "id": "deepseek-v4.1-flash-1214" },
+                { "id": "deepseek-v4.1-flash-eco" },
+                { "id": "deepseek-v4-flash-vision-exp" },
+                { "id": "deepseek-v4-flash" },
+                { "id": "nameless-1214" }
+            ]
+        });
+        let mut converted = convert(&list, None, Some(&catalog), "opendesign");
+        align_opendesign_eco(&mut converted);
+
+        // 1. 快照 ID 保留精确渠道名，并拿到唯一未废弃原厂能力（low/high/max + reasoning_content）。
+        assert_eq!(converted["deepseek-v4.1-flash-1214"]["name"], "DeepSeek V4.1 Flash 1214");
+        let v1214: Vec<&str> = converted["deepseek-v4.1-flash-1214"]["variants"]
+            .as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(v1214, vec!["high", "low", "max"]);
+        assert_eq!(
+            converted["deepseek-v4.1-flash-1214"]["options"]["requiresReasoningContentOnAssistantMessages"],
+            true
+        );
+        assert_eq!(converted["deepseek-v4.1-flash-1214"]["modalities"]["input"], json!(["text", "image"]));
+
+        // 2. 滚动版淘汰 AMD 旧 1017 七档映射，保留渠道自身名称 `DeepSeek V4.1 Flash` + 正确原厂能力。
+        assert_eq!(converted["deepseek-v4.1-flash"]["name"], "DeepSeek V4.1 Flash");
+        let v_roll: Vec<&str> = converted["deepseek-v4.1-flash"]["variants"]
+            .as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(v_roll, vec!["high", "low", "max"]);
+        assert_eq!(
+            converted["deepseek-v4.1-flash"]["options"]["requiresReasoningContentOnAssistantMessages"],
+            true
+        );
+
+        // 3. OpenDesign Eco 对齐能力并保留 Eco 名称。
+        assert_eq!(converted["deepseek-v4.1-flash-eco"]["name"], "DeepSeek V4.1 Flash Eco");
+        assert_eq!(converted["deepseek-v4.1-flash-eco"]["variants"], converted["deepseek-v4.1-flash"]["variants"]);
+        assert_eq!(
+            converted["deepseek-v4.1-flash-eco"]["options"]["requiresReasoningContentOnAssistantMessages"],
+            true
+        );
+
+        // 4. 显式查询废弃别名时保留各自精确名称。
+        assert_eq!(converted["deepseek-v4-flash-vision-exp"]["name"], "DeepSeek V4 Flash Vision Exp");
+        assert_eq!(converted["deepseek-v4-flash"]["name"], "DeepSeek V4 Flash");
+
+        // 5. 精确渠道无名称时回退唯一消歧后的原厂名称。
+        assert_eq!(converted["nameless-1214"]["name"], "DeepSeek V4.1 Flash 1214");
+
+        // 6. 完整 canonical ID 查询同样走消歧，不被字典序更靠前的废弃条目抢占。
+        let (_, canon_name) = catalog_model_with_name(Some(&catalog), "deepseek/deepseek-v4.1-flash-1214").unwrap();
+        assert_eq!(canon_name, Some("DeepSeek V4.1 Flash 1214"));
+
+        // 7. 网关显式返回名称（含 name 为空白时回退有效 display_name）不被目录名称覆盖。
+        let explicit = convert(
+            &json!({
+                "data": [
+                    { "id": "deepseek-v4.1-flash-1214", "name": "Gateway Custom Label" },
+                    { "id": "deepseek-v4.1-flash", "name": "   ", "display_name": "Gateway Display Fallback" }
+                ]
+            }),
+            None,
+            Some(&catalog),
+            "opendesign",
+        );
+        assert_eq!(explicit["deepseek-v4.1-flash-1214"]["name"], "Gateway Custom Label");
+        assert_eq!(explicit["deepseek-v4.1-flash"]["name"], "Gateway Display Fallback");
+
+        // 8. 多原厂 provider 别名（如 zhipuai + zai）跨别名汇总消歧：主别名仅废弃关联时采用次别名唯一有效关联，不同有效键并列仍判定歧义。
+        let multi_alias = json!({
+            "zhipuai": { "models": {
+                "glm-old-alias": {
+                    "name": "GLM Old Deprecated",
+                    "status": "deprecated",
+                    "canonical_model_id": "zhipuai/glm-5.3-1201",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low"] }]
+                }
+            } },
+            "zai": { "models": {
+                "glm-current": {
+                    "name": "GLM-5.3",
+                    "canonical_model_id": "zhipuai/glm-5.3-1201",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low", "high", "max"] }]
+                }
+            } },
+            "reseller": { "models": {
+                "glm-5.3-1201": {
+                    "name": "GLM-5.3 1201",
+                    "canonical_model_id": "zhipuai/glm-5.3-1201",
+                    "reasoning": true
+                }
+            } }
+        });
+        let (multi_model, multi_name) = catalog_model_with_name(Some(&multi_alias), "glm-5.3-1201").unwrap();
+        assert_eq!(multi_name, Some("GLM-5.3 1201"));
+        assert_eq!(multi_model["reasoning_options"][0]["values"], json!(["low", "high", "max"]));
+        assert_eq!(
+            catalog_model_with_name(Some(&multi_alias), "zhipuai/glm-5.3-1201").unwrap().1,
+            Some("GLM-5.3")
+        );
+
+        let multi_conflict = json!({
+            "zhipuai": { "models": {
+                "glm-a": {
+                    "name": "GLM A",
+                    "canonical_model_id": "zhipuai/glm-5.3-1201",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low"] }]
+                }
+            } },
+            "zai": { "models": {
+                "glm-b": {
+                    "name": "GLM B",
+                    "canonical_model_id": "zhipuai/glm-5.3-1201",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["max"] }]
+                }
+            } }
+        });
+        assert!(catalog_model_with_name(Some(&multi_conflict), "zhipuai/glm-5.3-1201").is_none());
+
+        // 8. 多个未废弃原厂候选并列歧义时不盲取第一条，保留精确渠道记录。
+        let ambiguous = json!({
+            "deepseek": { "models": {
+                "alias-a": {
+                    "name": "Ambiguous Alias A",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low"] }]
+                },
+                "alias-b": {
+                    "name": "Ambiguous Alias B",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["max"] }]
+                }
+            } },
+            "reseller": { "models": {
+                "deepseek-v4.1-flash-1214": {
+                    "name": "Reseller Exact 1214",
+                    "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }]
+                }
+            } }
+        });
+        let (kept_model, kept_name) = catalog_model_with_name(Some(&ambiguous), "deepseek-v4.1-flash-1214").unwrap();
+        assert_eq!(kept_name, Some("Reseller Exact 1214"));
+        assert_eq!(kept_model["reasoning_options"][0]["values"], json!(["low", "high"]));
+        assert!(catalog_model_with_name(Some(&ambiguous), "deepseek/deepseek-v4.1-flash-1214").is_none());
     }
 
     #[test]
