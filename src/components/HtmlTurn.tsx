@@ -352,17 +352,18 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
           </Show>
         </button>
         <Show when={expanded()}>
-          <div class="ht-process-items"><HtmlItems items={items() ?? []} live={mobileThought() && live()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
+          <div class="ht-process-items"><HtmlItems items={items() ?? []} live={live()} autoOpenThought={mobileThought()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
         </Show>
       </div>
     </Show>;
   }}</For>;
 }
 
-function HtmlItems(props: DetailProps & { items: Item[]; live?: boolean }) {
+function HtmlItems(props: DetailProps & { items: Item[]; live?: boolean; autoOpenThought?: boolean }) {
   // Key by ID, with a separate accessor per row: a streaming sibling must not invalidate every tool icon.
   return <For each={props.items} keyed={item => item.id}>{item => <HtmlItem item={item()}
     active={!!props.live && item().type === "thought" && item().id === props.items.at(-1)?.id}
+    autoOpenThought={props.autoOpenThought}
     threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />}</For>;
 }
 
@@ -384,11 +385,11 @@ function systemNoticeKind(item: Item, text: string): "quota" | "notice" | undefi
   return undefined;
 }
 
-function HtmlItem(props: DetailProps & { item: Item; active: boolean }) {
+function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenThought?: boolean }) {
   const text = () => "text" in props.item ? props.item.text : "";
   const noticeKind = () => systemNoticeKind(props.item, text());
   const thoughtKey = () => `thought-${props.item.id}`;
-  const thoughtOpen = () => isExpanded(thoughtKey(), props.active, props.threadId);
+  const thoughtOpen = () => isExpanded(thoughtKey(), !!props.autoOpenThought && props.active, props.threadId);
   return <Switch>
     <Match when={props.item.type === "assistant" && !!text().trim() && text().trim() !== "None"}>
       <div class={["ht-assistant", { "ht-large-markdown": text().length > 32_768 }]} data-item-id={props.item.id}><Markdown text={text()} markFiles live={props.active} virtual /></div>

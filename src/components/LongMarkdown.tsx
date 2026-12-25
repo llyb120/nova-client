@@ -33,7 +33,7 @@ export function LongMarkdown(props: {
   let hasSelectionPin = false;
   let hasFocusPin = false;
   let markFiles = !!props.markFiles;
-  let anchor: { element: HTMLElement; offset: number } | undefined;
+  let anchor: { element: HTMLElement; offset: number; edge?: "top" | "bottom"; ratio?: number } | undefined;
   let bottom = false;
   let anchorScrollTop = 0;
   let scrollFrame = 0;
@@ -61,7 +61,9 @@ export function LongMarkdown(props: {
     anchorScrollTop = root.scrollTop;
     // Only the host origin is live: a parent can move this reply without resizing
     // its chunks. Block geometry stays pre-reflow until RO restores the anchor.
-    const top = root.getBoundingClientRect().top - host.getBoundingClientRect().top;
+    const rootRect = root.getBoundingClientRect();
+    const hostRect = host.getBoundingClientRect();
+    const top = rootRect.top - hostRect.top;
     const height = root.clientHeight, max = root.scrollHeight - height;
     bottom = max > 0 && max - anchorScrollTop <= 2;
     let lo = 0, hi = entries.length;
@@ -70,9 +72,21 @@ export function LongMarkdown(props: {
       if (entries[mid].offset + entries[mid].height <= top) lo = mid + 1;
       else hi = mid;
     }
-    const entry = entries[lo];
     anchor = undefined;
+    if (!entries.length) return;
+    if (lo >= entries.length) {
+      // Virtual Markdown completely above the viewport (e.g. expanded thought above conclusion):
+      // track its bottom edge so chunk mounts/resizes above keep the visible tail steady.
+      anchor = { element: host, offset: hostRect.bottom - rootRect.top, edge: "bottom" };
+      return;
+    }
+    const entry = entries[lo];
     if (!entry || entry.offset >= top + height) return;
+    if (!entry.mounted) {
+      const ratio = Math.max(0, Math.min(1, (top - entry.offset) / Math.max(1, entry.height)));
+      anchor = { element: entry.element, offset: entry.offset - top, ratio };
+      return;
+    }
     // Direct children are vertically ordered by md-seg's flex column layout.
     lo = 0; hi = entry.blocks.length;
     while (lo < hi) {
@@ -93,9 +107,18 @@ export function LongMarkdown(props: {
     // A parent jump/search may precede the browser's scroll event. Never undo it.
     if (Math.abs(root.scrollTop - anchorScrollTop) > 1) { rememberAnchor(); return; }
     const atBottom = bottom || (root.scrollHeight - root.clientHeight - root.scrollTop <= 2);
-    const anchorDelta = anchor?.element.isConnected
-      ? anchor.element.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset
-      : 0;
+    let anchorDelta = 0;
+    if (anchor?.element.isConnected) {
+      const rootTop = root.getBoundingClientRect().top;
+      const rect = anchor.element.getBoundingClientRect();
+      if (anchor.edge === "bottom") {
+        anchorDelta = rect.bottom - rootTop - anchor.offset;
+      } else if (anchor.ratio !== undefined) {
+        anchorDelta = rect.top - rootTop + anchor.ratio * rect.height;
+      } else {
+        anchorDelta = rect.top - rootTop - anchor.offset;
+      }
+    }
     if (atBottom || Math.abs(anchorDelta) > .5) {
       const event = new CustomEvent<MarkdownAnchorDetail>("markdown-anchor", {
         bubbles: true,
@@ -180,6 +203,7 @@ export function LongMarkdown(props: {
     markFiles = !!props.markFiles;
     model = next;
     const width = host.clientWidth || 700;
+    const inThought = !!host.closest(".ht-thought-body");
     const smallAppend = ready && append && model.chunks.length - entries.length <= 4;
     const atBottom = smallAppend && !!root && (root.scrollHeight - root.clientHeight - root.scrollTop <= 2);
     const rootTop = smallAppend && root ? root.getBoundingClientRect().top - host.getBoundingClientRect().top : 0;
@@ -193,8 +217,23 @@ export function LongMarkdown(props: {
         element.className = "md-seg";
         element.dataset.markdownChunk = String(i);
         // Only an estimate until first visible measurement. No hidden HTML parse/layout.
-        const lines = chunk.source.split("\n").reduce((n, line) => n + Math.max(1, Math.ceil(line.length * 8 / width)), 0);
-        const height = Math.max(24, lines * 20);
+        let height: number;
+        if (inThought) {
+          let estHeight = 0;
+          for (const line of chunk.source.split("\n")) {
+            const trimmed = line.trim();
+            if (!trimmed) { estHeight += 6; continue; }
+            if (/^(?:```|~~~)/.test(trimmed)) { estHeight += 14; continue; }
+            let wide = 0;
+            for (let c = 0; c < line.length; c++) if (line.charCodeAt(c) > 0x2e7f) wide++;
+            const lineWidth = wide * 13 + (line.length - wide) * 7;
+            estHeight += Math.max(1, Math.ceil(lineWidth / width)) * 20.8;
+          }
+          height = Math.max(24, Math.round(estHeight));
+        } else {
+          const lines = chunk.source.split("\n").reduce((n, line) => n + Math.max(1, Math.ceil(line.length * 8 / width)), 0);
+          height = Math.max(24, lines * 20);
+        }
         element.style.height = `${height}px`;
         // 流式追加的新分块若已落在底部或视口缓冲带内，直接标 near=true 同帧挂载真实 DOM，
         // 避免先以高估占位撑大总高再等下一帧 IO 挂入实测后回弹抽搐。

@@ -192,7 +192,12 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     if (bottomViewportCss > 0) {
       const physTarget = Math.floor((sh - bottomViewportCss) * dpr + 0.1) / dpr;
       if (Math.abs(physTarget - max) <= 2) {
-        if (physTarget > before + 0.01) host.scrollTop = physTarget;
+        if (
+          physTarget > before + 0.01 ||
+          ((sh < lastScrollHeight || ch > lastClientHeight) && before > physTarget + 0.01)
+        ) {
+          host.scrollTop = physTarget;
+        }
       } else {
         bottomViewportCss = -1;
         if (before < sh) host.scrollTop = sh;
@@ -365,7 +370,9 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     lastUserDirection = 1;
     const prevTop = readingAnchor && !readingAnchor.explicit ? Math.min(lastTop, readingAnchor.top) : lastTop;
     if (readingAnchor && !readingAnchor.explicit) readingAnchor = null;
-    setKeepBottom(resolveUserScrollStick(prevTop, top, max, keepBottom));
+    const nextKeep = resolveUserScrollStick(prevTop, top, max, keepBottom);
+    if (nextKeep && !keepBottom) bottomDirty = false;
+    setKeepBottom(nextKeep);
     lastTop = top;
     lastScrollHeight = sh;
     lastClientHeight = ch;
@@ -1018,11 +1025,12 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       const sh = host.scrollHeight, ch = host.clientHeight;
       const max = Math.max(0, sh - ch);
       if (max - host.scrollTop <= 2) {
+        bottomDirty = false;
         setKeepBottom(true);
         lastTop = lastReportedTop = host.scrollTop;
         props.onScroll?.(host.scrollTop, max, false);
         props.onScroll?.(host.scrollTop, max, true);
-        schedule();
+        if (unmeasured.size || measurements.size || match) schedule();
       }
     };
     // Keep free-browsing wheel passive so compositor fast-path scrolling never blocks on

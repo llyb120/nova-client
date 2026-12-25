@@ -177,6 +177,57 @@ window.__jitter = {
     const hr = host.getBoundingClientRect();
     return { x: Math.round(hr.left + hr.width / 2), y: Math.round(hr.top + hr.height / 2) };
   },
+  mountExpandedThoughtTurn({ tid = 't9-thought', paragraphs = 20, live = true, withConclusion = false, preExpand = true } = {}) {
+    const mkThought = (n) => Array.from({ length: n }, (_, i) =>
+      '思考步骤 ' + (i + 1) + '：排查 src/components/HtmlTranscript.tsx 与 src/components/HtmlTurn.tsx 在思考过程展开时滚到底部的高度与锚点稳定性。'.repeat(2)
+      + (i % 3 === 1 ? '\\n\\n\\x60\\x60\\x60ts\\nconst check = (top: number, max: number) => max - top <= 2;\\n\\x60\\x60\\x60' : '')
+    ).join('\\n\\n');
+    const gs = mkGroups(9);
+    const body = [
+      { type: 'thought', id: 91001, ts: 5000, text: mkThought(paragraphs) },
+      { type: 'tool', id: 91002, ts: 5000, toolCallId: 'tc-91002', title: 'Read src/components/HtmlTurn.tsx', kind: 'read', status: 'completed', content: [], locations: [{ path: 'src/components/HtmlTurn.tsx' }] },
+    ];
+    if (!live || withConclusion) {
+      body.push({
+        type: 'assistant',
+        id: 91003,
+        ts: 5000,
+        text: '思考展开后的最终结论。\\n\\n' + ('结论正文段落用于验证超长思考块下方的视口锚定稳定性。'.repeat(12) + '\\n\\n').repeat(6),
+      });
+    }
+    gs.push({
+      user: { type: 'user', id: 91000, ts: 5000, text: '测试思考过程展开滚底' },
+      body,
+      turn: live ? undefined : { type: 'turn', id: 91004, ts: 5000, durationMs: 2800, totalTokens: 2100, outputTokens: 700, stopReason: 'end_turn' },
+    });
+    const exp = preExpand
+      ? (live
+          ? { 'process-91001': true, 'thought-91001': true }
+          : { 'turn-91004': true, 'process-91001': true, 'thought-91001': true })
+      : {};
+    setState(s => {
+      const existing = s.threads.filter(t => t.id !== tid);
+      s.threads = [...existing, { id: tid, title: 'Thought Expand Test', cwd: 'D:/code', agentKind: 'lyra', model: 'gpt-5', updatedAt: Date.now() }];
+      s.currentId = tid;
+      s.expanded = exp;
+    });
+    setMode('chat');
+    setRunning(live);
+    setStick(true);
+    setThreadId(tid);
+    setGroups(gs);
+  },
+  appendLastThoughtDelta(extra) {
+    setGroups(prev => {
+      const next = prev.slice();
+      const last = next[next.length - 1];
+      const body = last.body.slice();
+      const idx = body.findIndex(item => item.type === 'thought');
+      if (idx >= 0) body[idx] = { ...body[idx], text: body[idx].text + extra };
+      next[next.length - 1] = { ...last, body };
+      return next;
+    });
+  },
   mountRealTerminalSession(tid = 't8-real-cli') {
     saveThreadPipState(tid, 'minimized', 'pip');
     window.__mockAgyTurns = Array.from({ length: 18 }, (_, i) => ({
@@ -1465,6 +1516,108 @@ try {
   assert.equal(step4FreeAgain.stats.stick, false, '2nd upward wheel must detach stick');
   assert.equal(step4FreeAgain.wheel?.cancelable, false, 'Free browsing after 2nd detach must have zero leaked blocking wheel listener (cancelable === false)');
 
+  // 14. Expanded thought process bottom scroll stability (both live streaming <32KB with file refs
+  //     and >32KB LongMarkdown expanded thought above conclusion):
+  // (14a) Desktop live streaming with expanded thought + file references: wheeling down from scrolled-up
+  //       position into bottom and continuing to wheel at bottom must have zero scrollTop reversals.
+  await page.evaluate(() => {
+    window.__jitter.mountExpandedThoughtTurn({ tid: 't9-live-thought', paragraphs: 18, live: true, preExpand: true });
+    window.__jitter.scrollToBottom();
+  });
+  await page.waitForTimeout(90);
+  await settle();
+  const cThought = await page.evaluate(() => window.__jitter.hostCenter());
+  await page.mouse.move(cThought.x, cThought.y);
+  await page.mouse.wheel(0, -260);
+  await settle();
+  const beforeThoughtWheel = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(beforeThoughtWheel.stick, false, 'Upward wheel on expanded live thought must detach stick');
+  await page.evaluate(() => {
+    let step = 0, lastAt = 0;
+    window.__installWheelProbe((now) => {
+      if (now - lastAt < 32) return;
+      lastAt = now;
+      step++;
+      window.__jitter.appendLastThoughtDelta(
+        step % 2 === 0
+          ? `\n\n新增思考步骤 ${step}：核查 src/components/HtmlTurn.tsx 展开态流式渲染与行高稳定。`
+          : ` 补充推理词元 ${step}，持续增长底部高度。`,
+      );
+    });
+  });
+  for (let i = 0; i < 22; i++) {
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(24);
+  }
+  await page.waitForTimeout(140);
+  const liveThoughtOut = await page.evaluate(() => window.__stopWheelProbe());
+  await settle();
+  for (let i = 1; i < liveThoughtOut.frames.length; i++) {
+    assert.ok(
+      liveThoughtOut.frames[i].top >= liveThoughtOut.frames[i - 1].top - 0.5,
+      `Live expanded thought downward wheel reversed scrollTop: ${liveThoughtOut.frames[i - 1].top} -> ${liveThoughtOut.frames[i].top}`,
+    );
+  }
+  const pinnedThoughtFrames = liveThoughtOut.frames.filter(f => f.stick && f.isAtBottom);
+  assert.ok(pinnedThoughtFrames.length > 0, 'Downward wheel on live expanded thought must reach and re-engage bottom');
+  assertPinnedRowBottomStable(pinnedThoughtFrames, 'Live expanded thought pinned bottom frames');
+  assert.equal(liveThoughtOut.finalStats.stick, true, 'Live expanded thought downward wheel must end stuck');
+  assert.equal(liveThoughtOut.finalStats.isAtBottom, true, 'Live expanded thought downward wheel must end at bottom');
+
+  // (14b) Finished >32KB LongMarkdown thought expanded at top of turn (with conclusion below it),
+  //       scrolled/dragged near bottom (max - 700) then wheeled down into bottom: zero backward yanks.
+  await page.evaluate(() => {
+    window.__jitter.mountExpandedThoughtTurn({ tid: 't10-long-thought', paragraphs: 300, live: false, withConclusion: true, preExpand: false });
+    window.__jitter.scrollToBottom();
+  });
+  await settle();
+  await page.mouse.wheel(0, -600);
+  await settle();
+  await page.locator('.ht-turn-fold').last().click();
+  await settle();
+  const procFold14 = page.locator('.ht-process-fold').last();
+  if ((await procFold14.getAttribute('aria-expanded')) === 'false') { await procFold14.click(); await settle(); }
+  const thoughtFold14 = page.locator('.ht-thought-fold').last();
+  if ((await thoughtFold14.getAttribute('aria-expanded')) === 'false') { await thoughtFold14.click(); await settle(); }
+  const hasLongThoughtVirtual = await page.evaluate(() => document.querySelectorAll('.ht-thought-body [data-markdown-virtual]').length);
+  assert.equal(hasLongThoughtVirtual, 1, 'Expected >32KB expanded thought to mount LongMarkdown');
+  await page.mouse.move(cThought.x, cThought.y);
+  await page.evaluate(() => {
+    window.__installWheelProbe();
+    const host = document.querySelector('.html-transcript');
+    const max = Math.max(0, host.scrollHeight - host.clientHeight);
+    host.scrollTop = Math.max(0, max - 700);
+    host.dispatchEvent(new Event('scroll'));
+  });
+  for (let i = 0; i < 14; i++) {
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(26);
+  }
+  await settle();
+  const longThoughtOut = await page.evaluate(() => window.__stopWheelProbe());
+  for (let i = 1; i < longThoughtOut.frames.length; i++) {
+    const a = longThoughtOut.frames[i - 1], b = longThoughtOut.frames[i];
+    if (b.max >= a.max) {
+      assert.ok(
+        b.top >= a.top - 0.5,
+        `Expanded >32KB thought downward wheel near bottom reversed scrollTop without shrink: ${a.top} -> ${b.top}`,
+      );
+    }
+    const gapA = a.max - a.top, gapB = b.max - b.top;
+    assert.ok(
+      gapB <= gapA + 1,
+      `Expanded >32KB thought downward wheel bounced away from bottom (gap ${gapA} -> ${gapB})`,
+    );
+    if (a.rowBottomRel !== null && b.rowBottomRel !== null) {
+      assert.ok(
+        b.rowBottomRel <= a.rowBottomRel + 1,
+        `Expanded >32KB thought downward wheel bounced visual row downward (${a.rowBottomRel} -> ${b.rowBottomRel})`,
+      );
+    }
+  }
+  assert.equal(longThoughtOut.finalStats.stick, true, 'Expanded >32KB thought downward wheel must re-engage stick');
+  assert.equal(longThoughtOut.finalStats.isAtBottom, true, 'Expanded >32KB thought downward wheel must land at bottom');
+
   // (13h) Real mounted TerminalSessionView end-to-end:
   //       - Trusted downward wheel at bottom while `terminal:agy-turns` streams stays pinned without reversals or rowBottomRel bounce.
   //       - Upward wheel detaches reading position, and AUTOMATIC queue delivery (`dispatchTerminalQueuedPrompt(..., { auto: true })`)
@@ -1588,8 +1741,84 @@ try {
   );
   assert.equal(afterExplicitUserSend.isAtBottom, true, 'Explicit user prompt submission in TerminalSessionView must return to bottom');
 
+  // (14c) Real TerminalSessionView with expanded CLI thought process streaming + downward wheel to bottom:
+  await page.evaluate(() => {
+    window.__jitter.setRealCliRunning(true);
+    window.__jitter.emitRealCliTurns(turns => {
+      turns.push({
+        index: turns.length,
+        prompt: '用户主动按回车发送的新消息',
+        promptTimestamp: Date.now(),
+        response: '',
+        processItems: [
+          {
+            id: 'cli-th-1',
+            stepIndex: 0,
+            itemType: 'thought',
+            title: Array.from({ length: 16 }, (_, k) => `CLI 世界线思考步骤 ${k + 1}：检查 src/components/HtmlTranscript.tsx 展开思考流式吸底。`.repeat(2)).join('\n\n'),
+          },
+        ],
+        asks: [],
+      });
+    });
+  });
+  await page.waitForTimeout(100);
+  await settle();
+  await page.mouse.wheel(0, -180);
+  await settle();
+  const cliProcFold = page.locator('.ht-process-fold').last();
+  if ((await cliProcFold.getAttribute('aria-expanded')) === 'false') { await cliProcFold.click(); await settle(); }
+  const cliThoughtFold = page.locator('.ht-thought-fold').last();
+  if ((await cliThoughtFold.getAttribute('aria-expanded')) === 'false') { await cliThoughtFold.click(); await settle(); }
+  await page.mouse.move(c3.x, c3.y);
+  await page.mouse.wheel(0, -240);
+  await settle();
+  await page.evaluate(() => {
+    let step = 0, lastAt = 0;
+    window.__cliThoughtFrames = [];
+    window.__cliThoughtSampling = true;
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => {
+      if (!window.__cliThoughtSampling) return;
+      window.__cliThoughtFrames.push(window.__jitter.realCliStats());
+      const now = performance.now();
+      if (now - lastAt >= 32) {
+        lastAt = now;
+        step++;
+        window.__jitter.emitRealCliTurns(turns => {
+          const last = turns[turns.length - 1];
+          const th = last.processItems.find(p => p.itemType === 'thought');
+          if (th) th.title += `\n\n新增 CLI 思考推理 ${step}：验证 src/components/HtmlTurn.tsx 展开态无回退抽搐。`;
+        });
+      }
+    };
+    const tick = () => {
+      if (!window.__cliThoughtSampling) return;
+      ch.port2.postMessage(0);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  for (let i = 0; i < 20; i++) {
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(24);
+  }
+  await page.waitForTimeout(140);
+  const cliThoughtOut = await page.evaluate(() => {
+    window.__cliThoughtSampling = false;
+    return { frames: window.__cliThoughtFrames, final: window.__jitter.realCliStats() };
+  });
+  await settle();
+  for (let i = 1; i < cliThoughtOut.frames.length; i++) {
+    assert.ok(
+      cliThoughtOut.frames[i].top >= cliThoughtOut.frames[i - 1].top - 0.5,
+      `Real TerminalSessionView expanded thought downward wheel reversed scrollTop: ${cliThoughtOut.frames[i - 1].top} -> ${cliThoughtOut.frames[i].top}`,
+    );
+  }
+  assert.equal(cliThoughtOut.final.isAtBottom, true, 'Real TerminalSessionView expanded thought downward wheel must land at bottom');
+
   assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
-  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity, zero RO loops, zero bottom bounce, upward-scroll detach lock, Lyra/CLI trusted bottom downward wheel & nested scroll passthrough)');
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming, compositor downward wheel scroll, switch downward wheel stability, CLI slot identity, zero RO loops, zero bottom bounce, upward-scroll detach lock, Lyra/CLI trusted bottom downward wheel, nested scroll passthrough & expanded thought bottom stability)');
 } finally {
   await browser.close();
   server.close();
