@@ -11,6 +11,8 @@ import { forbidsDelegation } from "./quickTurn.ts";
 import { replyText, workReply, workSummary } from "./workReply.ts";
 export { workSummary } from "./workReply.ts";
 import { followUpOnly, isProgressQuestion, type RouteChoice, type RoutingContext } from "./routing.ts";
+import { isMutatingNovaControlItem, isReadOnlyToolItem, novaControlAction, type ToolItemLike } from "./executorInference.ts";
+import { isRetryableBotError } from "./retry.ts";
 export { sensitive, publicText } from "./privacy.ts";
 export { remember, forget } from "./memory.ts";
 
@@ -848,8 +850,17 @@ export function shouldTrackChatFollowUp(params: {
   privateContext?: boolean;
   statusOnly?: boolean;
   hasHistoryMatches?: boolean;
+  handledByControl?: boolean;
 }): boolean {
-  if (params.preference || params.privateContext || params.statusOnly || params.hasHistoryMatches) return false;
+  if (
+    params.preference
+    || params.privateContext
+    || params.statusOnly
+    || params.hasHistoryMatches
+    || params.handledByControl
+  ) {
+    return false;
+  }
   const text = cleanFollowUpInput(params.input);
   if (!text) return false;
   if (
@@ -1352,4 +1363,301 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
     });
     finish(bot, task, phase, replyText(result, check, details.risk));
   }
+}
+
+export type HistoryHit = { id: string; title: string; snippet: string };
+
+export type BrainReply =
+  | string
+  | (NativeHandoff & { historyTexts?: string[] })
+  | { quickAnswer: string; historyMatches?: HistoryHit[] }
+  | { answer: string; historyMatches?: HistoryHit[]; controlCompleted?: boolean; controlWritten?: boolean }
+  | { history: string }
+  | { question: string; options: string[]; title?: string; matterId?: string };
+
+export type ParsedBrainTurnOutcome =
+  | { kind: "incomplete" }
+  | { kind: "reply"; reply: BrainReply }
+  | { kind: "error"; error: Error; fatal: boolean };
+
+export type BrainControlProgress = {
+  completedWrite?: ToolItemLike;
+  uncertainWrite: boolean;
+};
+
+function clipText(raw: unknown, max: number): string {
+  if (typeof raw !== "string") return "";
+  return publicText(raw).replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function parseControlRawOutput(item: ToolItemLike): Record<string, unknown> | undefined {
+  const raw = item.rawOutput;
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.ok === "boolean") return obj;
+  if (obj.details && typeof obj.details === "object" && !Array.isArray(obj.details)) {
+    return obj.details as Record<string, unknown>;
+  }
+  const content = obj.content;
+  if (Array.isArray(content)) {
+    const text = content
+      .map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : ""))
+      .join("\n")
+      .trim();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+  }
+  return undefined;
+}
+
+export function summarizeCompletedControlWrite(item: ToolItemLike): string {
+  const act = novaControlAction(item) ?? "";
+  const out = parseControlRawOutput(item);
+  const inputObj = item.rawInput && typeof item.rawInput === "object" && !Array.isArray(item.rawInput)
+    ? item.rawInput as Record<string, unknown>
+    : undefined;
+  if (act === "settings_update") {
+    const sceneLabel = clipText(out?.sceneLabel, 24);
+    const primaryModel = clipText(out?.primaryModel, 100);
+    if (sceneLabel && primaryModel) {
+      return out?.changed === false
+        ? `Nova 的「${sceneLabel}」场景主模型已是 ${primaryModel}，无需重复修改。`
+        : `已将 Nova 的「${sceneLabel}」场景主模型更新为 ${primaryModel}（设置已保存生效）。`;
+    }
+    if (out?.preferences && typeof out.preferences === "object") {
+      return out?.changed === false
+        ? "Nova 客户端偏好已是目标值，无需重复修改。"
+        : "已更新 Nova 客户端偏好设置（设置已保存生效）。";
+    }
+    return "已完成 Nova 设置更新（设置已保存生效）。";
+  }
+  const scopeLabel = act.startsWith("team_") ? "团队" : "个人";
+  const name = clipText(out?.name ?? inputObj?.name, 64);
+  if (act === "skill_delete" || act === "team_skill_delete") {
+    return `已删除${scopeLabel} Skill${name ? `「${name}」` : ""}。`;
+  }
+  if (act === "skill_save" || act === "team_skill_save") {
+    return `已保存${scopeLabel} Skill${name ? `「${name}」` : ""}。`;
+  }
+  return "已完成 Nova 自操作（修改已生效）。";
+}
+
+function isLocalControlValidationFailure(item: ToolItemLike): boolean {
+  const out = parseControlRawOutput(item);
+  const contentList = Array.isArray(item.content) ? item.content : [];
+  const text = [
+    ...contentList.map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")),
+    typeof out?.error === "string" ? out.error : "",
+  ].join("\n").trim();
+  if (!text) return false;
+  return /^(?:nova_control |Bot 不能从本地路径|保存 skill 需要|skill 名称|files |Nova 运行时尚未就绪)/.test(text);
+}
+
+export function inspectBrainControlProgress(items?: readonly Item[]): BrainControlProgress {
+  let completedWrite: ToolItemLike | undefined;
+  let uncertainWrite = false;
+  for (const item of items ?? []) {
+    if (item.type !== "tool") continue;
+    if (!isMutatingNovaControlItem(item)) continue;
+    if (item.status === "completed") {
+      completedWrite = item;
+    } else if (item.status === "failed") {
+      const act = novaControlAction(item) ?? "";
+      if ((act === "team_skill_save" || act === "team_skill_delete") && !isLocalControlValidationFailure(item)) {
+        uncertainWrite = true;
+      }
+    } else {
+      uncertainWrite = true;
+    }
+  }
+  return { completedWrite, uncertainWrite };
+}
+
+export function mergeObservedControlProgress(
+  target: BrainControlProgress,
+  items?: readonly Item[],
+): BrainControlProgress {
+  const current = inspectBrainControlProgress(items);
+  if (current.completedWrite) {
+    target.completedWrite = current.completedWrite;
+    target.uncertainWrite = false;
+  } else if (current.uncertainWrite && !target.completedWrite) {
+    target.uncertainWrite = true;
+  }
+  return target;
+}
+
+export function extractHistoryMatchesFromTools(tools: readonly Extract<Item, { type: "tool" }>[]): HistoryHit[] {
+  const seen = new Set<string>();
+  const out: HistoryHit[] = [];
+  for (const t of tools) {
+    if (t.kind !== "bot_history" || t.status !== "completed") continue;
+    const raw = (t as unknown as { rawOutput?: unknown }).rawOutput;
+    if (!raw || typeof raw !== "object") continue;
+    const content = (raw as { content?: unknown }).content;
+    const text = Array.isArray(content)
+      ? content.map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("\n")
+      : "";
+    if (!text.trim()) continue;
+    try {
+      const parsed = JSON.parse(text) as { matches?: Array<{ id?: unknown; title?: unknown; snippet?: unknown }> };
+      if (!Array.isArray(parsed.matches)) continue;
+      for (const m of parsed.matches) {
+        if (typeof m?.id !== "string" || !m.id || seen.has(m.id)) continue;
+        seen.add(m.id);
+        out.push({
+          id: m.id,
+          title: typeof m.title === "string" && m.title.trim() ? clipText(m.title, 100) : "未命名会话",
+          snippet: typeof m.snippet === "string" ? clipText(m.snippet, 180) : "",
+        });
+        if (out.length >= 6) return out;
+      }
+    } catch { /* ignore malformed tool output */ }
+  }
+  return out;
+}
+
+export function extractQueryTextsFromTools(tools: readonly Extract<Item, { type: "tool" }>[]): string[] {
+  const out: string[] = [];
+  for (const t of tools) {
+    if ((t.kind !== "bot_history" && t.kind !== "bot_read_session") || t.status !== "completed") continue;
+    const raw = (t as unknown as { rawOutput?: unknown }).rawOutput;
+    if (!raw || typeof raw !== "object") continue;
+    const content = (raw as { content?: unknown }).content;
+    const text = Array.isArray(content)
+      ? content.map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("\n")
+      : "";
+    if (text.trim()) out.push(text.slice(0, 4000));
+  }
+  return out;
+}
+
+export function parseBrainTurnItems(
+  fresh: Item[],
+  hasPendingPerm: boolean,
+  options?: { allowWriteReceiptOnAbort?: boolean },
+): ParsedBrainTurnOutcome {
+  const turnIndex = fresh.findIndex(item => item.type === "turn");
+  if (turnIndex < 0) return { kind: "incomplete" };
+  const turn = fresh[turnIndex];
+  const slice = fresh.slice(0, turnIndex);
+  const toolItems = slice.filter((item): item is Extract<typeof item, { type: "tool" }> => item.type === "tool");
+  const errItem = [...slice].reverse().find(item => item.type === "system" && item.level === "error");
+  const completedControl = toolItems.filter(t => novaControlAction(t) !== undefined && t.status === "completed");
+  const completedControlWrite = completedControl.findLast(t => isMutatingNovaControlItem(t));
+
+  if (turn.type === "turn" && /^(cancelled|force_cancelled|aborted)$/.test(turn.stopReason ?? "")) {
+    if (options?.allowWriteReceiptOnAbort && completedControlWrite) {
+      return {
+        kind: "reply",
+        reply: {
+          answer: summarizeCompletedControlWrite(completedControlWrite),
+          controlCompleted: true,
+          controlWritten: true,
+        },
+      };
+    }
+    return { kind: "error", error: Error("对话已停止"), fatal: true };
+  }
+  if (turn.type === "turn" && (turn.stopReason === "needs_confirmation" || hasPendingPerm)) {
+    return { kind: "error", error: Error("这轮仍需在原会话确认，未派发工作"), fatal: true };
+  }
+  if (turn.type === "turn" && turn.stopReason === "bot_handoff") {
+    // Only the host-validated, isolated native call can carry a packet.
+    const call = toolItems.findLast(item => ["bot_dispatch", "bot_ask", "bot_history"].includes(item.kind || "") &&
+      item.status === "completed" && item.id < turn.id);
+    const packet = call?.rawInput;
+    if (!packet || typeof packet !== "object" || Array.isArray(packet)) {
+      return { kind: "error", error: Error("没有收到完整的工作请求"), fatal: false };
+    }
+    // A brain that has already taken an action must not repeat it in another session.
+    if (toolItems.some(item => item.id < turn.id && item !== call && item.status !== "failed" && !isReadOnlyToolItem(item))) {
+      return { kind: "error", error: Error("本轮已有操作，未在其他会话重复执行"), fatal: true };
+    }
+    const fields = packet as Record<string, unknown>;
+    if (call?.kind === "bot_ask" && typeof fields.question === "string") {
+      return {
+        kind: "reply",
+        reply: {
+          question: publicText(fields.question),
+          options: Array.isArray(fields.options) ? fields.options.filter((x): x is string => typeof x === "string") : [],
+          title: typeof fields.title === "string" ? publicText(fields.title).trim().slice(0, 80) : undefined,
+          matterId: typeof fields.matter_id === "string" ? fields.matter_id.trim().slice(0, 120) : undefined,
+        },
+      };
+    }
+    if (call?.kind === "bot_history" && typeof fields.query === "string") {
+      return { kind: "reply", reply: { history: fields.query.trim() } };
+    }
+    if (call?.kind !== "bot_dispatch") {
+      return { kind: "error", error: Error("收到的请求不完整"), fatal: false };
+    }
+    const historyTexts = extractQueryTextsFromTools(toolItems.filter(t => t.id < turn.id));
+    return {
+      kind: "reply",
+      reply: { handoff: true, packet: fields, ...(historyTexts.length ? { historyTexts } : {}) },
+    };
+  }
+  const answer = finalBrainText(slice);
+  const extractedHistory = extractHistoryMatchesFromTools(toolItems.filter(t => t.id < turn.id));
+  if (turn.type === "turn" && turn.stopReason === "error") {
+    if (completedControlWrite) {
+      return {
+        kind: "reply",
+        reply: {
+          answer: summarizeCompletedControlWrite(completedControlWrite),
+          ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}),
+          controlCompleted: true,
+          controlWritten: true,
+        },
+      };
+    }
+    if (errItem && errItem.type === "system") {
+      return { kind: "error", error: Error(errItem.text), fatal: !isRetryableBotError(errItem.text) };
+    }
+    return { kind: "error", error: Error("Bot 执行出错，请稍后重试"), fatal: false };
+  }
+  if (answer) {
+    if (turn.type === "turn" && turn.stopReason === "bot_quick_answer") {
+      return {
+        kind: "reply",
+        reply: { quickAnswer: answer, ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}) },
+      };
+    }
+    if (extractedHistory.length || completedControl.length) {
+      return {
+        kind: "reply",
+        reply: {
+          answer,
+          ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}),
+          ...(completedControl.length ? { controlCompleted: true } : {}),
+          ...(completedControlWrite ? { controlWritten: true } : {}),
+        },
+      };
+    }
+    return { kind: "reply", reply: answer };
+  }
+  if (completedControlWrite) {
+    return {
+      kind: "reply",
+      reply: {
+        answer: summarizeCompletedControlWrite(completedControlWrite),
+        ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}),
+        controlCompleted: true,
+        controlWritten: true,
+      },
+    };
+  }
+  if (errItem && errItem.type === "system") {
+    return { kind: "error", error: Error(errItem.text), fatal: !isRetryableBotError(errItem.text) };
+  }
+  return { kind: "error", error: Error("Bot 未返回可用的回答"), fatal: false };
 }

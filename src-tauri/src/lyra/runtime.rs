@@ -1453,6 +1453,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
             "query_history" => "bot_history",
             "read_session" => "bot_read_session",
             "ask_user" => "bot_ask",
+            "nova_control" => "nova_control",
             "read" | "load_skill" | "file_info" | "list_directory" | "git_head" => "read",
             "edit" | "write" => "edit",
             "grep" | "find" | "ls" | "glob" => "search",

@@ -1623,6 +1623,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             .then(|| if s.bot_work { s.model.clone() } else { output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()) });
         let mut tool_rounds: usize = 0;
         let mut brain_calls = 0;
+        let mut brain_control_used = false;
+        let mut brain_control_written = false;
+        let mut brain_control_uncertain = false;
         let mut ctf_shell_read_nudged = false;
         let mut stuck_detector = StuckLoopDetector::default();
         loop {
@@ -2137,18 +2140,95 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 return TurnOutcome::default();
             }
             if brain {
-                // Bot brain ONLY allows read-only history/session queries and
-                // terminal handoff actions (`delegate_work` / `ask_user`).
-                // Never fall through to filesystem, shell, MCP, or edit tools.
+                // Bot brain ONLY allows explicit Nova self-control (`nova_control`),
+                // read-only history/session queries, and terminal handoff actions
+                // (`delegate_work` / `ask_user`). Never fall through to filesystem,
+                // shell, MCP, or workspace edit tools.
                 speculative.abort_all();
+                let has_nova_control = calls
+                    .iter()
+                    .any(|(_, name, _)| name == crate::nova_control::TOOL_NAME);
+                if has_nova_control {
+                    brain_calls += 1;
+                    if calls.len() != 1 {
+                        s.history.close_pending_calls(
+                            "nova_control 必须单独调用，不能与 delegate_work 或其他工具同轮并发。",
+                        );
+                        continue;
+                    }
+                    if brain_calls > 4 {
+                        s.history.close_pending_calls(
+                            "本轮工具调用次数已达上限，请直接依据已有结果回答用户。",
+                        );
+                        continue;
+                    }
+                    let (id, name, args) = &calls[0];
+                    let is_mutating = crate::nova_control::is_mutating_action(args);
+                    if brain_control_written {
+                        s.history.close_pending_calls(
+                            "本轮已完成 Nova 设置或 Skill 变更，请直接依据已有工具结果回复用户，不要重复操作。",
+                        );
+                        continue;
+                    }
+                    if brain_control_uncertain && !crate::nova_control::is_read_only_action(args) {
+                        s.history.close_pending_calls(
+                            "本轮团队 Skill 变更结果未确认，不能自动重发写入；请直接向用户说明情况。",
+                        );
+                        continue;
+                    }
+                    if s.cancelled.load(Ordering::SeqCst) {
+                        return s.cancel();
+                    }
+                    brain_control_used = true;
+                    on_event(TurnEvent::ToolStart {
+                        id: id.clone(),
+                        name: name.clone(),
+                        args: args.clone(),
+                    });
+                    let outcome = match crate::nova_control::execute_bot_tool(
+                        &s.cwd,
+                        args,
+                        s.bot_app.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(value) => {
+                            if is_mutating {
+                                brain_control_written = true;
+                            }
+                            ToolOutcome::text(value.to_string()).with_details(value)
+                        }
+                        Err(error) => {
+                            if crate::nova_control::is_uncertain_network_write(args, &error) {
+                                brain_control_uncertain = true;
+                            }
+                            ToolOutcome::error(error)
+                        }
+                    };
+                    s.history.record(finish(id, name, outcome, on_event));
+                    continue;
+                }
                 let is_handoff = calls.len() == 1 && crate::bot_probe::is_handoff_action(&calls[0].1);
-                if !is_handoff {
+                if is_handoff {
+                    if brain_control_written {
+                        s.history.close_pending_calls(
+                            "本轮已完成 Nova 设置或 Skill 变更，请直接依据工具结果回复用户，不要再派单或追加提问。",
+                        );
+                        continue;
+                    }
+                    if calls[0].1 == "delegate_work" && brain_control_used {
+                        s.history.close_pending_calls(
+                            "本轮正在处理 Nova 客户端自操作（nova_control），不能转派为代码工作会话；若操作失败或存在候选歧义，请如实向用户说明原因或用 ask_user 询问。",
+                        );
+                        continue;
+                    }
+                } else {
                     let all_queries = !calls.is_empty()
                         && calls.iter().all(|(_, name, _)| crate::bot_probe::is_read_query(name));
                     brain_calls += 1;
                     if !all_queries {
                         s.history.close_pending_calls(
-                            "Bot 仅支持查询历史会话（query_history / read_session）、提问（ask_user）和派单（delegate_work），不能直接读写文件或执行命令；实际工作请单独调用 delegate_work 交给独立工作会话处理。",
+                            "Bot 仅支持操作授权的 Nova 设置与 Skill（nova_control）、查询历史会话（query_history / read_session）、提问（ask_user）和派单（delegate_work），不能直接读写项目文件或执行命令；项目工作请单独调用 delegate_work 交给独立工作会话处理。",
                         );
                         continue;
                     }
@@ -5182,6 +5262,193 @@ pub(crate) mod tests {
         let reqs = requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         assert!(reqs[1].contains("已自动转为独立后台工作会话"));
+    }
+
+    #[tokio::test]
+    async fn bot_brain_executes_nova_control_directly_and_enforces_mutual_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join(".nova-test-config");
+        std::fs::create_dir_all(cfg_dir.join("alkaid")).unwrap();
+        let lyra_cfg = json!({
+            "model": "梦嘉/deepseek-v4.1-flash",
+            "provider": {
+                "梦嘉": {
+                    "name": "梦嘉",
+                    "api": "openai-completions",
+                    "options": { "baseURL": "https://api.example.com/v1", "apiKey": "sk-test" },
+                    "models": {
+                        "deepseek-v4.1-flash": {
+                            "name": "DeepSeek V4.1 Flash",
+                            "modalities": { "input": ["text"] }
+                        },
+                        "kimi-k3.2-flash": {
+                            "name": "Kimi K3.2 Flash",
+                            "modalities": { "input": ["text", "image"] },
+                            "variants": {
+                                "low": { "reasoningEffort": "low" },
+                                "high": { "reasoningEffort": "high" }
+                            }
+                        },
+                        "vision-pro": {
+                            "name": "Vision Pro",
+                            "modalities": { "input": ["text", "image"] }
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(cfg_dir.join("alkaid/config.jsonc"), lyra_cfg.to_string()).unwrap();
+
+        let mut initial_settings = crate::settings::Settings::default();
+        initial_settings.scene_models.lightweight = vec![
+            crate::settings::ModelTarget {
+                agent_kind: "lyra".into(),
+                model: "梦嘉/deepseek-v4.1-flash".into(),
+            },
+            crate::settings::ModelTarget {
+                agent_kind: "lyra".into(),
+                model: "梦嘉/vision-pro".into(),
+            },
+        ];
+        initial_settings.try_save(&cfg_dir).unwrap();
+
+        let next_id = std::sync::atomic::AtomicUsize::new(1);
+        let call = |name: &str, args: Value| {
+            let cid = format!("tc-{}", next_id.fetch_add(1, Ordering::Relaxed));
+            Some(vec![json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":cid,"function":{"name":name,"arguments":args.to_string()}}
+            ]},"finish_reason":"tool_calls"}]})])
+        };
+        let multi_call = |items: Vec<(&str, Value)>| {
+            let tc: Vec<Value> = items
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (name, args))| {
+                    json!({"index":idx,"id":format!("c-{idx}"),"function":{"name":name,"arguments":args.to_string()}})
+                })
+                .collect();
+            Some(vec![json!({"choices":[{"delta":{"tool_calls":tc},"finish_reason":"tool_calls"}]})])
+        };
+
+        // 1. Direct scene model update in Bot brain + duplicate write block + delegate_work block -> clean chat reply.
+        let (url, requests) = capturing_server(vec![
+            call("nova_control", json!({"action":"settings_get"})),
+            call(
+                "nova_control",
+                json!({"action":"settings_update","scene":"lightweight","model":"kimi k3.2-flash"}),
+            ),
+            call(
+                "nova_control",
+                json!({"action":"settings_update","scene":"lightweight","model":"vision-pro"}),
+            ),
+            call(
+                "delegate_work",
+                json!({"action":"start","title":"改代码","step_title":"不该执行"}),
+            ),
+            text_reply("已将 Nova 的轻量化场景主模型更新为 梦嘉/kimi-k3.2-flash。"),
+        ])
+        .await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::bot_probe::brain_tools();
+        let mut started_tools = Vec::new();
+        let outcome = run_turn(
+            &mut s,
+            Some(user_message("场景的轻量模型给我改成kimi k3.2-flash", &[])),
+            &mut |event| {
+                if let TurnEvent::ToolStart { name, .. } = event {
+                    started_tools.push(name);
+                }
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none());
+        assert!(!s.bot_handoff, "must answer directly without dispatching work");
+        assert_eq!(started_tools, vec!["nova_control", "nova_control"]);
+        let saved = crate::settings::Settings::load(&cfg_dir);
+        assert_eq!(
+            saved
+                .scene_models
+                .lightweight
+                .iter()
+                .map(|m| m.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["梦嘉/kimi-k3.2-flash", "梦嘉/vision-pro"]
+        );
+        {
+            let reqs = requests.lock().unwrap();
+            assert_eq!(reqs.len(), 5);
+            assert!(reqs[3].contains("本轮已完成 Nova 设置或 Skill 变更"));
+            assert!(reqs[4].contains("不要再派单"));
+        }
+
+        // 2. Mixed [nova_control, delegate_work] batch is rejected atomically without executing either.
+        let (url, _) = capturing_server(vec![
+            multi_call(vec![
+                (
+                    "nova_control",
+                    json!({"action":"settings_update","scene":"lightweight","model":"vision-pro"}),
+                ),
+                (
+                    "delegate_work",
+                    json!({"action":"start","title":"混合派单"}),
+                ),
+            ]),
+            text_reply("已按规范拒绝混合调用"),
+        ])
+        .await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::bot_probe::brain_tools();
+        let mut executed = Vec::new();
+        let outcome = run_turn(&mut s, Some(user_message("mixed", &[])), &mut |event| {
+            if let TurnEvent::ToolStart { name, .. } = event {
+                executed.push(name);
+            }
+        })
+        .await;
+        assert!(outcome.error.is_none());
+        assert!(!s.bot_handoff);
+        assert!(executed.is_empty(), "mixed batch must not execute any tool");
+        let unchanged = crate::settings::Settings::load(&cfg_dir);
+        assert_eq!(unchanged.scene_models.lightweight[0].model, "梦嘉/kimi-k3.2-flash");
+
+        // 3. Read-only settings_get followed by ask_user IS allowed (e.g. candidate disambiguation),
+        //    while failed settings_update cannot fall back to delegate_work.
+        let (url, _) = capturing_server(vec![
+            call("nova_control", json!({"action":"settings_get","includeModels":true})),
+            call(
+                "ask_user",
+                json!({"question":"匹配到多个同名模型，请选择供应商：","options":["梦嘉/kimi-k3.2-flash","另一家/kimi-k3.2-flash"]}),
+            ),
+        ])
+        .await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::bot_probe::brain_tools();
+        let outcome = run_turn(&mut s, Some(user_message("改轻量模型", &[])), &mut |_| {}).await;
+        assert!(outcome.error.is_none());
+        assert!(s.bot_handoff, "settings_get -> ask_user should hand off question");
+
+        let (url, requests) = capturing_server(vec![
+            call(
+                "nova_control",
+                json!({"action":"settings_update","scene":"lightweight","model":"nonexistent-xyz"}),
+            ),
+            call(
+                "delegate_work",
+                json!({"action":"start","title":"去仓库改代码"}),
+            ),
+            text_reply("未找到该模型，请确认模型名称。"),
+        ])
+        .await;
+        let mut s = test_session(url, dir.path().into());
+        s.bot_brain_active = Some(Arc::new(AtomicBool::new(true)));
+        s.tools = crate::bot_probe::brain_tools();
+        let outcome = run_turn(&mut s, Some(user_message("设成不存在的模型", &[])), &mut |_| {}).await;
+        assert!(outcome.error.is_none());
+        assert!(!s.bot_handoff, "failed nova_control must never fall back to delegate_work");
+        assert!(requests.lock().unwrap()[2].contains("不能转派为代码工作会话"));
     }
 
     #[tokio::test]

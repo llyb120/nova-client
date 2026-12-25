@@ -3661,7 +3661,7 @@ pub struct ModelChoice {
     pub name: String,
 }
 
-fn collect_model_choices(state: &AppState, kind: AgentKind) -> Vec<ModelChoice> {
+pub(crate) fn collect_model_choices(state: &AppState, kind: AgentKind) -> Vec<ModelChoice> {
     let raw = match kind {
         AgentKind::Lyra => state
             .lyra

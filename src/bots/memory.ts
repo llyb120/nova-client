@@ -204,14 +204,19 @@ export function matchesOperation(scope: string, input: string) {
     || /(?:合并|合入|推送|拉取|切换|新建|创建|删除|查看|列出|回退).{0,10}分支|(?:推送|拉取|回退|提交)代码|(?:合入|合并到?)\s*(?:master|main|develop)\b|(?:开|提|合并|合入)\s*(?:一个)?\s*pr\b/i.test(input);
 }
 
+const NOVA_SCENE_SETTING_SCOPE_RE = /^(?:nova\s*(?:的|设置|客户端)?\s*)?(?:场景(?:模型)?|轻量化?(?:场景|模型)|剑来(?:场景|模型)?|电脑操控?(?:场景|模型))$/i;
+const NOVA_SCENE_SETTING_TEXT_RE = /(?:设置\s*(?:→|->|里的?|中的?)\s*场景模型|(?:轻量化?|剑来|电脑操控?)\s*场景(?:的)?(?:主|备用|默认)?模型|场景(?:的|里)?\s*(?:轻量化?|剑来|电脑操控?)(?:主|备用|默认)?模型)/i;
+
 // A complete, habitual statement only. Never teach a one-off switch,
 // quoted example, question or second instruction as a standing rule.
 export function operationPreference(input: string) {
   const text = input.trim().replace(/[。.!！]$/, "");
   if (text.length > 180 || /这次|本次|临时|暂时|现在|刚才|今天|这回|不要|别用|不用|不想|他说|她说|引用|转述|例如|比如|请问|帮我|为什么|为何|怎么|之前|以前|过去|[?？\n\r]/.test(text)) return;
+  if (NOVA_SCENE_SETTING_TEXT_RE.test(text)) return;
   const parts = text.match(/^(?:(以后|今后|平时|通常|一般)\s*)?(?:涉及到?|关于|处理)?\s*([a-z0-9_+#-]+|[\u4e00-\u9fff]{2,16}?)(?:\s*(?:相关)?的?(?:操作|工作|任务|查询|类操作|方面))?\s*[，,：:]?\s*(?:我)?(一般|通常|平时|默认|习惯|优先|一律|统一|都)?\s*(?:都)?(?:用|使用|交给|走)\s*(.+)$/i);
   if (!parts || (!parts[1] && !parts[3])) return;
   const scope = /^git$/i.test(parts[2]) ? "Git" : parts[2];
+  if (NOVA_SCENE_SETTING_SCOPE_RE.test(scope.trim())) return;
   const executor = parts[4].replace(/\s*(?:来)?(?:做|处理|执行|跑)$/, "").trim();
   const namedPreset = /^\d{1,5}\s*[a-z][a-z0-9_-]*\s*[\u4e00-\u9fff]{0,4}$/i.test(executor);
   if (!namedPreset && (!/^(?:反重力(?:\s*cli)?|[a-z][a-z0-9._/+:-]*(?: [a-z0-9._+-]+){0,5})$/i.test(executor) ||

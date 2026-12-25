@@ -779,7 +779,7 @@ pub(super) fn scheduler_prompt_for(
             "- polaris: 一次委派完整代码检索目标；内部感知仓库结构与 Git 提交并由轻量模型并行探索筛选，从磁盘核验返回精确定义、关键行段、配置清单与紧凑一跳依赖，重叠合并、不整类倾倒。跨项目用 root，不改变会话 cwd",
         ),
         (!read_only && coding_tools).then_some(
-            "- nova_control: 操作 Nova 客户端自身功能（如管理团队/个人 Skill）；【只能由用户明确触发，严禁自发调用】",
+            "- nova_control: 操作 Nova 客户端自身功能（如查看/修改轻量化与剑来场景模型、客户端偏好、管理团队/个人 Skill）；【只能由用户明确触发，严禁自发调用】",
         ),
         if read_only || !coding_tools {
             None

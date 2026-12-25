@@ -51,6 +51,8 @@ try {
     window.workCreateAttempts = {};
     window.observedRetryPhases = [];
     window.rollbackCalls = [];
+    window.summarizeCalls = [];
+    window.brainThreadCreateCount = 0;
 
     const rt = await import("/src/bots/runtime.ts");
     const pollTimer = window.setInterval(() => {
@@ -67,9 +69,16 @@ try {
 
     api.invoke = async (cmd, a = {}) => {
       if (cmd === "create_thread" && a.botBrain) {
+        window.brainThreadCreateCount++;
         const t = { ...await base(cmd, a), id: crypto.randomUUID(), botBrain: true, items: [], running: false };
         brains.set(t.id, t);
         return structuredClone(t);
+      }
+      if (cmd === "bot_brain_turn" && window.blackoutBrainTurnForThread === a.threadId) {
+        throw new Error("读取对话超时");
+      }
+      if (cmd === "bot_rollback_brain_turn" && window.failBrainRollbackForThread === a.threadId) {
+        throw new Error("回滚对话超时");
       }
       if (cmd === "get_thread" && brains.has(a.threadId)) {
         return structuredClone(brains.get(a.threadId));
@@ -86,6 +95,9 @@ try {
         t.items = t.items.filter(i => i.id <= after);
         t.running = false;
         return;
+      }
+      if (cmd === "personal_bot_summarize") {
+        window.summarizeCalls.push(structuredClone(a));
       }
       if (cmd === "send_prompt" && brains.has(a.threadId)) {
         const t = brains.get(a.threadId);
@@ -183,6 +195,93 @@ try {
             push({ type: "turn", stopReason: "bot_handoff" });
           });
           return;
+        }
+
+        if (input === "场景的轻量模型给我改成kimi k3.2-flash") {
+          appendToBrain(push => {
+            push({
+              type: "tool",
+              kind: "nova_control",
+              title: "Lyra / nova_control",
+              status: "completed",
+              rawInput: { action: "settings_update", scene: "lightweight", model: "kimi k3.2-flash" },
+              rawOutput: {
+                content: [{
+                  type: "text",
+                  text: JSON.stringify({
+                    ok: true,
+                    changed: true,
+                    scene: "lightweight",
+                    sceneLabel: "轻量化",
+                    primaryModel: "梦嘉/kimi-k3.2-flash",
+                    models: ["梦嘉/kimi-k3.2-flash"],
+                  }),
+                }],
+              },
+            });
+            push({
+              type: "assistant",
+              text: "已将 Nova 的轻量化场景主模型改为 梦嘉/kimi-k3.2-flash，原有备用模型保持不变。",
+            });
+            push({ type: "turn", stopReason: "end_turn" });
+          });
+          return;
+        }
+
+        if (input === "改场景后尾轮流式断开") {
+          appendToBrain(push => {
+            push({
+              type: "tool",
+              kind: "nova_control",
+              title: "Lyra / nova_control",
+              status: "completed",
+              rawInput: { action: "settings_update", scene: "lightweight", model: "kimi k3.2-flash" },
+              rawOutput: {
+                content: [{
+                  type: "text",
+                  text: JSON.stringify({
+                    ok: true,
+                    changed: true,
+                    scene: "lightweight",
+                    sceneLabel: "轻量化",
+                    primaryModel: "梦嘉/kimi-k3.2-flash",
+                    models: ["梦嘉/kimi-k3.2-flash"],
+                  }),
+                }],
+              },
+            });
+            // Truncated partial assistant text before SSE dropped must NOT overwrite structured receipt!
+            push({
+              type: "assistant",
+              text: "已将 Nova 的轻量化……",
+            });
+            push({
+              type: "system",
+              level: "error",
+              text: "Lyra 请求失败：Lyra provider SSE 连续 90s 无数据",
+            });
+            push({ type: "turn", stopReason: "error" });
+          });
+          return;
+        }
+
+        if (input === "后端已完成写入但快照与回滚均超时") {
+          appendToBrain(push => {
+            push({
+              type: "tool",
+              kind: "nova_control",
+              title: "Lyra / nova_control",
+              status: "completed",
+              rawInput: { action: "team_skill_save", name: "critical-skill" },
+              rawOutput: { ok: true, name: "critical-skill" },
+            });
+            push({ type: "turn", stopReason: "end_turn" });
+          });
+          // Simulate total IPC blackout right after prompt submission so frontend NEVER sees ToolItem
+          // and rollback IPC ALSO times out: must abort without creating a fresh brain thread!
+          window.blackoutBrainTurnForThread = a.threadId;
+          window.failBrainRollbackForThread = a.threadId;
+          throw new Error("Lyra 请求失败：Lyra provider 请求失败：Bot 对话超时，请重试");
         }
       }
 
@@ -331,6 +430,87 @@ try {
   assert.equal(case4b.attempts, 2, "must retry startNewSession when status probe confirms uncreated");
   assert.equal(case4b.linked, true);
   assert.equal(case4b.matchingThreads, 1, "must create only one backend thread");
+
+  // 5a) Direct nova_control setting update while live project tasks exist:
+  //     no new work task, no topicTask hijacking, no followUps, no memory extraction.
+  await page.evaluate(async id => {
+    const rt = await import("/src/bots/runtime.ts");
+    const cur = rt.bots().find(x => x.id === id);
+    await rt.saveBot(
+      { name: cur.name, remember: true, profile: cur.profile },
+      id,
+      cur.revision,
+    );
+    window.summarizeCalls = [];
+  }, botId);
+  const { priorTaskCount, priorFollowUps } = await page.evaluate(async id => {
+    const rt = await import("/src/bots/runtime.ts");
+    const b = rt.bots().find(x => x.id === id);
+    return {
+      priorTaskCount: b.tasks.length,
+      priorFollowUps: structuredClone(b.followUps ?? []),
+    };
+  }, botId);
+  const priorRollbacks = await page.evaluate(() => window.rollbackCalls.length);
+
+  await composer.fill("场景的轻量模型给我改成kimi k3.2-flash");
+  await composer.press("Enter");
+  await history.getByText(/已将 Nova 的轻量化场景主模型改为 梦嘉\/kimi-k3\.2-flash/).last().waitFor({ timeout: 8000 });
+  const case5a = await page.evaluate(async id => {
+    const rt = await import("/src/bots/runtime.ts");
+    const b = rt.bots().find(x => x.id === id);
+    const tailLines = b.lines.slice(-2);
+    return {
+      taskCount: b.tasks.length,
+      followUps: b.followUps ?? [],
+      memoryCount: b.memory.length,
+      summarizeCount: window.summarizeCalls.length,
+      tailTopicTasks: tailLines.map(l => l.topicTask ?? null),
+    };
+  }, botId);
+  assert.equal(case5a.taskCount, priorTaskCount, "nova_control turn must not dispatch a work task");
+  assert.deepEqual(
+    case5a.followUps,
+    priorFollowUps,
+    "completed nova_control turn must neither create a new followUp nor wipe unrelated followUps",
+  );
+  assert.equal(case5a.memoryCount, 0, "must not learn scene setting as executor memory");
+  assert.equal(case5a.summarizeCount, 0, "must skip auto memory extraction after nova_control");
+  assert.deepEqual(case5a.tailTopicTasks, [null, null], "must not bind self-control turn to active project task");
+
+  // 5b) Trailing stream error after completed nova_control write harvests safe receipt without rollback or replay.
+  await composer.fill("改场景后尾轮流式断开");
+  await composer.press("Enter");
+  await history.getByText(/已将 Nova 的「轻量化」场景主模型更新为 梦嘉\/kimi-k3\.2-flash/).last().waitFor({ timeout: 8000 });
+  const case5b = await page.evaluate(async id => {
+    const rt = await import("/src/bots/runtime.ts");
+    const b = rt.bots().find(x => x.id === id);
+    return {
+      attempts: window.brainAttemptsByInput["改场景后尾轮流式断开"],
+      rollbacks: window.rollbackCalls.length,
+      followUps: b.followUps ?? [],
+    };
+  }, botId);
+  assert.equal(case5b.attempts, 1, "completed nova_control write must never replay on trailing stream error");
+  assert.equal(case5b.rollbacks, priorRollbacks, "must not call bot_rollback_brain_turn after completed write");
+  assert.deepEqual(case5b.followUps, priorFollowUps, "recovered write receipt must not be recorded as unresolved followUp");
+
+  // 5c) Backend completed write, frontend never observed ToolItem, and both bot_brain_turn &
+  //     bot_rollback_brain_turn IPC time out: must abort after 1 attempt without creating a fresh brain thread!
+  const threadsBefore5c = await page.evaluate(() => window.brainThreadCreateCount);
+  await composer.fill("后端已完成写入但快照与回滚均超时");
+  await composer.press("Enter");
+  await history.getByText(/未能确认上一轮操作状态，为避免重复执行未自动重试/).last().waitFor({ timeout: 10000 });
+  const case5c = await page.evaluate(() => {
+    window.blackoutBrainTurnForThread = undefined;
+    window.failBrainRollbackForThread = undefined;
+    return {
+      attempts: window.brainAttemptsByInput["后端已完成写入但快照与回滚均超时"],
+      brainThreads: window.brainThreadCreateCount,
+    };
+  });
+  assert.equal(case5c.attempts, 1, "unconfirmed turn with failed rollback must NOT replay prompt");
+  assert.equal(case5c.brainThreads, threadsBefore5c, "must NOT spawn a fresh brain thread to replay unconfirmed turn");
 
   await page.evaluate(() => window.__stopRetryObserver?.());
 } finally {

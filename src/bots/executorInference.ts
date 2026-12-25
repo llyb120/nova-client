@@ -1724,14 +1724,59 @@ export type ToolItemLike = {
   title?: string;
   status?: string;
   rawInput?: unknown;
+  rawOutput?: unknown;
   content?: unknown;
 };
+
+const NOVA_CONTROL_READ_ACTIONS = new Set([
+  "settings_get",
+  "skill_list",
+  "skill_get",
+  "team_skill_list",
+  "team_skill_get",
+]);
+
+export function novaControlAction(item: Pick<ToolItemLike, "kind" | "title" | "rawInput">): string | undefined {
+  const kind = (item.kind ?? "").toLowerCase();
+  const isControl = kind === "nova_control" || /(?:^|[\s/·-])nova_control(?:\b|[\s·-]|$)/i.test(item.title ?? "");
+  if (!isControl) return undefined;
+  if (item.rawInput && typeof item.rawInput === "object" && !Array.isArray(item.rawInput)) {
+    const act = (item.rawInput as Record<string, unknown>).action;
+    return typeof act === "string" ? act.trim() : "";
+  }
+  return "";
+}
+
+export function isMutatingNovaControlItem(item: Pick<ToolItemLike, "kind" | "title" | "rawInput">): boolean {
+  const act = novaControlAction(item);
+  if (act === undefined) return false;
+  return !NOVA_CONTROL_READ_ACTIONS.has(act);
+}
+
+export function novaControlPhaseLabel(tools: readonly ToolItemLike[]): string | undefined {
+  const running = [...tools].reverse().find(
+    t => novaControlAction(t) !== undefined && !/^(completed|failed|error|cancelled)$/i.test(t.status ?? ""),
+  );
+  const target = running ?? [...tools].reverse().find(t => novaControlAction(t) !== undefined);
+  if (!target) return undefined;
+  const act = novaControlAction(target) ?? "";
+  if (act === "settings_get") return "正在查看 Nova 设置…";
+  if (act === "settings_update") return "正在更新 Nova 设置…";
+  if (act === "skill_list" || act === "skill_get" || act === "team_skill_list" || act === "team_skill_get") {
+    return "正在查看 Skill…";
+  }
+  return "正在更新 Skill…";
+}
 
 const MUTATING_SHELL_RE = /(?:^|[\s;&|])(?:rm|del|rmdir|rd|erase|mv|move|cp|copy|xcopy|robocopy|mkdir|md|touch|chmod|chown|kill|taskkill|stop-process|remove-item|set-content|add-content|out-file|new-item|rename-item|move-item|copy-item|clear-content|tee|sed\s+-i|perl\s+-i|git\s+(?:commit|push|reset|checkout|switch|rebase|merge|cherry-pick|clean|stash|pull|add|rm|apply|am|tag)|npm\s+(?:install|i|ci|uninstall|publish|run|exec)|pnpm\s+(?:install|i|add|remove|publish|run)|yarn\s+(?:add|remove|install|publish)|cargo\s+(?:publish|install|add|remove)|pip\s+(?:install|uninstall)|winget|choco|scoop|brew|apt|apt-get)\b|(?:\d?>>?|1>|2>)\s*[^\s&]|\|\s*tee\b/i;
 const SAFE_OTHER_TOOL_RE = /(?:^|[\s/·-])(?:polaris\b|read|ls|list|find|glob|grep|search|recall|context_budget|search_context|acp_status|web_search|fetch|get_|list_|read_|find_|inspect_|load_skill)/i;
 
 /** Recognize read-only preparation before an intentional delegation. */
 export function isReadOnlyToolItem(item: ToolItemLike): boolean {
+  const controlAct = novaControlAction(item);
+  if (controlAct !== undefined) {
+    return NOVA_CONTROL_READ_ACTIONS.has(controlAct);
+  }
   const kind = (item.kind ?? "").toLowerCase();
   if (kind === "read" || kind === "search" || kind === "bot_history" || kind === "bot_read_session") return true;
   if (kind === "edit" || kind === "write" || kind === "bot_dispatch") return false;

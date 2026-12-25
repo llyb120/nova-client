@@ -552,7 +552,7 @@ function Settings(props: { bot?: View; close: () => void; embedded?: boolean }) 
           <button type="button" class={{ active: brainMode() === "lyra" }} onClick={() => setBrainMode("lyra")}>指定模型</button>
         </div>
         <Show when={brainMode() === "lightweight"}>
-          <p class="bot-hint">使用{localBots() ? "本机" : "目标机"}轻量化场景模型（{currentScene()}）。Bot 仅负责沟通、查历史、提问与派单，所有工作均在新开会话执行。</p>
+          <p class="bot-hint">使用{localBots() ? "本机" : "目标机"}轻量化场景模型（{currentScene()}）。Bot 可直接查看和修改授权的 Nova 设置、管理 Skill；项目代码、命令等工作均在新开会话执行。</p>
         </Show>
         <Show when={brainMode() === "lyra"}>
           <label>选择模型

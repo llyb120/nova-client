@@ -1293,10 +1293,15 @@ impl Settings {
         }
     }
 
+    pub fn try_save(&self, dir: &std::path::Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("无法创建设置目录：{e}"))?;
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("序列化设置失败：{e}"))?;
+        fs::write(dir.join("settings.json"), json)
+            .map_err(|e| format!("写入设置文件失败：{e}"))
+    }
+
     pub fn save(&self, dir: &PathBuf) {
-        let _ = fs::create_dir_all(dir);
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(dir.join("settings.json"), json);
-        }
+        let _ = self.try_save(dir);
     }
 }

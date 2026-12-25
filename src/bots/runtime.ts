@@ -18,13 +18,13 @@ import { isStarlinkActive, starlinkStatus } from "../starlink/bridge";
 import { isTauriRuntime } from "../starlink/env";
 import { cancelTurn, ensureModelOptions, modelChoices, refreshAntigravityAccounts, registerPendingBotRestore, sendPromptTo, showToast, state, setState, respondPermission } from "../store";
 import {
-  executeWithBotRetry, formatActiveBotRetryPhase, isRetryableBotError,
+  executeWithBotRetry, formatActiveBotRetryPhase,
 } from "./retry";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { menuRevision, startNewSession, terminalMenu, type SessionProfile } from "../newSession";
 import {
-  agyContinuation, excludesAntigravity, inferWorkCwd, normPath, requestsDifferentModel, resolveExecutorHint, resolveRequestedExecutor, resolveWorkExecutor,
-  isReadOnlyToolItem, summarizeLyraModelsForPrompt,
+  agyContinuation, excludesAntigravity, inferWorkCwd, isReadOnlyToolItem, normPath, novaControlPhaseLabel, requestsDifferentModel, resolveExecutorHint, resolveRequestedExecutor, resolveWorkExecutor,
+  summarizeLyraModelsForPrompt,
   type ExecutorAmbiguity, type ExecutorInferenceContext,
 } from "./executorInference";
 import { enqueuePrompt, failedQueueIds, holdPromptQueue, queuedPrompts } from "../promptQueue";
@@ -41,10 +41,11 @@ import { replyText, workSummary } from "./workReply";
 import { buildRouting, clarificationReference, isExecutorClarificationChoice, pendingRouteChoice, pendingRouteChoiceRequestId, referencedId, routePacket, narrowsScope, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
   abandonFollowUp, active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, clearFollowUps, discussionOnly, evaluateDependencies, focusContext,
-  followUpTitle, hasAdditiveAppealCue, hasWaitForCompletionIntent, isAbandonFollowUpInput, isSubstantiveAppeal, questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
-  queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, unfinished, upsertFollowUp, workInput, workMatters, workUpdate,
+  followUpTitle, hasAdditiveAppealCue, hasWaitForCompletionIntent, inspectBrainControlProgress, isAbandonFollowUpInput, isSubstantiveAppeal, mergeObservedControlProgress, parseBrainTurnItems,
+  questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
+  queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, summarizeCompletedControlWrite, unfinished, upsertFollowUp, workInput, workMatters, workUpdate,
   missingRecord, retireLegacyCoordination, taskMatter,
-  type Bot, type BotBrainConfig, type BotSettings, type ChatLine, type Decision, type MatterFollowUp, type ReplyTarget, type Task, type WorkStatus,
+  type Bot, type BotBrainConfig, type BotSettings, type BrainControlProgress, type BrainReply, type ChatLine, type Decision, type HistoryHit, type MatterFollowUp, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
 export const OPEN_BOT_IDS_STORAGE_KEY = "nova.bot.openIds";
@@ -270,17 +271,9 @@ function setBotBrainLive(id: string, live?: LiveStatus) {
   });
 }
 const stopRequested = new Map<string, {stopped:boolean;generation:number}>();
-const CURRENT_BRAIN_VERSION = 10;
+const CURRENT_BRAIN_VERSION = 11;
 // Only an explicit, grounded request can create work. Slow tools, streaming,
 // permission prompts and temporary IPC gaps all belong to the current turn.
-type HistoryHit = { id: string; title: string; snippet: string };
-type BrainReply =
-  | string
-  | (NativeHandoff & { historyTexts?: string[] })
-  | { quickAnswer: string; historyMatches?: HistoryHit[] }
-  | { answer: string; historyMatches?: HistoryHit[] }
-  | { history: string }
-  | { question: string; options: string[]; title?: string; matterId?: string };
 const activeTurnCancels = new Map<string, () => Promise<void>>();
 export const panel = () => openBotIds().length > 0 || creatingPane();
 export function setPanel(open: boolean, options?: { persist?: boolean }) {
@@ -2098,7 +2091,7 @@ function buildBrainPrompt(
     });
     if (lyraModelsSummary.length) {
       parts.push(
-        "【已知可用 Lyra 普通模型（除终端 CLI 预设外，也可以直接派单到这些 Lyra 普通模型；用户指定某 Lyra 模型或常见缩写时，把对应模型名/ID 写入 executor_hint，不要误以为只有 CLI 预设）】\n"
+        "【已知可用 Lyra 普通模型（除终端 CLI 预设外，派单时也可指定这些 Lyra 普通模型写入 executor_hint；注意：若用户要求修改 Nova 自身的轻量化/剑来场景模型，模型名是传给 nova_control 的设置值，切勿当作 executor_hint 派单）】\n"
         + lyraModelsSummary.join("\n"),
       );
     }
@@ -2130,88 +2123,10 @@ function buildBrainPrompt(
     parts.push("【上下文线索】\n" + JSON.stringify(extraPacket));
   }
   if (route?.statusOnly || discussionOnly(input, true)) {
-    parts.push("【本轮答疑】\n" + answerGuidance(input) + "\n可以查询相关历史和会话，不调用 delegate_work。");
+    parts.push("【本轮答疑】\n" + answerGuidance(input) + "\n可以查询相关历史和会话（若用户明确询问当前 Nova 设置或 Skill，可用只读 nova_control 查询），不调用 delegate_work。");
   }
   parts.push("【用户消息】\n" + input);
   return parts.join("\n\n");
-}
-
-type ParsedBrainTurnOutcome =
-  | { kind: "incomplete" }
-  | { kind: "reply"; reply: BrainReply }
-  | { kind: "error"; error: Error; fatal: boolean };
-
-function parseBrainTurnItems(fresh: Item[], hasPendingPerm: boolean): ParsedBrainTurnOutcome {
-  const turnIndex = fresh.findIndex(item => item.type === "turn");
-  if (turnIndex < 0) return { kind: "incomplete" };
-  const turn = fresh[turnIndex];
-  const slice = fresh.slice(0, turnIndex);
-  const toolItems = fresh.filter((item): item is Extract<typeof item, { type: "tool" }> => item.type === "tool");
-  const errItem = [...slice].reverse().find(item => item.type === "system" && item.level === "error");
-  if (turn.type === "turn" && /^(cancelled|force_cancelled|aborted)$/.test(turn.stopReason ?? "")) {
-    return { kind: "error", error: Error("对话已停止"), fatal: true };
-  }
-  if (turn.type === "turn" && (turn.stopReason === "needs_confirmation" || hasPendingPerm)) {
-    return { kind: "error", error: Error("这轮仍需在原会话确认，未派发工作"), fatal: true };
-  }
-  if (turn.type === "turn" && turn.stopReason === "bot_handoff") {
-    // Only the host-validated, isolated native call can carry a packet.
-    const call = toolItems.findLast(item => ["bot_dispatch", "bot_ask", "bot_history"].includes(item.kind || "") &&
-      item.status === "completed" && item.id < turn.id);
-    const packet = call?.rawInput;
-    if (!packet || typeof packet !== "object" || Array.isArray(packet)) {
-      return { kind: "error", error: Error("没有收到完整的工作请求"), fatal: false };
-    }
-    // A brain that has already taken an action must not repeat it in another session.
-    if (toolItems.some(item => item.id < turn.id && item !== call && item.status !== "failed" && !isReadOnlyToolItem(item))) {
-      return { kind: "error", error: Error("本轮已有操作，未在其他会话重复执行"), fatal: true };
-    }
-    const fields = packet as Record<string, unknown>;
-    if (call?.kind === "bot_ask" && typeof fields.question === "string") {
-      return {
-        kind: "reply",
-        reply: {
-          question: publicText(fields.question),
-          options: Array.isArray(fields.options) ? fields.options.filter((x): x is string => typeof x === "string") : [],
-          title: typeof fields.title === "string" ? publicText(fields.title).trim().slice(0, 80) : undefined,
-          matterId: typeof fields.matter_id === "string" ? fields.matter_id.trim().slice(0, 120) : undefined,
-        },
-      };
-    }
-    if (call?.kind === "bot_history" && typeof fields.query === "string") {
-      return { kind: "reply", reply: { history: fields.query.trim() } };
-    }
-    if (call?.kind !== "bot_dispatch") {
-      return { kind: "error", error: Error("收到的请求不完整"), fatal: false };
-    }
-    const historyTexts = extractQueryTextsFromTools(toolItems.filter(t => t.id < turn.id));
-    return {
-      kind: "reply",
-      reply: { handoff: true, packet: fields, ...(historyTexts.length ? { historyTexts } : {}) },
-    };
-  }
-  if (turn.type === "turn" && turn.stopReason === "error") {
-    if (errItem && errItem.type === "system") {
-      return { kind: "error", error: Error(errItem.text), fatal: !isRetryableBotError(errItem.text) };
-    }
-    return { kind: "error", error: Error("Bot 执行出错，请稍后重试"), fatal: false };
-  }
-  const answer = finalBrainText(slice);
-  const extractedHistory = extractHistoryMatchesFromTools(toolItems.filter(t => t.id < turn.id));
-  if (answer) {
-    if (turn.type === "turn" && turn.stopReason === "bot_quick_answer") {
-      return {
-        kind: "reply",
-        reply: { quickAnswer: answer, ...(extractedHistory.length ? { historyMatches: extractedHistory } : {}) },
-      };
-    }
-    if (extractedHistory.length) return { kind: "reply", reply: { answer, historyMatches: extractedHistory } };
-    return { kind: "reply", reply: answer };
-  }
-  if (errItem && errItem.type === "system") {
-    return { kind: "error", error: Error(errItem.text), fatal: !isRetryableBotError(errItem.text) };
-  }
-  return { kind: "error", error: Error("Bot 未返回可用的回答"), fatal: false };
 }
 
 function countInternalRetryWarnings(items?: Item[]): number {
@@ -2227,11 +2142,13 @@ async function waitLyraBrainReply(
   input: string,
   retryContext?: { attempt: number; maxRetries: number },
   preserveLiveOnExit = false,
+  observedControl?: BrainControlProgress,
 ): Promise<BrainReply> {
   let unavailableSince = 0;
   let idleSince = 0;
   let cancelled = false;
   let seenInternalRetries = 0;
+  const localControl: BrainControlProgress = observedControl ?? { uncertainWrite: false };
   activeTurnCancels.set(botId, async () => {
     cancelled = true;
     await api.cancelTurn(threadId).catch(() => {});
@@ -2254,6 +2171,13 @@ async function waitLyraBrainReply(
         : baseThinkingPhase;
       if (Date.now() > deadline) {
         void api.cancelTurn(threadId).catch(() => {});
+        if (localControl.completedWrite) {
+          return {
+            answer: summarizeCompletedControlWrite(localControl.completedWrite),
+            controlCompleted: true,
+            controlWritten: true,
+          };
+        }
         throw new MissingTurn("本轮对话超时，请重试");
       }
       const thread = await bounded(invoke<{ running: boolean; items: Item[] } | null>("bot_brain_turn", {
@@ -2264,6 +2188,7 @@ async function waitLyraBrainReply(
       if (thread === null) throw new MissingTurn("没找到和这条消息对应的回复");
       if (thread) {
         const fresh = thread.items;
+        mergeObservedControlProgress(localControl, fresh);
         const internalRetries = countInternalRetryWarnings(fresh);
         if (internalRetries > seenInternalRetries) {
           seenInternalRetries = internalRetries;
@@ -2278,9 +2203,11 @@ async function waitLyraBrainReply(
         const preview = streamingFinalText ? stripLiveActionFence(liveRaw).slice(0, 240) : undefined;
         const showingInternalRetry = !pendingPerm && !streamingFinalText && runningTools.length === 0
           && internalRetries > 0 && latest?.type === "system" && latest.level === "warn";
+        const controlPhase = novaControlPhaseLabel(toolItems);
         if (!pendingPerm) {
           phase = streamingFinalText ? "正在回复…"
             : showingInternalRetry ? `连接波动，正在自动重试（第 ${internalRetries} 次）…`
+            : controlPhase ? controlPhase
             : toolItems.some(t => t.kind === "bot_dispatch") ? "正在核对需求…"
             : toolItems.some(t => t.kind === "bot_history" || t.kind === "bot_read_session") ? "正在查询历史会话…"
             : toolItems.some(t => t.kind === "bot_ask") ? "整理确认问题…"
@@ -2299,6 +2226,13 @@ async function waitLyraBrainReply(
         else {
           idleSince ||= now;
           if (now - idleSince >= 4_000) {
+            if (localControl.completedWrite) {
+              return {
+                answer: summarizeCompletedControlWrite(localControl.completedWrite),
+                controlCompleted: true,
+                controlWritten: true,
+              };
+            }
             const failure = fresh.findLast(i => i.type === "system" && i.level === "error");
             throw new MissingTurn(failure?.type === "system" ? failure.text : "原会话已停止，没收到这条消息的处理结果");
           }
@@ -2306,7 +2240,16 @@ async function waitLyraBrainReply(
       } else {
         idleSince = 0;
         unavailableSince ||= now;
-        if (now - unavailableSince > 30_000) throw new MissingTurn("暂时无法读取本轮结果，请先核对原会话");
+        if (now - unavailableSince > 30_000) {
+          if (localControl.completedWrite) {
+            return {
+              answer: summarizeCompletedControlWrite(localControl.completedWrite),
+              controlCompleted: true,
+              controlWritten: true,
+            };
+          }
+          throw new MissingTurn("暂时无法读取本轮结果，请先核对原会话");
+        }
       }
       await new Promise(r => window.setTimeout(r, 200));
     }
@@ -2316,51 +2259,6 @@ async function waitLyraBrainReply(
     activeTurnCancels.delete(botId);
     if (!preserveLiveOnExit) setBotBrainLive(botId, undefined);
   }
-}
-
-function extractHistoryMatchesFromTools(tools: Extract<Item, { type: "tool" }>[]): HistoryHit[] {
-  const seen = new Set<string>();
-  const out: HistoryHit[] = [];
-  for (const t of tools) {
-    if (t.kind !== "bot_history" || t.status !== "completed") continue;
-    const raw = (t as unknown as { rawOutput?: unknown }).rawOutput;
-    if (!raw || typeof raw !== "object") continue;
-    const content = (raw as { content?: unknown }).content;
-    const text = Array.isArray(content)
-      ? content.map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("\n")
-      : "";
-    if (!text.trim()) continue;
-    try {
-      const parsed = JSON.parse(text) as { matches?: Array<{ id?: unknown; title?: unknown; snippet?: unknown }> };
-      if (!Array.isArray(parsed.matches)) continue;
-      for (const m of parsed.matches) {
-        if (typeof m?.id !== "string" || !m.id || seen.has(m.id)) continue;
-        seen.add(m.id);
-        out.push({
-          id: m.id,
-          title: typeof m.title === "string" && m.title.trim() ? excerpt(m.title, 100) : "未命名会话",
-          snippet: typeof m.snippet === "string" ? excerpt(m.snippet, 180) : "",
-        });
-        if (out.length >= 6) return out;
-      }
-    } catch { /* ignore malformed tool output */ }
-  }
-  return out;
-}
-
-function extractQueryTextsFromTools(tools: Extract<Item, { type: "tool" }>[]): string[] {
-  const out: string[] = [];
-  for (const t of tools) {
-    if ((t.kind !== "bot_history" && t.kind !== "bot_read_session") || t.status !== "completed") continue;
-    const raw = (t as unknown as { rawOutput?: unknown }).rawOutput;
-    if (!raw || typeof raw !== "object") continue;
-    const content = (raw as { content?: unknown }).content;
-    const text = Array.isArray(content)
-      ? content.map(c => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("\n")
-      : "";
-    if (text.trim()) out.push(text.slice(0, 4000));
-  }
-  return out;
 }
 
 class MissingTurn extends Error {}
@@ -2443,6 +2341,7 @@ async function runBotBrain(
   let activePromptText = "";
   let activeModelLabel = "";
   let forceFreshBrainThread = false;
+  let observedControl: BrainControlProgress = { uncertainWrite: false };
 
   try {
     return await executeWithBotRetry<{ raw: BrainReply; modelLabel: string }>(
@@ -2515,6 +2414,7 @@ async function runBotBrain(
         }
         activeThreadId = threadId;
         activeAfterItemId = afterItemId;
+        observedControl = { uncertainWrite: false };
         await checkpoint(threadId, afterItemId, modelLabel);
         const promptText = buildBrainPrompt(bot, input, isSeed, briefing, extraPacket, request, route, reference);
         activePromptText = promptText;
@@ -2533,6 +2433,7 @@ async function runBotBrain(
           input,
           retryAttempt > 0 ? { attempt: retryAttempt, maxRetries } : undefined,
           true,
+          observedControl,
         );
         return { raw, modelLabel };
       },
@@ -2573,11 +2474,13 @@ async function runBotBrain(
             ).catch(() => undefined);
 
             let snap = await readSnap();
+            mergeObservedControlProgress(observedControl, snap?.items);
             internalRetries = countInternalRetryWarnings(snap?.items);
             if (snap?.items?.length) {
               const parsed = parseBrainTurnItems(
                 snap.items,
                 state.permissions.some(p => p.threadId === failedThreadId),
+                { allowWriteReceiptOnAbort: true },
               );
               if (parsed.kind === "reply") {
                 return { action: "resolved", value: { raw: parsed.reply, modelLabel: activeModelLabel } };
@@ -2592,6 +2495,7 @@ async function runBotBrain(
               for (let i = 0; i < 8; i++) {
                 await new Promise(r => window.setTimeout(r, 150));
                 snap = await readSnap();
+                mergeObservedControlProgress(observedControl, snap?.items);
                 if (snap && !snap.running) break;
               }
               internalRetries = Math.max(internalRetries, countInternalRetryWarnings(snap?.items));
@@ -2599,6 +2503,7 @@ async function runBotBrain(
                 const parsed = parseBrainTurnItems(
                   snap.items,
                   state.permissions.some(p => p.threadId === failedThreadId),
+                  { allowWriteReceiptOnAbort: true },
                 );
                 if (parsed.kind === "reply") {
                   return { action: "resolved", value: { raw: parsed.reply, modelLabel: activeModelLabel } };
@@ -2609,8 +2514,31 @@ async function runBotBrain(
               }
             }
 
+            // Never roll back or replay a brain turn that already committed (or started an
+            // unconfirmed) mutating nova_control operation, even if no Item::Turn landed.
+            if (observedControl.completedWrite) {
+              return {
+                action: "resolved",
+                value: {
+                  raw: {
+                    answer: summarizeCompletedControlWrite(observedControl.completedWrite),
+                    controlCompleted: true,
+                    controlWritten: true,
+                  },
+                  modelLabel: activeModelLabel,
+                },
+              };
+            }
+            if (observedControl.uncertainWrite) {
+              return {
+                action: "abort",
+                error: Error("Nova 设置或 Skill 变更结果待核实，为避免重复执行未自动重试"),
+              };
+            }
+
             // Cleanly roll back the failed brain turn so neither ThreadStore nor Rollout JSONL
             // retains duplicate user prompts across retry attempts.
+            let rollbackRejectedBySideEffect = false;
             const rolledBack = await bounded(
               invoke("bot_rollback_brain_turn", {
                 threadId: failedThreadId,
@@ -2620,8 +2548,46 @@ async function runBotBrain(
               }).then(() => true),
               2500,
               "回滚对话超时",
-            ).catch(() => false);
+            ).catch(err => {
+              if (/拒绝回滚/.test(String(err))) rollbackRejectedBySideEffect = true;
+              return false;
+            });
+            if (rollbackRejectedBySideEffect) {
+              const latestSnap = await readSnap();
+              const progress = inspectBrainControlProgress(latestSnap?.items);
+              if (progress.completedWrite) {
+                return {
+                  action: "resolved",
+                  value: {
+                    raw: {
+                      answer: summarizeCompletedControlWrite(progress.completedWrite),
+                      controlCompleted: true,
+                      controlWritten: true,
+                    },
+                    modelLabel: activeModelLabel,
+                  },
+                };
+              }
+              return {
+                action: "abort",
+                error: Error("Nova 设置或 Skill 变更已执行，为避免重复操作未自动重试"),
+              };
+            }
+            const confirmedNoSideEffects = !!snap
+              && !snap.running
+              && Array.isArray(snap.items)
+              && !observedControl.completedWrite
+              && !observedControl.uncertainWrite
+              && !snap.items.some(
+                i => i.type === "tool" && i.status !== "failed" && !isReadOnlyToolItem(i),
+              );
             if (!rolledBack) {
+              if (!confirmedNoSideEffects) {
+                return {
+                  action: "abort",
+                  error: Error("未能确认上一轮操作状态，为避免重复执行未自动重试，请先核实当前设置或会话状态"),
+                };
+              }
               forceFreshBrainThread = true;
             }
           }
@@ -2720,7 +2686,7 @@ async function maybeExtractMemories(botId: string, sourceLineId: string, userTex
 async function resumeBrain(bot: Bot, request: string, input: string) {
   const turn = bot.pendingTurn;
   if (!turn || turn.request !== request || bot.brainThreadId !== turn.threadId ||
-      (bot.brainVersion !== CURRENT_BRAIN_VERSION && bot.brainVersion !== 9)) throw new MissingTurn("没有找到这条消息的处理记录");
+      (bot.brainVersion !== CURRENT_BRAIN_VERSION && bot.brainVersion !== 10 && bot.brainVersion !== 9)) throw new MissingTurn("没有找到这条消息的处理记录");
   const raw = await waitLyraBrainReply(bot.id, turn.threadId, turn.after, input);
   return { raw, modelLabel: turn.model };
 }
@@ -2916,6 +2882,8 @@ async function sendLocal(
     let decision: Decision;
     let sawAttachments = false;
     let quickAnswer = false;
+    let controlCompleted = false;
+    let controlWritten = false;
     const routeTarget = reference && (reference.kind === "task" || reference.kind === "session") ? reference : undefined;
     const choice = pendingRouteChoice(snapshot, request, routeTarget);
     const confirmingRouteChoice = choice?.text === input && !forbidsDelegation(input);
@@ -3047,6 +3015,8 @@ async function sendLocal(
         decision = sendToWork(raw);
       } else if ("answer" in raw) {
         if (raw.historyMatches?.length) historyMatches = raw.historyMatches;
+        controlCompleted = !!raw.controlCompleted;
+        controlWritten = !!raw.controlWritten;
         decision = { action: "chat", title: "", reply: publicText(raw.answer) };
       } else {
         quickAnswer = true;
@@ -3107,7 +3077,8 @@ async function sendLocal(
         const entry = bot.lines.find(item => item.id === request && item.role === "user");
         if (entry && images.length && sawAttachments && !reply.choices) entry.filesForwarded = true;
         // Topic references only ground later supplements for this Bot's work.
-        if (entry && !reply.choices && !entry.preference) {
+        // Client self-control turns (nova_control) must not silently attach to an old matter.
+        if (entry && !reply.choices && !entry.preference && (!controlCompleted || !!reply.matterId)) {
           const askMatterTask = reply.matterId
             ? workMatters(bot.tasks).find(m => m.id === reply.matterId || m.tasks.some(t => t.id === reply.matterId))?.tasks.at(-1)?.id
             : undefined;
@@ -3130,6 +3101,17 @@ async function sendLocal(
         const rootRawText = trackedOrigin && rootId === trackedOrigin.request
           ? undefined
           : (original?.text ?? choice?.text ?? namedChoice?.text ?? input);
+        if (controlWritten) {
+          clearFollowUps(bot, [
+            rootId,
+            request,
+            trackedOrigin?.request,
+            original?.id,
+            choiceOriginId,
+            reference?.kind === "message" ? reference.id : undefined,
+            quoted?.role === "assistant" ? (quoted.askSource ?? quoted.retryRequest ?? quoted.routeChoices?.request) : undefined,
+          ]);
+        }
         if (reply.form) {
           upsertFollowUp(bot, {
             request: rootId,
@@ -3177,6 +3159,7 @@ async function sendLocal(
             privateContext: !!entry?.privateContext || !!lastLine.privateContext,
             statusOnly: !!route.statusOnly || !!progress,
             hasHistoryMatches: !!historyMatches?.length,
+            handledByControl: controlCompleted,
           })
         ) {
           const boundTaskId = lastLine.topicTask ?? (reference ? referencedId(reference) : undefined);
@@ -3192,7 +3175,7 @@ async function sendLocal(
           }
         }
       });
-      if (!quickAnswer && !progress && !userLine?.preference && snapshot.remember) {
+      if (!quickAnswer && !progress && !controlCompleted && !userLine?.preference && snapshot.remember) {
         void maybeExtractMemories(id, request, input, reply.reply);
       }
       return true;

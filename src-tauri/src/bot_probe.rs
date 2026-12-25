@@ -131,7 +131,7 @@ impl Kind {
             Self::Directory => "快查：列项目内一个目录的一级内容，不递归。",
             Self::FileInfo => "快查：查项目内一个路径的类型、文件大小、修改时间；不读正文。",
             Self::GitHead => "快查：查当前项目根的 Git 分支名或分离的 HEAD。不是 git status，不扫描文件，不启动 Git。",
-            Self::Delegate => "单独调用，异步交给工作会话获取新证据或执行用户要求的工作。已有结论、进度、历史追问优先查记录，要求复查才重新执行。同一目标填 continue + matter_id，独立目标填 start。等待前置任务时填 wait_for。提供 title、step_title、自包含的 prompt 和自然简短的 reply。只读调查用 delivery=\"answer\"。",
+            Self::Delegate => "单独调用，异步交给工作会话获取项目新证据或执行用户要求的项目工作。Nova 客户端自身设置、场景模型（轻量化 / 剑来）与个人/团队 Skill 由 nova_control 直接处理，不要调用 delegate_work。已有结论、进度、历史追问优先查记录，要求复查才重新执行。同一目标填 continue + matter_id，独立目标填 start。等待前置任务时填 wait_for。提供 title、step_title、自包含的 prompt 和自然简短的 reply。只读调查用 delivery=\"answer\"。",
         }
     }
     fn schema(self) -> Value {
@@ -152,7 +152,7 @@ impl Kind {
                     "reply":{"type":"string","maxLength":600,"description":"用一两句话确认要交付什么和关键范围。用户刚纠正过的地方要明确回应，省略寒暄和执行步骤。"},
                     "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，概括改动、实际影响、验证和限制。只读调查用 answer，聊天保留结论、关键数字和依据，明细留在工作会话。"},
                     "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
-                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定了执行器/CLI预设名/账号/Lyra普通模型（如 Codex、119 N哥、aj、llyb119、DeepSeek V4.1 Flash 1214 或完整 model ID）时填写；务必保留用户指定的具体预设名、账号名或模型名，不要泛化成「反重力」。"},
+                    "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定由某执行器/CLI预设名/账号/Lyra普通模型（如 Codex、119 N哥、aj、llyb119、DeepSeek V4.1 Flash 1214 或完整 model ID）执行工作任务时填写；务必保留用户指定的具体预设名、账号名或模型名，不要泛化成「反重力」。若用户是要求修改 Nova 自身的场景模型，模型名是传给 nova_control 的设置值，不是工作执行器，不得派单。"},
                     "wait_for":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":120},"description":"当用户要求「等某任务/前置步骤完成后再做这件事」时，填入前置事项的 matterId 或 latestTaskId（来自【当前事项列表】）。填写后系统会登记为等待步骤、不中止前置任务，并在所有前置任务成功完成后自动启动并带入前置结果。"}
                 },"required":["action"],"additionalProperties":false})
             }
@@ -188,8 +188,8 @@ pub fn definitions() -> impl Iterator<Item = (&'static str, &'static str, Value)
         .map(|&kind| (kind.name(), kind.description(), kind.schema()))
 }
 
-/// Bot brain ONLY has dispatch, read-only history/session query, and ask_user permissions.
-/// All real workspace/code/command work is always delegated to a fresh independent session.
+/// Bot brain has dispatch, read-only history/session query, ask_user, and explicit Nova self-control (`nova_control`) permissions.
+/// All real project workspace/code/command work is always delegated to a fresh independent session.
 pub fn brain_tools() -> Vec<crate::lyra::tools::Tool> {
     use crate::lyra::tools::Tool;
     vec![
@@ -238,6 +238,7 @@ pub fn brain_tools() -> Vec<crate::lyra::tools::Tool> {
                 "additionalProperties": false
             }),
         },
+        crate::nova_control::tool_definition(),
     ]
 }
 
@@ -716,9 +717,12 @@ pub async fn explicit_drive_root(drive: String, only: String) -> Result<Probe, S
 mod tests {
     use super::*;
     #[test]
-    fn brain_tools_are_strictly_dispatch_query_and_ask() {
+    fn brain_tools_are_strictly_dispatch_query_ask_and_nova_control() {
         let names = brain_tools().into_iter().map(|t| t.name).collect::<Vec<_>>();
-        assert_eq!(names, vec!["delegate_work", "query_history", "read_session", "ask_user"]);
+        assert_eq!(
+            names,
+            vec!["delegate_work", "query_history", "read_session", "ask_user", "nova_control"]
+        );
         assert!(validate_action("ask_user", &json!({"question":"格式？","options":["CSV","JSON"],"matter_id":"m-1"})).is_ok());
         assert!(validate_action("ask_user", &json!({"question":"  "})).is_err());
         assert!(validate_query("query_history", &json!({"query":"配置","limit":5})).is_ok());

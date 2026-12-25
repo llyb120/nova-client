@@ -95,7 +95,13 @@ fn brain_turn(items: &[Item], after: u64, expected: &str, running: bool) -> Valu
                     "type": "tool", "id": id, "kind": call.kind, "title": call.title,
                     "status": call.status, "rawInput": call.raw_input,
                 });
-                if call.kind == "bot_history" || call.kind == "bot_read_session" {
+                if matches!(call.kind.as_str(), "bot_history" | "bot_read_session")
+                    || (call.kind == "nova_control"
+                        && call.status == "completed"
+                        && crate::nova_control::is_mutating_action(
+                            call.raw_input.as_ref().unwrap_or(&Value::Null),
+                        ))
+                {
                     row["rawOutput"] = call.raw_output.clone().unwrap_or(Value::Null);
                 }
                 rows.push(row);
@@ -131,6 +137,28 @@ pub fn bot_mark_brain_thread(state: State<'_, AppState>, thread_id: String) -> R
     Ok(())
 }
 
+fn has_non_rollbackable_control_write(items: &[Item], after_item_id: u64) -> bool {
+    items.iter().any(|item| match item {
+        Item::Tool { id, call, .. } if *id > after_item_id && call.kind == "nova_control" => {
+            let raw_input = call.raw_input.as_ref().unwrap_or(&Value::Null);
+            if crate::nova_control::is_read_only_action(raw_input) {
+                return false;
+            }
+            if call.status != "failed" {
+                return true;
+            }
+            let err_text = call
+                .content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            crate::nova_control::is_uncertain_network_write(raw_input, &err_text)
+        }
+        _ => false,
+    })
+}
+
 fn rollback_brain_turn_in_store(
     store: &mut crate::ThreadStore,
     thread_id: &str,
@@ -140,6 +168,9 @@ fn rollback_brain_turn_in_store(
     let thread = store.get_mut(thread_id).ok_or("找不到指定 Bot 大脑会话")?;
     if !thread.bot_brain {
         return Err("该会话不是 Bot 大脑会话，拒绝回滚".into());
+    }
+    if has_non_rollbackable_control_write(&thread.items, after_item_id) {
+        return Err("本轮已执行或正在执行 Nova 设置/Skill 变更，拒绝回滚重放".into());
     }
     thread.items.retain(|i| i.id() <= after_item_id);
     thread.handoff_from = None;
@@ -174,6 +205,9 @@ pub fn bot_rollback_brain_turn(
         let thread = store.get(&thread_id).ok_or("找不到指定 Bot 大脑会话")?;
         if !thread.bot_brain {
             return Err("该会话不是 Bot 大脑会话，拒绝回滚".into());
+        }
+        if has_non_rollbackable_control_write(&thread.items, after) {
+            return Err("本轮已执行或正在执行 Nova 设置/Skill 变更，拒绝回滚重放".into());
         }
         if thread.agent_kind == AgentKind::Lyra && thread.terminal_config.is_none() {
             thread
@@ -1537,5 +1571,93 @@ mod tests {
             "botWork without botAllowSubagents must keep subagents disabled: {}",
             &requests[0][..requests[0].len().min(600)]
         );
+    }
+
+    #[test]
+    fn brain_turn_exposes_mutating_nova_control_receipt_and_blocks_unsafe_rollback() {
+        use crate::threads::ToolCall;
+
+        let make_tool = |id: u64, action: &str, status: &str, raw_output: Option<Value>, err_text: &str| {
+            Item::Tool {
+                id,
+                ts: 0,
+                call: ToolCall {
+                    tool_call_id: format!("tc-{id}"),
+                    parallel: false,
+                    title: format!("Lyra / nova_control · {action}"),
+                    kind: "nova_control".into(),
+                    status: status.into(),
+                    content: if err_text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![json!({ "type": "text", "text": err_text })]
+                    },
+                    locations: Vec::new(),
+                    raw_input: Some(json!({ "action": action })),
+                    raw_output,
+                },
+            }
+        };
+
+        let items = vec![
+            Item::User {
+                id: 1,
+                text: "【用户消息】\n场景的轻量模型给我改成kimi k3.2-flash".into(),
+                ts: 0,
+                images: Vec::new(),
+            },
+            make_tool(
+                2,
+                "settings_get",
+                "completed",
+                Some(json!({"content":[{"type":"text","text":"{\"ok\":true,\"large\":true}"}]})),
+                "",
+            ),
+            make_tool(
+                3,
+                "settings_update",
+                "completed",
+                Some(json!({"content":[{"type":"text","text":"{\"ok\":true,\"scene\":\"lightweight\",\"primaryModel\":\"梦嘉/kimi-k3.2-flash\"}"}]})),
+                "",
+            ),
+        ];
+
+        // 1. brain_turn omits rawOutput for read-only settings_get, but includes it for completed settings_update.
+        let snap = brain_turn(
+            &items,
+            0,
+            "场景的轻量模型给我改成kimi k3.2-flash",
+            true,
+        );
+        let snap_items = snap["items"].as_array().unwrap();
+        assert!(snap_items[0].get("rawOutput").is_none());
+        assert!(snap_items[1].get("rawOutput").is_some());
+
+        // 2. Rollback guard refuses when a mutating nova_control completed or is still running.
+        assert!(has_non_rollbackable_control_write(&items, 0));
+        let in_progress = vec![make_tool(2, "settings_update", "in_progress", None, "")];
+        assert!(has_non_rollbackable_control_write(&in_progress, 0));
+
+        // 3. Pure read-only settings_get or local parameter validation failure remains rollbackable.
+        let read_only = vec![make_tool(2, "settings_get", "completed", None, "")];
+        assert!(!has_non_rollbackable_control_write(&read_only, 0));
+        let local_fail = vec![make_tool(
+            2,
+            "settings_update",
+            "failed",
+            None,
+            "未在可用 Lyra 模型中找到匹配项",
+        )];
+        assert!(!has_non_rollbackable_control_write(&local_fail, 0));
+
+        // 4. Uncertain relay network failure on team_skill_save blocks automatic rollback/replay.
+        let uncertain_relay = vec![make_tool(
+            2,
+            "team_skill_save",
+            "failed",
+            None,
+            "请求中转站超时：connection timed out",
+        )];
+        assert!(has_non_rollbackable_control_write(&uncertain_relay, 0));
     }
 }

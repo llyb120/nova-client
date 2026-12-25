@@ -270,7 +270,7 @@ impl ToolOutcome {
         }
     }
 
-    fn error(message: impl Into<String>) -> Self {
+    pub(crate) fn error(message: impl Into<String>) -> Self {
         ToolOutcome {
             content: vec![json!({ "type": "text", "text": message.into() })],
             details: None,
@@ -278,7 +278,7 @@ impl ToolOutcome {
         }
     }
 
-    fn with_details(mut self, details: Value) -> Self {
+    pub(crate) fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
     }
