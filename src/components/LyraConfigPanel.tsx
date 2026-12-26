@@ -18,6 +18,7 @@ import {
   mcpServersFromDrafts,
   mcpServerSummary,
   modelDraft,
+  outputPreview,
   parseContextTokens,
   parseMcpServer,
   providerDraft,
@@ -1581,7 +1582,10 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                               <details class="lyra-model-catalog">
                                 <summary>查看模型列表</summary>
                                 <div class="lyra-model-names"><For each={Object.entries(result()?.models ?? {})}>{([id, model]) => (
-                                  <span>{model?.name || id}<small class="field-hint" style={{ display: "block" }}>上下文：{contextPreview(p(), id, model?.name, model?.limit?.context)}</small></span>
+                                  <span>{model?.name || id}
+                                    <small class="field-hint" style={{ display: "block" }}>上下文 {contextPreview(p(), id, model?.name, model?.limit?.context)}</small>
+                                    <small class="field-hint" style={{ display: "block" }}>输出上限 {outputPreview(p(), id, model)}</small>
+                                  </span>
                                 )}</For></div>
                               </details>
                             </Show>
@@ -1626,7 +1630,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                                 </label>
                                 <label class="backend-field">
                                   <span class="field-label">最大输出</span>
-                                  <input class="field-input" inputmode="numeric" placeholder="32000" value={m().output} onInput={(e) => setM((x) => (x.output = e.currentTarget.value))} />
+                                  <input class="field-input" inputmode="numeric" placeholder="留空跟随模型目录" value={m().output} onInput={(e) => setM((x) => (x.output = e.currentTarget.value))} />
                                 </label>
                               </div>
                               <div class="backend-card-head">

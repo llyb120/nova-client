@@ -1493,17 +1493,17 @@ fn request_input_budget(value: &Value) -> u64 {
 }
 
 fn budget_output_tokens(body: &mut Value, model: &ResolvedModel, field: &str) {
-    // 0 表示窗口未知，不能当成只剩 16 tokens。
-    if model.context_window == 0 { return; }
-    let requested = body[field].as_u64().unwrap_or(model.max_output_tokens);
-    let available = model.context_window
-        .saturating_sub(request_input_budget(body))
-        .saturating_sub(8192);
+    // 自定义请求参数可以缩小预算，但不能绕过已解析的模型上限。窗口为 0 仅表示未知。
+    let requested = body[field].as_u64().unwrap_or(model.max_output_tokens).min(model.max_output_tokens);
+    let available = if model.context_window == 0 { u64::MAX } else {
+        model.context_window.saturating_sub(request_input_budget(body)).saturating_sub(8192)
+    };
     body[field] = json!(requested.min(available).max(16));
 }
 
 fn ensure_output_budget(body: &Value, model: &ResolvedModel, field: &str) -> Result<(), String> {
-    let requested = model.extra_options.get(field).and_then(Value::as_u64).unwrap_or(model.max_output_tokens);
+    let requested = model.extra_options.get(field).and_then(Value::as_u64)
+        .unwrap_or(model.max_output_tokens).min(model.max_output_tokens);
     // 尊重显式的小输出上限，只拦截被上下文挤占的预算；订阅端点可能不发送此字段。
     if let Some(available) = body[field].as_u64().filter(|n| *n < requested.clamp(16, 1024)) {
         return Err(format!("context_length_exceeded: 上下文挤占输出预算（仅剩 {available} tokens），需先释放上下文"));
@@ -4821,6 +4821,19 @@ mod tests {
         assert_eq!(responses_body(&model, "sys", &[], &[], None, None)["max_output_tokens"], 128_000);
         model.extra_options.insert("max_output_tokens".into(), json!(500_000));
         assert_eq!(responses_body(&model, "sys", &[], &[], None, None)["max_output_tokens"], 128_000);
+    }
+
+    #[test]
+    fn extra_request_fields_cannot_raise_the_resolved_output_limit() {
+        for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+            let mut model = test_model("openai-completions");
+            model.max_output_tokens = 512;
+            model.extra_options.insert(field.into(), json!(128000));
+            let mut body = json!({field: 128000});
+            budget_output_tokens(&mut body, &model, field);
+            assert_eq!(body[field], 512);
+            assert!(ensure_output_budget(&body, &model, field).is_ok());
+        }
     }
 
     #[test]

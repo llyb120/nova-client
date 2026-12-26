@@ -205,9 +205,11 @@ fn convert(model: &Value) -> Value {
     for effort in efforts.into_iter().flatten().filter_map(Value::as_str).chain(toggle.then_some("none")) {
         variants.insert(effort.into(), json!({ "reasoningEffort": effort }));
     }
+    let cap = super::presets::output_tokens(&model["maxOutputTokens"]);
     json!({ "name": model["name"].as_str().or_else(|| model["id"].as_str()).unwrap_or("CodeBuddy"),
+        "providerOutputCap": cap,
         "limit": { "context": model["contextWindow"]["defaultLength"].as_u64().or_else(|| model["maxAllowedSize"].as_u64()).or_else(|| model["maxInputTokens"].as_u64()).unwrap_or(128000),
-            "output": model["maxOutputTokens"].as_u64().unwrap_or(32000) },
+            "output": cap.unwrap_or(32000) },
         "modalities": { "input": if model["supportsImages"] == true { vec!["text","image"] } else { vec!["text"] } },
         "reasoning": model["supportsReasoning"] == true || !variants.is_empty(), "variants": variants,
         "options": { "supportsReasoningEffort": efforts.is_some(), "supportsThinkingToggle": toggle }
@@ -278,7 +280,8 @@ pub(super) async fn stream(model: &ResolvedModel, key: &str, mut body: Value, se
     }
     on_event(StreamEvent::ActualModel(id.to_string()));
     body["model"] = json!(id);
-    body["max_tokens"] = json!(body[model.max_tokens_field].as_u64().unwrap_or(32000).min(info["maxOutputTokens"].as_u64().unwrap_or(u64::MAX)));
+    body["max_tokens"] = json!(body[model.max_tokens_field].as_u64().unwrap_or(32000)
+        .min(super::presets::output_tokens(&info["maxOutputTokens"]).unwrap_or(u64::MAX)));
     for field in ["max_completion_tokens", "codebuddySource", "codebuddyModel", "codebuddyPackage", "codebuddyProxy", "prompt_cache_key", "prompt_cache_retention", "store", "metadata"] { body.as_object_mut().unwrap().remove(field); }
     let mut model = model.clone();
     // 对齐官方 CLI 的头链：message 级 id 每次唯一，turn/conversation 级 id 随会话稳定，

@@ -77,6 +77,9 @@ async fn local_model_pages(request: reqwest::RequestBuilder, codex: bool) -> Res
                 if model["visibility"] == "hide" { continue; }
                 let mut entry = json!({ "id": model["slug"], "name": model["display_name"],
                     "context_length": model["context_window"], "architecture": { "input_modalities": model["input_modalities"] } });
+                if let Some(cap) = live_output_limit(model) {
+                    entry["max_output_tokens"] = json!(cap);
+                }
                 if let Some(levels) = model["supported_reasoning_levels"].as_array() {
                     let efforts: Vec<&str> = levels.iter().filter_map(|level| level["effort"].as_str()).filter(|s| !s.trim().is_empty()).collect();
                     entry["reasoning"] = json!(!efforts.is_empty());
@@ -427,7 +430,7 @@ pub(super) fn flatten_model_map(node: &Value) -> Map<String, Value> {
 }
 
 fn backfill_cached_model_fields(exp_obj: &mut Map<String, Value>, cached: &Map<String, Value>) {
-    for inherited_key in ["api", "modalities"] {
+    for inherited_key in ["api", "modalities", "providerOutputCap"] {
         if !exp_obj.contains_key(inherited_key) {
             if let Some(val) = cached.get(inherited_key) {
                 exp_obj.insert(inherited_key.into(), val.clone());
@@ -437,7 +440,7 @@ fn backfill_cached_model_fields(exp_obj: &mut Map<String, Value>, cached: &Map<S
     if let Some(cached_limit) = cached.get("limit").and_then(Value::as_object) {
         let mut limit = exp_obj.get("limit").and_then(Value::as_object).cloned().unwrap_or_default();
         for key in ["context", "output"] {
-            if !limit.contains_key(key) {
+            if !limit.contains_key(key) || (key == "output" && limit.get(key).and_then(output_tokens).is_none()) {
                 if let Some(val) = cached_limit.get(key) {
                     limit.insert(key.into(), val.clone());
                 }
@@ -512,6 +515,15 @@ fn enrich_non_preset_tree(node: &mut Value, prefix: &str, cached: Option<&Map<St
         });
         if let Some(cached_entry) = cached_entry {
             if let Some(obj) = value.as_object_mut() {
+                // 自定义 provider 也会缓存 models.dev，手填值仍优先，且不借用原厂协议。
+                if let Some(output) = cached_entry.get("limit").and_then(model_limit_output) {
+                    let limit = obj.entry("limit").or_insert_with(|| json!({}));
+                    if let Some(fields) = limit.as_object_mut() {
+                        if fields.get("output").and_then(output_tokens).is_none() {
+                            fields.insert("output".into(), json!(output));
+                        }
+                    }
+                }
                 let cached_has_variants = cached_entry.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
                 let exp_has_variants = obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
                 let reasoning_disabled = obj.get("reasoning") == Some(&json!(false))
@@ -652,8 +664,7 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
 }
 
 /// OpenDesign 的 eco（及 eco-1214 等日期快照）是同族 `deepseek-v4.1-flash` 的廉价后端，上游目录却没给它任何能力
-/// （连 name 都空，也没有图片模态），于是被当成纯文本模型、附件图片被换掉。整条按 v4.1-flash
-/// 对齐，只留它自己的名字；缓存的与手写的条目都适用。
+/// （连 name 都空，也没有图片模态）。继承基础能力，保留 Eco 自己的限额和用户配置。
 fn align_opendesign_eco(models: &mut Map<String, Value>) {
     let Some(base) = models
         .get("deepseek-v4.1-flash")
@@ -681,7 +692,19 @@ fn align_opendesign_eco(models: &mut Map<String, Value>) {
             Some(name) if !name.trim().is_empty() && !name.eq_ignore_ascii_case(&key) => name.to_string(),
             _ => "DeepSeek V4.1 Flash Eco".to_string(),
         };
-        *eco = base.clone();
+        // 基础模型的接口硬上限只适用于它自己的 ID。
+        let mut inherited = base.as_object().cloned().unwrap_or_default();
+        inherited.remove("providerOutputCap");
+        if let Some(own) = eco.as_object_mut() {
+            backfill_cached_model_fields(own, &inherited);
+            if own.get("reasoning") != Some(&Value::Bool(false)) {
+                for key in ["reasoning", "options"] {
+                    if let Some(value) = inherited.remove(key) {
+                        own.entry(key).or_insert(value);
+                    }
+                }
+            }
+        }
         eco["name"] = json!(name);
     }
 }
@@ -725,7 +748,7 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
             }
             let api_str = provider["api"].as_str().unwrap_or(DEFAULT_API);
             let models_sig = leaf_ids.join(",");
-            let print = fingerprint(&["18", "manual", api_str, &models_sig]);
+            let print = fingerprint(&["19", "manual", api_str, &models_sig]);
             if !force && cache_fresh(&cache[id.as_str()], &print, now) {
                 continue;
             }
@@ -813,9 +836,9 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                 }
             }
         } else { String::new() };
-        // 旧缓存仅保留图片输入，且可能缺少 OpenDesign 的推理模型与内置默认模型强度。
+        // 刷新旧的输出上限（包含 server-support 中转的 OpenDesign）。
         let explicit_models_sig = if local_source(preset.id).is_none() { provider["models"].to_string() } else { String::new() };
-        let print = fingerprint(&["18", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
+        let print = fingerprint(&["19", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
             provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
         if !force && cache_fresh(&cache[id.as_str()], &print, now) {
             continue;
@@ -1088,10 +1111,7 @@ async fn fetch_team_models(
                 }
                 let target_preset = PRESETS.iter().find(|p| p.id == entry_preset).unwrap_or(preset);
                 match fetch_models(http, target_preset, &format!("{server}{entry_path}"), api_key, models_dev).await {
-                    Ok(mut models) => {
-                        if target_preset.id == "opendesign" {
-                            align_opendesign_eco(&mut models);
-                        }
+                    Ok(models) => {
                         for (id, mut model) in models {
                             let full_id = if multi && !entry_id.is_empty() {
                                 model["relayModel"] = json!(id);
@@ -1126,9 +1146,6 @@ async fn fetch_team_models(
         } else {
             let target_preset = PRESETS.iter().find(|p| p.id == relay_preset).unwrap_or(preset);
             out = fetch_models(http, target_preset, &format!("{server}{relay_path}"), api_key, models_dev).await?;
-            if target_preset.id == "opendesign" {
-                align_opendesign_eco(&mut out);
-            }
         }
 
         let prefix_ref = if provider_entries.is_some_and(|e| e.len() > 1) {
@@ -1563,6 +1580,49 @@ fn variant_base(id: &str) -> Option<&str> {
     ["[1m]", "-1m", "-fast", "-paid", ":free"].iter().find_map(|s| id.strip_suffix(s))
 }
 
+pub(super) fn output_tokens(value: &Value) -> Option<u64> {
+    let tokens = value.as_u64().or_else(|| {
+        let text = value.as_str()?.trim();
+        if !text.bytes().all(|c| c.is_ascii_digit()) { return None; }
+        text.parse().ok()
+    })?;
+    (1..=9_007_199_254_740_991).contains(&tokens).then_some(tokens)
+}
+
+fn model_limit_output(limit: &Value) -> Option<u64> {
+    output_tokens(&limit["output"])
+}
+
+// 只有当前端点明确返回的最大值才是硬上限。output_budget 是建议预算。
+fn live_output_limit(entry: &Value) -> Option<u64> {
+    [&entry["top_provider"]["max_completion_tokens"], &entry["max_output_tokens"],
+        &entry["max_completion_tokens"], &entry["maxOutputTokens"], &entry["limit"]["output"]]
+        .into_iter().filter_map(output_tokens).min()
+}
+
+fn catalog_output(info: &Value) -> Option<u64> {
+    model_limit_output(&info["limit"])
+}
+
+fn output_base<'a>(id: &'a str, preset_id: &str) -> Option<&'a str> {
+    if preset_id == "opendesign" && strip_date_snapshot_suffix(id).unwrap_or(id)
+        .eq_ignore_ascii_case("deepseek-v4.1-flash-eco") {
+        return Some("deepseek-v4.1-flash");
+    }
+    variant_base(id)
+}
+
+fn provider_output(known: Option<&Map<String, Value>>, id: &str) -> Option<u64> {
+    let models = known?;
+    if let Some(exact) = models.get(id) {
+        return catalog_output(exact);
+    }
+    let mut matches = models.iter().filter(|(k, _)| k.eq_ignore_ascii_case(id));
+    let (_, model) = matches.next()?;
+    if matches.next().is_some() { return None; }
+    catalog_output(model)
+}
+
 // 目录里只借用基础模型的推理能力；同列表里的原模型由 convert 末尾整体补齐。
 fn reasoning_catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
     catalog_model(catalog, id).or_else(|| catalog_model(catalog, variant_base(id)?))
@@ -1579,7 +1639,7 @@ fn npm_api(npm: &str) -> Option<&'static str> {
 }
 
 /// /models 列表 + 可选 models.dev provider 条目 → Lyra models 配置。
-/// 有 models.dev 时只保留它认识的模型（滤掉嵌入、绘图等非对话模型），/models 不可用则整份采用。
+/// 账号列表决定可用性，models.dev 补齐缺失能力。
 fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_id: &str) -> Map<String, Value> {
     // 兼容端点也优先使用自身的目录条目；其他渠道的输出上限不代表当前端点。
     let meta = meta.or_else(|| catalog.and_then(|all| all.get(preset_id)));
@@ -1597,6 +1657,7 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
     }
     let mut out = Map::new();
     let mut skip_reasoning_ids = std::collections::HashSet::new();
+    let mut budgets = std::collections::HashMap::new();
     for (id, entry) in entries {
         // ponytail: jev-* 是 /systemone 决策模型而非对话模型，按前缀排除；上游加新的非对话模型时再扩充。
         if id.starts_with("jev-") {
@@ -1650,11 +1711,21 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
         let context = entry["context_length"].as_u64()
             .or_else(|| metadata["context_limit"].as_u64().filter(|n| *n > 0))
             .or_else(|| info.and_then(|i| i.pointer("/limit/context")).and_then(Value::as_u64));
-        let output = entry.pointer("/top_provider/max_completion_tokens").and_then(Value::as_u64)
-            .or_else(|| entry["max_output_tokens"].as_u64().filter(|n| *n > 0))
-            .or_else(|| entry["max_completion_tokens"].as_u64().filter(|n| *n > 0))
-            .or_else(|| metadata["output_budget"].as_u64().filter(|n| *n > 0))
-            .or_else(|| info.and_then(|i| i.pointer("/limit/output")).and_then(Value::as_u64));
+        let cap = live_output_limit(entry);
+        if let Some(cap) = cap { model["providerOutputCap"] = json!(cap); }
+        let output = cap
+            .or_else(|| provider_output(known, id))
+            .or_else(|| info.and_then(catalog_output))
+            .or_else(|| {
+                // 渠道条目可能只有能力描述。仅补缺失的输出，不改协议、档位或名称。
+                let canonical = provider_info?["canonical_model_id"].as_str().unwrap_or(id);
+                catalog_model(catalog, canonical).and_then(catalog_output)
+            });
+        if output.is_none() {
+            if let Some(budget) = output_tokens(&metadata["output_budget"]) {
+                budgets.insert(id, budget);
+            }
+        }
         let mut limit = json!({});
         if let Some(context) = context.filter(|n| *n > 0) {
             limit["context"] = json!(context);
@@ -1756,6 +1827,17 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
                     model["limit"][key] = value.clone();
                 }
             }
+        }
+    }
+    if preset_id == "opendesign" { align_opendesign_eco(&mut out); }
+    // 变体也可能单独出售。先沿用同一列表的基础模型，再查目录，最后才使用网关预算。
+    for (id, model) in &mut out {
+        if model.pointer("/limit/output").is_some() { continue; }
+        let output = output_base(id, preset_id).and_then(|base| {
+            provider_output(known, base).or_else(|| catalog_model(catalog, base).and_then(catalog_output))
+        }).or_else(|| budgets.get(id.as_str()).copied());
+        if let Some(output) = output {
+            model["limit"]["output"] = json!(output);
         }
     }
     if preset_id != "codebuddy" {
@@ -2823,6 +2905,70 @@ env_key = "TEST_KEY"
     }
 
     #[test]
+    fn output_limits_keep_endpoint_caps_and_manual_preferences_separate() {
+        let catalog = json!({
+            "deepseek": { "models": { "deepseek-flash": {
+                "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214",
+                "limit": { "output": 393216 }
+            } } },
+            "gateway": { "models": {
+                "deepseek-v4.1-flash-1214": { "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214" },
+                "Mixed": { "limit": { "output": 88000 } }
+            } }
+        });
+        let id = "deepseek-v4.1-flash-1214";
+        let list = json!({ "data": [
+            { "id": id, "metadata": { "output_budget": 32000 } },
+            { "id": "mixed", "top_provider": { "max_completion_tokens": 0 }, "max_output_tokens": -1 },
+            { "id": "foo", "top_provider": { "max_completion_tokens": 0 },
+              "max_completion_tokens": "4096", "max_output_tokens": 8192 },
+            { "id": "bad", "maxOutputTokens": "NaN", "max_output_tokens": 3.5, "metadata": { "output_budget": 123 } },
+            { "id": "alias", "maxOutputTokens": "8192" },
+            { "id": "other", "limit": { "output": 32768 } }
+        ] });
+        let mut models = convert(&list, None, Some(&catalog), "gateway");
+        assert_eq!(models[id]["limit"]["output"], 393216);
+        assert_eq!(models["mixed"]["limit"]["output"], 88000);
+        assert_eq!(models["foo"]["limit"]["output"], 4096);
+        assert_eq!(models["alias"]["limit"]["output"], 8192);
+        assert_eq!(models["other"]["limit"]["output"], 32768);
+        assert!(models["bad"].get("limit").is_none());
+        let manual = json!({ "foo": { "limit": { "output": 64000 } }, "alias": { "limit": { "output": 1024 } } });
+        merge_preset_models(&mut models, manual.as_object().unwrap());
+        let config = json!({ "provider": { "p": { "api": DEFAULT_API,
+            "options": { "baseURL": "https://example.test/v1" }, "models": models } } });
+        for (key, expected) in [("foo",4096), ("alias",1024), (id,393216)] {
+            let resolved = super::super::config::resolve_model(&config, Some(&format!("p/{key}")), &Default::default()).unwrap();
+            assert_eq!(resolved.model.max_output_tokens, expected);
+        }
+        assert_eq!(config["provider"]["p"]["models"]["foo"]["limit"]["output"], 64000);
+        let mut custom = json!({ "mixed": { "reasoning": false }, "alias": { "limit": { "output": 1000 } } });
+        enrich_non_preset_tree(&mut custom, "", Some(&models));
+        assert_eq!(custom["mixed"]["limit"]["output"], 88000);
+        assert_eq!(custom["alias"]["limit"]["output"], 1000);
+    }
+
+    #[test]
+    fn output_limits_cover_standalone_variants_and_eco_snapshots() {
+        let base = "deepseek-v4.1-flash";
+        let eco = "deepseek-v4.1-flash-eco-1214";
+        let catalog = json!({ "deepseek": { "models": { base: { "limit": { "output": 393216 } } } } });
+        for id in [eco, "deepseek-v4.1-flash-fast"] {
+            let models = convert(&json!({ "data": [{ "id": id, "metadata": { "output_budget": 32000 } }] }),
+                None, Some(&catalog), "opendesign");
+            assert_eq!(models[id]["limit"]["output"], 393216);
+            assert!(!models.contains_key(base));
+        }
+        let mut models = convert(&json!({ "data": [{ "id": base }, { "id": eco, "max_output_tokens": 8192 }] }),
+            None, Some(&catalog), "opendesign");
+        assert_eq!(models[eco]["limit"]["output"], 8192);
+        models.get_mut(eco).unwrap()["limit"]["output"] = json!(2048);
+        align_opendesign_eco(&mut models);
+        assert_eq!(models[eco]["limit"]["output"], 2048);
+        assert_eq!(models[eco]["providerOutputCap"], 8192);
+    }
+
+    #[test]
     fn opendesign_keeps_declared_input_modalities_only() {
         let live = json!({"data":[{"id":"av","architecture":{"input_modalities":["text","image","audio","video"]}},
             {"id":"doc","architecture":{"input_modalities":["text","image","file"]}},
@@ -2851,7 +2997,7 @@ env_key = "TEST_KEY"
     }
 
     #[test]
-    fn opendesign_models_use_live_limits_without_changing_protocol() {
+    fn opendesign_prefers_catalog_output_to_budget_and_keeps_live_context_and_protocol() {
         let mut list = json!({ "data": [{ "id": "m",
             "architecture": { "input_modalities": ["text", "image"] },
             "metadata": { "context_limit": 1_000_000, "output_budget": 32_000 }
@@ -2860,7 +3006,8 @@ env_key = "TEST_KEY"
             "m": { "limit": { "context": 200_000, "output": 64_000 } }
         } } });
         let models = convert(&list, None, Some(&catalog), "opendesign");
-        assert_eq!(models["m"]["limit"], json!({ "context": 1_000_000, "output": 32_000 }));
+        assert_eq!(models["m"]["limit"], json!({ "context": 1_000_000, "output": 64_000 }));
+        assert_eq!(convert(&list, None, None, "opendesign")["m"]["limit"]["output"], 32_000);
         assert_eq!(models["m"]["modalities"]["input"], json!(["text", "image"]));
         assert!(models["m"].get("api").is_none());
         assert_eq!(convert(&list, None, Some(&catalog), "openai-compatible")["m"]["limit"],

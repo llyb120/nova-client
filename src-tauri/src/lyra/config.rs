@@ -930,8 +930,9 @@ pub fn resolve_model(
                 .unwrap_or(200_000),
             max_output_tokens: model
                 .pointer("/limit/output")
-                .and_then(Value::as_u64)
-                .unwrap_or(32_000),
+                .and_then(super::presets::output_tokens)
+                .unwrap_or(32_000)
+                .min(super::presets::output_tokens(&model["providerOutputCap"]).unwrap_or(u64::MAX)),
             service_tier,
             temperature,
             top_p,
