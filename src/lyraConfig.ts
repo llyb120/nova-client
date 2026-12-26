@@ -113,6 +113,17 @@ export function contextPreview(p: ProviderDraft, id: string, name?: string, cata
   return `${format(inheritsCatalog ? catalogContext : 200_000)}（模型目录／默认）`;
 }
 
+export function outputPreview(p: ProviderDraft, id: string, catalog?: Record<string, any>): string {
+  const manual = Number((p.models.find(m => m.id.trim() === id) ??
+    p.models.find(m => m.id.trim().toLowerCase() === id.toLowerCase()))?.output);
+  const override = Number.isSafeInteger(manual) && manual > 0;
+  const output = override ? manual : catalog?.limit?.output;
+  const cap = catalog?.providerOutputCap;
+  const capped = cap > 0 && cap < output;
+  const source = capped ? "服务商限制" : override ? "手动设置" : output ? "模型目录" : "默认";
+  return `${(capped ? cap : output || 32000).toLocaleString()} tokens（${source}）`;
+}
+
 const MODEL_LEAF_KEYS = [
   "name",
   "reasoning",

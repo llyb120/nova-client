@@ -2,6 +2,7 @@ import assert from "node:assert";
 import {
   configFromDraft,
   contextPreview,
+  outputPreview,
   createHttpMcpStarterDraft,
   createStdioMcpStarterDraft,
   draftFromConfig,
@@ -316,6 +317,14 @@ const ruleRaw = { provider: { p: {
   contextRules: [{ keyword: "haiku", context: 100000 }, { keyword: "claude", context: 200000 }],
   models: { alias: { name: "Claude HAIKU" }, "haiku-manual": { limit: { context: 64000 } } },
 } } };
+const od = providerDraft("od", { preset: "opendesign", models: { Flash: { limit: { output: 66000 } } } });
+const fetched = { limit: { output: 393216 } };
+assert.equal(outputPreview(od, "flash", fetched), `${(66000).toLocaleString()} tokens（手动设置）`);
+assert.equal(outputPreview(od, "Flash", { ...fetched, providerOutputCap: 8192 }), `${(8192).toLocaleString()} tokens（服务商限制）`);
+od.models[0].output = "";
+assert.equal(outputPreview(od, "Flash", fetched), `${(393216).toLocaleString()} tokens（模型目录）`);
+assert.equal(serializeProvider(od).models.Flash.limit, undefined);
+
 const ruleBefore = JSON.stringify(ruleRaw);
 const ruleDraft = draftFromConfig(ruleRaw);
 const ruleProvider = ruleDraft.providers[0];
