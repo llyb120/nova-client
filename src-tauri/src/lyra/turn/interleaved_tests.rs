@@ -1165,3 +1165,142 @@ async fn native_speculative_reads_do_not_reuse_across_final_directory_barrier() 
         assert!(!pool.runs.contains_key("before"), "valid same-scope prefetch must still be consumed");
     }
 }
+
+
+// Exercise the real native provider loop and the exact persisted Bot report
+// projection together. The payload is entirely synthetic; printed command
+// examples are NEVER submitted as native tool calls.
+const PRINTED_TOOL_EXAMPLE: &str = r#"[Called tool bash {"command":"synthetic command, never run","timeout":12}]"#;
+const PRINTED_TOOL_WITH_EXAMPLE: &str = r#"[Called tool bash with {"command":"synthetic command, never run","timeout":12}]"#;
+
+async fn delegated_delivery_fixture(final_text: String, delegated: bool, expected_reason: &str) {
+    use crate::threads::{AgentKind, Item, Thread, ToolCall};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture-A=11").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "fixture-B=23").unwrap();
+    let (listener, url) = fixture().await;
+    let mut s = test_session(url, dir.path().to_owned());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.bot_work = delegated;
+    s.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+    let goal = "Read both synthetic files; deliver their actual values as a report.";
+    let server = async {
+        let (mut a, first) = request(&listener).await;
+        let reads = json!({"choices":[{"index":0,"delta":{"tool_calls":[
+            {"index":0,"id":"read-a","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}},
+            {"index":1,"id":"read-b","type":"function","function":{"name":"read","arguments":"{\"path\":\"b.txt\"}"}}
+        ]},"finish_reason":"tool_calls"}]});
+        stream(&mut a,&[reads],true).await;
+        let (mut b, next) = request(&listener).await;
+        let results = tool_messages(&next);
+        assert_eq!(results.len(), 2);
+        for (id,value) in [("read-a","fixture-A=11"),("read-b","fixture-B=23")] {
+            let row=results.iter().find(|m| m["tool_call_id"]==id).expect("real read receipt");
+            assert!(row["content"].to_string().contains(value));
+        }
+        assert_eq!(first["tools"],next["tools"]);
+        let initial=first["messages"].as_array().unwrap();
+        let subsequent=next["messages"].as_array().unwrap();
+        assert_eq!(&subsequent[..initial.len()],initial.as_slice(),"no new prefix or extra model round");
+        stream(&mut b,&[final_reply(&final_text)],true).await;
+    };
+    let mut starts=Vec::new();
+    let mut ends=Vec::new();
+    let mut answer=String::new();
+    let mut sink=|event|match event {
+        TurnEvent::MessageStart{..}=>answer.clear(),
+        TurnEvent::TextDelta(text)=>answer.push_str(&text),
+        TurnEvent::ToolStart{id,name,args}=>starts.push((id,name,args)),
+        TurnEvent::ToolEnd{id,outcome}=>ends.push((id,outcome)),
+        TurnEvent::PermissionRequest{..}=>panic!("a printed example is not a permission request"),
+        _=>{}
+    };
+    let (_,outcome)=timeout(DEADLINE,async{
+        tokio::join!(server,run_turn(&mut s,Some(user_message(goal,&[])),&mut sink))
+    }).await.expect("the native turn ends in two model requests");
+    drop(sink);
+    assert!(outcome.error.is_none()&&!outcome.cancelled,"ordinary turn termination still ends normally: {outcome:?}");
+    assert_eq!(answer,final_text);
+    assert_eq!(starts.len(),2);
+    assert_eq!(ends.len(),2);
+    assert!(starts.iter().all(|(_,name,_)|name=="read"));
+    assert!(ends.iter().all(|(_,outcome)|outcome["isError"]==false));
+    // Project the real emitted assistant text and genuine tool receipts,
+    // just as the worker's recorded thread does after normal termination.
+    let mut worker=Thread::new(dir.path().display().to_string(),AgentKind::Lyra,None,None,None,false);
+    worker.push_user(goal.into(),vec![]);
+    for (id,result) in ends {
+        let (_,name,args)=starts.iter().find(|(call,_,_)|call==&id).unwrap();
+        worker.items.push(Item::Tool{id:worker.next_item_id(),ts:0,call:ToolCall{
+            tool_call_id:id,title:name.clone(),kind:"read".into(),status:"completed".into(),
+            parallel:false,content:result["content"].as_array().cloned().unwrap_or_default(),locations:vec![],
+            raw_input:Some(args.clone()),raw_output:Some(result),
+        }});
+    }
+    worker.items.push(Item::Assistant{id:worker.next_item_id(),ts:0,text:answer.clone()});
+    worker.push_turn(1,None,"end_turn",false);
+    let report=crate::personal_bot::fixture_native_delivery_report(&worker.items,goal,delegated);
+    assert_eq!(report["reason"],expected_reason,"work completion is not the same as native turn termination");
+    if expected_reason=="incomplete_delivery" {
+        assert_eq!(report["answer"],"");
+        assert!(report["error"].as_str().is_some_and(|s|s.contains("未确认交付")));
+        assert!(!report.to_string().contains("synthetic command"));
+    } else {
+        assert_eq!(report["answer"],answer);
+    }
+
+}
+
+#[tokio::test]
+async fn delegated_delivery_does_not_complete_after_a_printed_tool_plan() {
+    delegated_delivery_fixture(
+        format!("再补查刚才因转义而跳过的两小段只读检查（不涉及任何写操作）：配置A在目标目录中的引用位置、配置B是否读取旧默认值，以及这两个只读检查对应的文件标记。\n{PRINTED_TOOL_WITH_EXAMPLE}"),
+        true, "incomplete_delivery").await;
+}
+
+#[tokio::test]
+async fn delegated_delivery_does_not_complete_after_a_bare_printed_tool_call() {
+    delegated_delivery_fixture(PRINTED_TOOL_EXAMPLE.into(), true, "incomplete_delivery").await;
+}
+
+#[tokio::test]
+async fn actual_report_with_tool_example_and_ordinary_chat_complete_without_extra_sampling() {
+    for (final_text, delegated) in [
+        (format!("答复：两个文件均已核对，A 为11、B 为23。以下是用户要求引用的日志例子：\n{PRINTED_TOOL_WITH_EXAMPLE}"), true),
+        (format!("以下是引用的日志原文：\n```text\n{PRINTED_TOOL_EXAMPLE}\n```"), true),
+        (PRINTED_TOOL_EXAMPLE.to_owned(), false),
+    ] {
+        delegated_delivery_fixture(final_text, delegated, "end_turn").await;
+    }
+}
+
+#[tokio::test]
+async fn native_read_only_scope_rejects_even_a_synthetic_scratch_write() {
+    let dir=tempfile::tempdir().unwrap();
+    let (listener,url)=fixture().await;
+    let mut s=test_session(url,dir.path().to_owned());
+    s.session_id=uuid::Uuid::new_v4().to_string();
+    s.bot_work=true;
+    s.tools.extend(crate::lyra::tools::tool_set(true,false,false));
+    assert!(s.read_only);
+    let server=async{
+        let (mut a,first)=request(&listener).await;
+        assert!(first["tools"].as_array().unwrap().iter().all(|t|t["function"]["name"]!="write"&&t["function"]["name"]!="bash"));
+        stream(&mut a,&[native_call("write",json!({"path":"scratch.txt","content":"synthetic denied write"}))],true).await;
+        let (mut b,next)=request(&listener).await;
+        let rows=tool_messages(&next);
+        assert_eq!(rows.len(),1);
+        assert!(rows[0]["content"].to_string().contains("未授权工具"));
+        assert!(!dir.path().join("scratch.txt").exists());
+        stream(&mut b,&[final_reply("答复：只读检查结束，没有写入任何文件。")],true).await;
+    };
+    let mut errors=0;
+    let mut sink=|event| if let TurnEvent::ToolEnd{id:_,outcome}=event {
+        if outcome["toolName"]=="write"&&outcome["isError"]==true {errors+=1;}
+    };
+    let (_,outcome)=timeout(DEADLINE,async{tokio::join!(server,run_turn(&mut s,Some(user_message("Read-only check; no files may be written.",&[])),&mut sink))}).await.expect("a declined write returns one genuine receipt");
+    drop(sink);
+    assert!(outcome.error.is_none()&&!outcome.cancelled);
+    assert_eq!(errors,1);
+    assert!(!dir.path().join("scratch.txt").exists());
+}

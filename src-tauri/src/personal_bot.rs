@@ -993,6 +993,11 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
     None
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_native_delivery_report(items: &[Item], expected: &str, _native_delivery: bool) -> Value {
+    report(items, 0, Some(expected)).expect("exact persisted delivery turn")
+}
+
 // Review only the first few human follow-ups to the latest dispatch. A later
 // unrelated conversation, worker output or pasted report is not a correction.
 fn project_followups(store: &crate::threads::ThreadStore, id: &str, expected: &str) -> Vec<Value> {
