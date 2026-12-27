@@ -1,4 +1,4 @@
-import { planCompound, recipientIntent, createJournal, boundChild, reserveChild, settleChild, recoverChildren, type DraftChild } from "./compound";
+import { analyzeRecipients, recipientIntent, createJournal, boundChild, reserveChild, settleChild, recoverChildren, type DraftChild } from "./compound";
 import { answerDiscussion, checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
 import { isDirectStop, stopIntent } from "./stopIntent";
 import { forbidsDelegation } from "./quickTurn";
@@ -2983,6 +2983,39 @@ async function sendLocal(
     if (clarification) extraPacket = { ...extraPacket, clarification };
     let historyMatches: ChatLine["historyMatches"];
     let compoundPlan: DraftChild[] | undefined;
+    const recipients=analyzeRecipients(snapshot,input,route,referencedId(reference));
+    const unresolvedGroup = ():Decision => ({action:"chat",title:"",
+      reply:"这条消息涉及多项工作，暂未派发。请分别明确各项的改动或执行器，避免把要求发错。"});
+    const heldReply=():Decision=>({action:"chat",title:"",reply:"明白，相关工作保持原样，未派发新的操作。"});
+    const unresolvedSingle=():Decision=>({action:"chat",title:"",reply:"这项工作当前无法安全对应，暂未派发。请确认目标工作。"});
+    const restrictRecipient=(d:Decision,scope:ReturnType<typeof analyzeRecipients>):Decision=>{
+      if(d.action==="chat"||scope.kind==="ordinary")return d;
+      if(scope.kind==="held")return heldReply();
+      if(scope.kind==="answer")return {action:"chat",title:"",reply:"可以先比较现有资料，不进行修改。",needsAnswer:true};
+      if(scope.kind==="group")return unresolvedGroup();
+      return scope.target&&d.action==="continue"&&d.threadId===scope.target?d:unresolvedSingle();
+    };
+    const permittedCompound=():DraftChild[]|undefined=>{
+      if(recipients.kind!=="group" || !recipients.plan || clarification || images.length || override ||
+        (reference && !recipients.plan.some(c=>c.target===referencedId(reference))))return;
+      if(recipients.executor){
+        if(!recipients.executor.genericLyra)return;
+        // A shared executor name is not authorization to copy one worker's
+        // model/cwd onto another. Resolve each established native profile
+        // independently; the existing journal may continue only exact
+        // compatible bindings, not create/switch sessions by inference.
+        for(const child of recipients.plan){
+          if(child.disposition!=="execute-now")continue;
+          const task=snapshot.tasks.find(t=>t.id===child.target);
+          if(!task?.project || task.terminal || task.target.agentKind!=="lyra")return;
+          const resolved=resolveRequestedExecutor(buildInferenceContext(snapshot,input,task.project),task.project);
+          const chosen=resolved.executor;
+          if(resolved.ambiguity || !chosen || chosen.agentKind!=="lyra" || chosen.terminalMenuId || chosen.agyAccountId ||
+            chosen.model!==task.target.model || (chosen.reasoningEffort??"")!==(task.target.reasoningEffort??""))return;
+        }
+      }
+      return recipients.plan;
+    };
     const sendToWork = (handoff: NativeHandoff & { historyTexts?: string[] }): Decision => {
       if (resume?.pendingTurn?.needsFiles || resume?.pendingTurn?.needsProfile) {
         const missing = [resume.pendingTurn.needsFiles && "添加附件", resume.pendingTurn.needsProfile && "选择会话配置"].filter(Boolean);
@@ -2995,19 +3028,15 @@ async function sendLocal(
         ...(state.projects ?? []).map(p => p.path?.trim()).filter((p): p is string => !!p),
         ...continuableSessions().map(s => s.cwd?.trim()).filter((p): p is string => !!p),
       ])];
-      const plural=planCompound(snapshot,input,route);
-      if(plural && (action.packet.action==="start" || action.packet.action==="continue") &&
-        !firstAnswer && !clarification){
-        // The host parsed the entire explicitly addressed message, with
-        // current execution and hold dispositions per recipient. A hold on
-        // one item must not suppress a separate authorized item.
-        if(images.length || override || (reference && !plural.some(c=>c.target===referencedId(reference))))
-          return {action:"chat",title:"",reply:"这条消息涉及多项工作，请分别确认附件、会话设置或引用应归到哪一项。暂未派发。"};
+      if(recipients.kind==="held")return heldReply();
+      if(recipients.kind==="group" && (action.packet.action==="start" || action.packet.action==="continue")){
+        const plural=permittedCompound();
+        if(!plural || firstAnswer)return unresolvedGroup();
         compoundPlan=plural;
       }
       return resolveHandoff(action, snapshot, request, input, reference, firstAnswer
         ? { ...route, target:undefined, matches:[], previous:undefined, follows:false, shortAnswer:false, uniqueWork:undefined, named:undefined }
-        : route, images.length > 0, { knownCwds, historyTexts: handoff.historyTexts });
+        : route, images.length > 0, { knownCwds, historyTexts: handoff.historyTexts, recipients });
     };
     let model = "";
     let decision: Decision;
@@ -3088,6 +3117,22 @@ async function sendLocal(
         ? (work.waitForTitles?.length ? `正在等待「${work.waitForTitles.join("、")}」完成后自动开始` : "正在等待前置任务完成后自动开始")
         : work.lastReceipt?.phase === work.phase ? replyText(work.lastReceipt.result, work.lastReceipt.verification) : work.question || work.attention;
       decision = { action:"chat", title:"", reply:`「${publicText(work.title)}」${phases[work.phase]}${detail ? "。"+publicText(detail) : "。"}` };
+    } else if (recipients.kind==="held") {
+      decision=heldReply();
+    } else if(recipients.kind==="single"&&!recipients.target){
+      decision=unresolvedSingle();
+    } else if(recipients.kind==="single"&&recipients.exclusive&&
+      (explicitFollowUp||agyChoice||clarificationExecutorReply||confirmingRouteChoice)){
+      // A direct/old choice cannot bypass the existing exclusive amendment
+      // condition and prerequisite validator just because its target is known.
+      decision=sendToWork({handoff:true,packet:{action:"continue",matter_id:recipients.target}});
+    } else if (recipients.kind==="group" && (explicitFollowUp || agyChoice || clarificationExecutorReply || confirmingRouteChoice)) {
+      // A choice card selected one recipient, not permission to execute
+      // another. A direct executor switch can distribute only a recognized
+      // shared executor instruction with exact compatible profiles.
+      if(!confirmingRouteChoice && !clarificationExecutorReply && recipients.executor)
+        compoundPlan=permittedCompound();
+      decision=unresolvedGroup();
     } else if (clarificationExecutorReply && pendingExecutor && original) {
       // Restore the authorized work, including read-only delivery, project,
       // acceptance criteria and prerequisites. The choice only changes who runs it.
@@ -3166,6 +3211,10 @@ async function sendLocal(
       });
       return saved ? await deliverCompound(id,request,false) : false;
     }
+    // Direct executor switches, route choices and restored clarifications
+    // can bypass resolveHandoff. None may assign an unpartitioned explicit
+    // multi-recipient edit to one worker (or start it as a new single job).
+    decision=restrictRecipient(decision,recipients);
     if (decision.action === "chat" && decision.needsAnswer) {
       const topic = reference ? referencedId(reference) : route.target?.id;
       const selectedModel = snapshot.brain?.mode === "lyra" ? snapshot.brain.profile?.model : undefined;
@@ -3202,6 +3251,10 @@ async function sendLocal(
         delete decision.acceptance;
       }
     }
+    if(decision.action!=="chat" && workRequest!==input){
+      const restored=analyzeRecipients(snapshot,workRequest,buildRouting(snapshot,workRequest),referencedId(reference));
+      decision=restrictRecipient(decision,restored);
+    }
     if (decision.action === "chat") {
       const reply = decision;
       await edit(id, bot => {
@@ -3219,12 +3272,13 @@ async function sendLocal(
         if (entry && images.length && sawAttachments && !reply.choices) entry.filesForwarded = true;
         // Topic references only ground later supplements for this Bot's work.
         // Client self-control turns (nova_control) must not silently attach to an old matter.
-        if (entry && !reply.choices && !entry.preference && (!controlCompleted || !!reply.matterId)) {
+        if(entry && recipients.kind!=="ordinary")delete entry.topicTask;
+        if (entry && (recipients.kind==="ordinary"||recipients.kind==="single"&&recipients.target) && !reply.choices && !entry.preference && (!controlCompleted || !!reply.matterId)) {
           const askMatterTask = reply.matterId
             ? workMatters(bot.tasks).find(m => m.id === reply.matterId || m.tasks.some(t => t.id === reply.matterId))?.tasks.at(-1)?.id
             : undefined;
           const topic = askMatterTask ?? (reference ? referencedId(reference) : route.target?.id);
-          if (topic && bot.tasks.some(task => task.id === topic && (task.linked || task.phase === "starting" || task.phase === "queued"))) {
+          if (topic && (recipients.kind!=="single"||recipients.target===topic) && bot.tasks.some(task => task.id === topic && (task.linked || task.phase === "starting" || task.phase === "queued"))) {
             entry.topicTask = topic;
             lastLine.topicTask = topic;
           }

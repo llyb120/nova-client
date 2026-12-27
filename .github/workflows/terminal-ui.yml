@@ -88,6 +88,14 @@ jobs:
           export NOVA_HISTORY_FIXTURE="$RUNNER_TEMP/nova-history-ipc/debug/nova-history-ipc-fixture"
           CHROMIUM_PATH="$TEST_BROWSER" node scripts/thread-history-paging.ui.test.mjs
           node --test --test-name-pattern='paired history' scripts/starlink-web.test.mjs
+      - name: Check Bot recipient dispatch and replay with compiled SQLite storage
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --manifest-path crates/nova-bot-store/Cargo.toml --example fixture --target-dir "$RUNNER_TEMP/nova-history-ipc"
+          export BOT_STORE_FIXTURE="$RUNNER_TEMP/nova-history-ipc/debug/examples/fixture"
+          test -x "$BOT_STORE_FIXTURE"
+          node --test scripts/bot-compound.test.mjs scripts/bot-natural-dispatch.test.mjs
+          node scripts/bot-natural-dispatch.ui.test.mjs
       - run: node scripts/workspace-panel.test.mjs
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4

@@ -257,6 +257,12 @@ impl BuildTarget {
     }
 
     fn file<'l>(&self, file: &str, lines: &'l [String], entry: &FileEntry) -> (Applicability, Option<&'l str>) {
+        self.file_with_constraint_policy(file, lines, entry, false)
+    }
+
+    fn file_with_constraint_policy<'l>(
+        &self, file: &str, lines: &'l [String], entry: &FileEntry, reject_constraints: bool,
+    ) -> (Applicability, Option<&'l str>) {
         let filename = self.file_name(file);
         // Go implicitly excludes C-importing files when cgo is disabled;
         // its actual parsed import, not a textual occurrence of "C", matters.
@@ -302,10 +308,30 @@ impl BuildTarget {
         // No speculative interpretation of legacy-only/dual directives or
         // malformed/unseparated source. Filename constraints still exclude
         // known others. Check actual package identity on selected definitions.
-        if package.is_none() || legacy || (expr.is_some() && !separated) { return (Unknown, None); }
+        if package.is_none() || legacy || (expr.is_some() && (!separated || reject_constraints)) { return (Unknown, None); }
         (eligible.and(expr.map_or(Active, |e| self.simple_constraint(e))), package)
     }
 
+}
+
+
+/// An additional local-import body is deliberately target-independent.
+/// Reuse the existing Go filename/cgo/header checks without inventing host
+/// GOOS/GOARCH/CGO or interpreting custom build expressions.
+pub(super) fn ordinary_package<'l>(file: &str, lines: &'l [String], entry: &FileEntry) -> Option<&'l str> {
+    // Reject target expressions through the same leading-header parser
+    // that locates the real package declaration (including block comments).
+    // Linux/Windows agreement alone cannot prove target independence.
+    // The lightweight scanner may skip a compound inline import. An
+    // apparent C import or an escaped literal in the import/header region
+    // is not evidence of a target-independent package.
+    let head_end = entry.syms.iter().map(|s| s.ln.saturating_sub(1)).min().unwrap_or(lines.len());
+    if lines.get(..head_end)?.iter().any(|line|
+        line.contains("\"C\"") || line.contains("`C`") ||
+        line.contains('\\') && (line.contains('"') || line.contains('`'))) { return None; }
+    let (a, pa) = BuildTarget { os: "linux".into(), arch: None, cgo: None }.file_with_constraint_policy(file, lines, entry, true);
+    let (b, pb) = BuildTarget { os: "windows".into(), arch: None, cgo: None }.file_with_constraint_policy(file, lines, entry, true);
+    (a == Active && b == Active && pa == pb).then_some(pa).flatten()
 }
 
 /// Only the existing same-package/receiver lookup may use a known target.
