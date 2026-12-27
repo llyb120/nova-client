@@ -37,3 +37,19 @@ with tempfile.TemporaryDirectory(prefix="polaris-go-platform-") as td:
         assert sorted(data["GoFiles"]) == ["entry.go", f"entry_{target}.go"], data
         assert f"entry_{excluded}.go" in data.get("IgnoredGoFiles", []), data
         print(f"GOOS={target}: active={data['GoFiles']} ignored={data['IgnoredGoFiles']}")
+
+    # The compiler's OS/arch filename convention stops at the *first*
+    # dot: these two filenames deliberately reverse a last-dot-stem guess.
+    (root / "svc/entry_windows.go").rename(root / "svc/entry.extra_linux.go")
+    (root / "svc/entry_linux.go").unlink()
+    (root / "svc/entry_linux.extra.go").write_text(
+        'package svc\n\nfunc selectNativeLabel() string {\n    return "LINUX_ONLY_962"\n}\n',
+        encoding="utf-8")
+    names = {"windows": "entry.extra_linux.go", "linux": "entry_linux.extra.go"}
+    for target, excluded in [("windows", "linux"), ("linux", "windows")]:
+        raw = subprocess.check_output(["go", "list", "-mod=readonly", "-json", "./svc"],
+                                      cwd=root, env={**env, "GOOS": target}, text=True, timeout=30)
+        data = json.loads(raw)
+        assert sorted(data["GoFiles"]) == sorted(["entry.go", names[target]]), data
+        assert names[excluded] in data.get("IgnoredGoFiles", []), data
+        print(f"first-dot GOOS={target}: active={data['GoFiles']} ignored={data['IgnoredGoFiles']}")

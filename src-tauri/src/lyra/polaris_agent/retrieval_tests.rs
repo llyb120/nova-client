@@ -401,3 +401,234 @@ fn go_platform_pair_unknown_never_guesses_and_explicit_comparison_keeps_both() {
         assert_eq!(comparison.file_count, 3);
     }
 }
+
+fn go_platform_variant_assembly(dir: &Path, task: &str, compact: bool, select: &[Selection]) -> String {
+    let ws = Workspace::open(dir, None, &["svc/entry.go".into()]).unwrap();
+    if compact {
+        ws.assemble_compact(select, &[], CompactAssembleOptions {
+            task, max_total_bytes: 9 * 1024, want_tests: false,
+        })
+    } else {
+        let brief = ws.briefing(task, &[]);
+        ws.assemble_focused(select, &[], &brief.evidence)
+    }.unwrap().text
+}
+
+#[test]
+fn go_platform_pair_unknown_constraints_never_pick_an_implementation() {
+    // The Windows filename alone cannot prove a custom tag, architecture,
+    // compound expression, or implicit cgo requirement is satisfied.
+    for (file, header, extra, task) in [
+        ("entry_windows.go", "//go:build windows && custom_feature\n\n", "", "GOOS=windows GOARCH=amd64"),
+        ("entry_windows.go", "//go:build windows || custom_feature\n\n", "", "GOOS=windows GOARCH=amd64"),
+        ("entry_windows.go", "// +build windows\n\n", "", "GOOS=windows GOARCH=amd64"),
+        ("entry_windows_amd64.go", "//go:build windows\n\n", "", "GOOS=windows"),
+        ("entry_windows.go", "//go:build windows\n\n", "import \"C\"\n", "GOOS=windows GOARCH=amd64 CGO_ENABLED=0"),
+        ("entry_windows.go", "//go:build windows\n\n", "", "GOOS=windows GOARCH=amd64 -tags=custom_feature"),
+    ] {
+        let dir = go_platform_pair();
+        let path = dir.path().join("svc/entry_windows.go");
+        fs::remove_file(path).unwrap();
+        put(dir.path(), &format!("svc/{file}"), &format!(
+            "{header}package svc\n{extra}\nfunc selectNativeLabel() string {{\n    return \"WINDOWS_ONLY_861\"\n}}\n"
+        ));
+        for compact in [false, true] {
+            let out = go_platform_variant_assembly(dir.path(), task, compact, &[go_platform_entry()]);
+            assert!(out.contains("func StartEntry()"), "{out}");
+            assert!(!out.contains("WINDOWS_ONLY_861") && !out.contains("LINUX_ONLY_962"), "{task}: {out}");
+        }
+    }
+    // Explicit architecture makes the same filename decidable.
+    let dir = go_platform_pair();
+    fs::rename(dir.path().join("svc/entry_windows.go"), dir.path().join("svc/entry_windows_amd64.go")).unwrap();
+    for compact in [false, true] {
+        let out = go_platform_variant_assembly(dir.path(), "GOOS=windows GOARCH=amd64", compact, &[go_platform_entry()]);
+        assert!(out.contains("WINDOWS_ONLY_861") && !out.contains("LINUX_ONLY_962"), "{out}");
+    }
+}
+
+#[test]
+fn go_platform_pair_no_false_unique_from_fake_header_or_conflicting_target() {
+    let dir = go_platform_pair();
+    // This is an ordinary leading block comment, not an actual build tag.
+    // It leaves another active same-name definition; the host cannot guess.
+    put(dir.path(), "svc/entry_extra.go", "/*\n//go:build linux\n*/\npackage svc\n\nfunc selectNativeLabel() string {\n    return \"EXTRA_ACTIVE_725\"\n}\n");
+    for compact in [false, true] {
+        for task in ["GOOS=windows GOARCH=amd64", "比较 GOOS=windows 与 GOOS=linux"] {
+            let out = go_platform_variant_assembly(dir.path(), task, compact, &[go_platform_entry()]);
+            assert!(out.contains("func StartEntry()"), "{out}");
+            for wrong in ["WINDOWS_ONLY_861", "LINUX_ONLY_962", "EXTRA_ACTIVE_725"] {
+                assert!(!out.contains(wrong), "must not guess {wrong}: {out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn go_platform_pair_explicit_selection_and_qualified_import_stay_independent() {
+    let dir = go_platform_pair();
+    let linux = Selection { file: "svc/entry_linux.go".into(), symbols: vec!["selectNativeLabel".into()], ..Default::default() };
+    for compact in [false, true] {
+        let out = go_platform_variant_assembly(dir.path(), "GOOS=windows GOARCH=amd64; inspect this explicit Linux file too",
+            compact, &[go_platform_entry(), linux.clone()]);
+        assert_eq!(out.matches("LINUX_ONLY_962").count(), 1, "an explicit range is authoritative: {out}");
+    }
+
+    // A qualified external package name is not a same-package call. An
+    // unrelated local homonym must not be attached just because GOOS is set.
+    put(dir.path(), "svc/entry.go", "package svc\nimport foreign \"example.invalid/other\"\n\nfunc StartEntry() string { return foreign.SelectNativeLabel() }\n");
+    for (os, marker) in [("windows", "WINDOWS_ONLY_861"), ("linux", "LINUX_ONLY_962")] {
+        put(dir.path(), &format!("svc/entry_{os}.go"), &format!(
+            "//go:build {os}\n\npackage svc\n\nfunc SelectNativeLabel() string {{\n    return \"{marker}\"\n}}\n"
+        ));
+    }
+    for compact in [false, true] {
+        let out = go_platform_variant_assembly(dir.path(), "GOOS=windows GOARCH=amd64", compact, &[go_platform_entry()]);
+        assert!(out.contains("foreign.SelectNativeLabel()") && !out.contains("WINDOWS_ONLY_861") && !out.contains("LINUX_ONLY_962"), "{out}");
+    }
+}
+
+#[test]
+fn go_platform_pair_first_dot_follows_go_filename_rules() {
+    let dir = go_platform_pair();
+    fs::rename(dir.path().join("svc/entry_windows.go"), dir.path().join("svc/entry.extra_linux.go")).unwrap();
+    fs::remove_file(dir.path().join("svc/entry_linux.go")).unwrap();
+    // Go uses the basename before the first dot. The first file is
+    // Windows-only by its header; the second is Linux-only by its name.
+    put(dir.path(), "svc/entry_linux.extra.go", "package svc\n\nfunc selectNativeLabel() string {\n    return \"LINUX_ONLY_962\"\n}\n");
+    for compact in [false, true] {
+        for (os, file, active, inactive) in [
+            ("windows", "entry.extra_linux.go", "WINDOWS_ONLY_861", "LINUX_ONLY_962"),
+            ("linux", "entry_linux.extra.go", "LINUX_ONLY_962", "WINDOWS_ONLY_861"),
+        ] {
+            let out = go_platform_variant_assembly(dir.path(), &format!("GOOS={os} GOARCH=amd64 CGO_ENABLED=0"), compact, &[go_platform_entry()]);
+            assert!(out.contains("func StartEntry()") && out.contains(file), "{os}: {out}");
+            assert!(out.contains(active) && !out.contains(inactive), "{os}: {out}");
+            let line = format!("    return \"{active}\"");
+            if compact { assert!(out.contains(&format!("{}|{line}", if os == "windows" { 6 } else { 4 })), "{out}"); }
+            else { assert!(out.lines().any(|l| l == line), "{out}"); }
+            assert_eq!(out.matches("func selectNativeLabel() string {").count(), 1, "{out}");
+        }
+    }
+}
+
+#[test]
+fn go_platform_pair_inexact_assignments_never_claim_known_target() {
+    let dir = go_platform_pair();
+    for compact in [false, true] {
+        for task in [
+            "GOOS=windows-invalid",
+            "GOOS=windows GOOS=$TARGET",
+            "GOOS=windows GOOS=",
+            "GOOS=windows GOARCH=$ARCH",
+            "GOOS=windows CGO_ENABLED=0/1",
+            "GOOS=windows GOARCH=amd64-linux",
+            "GOOS=windows; GOOS=linux",
+        ] {
+            let out = go_platform_variant_assembly(dir.path(), task, compact, &[go_platform_entry()]);
+            assert!(out.contains("func StartEntry()"), "{out}");
+            assert!(!out.contains("WINDOWS_ONLY_861") && !out.contains("LINUX_ONLY_962"), "{task}: {out}");
+        }
+    }
+}
+
+#[test]
+fn go_platform_pair_partial_packages_do_not_disambiguate() {
+    for capped in [false, true] {
+        let dir = go_platform_pair();
+        if capped {
+            // Both implementation files are ahead of these fillers in the
+            // existing sorted 16-source budget. Some package sources remain
+            // uninspected: the host cannot newly choose a target.
+            for n in 0..18 {
+                put(dir.path(), &format!("svc/entry_z_{n:02}.go"), &format!("package svc\n\nconst Noise{n} = {n}\n"));
+            }
+        } else {
+            // Same-directory source outside the existing stem loader.
+            put(dir.path(), "svc/other.go", "package svc\n\nfunc Independent() {}\n");
+        }
+        for compact in [false, true] {
+            let out = go_platform_variant_assembly(dir.path(), "GOOS=windows GOARCH=amd64 CGO_ENABLED=0", compact, &[go_platform_entry()]);
+            assert!(out.contains("func StartEntry()"), "{out}");
+            assert!(!out.contains("WINDOWS_ONLY_861") && !out.contains("LINUX_ONLY_962"), "capped={capped}: {out}");
+        }
+    }
+}
+
+#[test]
+fn go_platform_pair_partial_budget_cannot_choose_only_loaded_variant() {
+    let dir = go_platform_pair();
+    for n in 0..15 {
+        put(dir.path(), &format!("svc/entry_a_{n:02}.go"), &format!("package svc\n\nconst Noise{n} = {n}\n"));
+    }
+    // The sorted 16-source budget loads Linux but omits Windows. Neither
+    // target is entitled to claim a unique platform implementation.
+    for compact in [false, true] {
+        for os in ["windows", "linux"] {
+            let out = go_platform_variant_assembly(dir.path(), &format!("GOOS={os} GOARCH=amd64"), compact, &[go_platform_entry()]);
+            assert!(out.contains("func StartEntry()"), "{out}");
+            assert!(!out.contains("WINDOWS_ONLY_861") && !out.contains("LINUX_ONLY_962"), "{os}: {out}");
+        }
+    }
+    // Preserving an ordinary unique dependency does not require expanding
+    // that budget, and should not regress common non-platform lookups.
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "svc/entry.go", "package svc\n\nfunc StartEntry() string {\n    return selectNativeLabel()\n}\n");
+    put(dir.path(), "svc/entry_helper.go", "package svc\n\nfunc selectNativeLabel() string {\n    return \"ORDINARY_HELPER_124\"\n}\n");
+    put(dir.path(), "svc/other.go", "package svc\n\nfunc Other() {}\n");
+    for compact in [false, true] {
+        let out = go_platform_variant_assembly(dir.path(), "GOOS=windows GOARCH=amd64", compact, &[go_platform_entry()]);
+        assert!(out.contains("ORDINARY_HELPER_124"), "{out}");
+    }
+}
+
+#[test]
+fn go_platform_pair_unadmitted_name_prevents_new_disambiguation() {
+    let dir = go_platform_pair();
+    // Workspace's cached inventory may be missing a new package source.
+    // Only compare the already-admitted names; do not load the late file.
+    let ws = Workspace::open(dir.path(), None, &["svc/entry.go".into()]).unwrap();
+    put(dir.path(), "svc/other.go", "package svc\n\nfunc selectNativeLabel() string {\n    return \"UNADMITTED_431\"\n}\n");
+    for compact in [false, true] {
+        let task = "GOOS=windows GOARCH=amd64";
+        let start = Instant::now();
+        let output = if compact {
+            ws.assemble_compact(&[go_platform_entry()], &[], CompactAssembleOptions {
+                task, max_total_bytes: 9 * 1024, want_tests: false,
+            })
+        } else {
+            let brief = ws.briefing(task, &[]);
+            ws.assemble_focused(&[go_platform_entry()], &[], &brief.evidence)
+        }.unwrap();
+        eprintln!("GO_PLATFORM_PARTIAL compact={compact} full_fixture_ms={} files={} fixed_selections=1 model_requests=0",
+            start.elapsed().as_millis(), output.file_count);
+        assert!(output.text.contains("func StartEntry()"), "{}", output.text);
+        for marker in ["WINDOWS_ONLY_861", "LINUX_ONLY_962", "UNADMITTED_431"] {
+            assert!(!output.text.contains(marker), "{}", output.text);
+        }
+    }
+}
+
+#[test]
+fn go_platform_pair_retired_arch_filename_tags_are_not_ordinary_implementations() {
+    for arch in ["armbe", "arm64be", "ppc", "riscv", "s390", "sparc"] {
+        let dir = go_platform_pair();
+        // The target can still have a correct Windows implementation while
+        // a historical filename tag excludes this differently named source.
+        put(dir.path(), &format!("svc/entry_{arch}.go"), "package svc\n\nfunc selectNativeLabel() string {\n    return \"RETIRED_ARCH_325\"\n}\n");
+        for compact in [false, true] {
+            let out = go_platform_variant_assembly(dir.path(), "GOOS=windows GOARCH=amd64", compact, &[go_platform_entry()]);
+            assert!(out.contains("WINDOWS_ONLY_861") && !out.contains("RETIRED_ARCH_325"), "{arch}: {out}");
+        }
+        // Without a valid Windows definition do not promote the obsolete
+        // filename's implementation into a successful lookup.
+        // A fresh workspace root avoids the deliberately cached previous file list.
+        let missing = go_platform_pair();
+        fs::remove_file(missing.path().join("svc/entry_windows.go")).unwrap();
+        put(missing.path(), &format!("svc/entry_{arch}.go"), "package svc\n\nfunc selectNativeLabel() string {\n    return \"RETIRED_ARCH_325\"\n}\n");
+        for compact in [false, true] {
+            let out = go_platform_variant_assembly(missing.path(), "GOOS=windows GOARCH=amd64", compact, &[go_platform_entry()]);
+            assert!(out.contains("func StartEntry()") && !out.contains("RETIRED_ARCH_325") && !out.contains("LINUX_ONLY_962"), "{arch}: {out}");
+        }
+    }
+}
