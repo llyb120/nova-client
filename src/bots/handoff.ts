@@ -1,4 +1,4 @@
-import { explicitGroupEdit } from "./compound.ts";
+import { analyzeRecipients, type RecipientAuthorization } from "./compound.ts";
 import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
 import { active, discussionOnly, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
 import { followUpOnly, narrowsScope, referencedId, type RoutingContext } from "./routing.ts";
@@ -52,6 +52,7 @@ function sources(bot: Bot, current: string, task?: string): Source[] {
 export type HandoffTurnContext = {
   knownCwds?: readonly string[];
   historyTexts?: readonly string[];
+  recipients?:RecipientAuthorization;
 };
 
 const normPath = (raw: string) => {
@@ -86,13 +87,44 @@ function jointlyChanges(text: string, route: RoutingContext) {
 // instruction. Ordinary object-less narrowing still uses the existing focus.
 function namedAmendment(
   input: string, bot: Bot, route: RoutingContext, ref: ReplyTarget | undefined,
-  packet: Record<string, unknown>, hasAttachments: boolean,
+  packet: Record<string, unknown>, hasAttachments: boolean, authorization:RecipientAuthorization,
 ): Decision | undefined {
   const text = input.normalize("NFKC").trim();
   const scope = /^(?:(?:请|帮我|这次|现在|先|就)\s*)*((?:不(?:是|要)?|别)?(?:只|仅)(?:要|需要)?(?:修改|改动|改|调整|处理))\s*(.*)$/s.exec(text);
   const ask = (reply: string): Decision => ({action:"chat", title:"", reply});
   const asksWhich = () => ask("你想改哪一项？可以直接引用那项工作的消息，其他工作先保持不变。");
-  if (explicitGroupEdit(bot,input)) return ask("这条消息涉及多项工作，不能只派给其中一项。请分别确认每项的目标和改动，暂未派发。");
+  if (authorization.kind==="held") return ask("明白，相关工作保持原样，未派发新的操作。");
+  if (authorization.kind==="answer") return {action:"chat",title:"",reply:"可以先比较现有资料，不进行修改。",needsAnswer:true};
+  if (authorization.kind==="group") return ask("这条消息涉及多项工作，不能只派给其中一项。请分别确认每项的目标和改动，暂未派发。");
+  if(authorization.kind==="single"){
+    const task=bot.tasks.find(t=>t.id===authorization.target&&t.linked);
+    const selected=referencedId(ref);
+    if(!task || (ref&&selected!==task.id&&selected!==taskMatter(task).id) ||
+      (hasAttachments&&!selected&&packet.matter_id!==task.id&&packet.matter_id!==taskMatter(task).id))
+      return ask("这项工作当前无法安全对应，暂未派发。请确认目标工作。");
+    const candidate=route.matches.find(m=>m.kind==="task"&&m.id===task.id);
+    if(!candidate)return asksWhich();
+    if(authorization.exclusive&&!scope)return asksWhich();
+    if(!authorization.exclusive){
+    // A modern proposal may carry context. Discard generated supplements
+    // (the exact human request will be used), but retain the established
+    // cross-matter/private/compound-source rejection rather than silently
+    // accepting a proposal that explicitly attempted to use such material.
+    const forbidden=bot.lines.filter((l,i)=>l.preference||
+      l.role==="assistant"&&(l.privateContext||bot.lines[i-1]?.privateContext)||
+      l.workUpdate||l.topicTasks?.length||l.task&&l.task!==task.id||l.topicTask&&l.topicTask!==task.id).map(l=>l.text);
+    for(const [values,limit] of [[packet.context,6],[packet.acceptance,3]] as const){
+      if(values===undefined)continue;
+      if(!Array.isArray(values)||values.length>limit||values.some(q=>typeof q!=="string"||!q.trim()||[...q].length>240||sensitive(q)||
+        publicText(q)!==q.trim()||!input.toLowerCase().includes(q.trim().toLowerCase())&&forbidden.some(t=>t.includes(q.trim()))))
+        return ask("这次补充包含无法用于目标工作的上下文，暂未派发。");
+    }
+    // Rebuild from the literal human target and current binding, regardless
+    // of the model's old matter ID, cwd, dependencies or generated prompt.
+    return {action:"continue",threadId:task.id,matterId:taskMatter(task).id,title:candidate.title,resolved:candidate,scopedAmendment:true};
+    }
+  }
+
   if (route.matches.length > 1 && !route.named && !standalone.test(text) &&
       !discussionOnly(text, packet.delivery === "answer") &&
       (jointlyChanges(text, route) || (!ref && /(?:不要|别)(?:修改|改).+[,，;；].*(?:只|仅)改/.test(text))))
@@ -176,7 +208,14 @@ export function resolveHandoff(
   if (p?.action !== "start" && p?.action !== "continue") {
     return { action:"chat", title:"", reply:"没有收到完整的工作请求，未执行。" };
   }
-  const named = namedAmendment(input, bot, route, ref, p, hasAttachments);
+  const authorization=turnCtx?.recipients??analyzeRecipients(bot,input,route,referencedId(ref));
+  const named = namedAmendment(input, bot, route, ref, p, hasAttachments, authorization);
+  if(authorization.kind==="single"){
+    // Never fall back to ordinary provider-selected routing if a literal
+    // named recipient could not be authorized by its own validator.
+    return named&&(named.action==="chat"||named.action==="continue"&&named.threadId===authorization.target)
+      ?named:{action:"chat",title:"",reply:"这项工作当前无法安全对应，暂未派发。请确认目标工作。"};
+  }
   if (named) return named;
   const hasDotFields = typeof p.matter_id === "string"
     || typeof p.step_title === "string"
