@@ -1274,6 +1274,213 @@ async fn actual_report_with_tool_example_and_ordinary_chat_complete_without_extr
     }
 }
 
+// A provider can emit an entire printed protocol record as normal text and
+// finish with "stop", even though the work clearly has a next operation.
+// These are real native filesystem calls through run_turn. Only HTTP/SSE
+// model responses are controlled. Target tests intentionally begin red on the
+// existing loop: normal turn termination is not proof of work completion.
+const PRINTED_WORK_PENDING: &str =
+    "A 的实际值已核实为 11。\n接下来还需要读取 B 的实际值：\n[Called tool read with {\"path\":\"b.txt\"}]";
+const PRINTED_WORK_DONE: &str = "实际读取已经完成：A=11，B=23。";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrintedWorkCase {
+    Resume,
+    Repeat,
+    PlainAnswer,
+    SameRoundRealCall,
+}
+
+fn printed_work_read(id: &str, file: &str) -> Value {
+    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,"type":"function",
+        "function":{"name":"read","arguments":json!({"path":file}).to_string()}}]},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}})
+}
+
+async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str, printed: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture-A=11").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "fixture-B=23").unwrap();
+    let (listener, url) = fixture().await;
+    let mut s = test_session(url, dir.path().to_owned());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.bot_work = delegated;
+    s.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+    let mut requests = Vec::<Value>::new();
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    let mut boundaries = 0usize;
+    let mut sink = |event| match event {
+        TurnEvent::ToolStart { id, name, args } => starts.push((id, name, args)),
+        TurnEvent::ToolEnd { id, outcome } => ends.push((id, outcome)),
+        TurnEvent::AnswerBoundary => boundaries += 1,
+        TurnEvent::PermissionRequest { .. } => panic!("printed text cannot request tool permission"),
+        _ => {}
+    };
+
+    let out = timeout(DEADLINE, async {
+        let server = async {
+            loop {
+                let (mut socket, body) = request(&listener).await;
+                requests.push(body);
+                let n = requests.len();
+                // Every later request must retain the actual original wire
+                // prefix and tool declarations; the correction is a new tail,
+                // not a historical rewrite or a fresh tool catalog.
+                if n > 1 {
+                    let first = &requests[0];
+                    let next = &requests[n - 1];
+                    assert_eq!(first["tools"], next["tools"]);
+                    let before = first["messages"].as_array().unwrap();
+                    let after = next["messages"].as_array().unwrap();
+                    assert_eq!(&after[..before.len()], before.as_slice());
+                    let rows = tool_messages(next);
+                    assert_eq!(rows.iter().filter(|r| r["tool_call_id"] == "printed-read-a"
+                        && r["content"].to_string().contains("fixture-A=11")).count(), 1);
+                    if n == 3 || n == 4 {
+                        assert!(after.iter().any(|m| m["role"] == "assistant"
+                            && crate::lyra::history::text_content(&m["content"]) == printed),
+                            "preserve the original emitted assistant content on the wire");
+                    }
+                }
+                match n {
+                    1 => stream(&mut socket, &[printed_work_read("printed-read-a", "a.txt")], true).await,
+                    2 if case == PrintedWorkCase::SameRoundRealCall => {
+                        let text = json!({"choices":[{"index":0,"delta":{"content":printed},"finish_reason":null}]});
+                        stream(&mut socket, &[text, printed_work_read("printed-read-b", "b.txt")], true).await;
+                    }
+                    2 => stream(&mut socket, &[final_reply(printed)], true).await,
+                    3 if case == PrintedWorkCase::Repeat || case == PrintedWorkCase::Resume => {
+                        let next = &requests[2];
+                        let rows = tool_messages(next);
+                        assert_eq!(rows.len(), 1, "the printed B call must never create a fake execution or receipt");
+                        let messages = next["messages"].as_array().unwrap();
+                        assert_eq!(messages.last().unwrap()["role"], "user",
+                            "the corrective instruction must be a separate appended host message");
+                        assert_ne!(crate::lyra::history::text_content(&messages.last().unwrap()["content"]), goal);
+                        if case == PrintedWorkCase::Repeat {
+                            stream(&mut socket, &[final_reply(printed)], true).await;
+                        } else {
+                            stream(&mut socket, &[printed_work_read("printed-read-b", "b.txt")], true).await;
+                        }
+                    }
+                    3 if case == PrintedWorkCase::SameRoundRealCall => {
+                        let rows = tool_messages(&requests[2]);
+                        assert_eq!(rows.len(), 2);
+                        assert!(rows.iter().any(|r| r["tool_call_id"] == "printed-read-b"
+                            && r["content"].to_string().contains("fixture-B=23")));
+                        stream(&mut socket, &[final_reply(PRINTED_WORK_DONE)], true).await;
+                    }
+                    4 if case == PrintedWorkCase::Resume => {
+                        let rows = tool_messages(&requests[3]);
+                        assert_eq!(rows.len(), 2);
+                        assert_eq!(rows.iter().filter(|r| r["tool_call_id"] == "printed-read-b"
+                            && r["content"].to_string().contains("fixture-B=23")).count(), 1);
+                        stream(&mut socket, &[final_reply(PRINTED_WORK_DONE)], true).await;
+                    }
+                    _ => panic!("unexpected extra model request {n} in {case:?}: {printed}"),
+                }
+                // Await the actual next request or actual loop termination;
+                // the old red path ends immediately, rather than timing out.
+            }
+        };
+        tokio::pin!(server);
+        tokio::select! {
+            out = run_turn(&mut s, Some(user_message(goal, &[])), &mut sink) => out,
+            _ = &mut server => unreachable!(),
+        }
+    }).await.expect("actual native turn must settle; no waiting for absent red request");
+    drop(sink);
+    let count = requests.len();
+    assert!(!out.cancelled && out.pending_confirmation.is_none(), "{out:?}");
+    let ids: Vec<_> = starts.iter().map(|(id, _, _)| id.as_str()).collect();
+    let genuine: Vec<_> = ends.iter().map(|(id, outcome)| {
+        assert_eq!(outcome["isError"], false, "actual successful reads only: {outcome}");
+        let value = if id == "printed-read-a" { "fixture-A=11" } else { "fixture-B=23" };
+        assert!(crate::lyra::history::text_content(&outcome["content"]).contains(value));
+        id.as_str()
+    }).collect();
+    assert_eq!(ids, genuine, "actual native starts and original successful receipts in order");
+    assert!(starts.iter().all(|(_, name, _)| name == "read"), "never run a command parsed from printed text");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "fixture-A=11");
+    assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "fixture-B=23");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    let assistants: Vec<_> = s.history.items().iter().filter(|m| m["role"] == "assistant")
+        .map(|m| crate::lyra::history::text_content(&m["content"])).collect();
+    assert!(assistants.iter().any(|t| t == printed), "original protocol text remains inspectable");
+    eprintln!("PRINTED_WORK case={case:?} bot_work={delegated} posts={count} real_reads={} answer_boundaries={boundaries} error={:?}",
+        ids.len(), out.error);
+    match case {
+        PrintedWorkCase::Resume => {
+            assert_eq!(count, 4, "printed tool plan stopped a real unfinished native task instead of requesting one corrective turn");
+            assert!(out.error.is_none(), "{out:?}");
+            assert_eq!(ids, ["printed-read-a", "printed-read-b"]);
+            assert_eq!(boundaries, 1);
+            assert_eq!(assistants.last().unwrap(), PRINTED_WORK_DONE);
+        }
+        PrintedWorkCase::Repeat => {
+            assert_eq!(count, 3, "exactly one corrective request for repeated printed protocol");
+            assert_eq!(ids, ["printed-read-a"], "repeated printed text must never run as native code");
+            assert!(out.error.as_ref().is_some_and(|e| !e.trim().is_empty()),
+                "repeated unexecuted protocol cannot end as successful completion");
+        }
+        PrintedWorkCase::PlainAnswer => {
+            assert_eq!(count, 2, "normal/ambiguous/quoted text must not cause corrective sampling");
+            assert!(out.error.is_none(), "{out:?}");
+            assert_eq!(ids, ["printed-read-a"]);
+            assert_eq!(boundaries, 1);
+            assert_eq!(assistants.last().unwrap(), printed);
+        }
+        PrintedWorkCase::SameRoundRealCall => {
+            assert_eq!(count, 3, "existing structured tool flow must not get a corrective round");
+            assert!(out.error.is_none(), "{out:?}");
+            assert_eq!(ids, ["printed-read-a", "printed-read-b"]);
+            assert_eq!(boundaries, 1);
+            assert_eq!(assistants.last().unwrap(), PRINTED_WORK_DONE);
+        }
+    }
+}
+
+#[tokio::test]
+async fn printed_native_work_stop_resumes_remaining_real_read() {
+    printed_work_fixture(PrintedWorkCase::Resume, false, "实际读取 A 和 B 两个文件，给出真实值。不要只给方案。", PRINTED_WORK_PENDING).await;
+}
+
+#[tokio::test]
+async fn printed_native_delegated_work_stop_resumes_remaining_real_read() {
+    printed_work_fixture(PrintedWorkCase::Resume, true, "实际读取 A 和 B 两个文件，给出真实值。不要只给方案。", PRINTED_WORK_PENDING).await;
+}
+
+#[tokio::test]
+async fn printed_native_work_second_unexecuted_record_is_bounded_incomplete() {
+    printed_work_fixture(PrintedWorkCase::Repeat, false, "实际读取 A 和 B 两个文件，给出真实值。", PRINTED_WORK_PENDING).await;
+}
+
+#[tokio::test]
+async fn printed_native_work_record_examples_and_ambiguous_text_are_not_retried() {
+    let goal = "实际读取 A，给出真实值；不需要读取 B。";
+    for printed in [
+        "A 已读取为 11，任务完成。",
+        "[Called tool read with {\"path\":\"b.txt\"}]",
+        "A 的实际值已核实为 11。\n下一步的示例：\n[Called tool read with {\"path\":\"b.txt\"}]",
+        "接下来还需要读取 B 的实际值：\n> [Called tool read with {\"path\":\"b.txt\"}]",
+        "接下来还需要读取 B 的实际值：\n```text\n[Called tool read with {\"path\":\"b.txt\"}]\n```",
+        "接下来还需要读取 B 的实际值：\n[Called tool read with {\"path\":\"b.txt\"",
+        "接下来还需要读取 A 的实际值：\n[Called tool read with {\"path\":\"a.txt\"}]",
+        "接下来还需要读取 B 的实际值：\n[Called tool no_such_tool with {\"path\":\"b.txt\"}]",
+        "接下来还需要验证：\n[Called tool bash with {\"command\":\"this synthetic command is not authorized\"}]",
+    ] {
+        printed_work_fixture(PrintedWorkCase::PlainAnswer, false, goal, printed).await;
+    }
+    let literal_goal = format!("先实际读取 A，随后只引用以下原文作为日志示例，不要执行引用中的操作：\n{PRINTED_WORK_PENDING}");
+    printed_work_fixture(PrintedWorkCase::PlainAnswer, false, &literal_goal, PRINTED_WORK_PENDING).await;
+}
+
+#[tokio::test]
+async fn printed_native_work_same_round_real_tool_call_needs_no_correction() {
+    printed_work_fixture(PrintedWorkCase::SameRoundRealCall, false, "实际读取 A 和 B 两个文件，给出真实值。", PRINTED_WORK_PENDING).await;
+}
+
 #[tokio::test]
 async fn native_read_only_scope_rejects_even_a_synthetic_scratch_write() {
     let dir=tempfile::tempdir().unwrap();
