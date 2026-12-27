@@ -555,7 +555,6 @@ jobs:
             target: x86_64-apple-darwin
     runs-on: macos-latest
     timeout-minutes: 25
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Use crates.io (skip China mirror on GitHub runners)
@@ -586,18 +585,22 @@ jobs:
       - name: Package update zip
         shell: bash
         run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --no-build --target "${{ matrix.target }}"
-      - name: Upload update zip
+      - name: Freeze complete macOS architecture receipt
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3 scripts/macos_release_guard.py stage-build --root . --out "${RUNNER_TEMP}/macos-bundle" \
+            --version "$VER" --sha "$GITHUB_SHA" --channel release --run-id "$GITHUB_RUN_ID" --arch "${TARGET%-apple-darwin}"
+      - name: Upload complete architecture bundle
         uses: actions/upload-artifact@v4
         with:
-          name: update-zip-${{ matrix.name }}
-          path: release/nova*${{ needs.prepare.outputs.version }}.zip
+          name: macos-bundle-release-${{ needs.prepare.outputs.version }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/macos-bundle
           if-no-files-found: error
-      - name: Upload macOS DMG
-        uses: actions/upload-artifact@v4
-        with:
-          name: Nova-${{ matrix.name }}-dmg-v${{ needs.prepare.outputs.version }}
-          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-          if-no-files-found: error
+          overwrite: true
 
   publish-macos:
     name: Publish macOS Release
@@ -609,75 +612,73 @@ jobs:
       group: nova-publish-macos-${{ needs.prepare.outputs.tag }}
       cancel-in-progress: false
     steps:
-      - if: needs.prepare.outputs.mode == 'build'
-        uses: actions/download-artifact@v4
-        continue-on-error: true
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          pattern: update-zip-macos-*
-          path: ${{ runner.temp }}/addon-dist
-      - if: needs.prepare.outputs.mode == 'build'
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: Nova-macos-*-dmg-v${{ needs.prepare.outputs.version }}
-          path: ${{ runner.temp }}/addon-dist
-      - name: Download pre-built macOS packages from develop Release (promote mode)
-        if: needs.prepare.outputs.mode == 'promote'
+          python-version: "3.12"
+      - name: Check immutable release identity (read-only)
+        id: existing
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/macos_release_guard.py preflight --version "$VER" --sha "$GITHUB_SHA" --channel release --repo "$REPO"
+      - name: Download macOS architecture bundles
+        if: steps.existing.outputs.needs_publish == 'true' && needs.prepare.outputs.mode == 'build'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-bundle-release-${{ needs.prepare.outputs.version }}-*
+          path: ${{ runner.temp }}/macos-incoming
+          merge-multiple: false
+      - name: Verify both architecture build receipts
+        if: steps.existing.outputs.needs_publish == 'true' && needs.prepare.outputs.mode == 'build'
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/macos_release_guard.py collect --root "${RUNNER_TEMP}/macos-incoming" --out "${RUNNER_TEMP}/addon-dist" \
+            --version "$VER" --sha "$GITHUB_SHA" --channel release --run-id "$GITHUB_RUN_ID"
+      - name: Verify and download complete same-tree develop macOS release
+        if: steps.existing.outputs.needs_publish == 'true' && needs.prepare.outputs.mode == 'promote'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VER: ${{ needs.prepare.outputs.version }}
           DEV_TAG: ${{ needs.prepare.outputs.dev_tag }}
         run: |
           set -euo pipefail
-          MACOS_DEV_TAG="macos-${DEV_TAG}"
-          if gh api "repos/${REPO}/releases/tags/${MACOS_DEV_TAG}" --jq 'select(.draft == false) | .id' 2>/dev/null | grep -q .; then
-            mkdir -p "${{ runner.temp }}/addon-dist"
-            gh release download "$MACOS_DEV_TAG" --repo "$REPO" -p "*.zip" -p "*.dmg" -D "${{ runner.temp }}/addon-dist" || true
-          fi
-      - name: Check macOS artifacts
-        id: check
-        shell: bash
-        run: |
-          if [ -d "${{ runner.temp }}/addon-dist" ] && find "${{ runner.temp }}/addon-dist" -type f -name '*.zip' | grep -q .; then
-            echo "has_files=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No macOS artifacts built; skipping attach."
-            echo "has_files=false" >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.check.outputs.has_files == 'true'
-        uses: actions/checkout@v4
-      - if: steps.check.outputs.has_files == 'true'
+          python3 scripts/macos_release_guard.py promote --out "${RUNNER_TEMP}/addon-dist" \
+            --version "$VER" --sha "$GITHUB_SHA" --channel release --repo "$REPO" --dev-tag "$DEV_TAG"
+      - if: steps.existing.outputs.needs_publish == 'true'
         name: Use crates.io (skip China mirror on GitHub runners)
         shell: bash
         run: |
           mkdir -p .cargo
           printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
-      - if: steps.check.outputs.has_files == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - if: steps.check.outputs.has_files == 'true'
+      - if: steps.existing.outputs.needs_publish == 'true'
         uses: dtolnay/rust-toolchain@stable
-      - if: steps.check.outputs.has_files == 'true'
+      - if: steps.existing.outputs.needs_publish == 'true'
         uses: swatinem/rust-cache@v2
         with:
           workspaces: crates/nova-delta -> target
-      - if: steps.check.outputs.has_files == 'true'
+      - if: steps.existing.outputs.needs_publish == 'true'
         name: Build nova-delta
         run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
-      - if: steps.check.outputs.has_files == 'true'
-        name: Generate macOS deltas and publish independent macOS Release
+      - if: steps.existing.outputs.needs_publish == 'true'
+        name: Generate macOS deltas and publish verified complete release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
           VER: ${{ needs.prepare.outputs.version }}
           ADDON_DIST: ${{ runner.temp }}/addon-dist
         run: |
           set -euo pipefail
-          PLATFORM_TAG="macos-${TAG}"
           DELTA_BIN="${CARGO_TARGET_DIR:-crates/nova-delta/target}/release/nova-delta"
           python3 scripts/generate_deltas.py \
             --version "$VER" \
@@ -688,26 +689,5 @@ jobs:
             --github-repo "$REPO" \
             --max-prev 5 \
             --jobs 4
-          test -f "${ADDON_DIST}/deltas/update-manifest.json"
-          RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
-            -f tag_name="$PLATFORM_TAG" \
-            -f target_commitish="${GITHUB_SHA}" \
-            -f name="Nova macOS v${VER}" \
-            -F draft=true \
-            -F prerelease=false \
-            --jq '.id')
-          mapfile -t FILES < <(find "$ADDON_DIST" -type f \( -name '*.zip' -o -name '*.patch' -o -name 'update-manifest.json' -o -name '*.dmg' \) | sort)
-          for f in "${FILES[@]}"; do
-            NAME=$(basename "$f")
-            echo "Uploading ${NAME} to draft release ${RELEASE_ID} (${PLATFORM_TAG})..."
-            curl --fail-with-body --retry 3 --retry-delay 5 -sS \
-              -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary "@${f}" \
-              "https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
-          done
-          env NOTES="macOS v${VER}" python3 -c 'import json, os; print(json.dumps({"draft": False, "prerelease": False, "make_latest": "false", "body": os.environ["NOTES"]}))' \
-            | gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" --input - --jq '.html_url'
+          python3 scripts/macos_release_guard.py publish --root "$ADDON_DIST" \
+            --version "$VER" --sha "$GITHUB_SHA" --channel release --repo "$REPO"
