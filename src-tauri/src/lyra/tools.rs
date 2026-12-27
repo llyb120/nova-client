@@ -1141,6 +1141,7 @@ impl BashRun {
         &mut self,
         yield_at: std::time::Duration,
         hard_at: std::time::Duration,
+        interrupt_for_steer: bool,
         cancelled: Option<&Arc<AtomicBool>>,
         progress: Option<&(dyn Fn(String) + Send + Sync)>,
     ) -> Wait {
@@ -1174,7 +1175,7 @@ impl BashRun {
                     if elapsed >= hard_at {
                         return Wait::TimedOut;
                     }
-                    if elapsed >= yield_at {
+                    if elapsed >= yield_at || (interrupt_for_steer && super::turn::bash_dependency::yield_for_steer()) {
                         return Wait::Yielded;
                     }
                 }
@@ -1387,8 +1388,7 @@ enum BashDone {
 // shortcut: watchdog 按 pid 强杀，与收尾存在微秒级竞态（pid 可能已被复用），与 PidGuard 同类。
 fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: bool) -> u64 {
     run.waitable = waitable;
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = SEQ.fetch_add(1, Ordering::SeqCst);
+    let id = next_bash_job_id();
     let flags = run.flags.clone();
     let pid = run.guard.0;
     let remaining = run.remaining();
@@ -1430,6 +1430,11 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
     id
 }
 
+pub(in crate::lyra) fn next_bash_job_id() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
 #[cfg(test)]
 pub(super) fn gated_test_job(cwd: &Path, session: &str) -> u64 {
     let shell = crate::lyra::prompt::detect_shell();
@@ -1462,15 +1467,19 @@ async fn bash_or_background(
     let mut run = spawn_bash(root, shell, command, timeout_secs, session, detach)?;
     let hard = std::time::Duration::from_secs(run.timeout_secs);
     let yield_secs = if !detach && EARLY_BASH_YIELD.try_with(|_| ()).is_ok() { 2 } else { BASH_YIELD_SECS };
-    let yield_at = hard.min(std::time::Duration::from_secs(yield_secs));
-    let wait = run.wait_until(yield_at, hard, cancelled, progress).await;
+    let dependent = !detach && super::turn::bash_dependency::await_exit();
+    // A dependent needs the actual child exit and drained pipes. Independent calls
+    // remain in FuturesUnordered; do not extend the user's timeout or poll the model.
+    let yield_at = if dependent { hard } else { hard.min(std::time::Duration::from_secs(yield_secs)) };
+    let wait = run.wait_until(yield_at, hard, dependent, cancelled, progress).await;
     match wait {
         Wait::Yielded => {
             let timeout_secs = run.timeout_secs;
             let (_, tail) = run.progress_tail();
             let id = detach_bash(run, cancelled.cloned(), !detach);
+            let reason = if dependent { "收到新要求；前置命令尚未结束".into() } else { format!("命令超过 {yield_secs}s 仍未结束") };
             let mut text = format!(
-                "命令超过 {yield_secs}s 仍未结束，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
+                "{reason}，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
                 if detach {
                     "这是 detach 的长驻任务，本轮不会等它，也不会自动交付结果。"
                 } else {
@@ -1541,7 +1550,7 @@ async fn poll_bash(session: &str, id: u64, wait_secs: u64, cancelled: Option<&Ar
         return Ok(BashPoll::Running(text));
     }
     let wait = std::time::Duration::from_secs(wait_secs.clamp(1, 600)).min(run.remaining());
-    let waited = run.wait_until(wait, wait, cancelled, None).await;
+    let waited = run.wait_until(wait, wait, false, cancelled, None).await;
     // 等待期间可能被 watchdog 按超时/取消杀捧：此时退出码无意义，按原因收尾。
     let reason = if run.flags.cancelled.load(Ordering::SeqCst) {
         Some(Wait::Cancelled)
@@ -4001,6 +4010,9 @@ async fn execute_inner(
             let Some(id) = args.get("job_id").and_then(Value::as_u64) else {
                 return ToolOutcome::error("bash_poll 缺少 job_id");
             };
+            if let Some(outcome) = super::turn::bash_dependency::completed_poll(session, id) {
+                return outcome;
+            }
             // 立即返回：等待由运行时在任务结束时自动交回，避免轮中穿插 poll 空等。
             match poll_bash(session, id, 0, cancelled).await {
                 Ok(BashPoll::Running(text)) => ToolOutcome::text(text)
@@ -4488,7 +4500,7 @@ mod tests {
     ) -> Result<(String, i32, u64, u64), String> {
         let mut run = spawn_bash(dir, shell, command, timeout_secs, "test", false)?;
         let hard = std::time::Duration::from_secs(run.timeout_secs);
-        let wait = run.wait_until(hard, hard, cancelled.as_ref(), progress).await;
+        let wait = run.wait_until(hard, hard, false, cancelled.as_ref(), progress).await;
         run.finish(wait).await
     }
 
@@ -5306,6 +5318,7 @@ mod browser_governance_tests {
             .wait_until(
                 std::time::Duration::from_secs(10),
                 std::time::Duration::from_secs(10),
+                false,
                 None,
                 None,
             )

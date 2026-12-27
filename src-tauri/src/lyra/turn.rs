@@ -9,6 +9,7 @@ mod overlap;
 mod predict;
 mod early;
 mod background;
+pub(super) mod bash_dependency;
 #[cfg(test)]
 mod interleaved_tests;
 
@@ -758,13 +759,39 @@ fn compact_upstream_summary(payload: &Value) -> Value {
     Value::Object(out)
 }
 
-fn lookup_json_path<'a>(root: &'a Value, raw_path: &str) -> Option<&'a Value> {
-    let trimmed = raw_path.trim().trim_start_matches(['.', '/']);
-    if trimmed.is_empty() {
-        return Some(root);
+// Read a completed native job's verified current state only for the explicit
+// dependency aliases supplied by the running Plan. Never mutate the receipt
+// array, the recorded prompt prefix, or another batch's history.
+fn terminal_at<'a>(terminals: &'a [(usize, Arc<Value>)], index: usize) -> Option<&'a Value> {
+    terminals.iter().find(|(i, _)| *i == index).map(|(_, receipt)| receipt.as_ref())
+}
+
+fn dependency_payload(original: &Value, terminal: Option<&Value>) -> Value {
+    let Some(terminal) = terminal else { return extract_tool_payload(original); };
+    let mut payload = extract_tool_payload(terminal);
+    if let Some(map) = payload.as_object_mut() {
+        // Host-native exit/time fields outrank arbitrary JSON printed by a command.
+        for key in ["exitCode", "executionStartedAt", "executionEndedAt"] {
+            if let Some(value) = terminal["details"].get(key) {
+                map.insert(key.into(), value.clone());
+            }
+        }
+        // Retain a genuine, already public job handle; never publish a private
+        // id. Explicit poll bindings below may resolve a private id internally.
+        if let Some(id) = original.pointer("/details/jobId").and_then(Value::as_u64) {
+            map.insert("jobId".into(), json!(id));
+        }
     }
+    payload
+}
+
+fn json_path_segments(path: &str) -> impl DoubleEndedIterator<Item = &str> {
+    path.trim().split(['.', '/']).filter(|s| !s.is_empty())
+}
+
+fn lookup_json_path<'a>(root: &'a Value, raw_path: &str) -> Option<&'a Value> {
     let mut cur = root;
-    for seg in trimmed.split(['.', '/']).filter(|s| !s.is_empty()) {
+    for seg in json_path_segments(raw_path) {
         match cur {
             Value::Object(map) => cur = map.get(seg)?,
             Value::Array(arr) => {
@@ -797,7 +824,7 @@ fn parse_step_ref_expr(expr: &str) -> Option<(usize, &str)> {
 }
 
 fn set_json_target_path(root: &mut Value, target_path: &str, value: Value) -> Result<(), String> {
-    let segs: Vec<&str> = target_path.trim().split(['.', '/']).filter(|s| !s.is_empty()).collect();
+    let segs: Vec<&str> = json_path_segments(target_path).collect();
     if segs.is_empty() {
         return Err("_bind 目标键名不能为空".into());
     }
@@ -846,10 +873,40 @@ fn interpolate_step_bindings_for(
     limit: usize,
     ctf_enabled: bool,
 ) -> Result<Value, String> {
-    let payloads: Vec<Option<Value>> = results[..limit]
-        .iter()
-        .map(|r| r.as_ref().map(extract_tool_payload))
+    interpolate_step_bindings_with_completed(args, results, limit, ctf_enabled, &[])
+}
+
+fn interpolate_step_bindings_with_completed(
+    args: &Value,
+    results: &[Option<Value>],
+    limit: usize,
+    ctf_enabled: bool,
+    completed: &[(usize, u64)],
+) -> Result<Value, String> {
+    interpolate_step_bindings_with_evidence(args, results, limit, ctf_enabled, completed, &[])
+}
+
+fn interpolate_step_bindings_with_evidence(
+    args: &Value,
+    results: &[Option<Value>],
+    limit: usize,
+    ctf_enabled: bool,
+    completed: &[(usize, u64)],
+    terminals: &[(usize, Arc<Value>)],
+) -> Result<Value, String> {
+    let mut payloads: Vec<Option<Value>> = results[..limit]
+        .iter().enumerate()
+        .map(|(i, r)| r.as_ref().map(|original| dependency_payload(original, terminal_at(terminals, i))))
         .collect();
+
+    // The native job handle is host metadata, not stdout JSON. Only a
+    // declared poll receives this precise authoritative source; neither the
+    // stored original receipt nor provider history is modified.
+    for &(index, id) in completed {
+        if let Some(Some(Value::Object(map))) = payloads.get_mut(index) {
+            map.insert("jobId".into(), json!(id));
+        }
+    }
 
     let resolve_expr = |expr: &str| -> Result<Value, String> {
         let Some((step_idx, path)) = parse_step_ref_expr(expr) else {
@@ -961,6 +1018,16 @@ fn evaluate_when_guard_for(
     results: &[Option<Value>],
     ctf_enabled: bool,
 ) -> Result<(), (String, Value)> {
+    evaluate_when_guard_with_evidence(when, deps, results, ctf_enabled, &[])
+}
+
+fn evaluate_when_guard_with_evidence(
+    when: &Value,
+    deps: &[usize],
+    results: &[Option<Value>],
+    ctf_enabled: bool,
+    terminals: &[(usize, Arc<Value>)],
+) -> Result<(), (String, Value)> {
     let Some(when_obj) = when.as_object() else {
         return Err(("_when 必须是 JSON 对象".into(), Value::Null));
     };
@@ -981,10 +1048,12 @@ fn evaluate_when_guard_for(
         return Err(("使用 _when 时必须通过 _after 指定前置调用".into(), Value::Null));
     };
 
-    let Some(raw_res) = results.get(dep_idx).and_then(|r| r.as_ref()) else {
+    let Some(original) = results.get(dep_idx).and_then(|r| r.as_ref()) else {
         return Err(("前置调用结果尚未就绪".into(), Value::Null));
     };
-    let payload = extract_tool_payload(raw_res);
+    let terminal = terminal_at(terminals, dep_idx);
+    let raw_res = terminal.unwrap_or(original);
+    let payload = dependency_payload(original, terminal);
     let summary = compact_upstream_summary(&payload);
 
     for (k, v) in when_obj {
@@ -2874,6 +2943,7 @@ fn resolve_chained_call(
     resolve_chained_call_for(i, calls, deps, results, cancelled, false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_chained_call_for(
     i: usize,
     calls: &[(String, String, Value)],
@@ -2881,6 +2951,31 @@ fn resolve_chained_call_for(
     results: &[Option<Value>],
     cancelled: &AtomicBool,
     ctf_enabled: bool,
+) -> ChainedCallGate {
+    resolve_chained_call_with_completed(i, calls, deps, results, cancelled, ctf_enabled, &[])
+}
+
+fn resolve_chained_call_with_completed(
+    i: usize,
+    calls: &[(String, String, Value)],
+    deps: &[Result<Vec<usize>, String>],
+    results: &[Option<Value>],
+    cancelled: &AtomicBool,
+    ctf_enabled: bool,
+    completed: &[(usize, u64)],
+) -> ChainedCallGate {
+    resolve_chained_call_with_evidence(i, calls, deps, results, cancelled, ctf_enabled, completed, &[])
+}
+
+fn resolve_chained_call_with_evidence(
+    i: usize,
+    calls: &[(String, String, Value)],
+    deps: &[Result<Vec<usize>, String>],
+    results: &[Option<Value>],
+    cancelled: &AtomicBool,
+    ctf_enabled: bool,
+    completed: &[(usize, u64)],
+    terminals: &[(usize, Arc<Value>)],
 ) -> ChainedCallGate {
     if cancelled.load(Ordering::SeqCst) {
         return ChainedCallGate::HardBlocked(CANCELLED_TEXT.into());
@@ -2940,7 +3035,7 @@ fn resolve_chained_call_for(
     }
 
     if let Some(when) = when_val {
-        if let Err((detail, summary)) = evaluate_when_guard_for(when, dep_list, results, ctf_enabled) {
+        if let Err((detail, summary)) = evaluate_when_guard_with_evidence(when, dep_list, results, ctf_enabled, terminals) {
             return ChainedCallGate::Skipped(skipped_precondition_outcome(&detail, &summary));
         }
     }
@@ -2949,8 +3044,43 @@ fn resolve_chained_call_for(
     if let Some(obj) = sanitized.as_object_mut() {
         obj.remove("_hostApprovedConfirmed");
     }
-    match interpolate_step_bindings_for(&sanitized, results, i, ctf_enabled) {
-        Ok(effective) => ChainedCallGate::Ready(effective),
+    match interpolate_step_bindings_with_evidence(&sanitized, results, i, ctf_enabled, completed, terminals) {
+        Ok(effective) => {
+            // An exact symbolic jobId must be a real running or batch-private
+            // completed handle, never a numeric value printed by a shell.
+            if let Some(d) = bash_dependency::effective_handle_source(&calls[i].1, raw_args)
+                .filter(|&d| d < i && matches!(calls[d].1.as_str(), "bash" | "bash_poll")) {
+                let real_public_handle = results[d].as_ref().and_then(|r| r.pointer("/details/jobId"))
+                    .and_then(Value::as_u64).is_some_and(|id| id > 0 && effective["job_id"].as_u64() == Some(id));
+                let real_private_handle = dep_list.contains(&d)
+                    && completed.iter().any(|&(index, id)| index == d && effective["job_id"].as_u64() == Some(id));
+                if !real_public_handle && !real_private_handle {
+                    return ChainedCallGate::HardBlocked("前置命令没有可验证的对应句柄，本项未执行。".into());
+                }
+            }
+            if dep_list.iter().any(|&d| {
+                if !matches!(calls[d].1.as_str(), "bash" | "bash_poll") { return false; }
+                let original = results[d].as_ref();
+                // Preserve a real public registry status query of the exact
+                // same native job (including a previously known numeric id).
+                // A different id is an ordinary completion dependency, and
+                // numeric ids never receive access to a private terminal.
+                let same_public_status = calls[i].1 == "bash_poll"
+                    && original.and_then(|receipt| receipt.pointer("/details/jobId")).and_then(Value::as_u64)
+                        .is_some_and(|id| id > 0 && effective["job_id"].as_u64() == Some(id));
+                if same_public_status || bash_dependency::may_consume_handle(&calls[i].1, raw_args, d) {
+                    // A declared status query can read even a real failed
+                    // terminal of its previously running alias. Other edges
+                    // need a genuinely successful, known terminal.
+                    !bash_dependency::satisfied(original, &calls[i].1, &effective)
+                } else {
+                    !bash_dependency::completion_satisfied(terminal_at(terminals, d).or(original))
+                }
+            }) {
+                return ChainedCallGate::HardBlocked("前置命令尚无可确认的成功退出结果，本项未执行。".into());
+            }
+            ChainedCallGate::Ready(effective)
+        },
         Err(bind_err) => {
             let up = dep_list
                 .last()
@@ -3168,6 +3298,7 @@ async fn run_tools_with_speculative(
         .enumerate()
         .map(|(i, (_, _, args))| tool_dependencies(args, i))
         .collect();
+    let bash_plan = bash_dependency::Plan::new(calls, &deps, &s.tools);
     let mut results: Vec<Option<Value>> = vec![None; calls.len()];
     let mut launched = vec![false; calls.len()];
     let mut paused_confirmation: Option<crate::lyra::tools::HighRiskAction> = None;
@@ -3180,16 +3311,28 @@ async fn run_tools_with_speculative(
                 name: name.clone(),
                 args: raw_args.clone(),
             });
-            let mut outcome = match resolve_chained_call_for(start, calls, &deps, &results, &s.cancelled, s.ctf_enabled) {
-                ChainedCallGate::HardBlocked(error) => text_outcome(error, true),
-                ChainedCallGate::Skipped(skip) => skip,
-                ChainedCallGate::Ready(effective_args) => execute_checked(
-                    s, &calls[start], effective_args, calls.len() == 1, &mut paused_confirmation, on_event,
-                ).await,
+            let steer = s.steer.clone();
+            let completed = bash_plan.bindings(name, raw_args, &deps[start]);
+            let terminals = bash_plan.terminal_receipts(&deps[start]);
+            let gate = bash_plan.stale(start, &steer).map(|why| ChainedCallGate::HardBlocked(why.into()))
+                .unwrap_or_else(|| resolve_chained_call_with_evidence(start, calls, &deps, &results, &s.cancelled, s.ctf_enabled, &completed, &terminals));
+            let (mut outcome, origin) = match gate {
+                ChainedCallGate::HardBlocked(error) => (text_outcome(error, true), None),
+                ChainedCallGate::Skipped(skip) => (skip, None),
+                ChainedCallGate::Ready(effective_args) => {
+                    let origin = bash_plan.poll_origin(name, raw_args, &deps[start], &effective_args);
+                    let terminal = origin.as_ref().and_then(bash_dependency::PollOrigin::terminal);
+                    let outcome = bash_plan.scope(start, &steer, terminal, execute_checked(
+                        s, &calls[start], effective_args, calls.len() == 1, &mut paused_confirmation, on_event,
+                    )).await;
+                    (outcome, origin)
+                },
             };
             append_table_guidance(s, name, &mut outcome);
             note_project_hit(s, name, raw_args, &outcome);
-            results[start] = Some(finish(id, name, outcome, on_event));
+            let receipt = finish(id, name, outcome, on_event);
+            bash_plan.remember(start, &s.session_id, &receipt, origin);
+            results[start] = Some(receipt);
             if paused_confirmation.is_some() {
                 for rest in (start + 1)..calls.len() {
                     let (rid, rname, rargs) = &calls[rest];
@@ -3233,9 +3376,13 @@ async fn run_tools_with_speculative(
         }
         let (progress_tx, mut progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
-        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome)>> =
+        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>)>> =
             FuturesUnordered::new();
         let mut slots = 0;
+        // The real registry temporarily removes a job during a poll. Different
+        // raw expressions can resolve to the same id; serialize only those
+        // live-registry reads, then resolve siblings again against the ledger.
+        let mut registry_polls = std::collections::HashSet::new();
         loop {
             // ponytail: 同轮调用通常很少，O(n²)扫描优先简单；大批量时改成入度/后继队列。
             for i in start..end {
@@ -3244,6 +3391,8 @@ async fn run_tools_with_speculative(
                 }
                 let immediate_err = if shared.cancelled.load(Ordering::SeqCst) {
                     Some(CANCELLED_TEXT.to_string())
+                } else if let Some(why) = bash_plan.stale(i, &shared.steer) {
+                    Some(why.into())
                 } else {
                     match &deps[i] {
                         Err(err) => Some(err.clone()),
@@ -3287,7 +3436,9 @@ async fn run_tools_with_speculative(
                     continue;
                 }
 
-                let mut effective_args = match resolve_chained_call_for(i, calls, &deps, &results, &shared.cancelled, shared.ctf_enabled) {
+                let completed = bash_plan.bindings(name, raw_args, &deps[i]);
+                let terminals = bash_plan.terminal_receipts(&deps[i]);
+                let mut effective_args = match resolve_chained_call_with_evidence(i, calls, &deps, &results, &shared.cancelled, shared.ctf_enabled, &completed, &terminals) {
                     ChainedCallGate::HardBlocked(error) => {
                         on_event(TurnEvent::ToolStart {
                             id: id.clone(),
@@ -3347,6 +3498,10 @@ async fn run_tools_with_speculative(
                 if concurrency_slot(name) && slots >= MAX_CONCURRENT_TOOLS {
                     continue;
                 }
+                let origin = bash_plan.poll_origin(name, raw_args, &deps[i], &effective_args);
+                if let Some(id) = origin.as_ref().and_then(bash_dependency::PollOrigin::registry_id) {
+                    if !registry_polls.insert(id) { continue; }
+                }
                 on_event(TurnEvent::ToolStart {
                     id: id.clone(),
                     name: name.clone(),
@@ -3375,7 +3530,8 @@ async fn run_tools_with_speculative(
                 let spec_run = batch_speculative[i].take();
                 if let Some((_,m))=experiment.filter(|_|spec_run.is_some()) { m.native(); }
                 let tx = progress_tx.clone();
-                running.push(Box::pin(async move {
+                let terminal = origin.as_ref().and_then(bash_dependency::PollOrigin::terminal);
+                running.push(Box::pin(bash_plan.scope(i, &shared.steer, terminal, async move {
                     let progress = move |output: String| {
                         let _ = tx.send((i, output));
                     };
@@ -3413,8 +3569,8 @@ async fn run_tools_with_speculative(
                     } else {
                         call_tool(shared, id, name, &effective_args, Some(&progress), &suffix).await
                     };
-                    (i, outcome)
-                }));
+                    (i, outcome, origin)
+                })));
             }
             let next = loop {
                 tokio::select! {
@@ -3422,11 +3578,14 @@ async fn run_tools_with_speculative(
                     Some((p, output)) = progress_rx.recv() => on_event(TurnEvent::ToolProgress { id: calls[p].0.clone(), output }),
                 }
             };
-            let Some((i, mut outcome)) = next else {
+            let Some((i, mut outcome, origin)) = next else {
                 break;
             };
             if concurrency_slot(&calls[i].1) {
                 slots = slots.saturating_sub(1);
+            }
+            if let Some(id) = origin.as_ref().and_then(bash_dependency::PollOrigin::registry_id) {
+                registry_polls.remove(&id);
             }
             // 先转发已排队的进度，避免完成事件之后再来一条 in_progress 把状态刷回去。
             while let Ok((p, output)) = progress_rx.try_recv() {
@@ -3437,7 +3596,9 @@ async fn run_tools_with_speculative(
             }
             append_table_guidance(s, &calls[i].1, &mut outcome);
             note_project_hit(s, &calls[i].1, &calls[i].2, &outcome);
-            results[i] = Some(finish(&calls[i].0, &calls[i].1, outcome, on_event));
+            let receipt = finish(&calls[i].0, &calls[i].1, outcome, on_event);
+            bash_plan.remember(i, &s.session_id, &receipt, origin);
+            results[i] = Some(receipt);
         }
         start = end;
     }
@@ -3551,6 +3712,9 @@ async fn call_tool(
     if s.cancelled.load(Ordering::SeqCst) {
         return text_outcome(CANCELLED_TEXT, true);
     }
+    if let Some(reason) = bash_dependency::stale_after_permission() {
+        return text_outcome(reason, true);
+    }
     let mut args = args.clone();
     if let Some(object) = args.as_object_mut() {
         object.remove("_after");
@@ -3659,6 +3823,9 @@ async fn call_tool(
     };
     if s.cancelled.load(Ordering::SeqCst) {
         return text_outcome(CANCELLED_TEXT, true);
+    }
+    if let Some(reason) = bash_dependency::stale_after_permission() {
+        return text_outcome(reason, true);
     }
     let exec_start = std::time::Instant::now();
     if crate::jianlai_tools::is_cua(name) {
@@ -4470,8 +4637,12 @@ pub(crate) mod tests {
         }).await;
         assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
         assert_eq!(ended[0], "c1");
-        assert_eq!(ended[1], "c2");
-        assert_eq!(ended[2], "c0");
+        // c2 writes short_done before returning; c0 can observe it and deliver its
+        // own exit before c2's stdout drain completes. Neither notification orders
+        // the other. The files and both exit statuses prove actual overlap.
+        assert_eq!(ended.len(), 3);
+        assert!(ended[1..].contains(&"c2".into()) && ended[1..].contains(&"c0".into()));
+        assert!(dir.path().join("short_done").is_file() && dir.path().join("long_started").is_file());
         let results = &s.history.items()[2..5];
         assert!(results.iter().all(|r| r["isError"] == false), "{results:?}");
         assert_eq!(results.iter().map(|r| r["toolCallId"].as_str().unwrap()).collect::<Vec<_>>(), ["c0","c1","c2"]);
