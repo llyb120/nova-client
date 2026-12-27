@@ -40,6 +40,8 @@ try {
     window.intentPrompts=[];
     window.answerRetries=[];
     api.invoke=async(cmd,a={})=>{
+      if(cmd==="personal_bot_summarize"&&/(?:Compare Daily Report and Export Page|对比日报表和导出页的设计差异)/i.test(a.input||""))
+        return "两页设计差异仍需根据现有资料核对，本次没有修改。";
       if(cmd==="personal_bot_summarize" && a.input?.includes("滚动条")){
         window.answerRetries.push(structuredClone(a));
         return "打开会话后聊天区变窄，长消息会重新换行，滚动条长度也会变化。原来看的消息也跳走了吗？";
@@ -58,7 +60,7 @@ try {
           push({type:"tool",kind,status:"completed",rawInput});
           push({type:"turn",stopReason:"bot_handoff"});
         };
-        if(input==="持续运行日报表" || input==="持续运行导出页"){
+        if(["持续运行日报表","持续运行导出页","持续运行Daily Report","持续运行Export Page"].includes(input)){
           call("bot_dispatch",{action:"start",title:input.replace("持续运行",""),prompt:input});
         } else if(input==="这次只改日报表，把表头换成中文；其他照常。"){
           call("bot_dispatch",{action:"continue",matter_id:window.wrongMatter,prompt:"错误：发给导出页",
@@ -67,6 +69,10 @@ try {
           call("bot_dispatch",{action:"continue",matter_id:window.correctMatter,cwd:"/wrong-project"});
         } else if(input==="日报表和导出页都要改，把表头换成中文。" || input==="请在日报表和导出页分别修复表头" || input==="请把日报表和导出页的表头都换成中文" || input.startsWith("日报表：")){
           call("bot_dispatch",{action:"continue",matter_id:window.wrongMatter});
+        } else if(window.recipientScopeInputs?.includes(input)){
+          // Deterministic adversarial proposal: the host must either
+          // partition the literal input or refuse this one-target fallback.
+          call("bot_dispatch",{action:"continue",matter_id:window.scopeMatter});
         } else if(input==="查一下文件同步完了没有") {
           call("bot_dispatch",{action:"start",title:"查看文件同步状态",delivery:"answer"});
         } else if(input==="查查看我今天一共提交了多少代码") {
@@ -438,6 +444,117 @@ try {
   assert.deepEqual(compound.jobs.map(j=>[j.id,j.project,j.model]),[[compound.a,"/synthetic","test/worker"],[compound.b,"/wrong-project","test/manual"]]);
   assert.match(compound.lines.at(-1).text,/日报表.*已追加.*导出页.*已追加/);
   console.log("PASS compound: one original chat line and one brain handoff; exactly one scoped amendment to each of two original workers, separate native request IDs, mobile replay does not re-send");
+  const recipientMatrix=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts");
+    async function pair(english=false){
+      const id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),titles=english?["Daily Report","Export Page"]:["日报表","导出页"];
+      const bot=()=>rt.bots().find(x=>x.id===id);
+      await rt.createBot("明确对象",id);rt.select(id);
+      const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+      await rt.send(id,"持续运行"+titles[0],{...settings,cwd:"/scope-a-"+id,model:"test/worker"},a);
+      await rt.send(id,"持续运行"+titles[1],{...settings,cwd:"/scope-b-"+id,model:"test/manual"},b);
+      window.scopeMatter=a;
+      window.recipientScopeInputs=[];
+      async function run(text,quote=false){
+        const from=window.calls.length,turns=window.intentPrompts.length,request=crypto.randomUUID(),revision=bot().revision;
+        window.recipientScopeInputs.push(text);
+        const ref=quote?{kind:"task",id:a,title:titles[0]}:undefined;
+        await rt.send(id,text,undefined,request,[],ref);
+        for(let i=0;i<600&&bot().pending;i++)await new Promise(r=>setTimeout(r,20));
+        const replay=await window.viewerBotAction({kind:"send",id,revision,request,text,images:[],replyTo:ref});
+        const rows=window.calls.slice(from),saved=(await window.nativeBotStore({kind:"read",id})).bot;
+        const result={text,replay,turns:window.intentPrompts.length-turns,claims:rows.filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId),
+          sends:rows.filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)).map(c=>[c.threadId,c.text]),
+          newWorkers:rows.filter(c=>c.cmd==="create_thread"&&!!c.botLink).length,cancels:rows.filter(c=>c.cmd==="cancel_turn"&&[a,b].includes(c.threadId)).length,
+          original:saved.lines.filter(l=>l.id===request).length,tail:saved.lines.at(-1)?.text};
+        for(let i=0;i<600&&result.claims.some(id=>bot().tasks.find(t=>t.id===id)?.phase!=="done");i++)await new Promise(r=>setTimeout(r,20));
+        return result;
+      }
+      async function unlink(){
+        const {lines,...body}=(await window.nativeBotStore({kind:"read",id})).bot,expected=body.revision++;
+        body.tasks.find(t=>t.id===b).linked=false;
+        await window.nativeBotStore({kind:"commit",id,expected,body,wake:true,changes:[],append:[]});
+        rt.select(id);
+        for(let i=0;i<300&&bot().tasks.find(t=>t.id===b)?.linked;i++)await new Promise(r=>setTimeout(r,20));
+        if(bot().tasks.find(t=>t.id===b)?.linked)throw Error("unlinked fixture did not rehydrate");
+      }
+      async function restoredChoice(text){
+        // A real persisted pre-upgrade choice card may name one recipient
+        // for a request now understood to address two independent matters.
+        const {lines,...body}=(await window.nativeBotStore({kind:"read",id})).bot,expected=body.revision++,request=crypto.randomUUID(),reply=crypto.randomUUID();
+        await window.nativeBotStore({kind:"commit",id,expected,body,wake:true,changes:[],append:[
+          {id:request,text,role:"user",at:Date.now()},
+          {id:reply,text:"请选择原工作",role:"assistant",at:Date.now(),routeChoices:{request,candidates:[{kind:"task",id:a,title:titles[0]},{kind:"task",id:b,title:titles[1]}]}},
+        ]});
+        rt.select(id);
+        for(let i=0;i<300&&!bot().lines.some(l=>l.id===reply);i++)await new Promise(r=>setTimeout(r,20));
+        if(!bot().lines.some(l=>l.id===reply))throw Error("saved choice did not rehydrate");
+        return run(text,true);
+      }
+      return {a,b,run,unlink,restoredChoice};
+    }
+    const zh=await pair();
+    const natural=await zh.run("将日报表的表头换成中文，导出页的背景换成深色。");
+    const singleZh=await zh.run("导出页修复按钮。");
+    const onlyZh=await zh.run("只改导出页的按钮，换成深色。");
+    const zhTails=["导出页修复按钮，谢谢。","导出页修复按钮，保持其他内容不变。","修改导出页按钮，暂时不用提交。","导出页修复按钮，参考日报表。"];
+    const singleTailZh=[];for(const text of zhTails)singleTailZh.push(await zh.run(text));
+    const compareZh=await zh.run("对比日报表和导出页的设计差异，不用修改。");
+    const unknownAdjZh=await zh.run("继续修改日报表同时修复未知页的按钮。");
+    const shared=await zh.run("用 Lyra 修改日报表和导出页，表头换成中文。",true);
+    const mismatch=await zh.run("用 DeepSeek V4.1 Flash 1214 修改日报表和导出页，表头换成中文。",true);
+    const possessiveExecutor=await zh.run("用 DeepSeek V4.1 Flash 1214 将日报表的表头换成中文，导出页换成深色。",true);
+    const choice=await zh.restoredChoice("继续修改日报表同时修复导出页的标题。");
+    await zh.unlink();
+    const unavailableZh=await zh.run("导出页修复按钮。");
+    const unavailableOnly=[];
+    for(const text of ["只改导出页按钮。","只改导出页的按钮，其他不动。","只改导出页的按钮，换成深色。"])
+      unavailableOnly.push(await zh.run(text));
+    const unavailableTailZh=[];for(const text of zhTails)unavailableTailZh.push(await zh.run(text));
+    const denied=[];
+    for(const text of ["继续修改日报表同时修复导出页的按钮。","只改日报表，导出页也修复按钮。","不改导出页","现在只需要保持导出页原样。","用 Lyra 将日报表的表头换成中文，导出页换成深色。"])
+      denied.push(await zh.run(text,true));
+    const reference=await zh.run("只改日报表，导出页仅作参考，把表头换成中文",true);
+    const en=await pair(true);
+    const english=await en.run("Update Daily Report headers, fix Export Page buttons.");
+    const singleEn=await en.run("Fix Export Page.");
+    const enTails=["Fix Export Page, thanks.","Fix Export Page, keep other content unchanged.","Fix Export Page buttons, do not submit."];
+    const singleTailEn=[];for(const text of enTails)singleTailEn.push(await en.run(text));
+    const unknown=await en.run("Update Daily Report; fix Unknown Page.");
+    const unknownAdjEn=await en.run("Update Daily Report and fix Unknown Page.");
+    const compareEn=await en.run("Please compare Daily Report and Export Page, no changes.");
+    await en.unlink();
+    const unavailableEn=await en.run("Fix Export Page.");
+    const unavailableTailEn=[];for(const text of enTails)unavailableTailEn.push(await en.run(text));
+    const deniedEn=[];
+    for(const text of ["Continue editing Daily Report and fix the Export Page button.","Do not modify Export Page.","Leave Export Page unchanged.","Use Lyra to update Daily Report and Export Page."])
+      deniedEn.push(await en.run(text,true));
+    return {zh:{a:zh.a,b:zh.b},en:{a:en.a,b:en.b},natural,shared,mismatch,possessiveExecutor,choice,denied,reference,english,deniedEn,singleZh,singleEn,unavailableZh,unavailableEn,unknown,unknownAdjZh,unknownAdjEn,compareZh,compareEn,singleTailZh,singleTailEn,unavailableTailZh,unavailableTailEn,onlyZh,unavailableOnly};
+  });
+  assert.deepEqual(recipientMatrix.natural.sends,[[recipientMatrix.zh.a,"补充要求\n表头换成中文"],[recipientMatrix.zh.b,"补充要求\n背景换成深色"]],JSON.stringify(recipientMatrix.natural));
+  assert.equal(recipientMatrix.natural.turns,1);
+  assert.deepEqual(recipientMatrix.shared.sends,[[recipientMatrix.zh.a,"补充要求\n表头换成中文"],[recipientMatrix.zh.b,"补充要求\n表头换成中文"]],JSON.stringify(recipientMatrix.shared));
+  assert.equal(recipientMatrix.shared.turns,0,"explicit shared Lyra need not call the brain again");
+  assert.deepEqual(recipientMatrix.english.sends,[[recipientMatrix.en.a,"补充要求\nUpdate Daily Report headers"],[recipientMatrix.en.b,"补充要求\nfix Export Page buttons"]],JSON.stringify(recipientMatrix.english));
+  assert.equal(recipientMatrix.english.turns,1);
+  for(const rejected of [recipientMatrix.mismatch,recipientMatrix.possessiveExecutor,recipientMatrix.choice,...recipientMatrix.denied,...recipientMatrix.deniedEn,recipientMatrix.unavailableZh,recipientMatrix.unavailableEn,recipientMatrix.unknown,recipientMatrix.unknownAdjZh,recipientMatrix.unknownAdjEn,...recipientMatrix.unavailableTailZh,...recipientMatrix.unavailableTailEn,...recipientMatrix.unavailableOnly]){
+    assert.deepEqual(rejected.claims,[],JSON.stringify(rejected));assert.deepEqual(rejected.sends,[],JSON.stringify(rejected));assert.equal(rejected.newWorkers,0);
+    assert.match(rejected.tail,/未派发/,JSON.stringify(rejected));assert.equal(rejected.replay,true,JSON.stringify(rejected));assert.equal(rejected.original,1,JSON.stringify(rejected));assert.ok(rejected.turns<=1);
+  }
+  for(const held of [recipientMatrix.denied[2],recipientMatrix.denied[3],recipientMatrix.deniedEn[1],recipientMatrix.deniedEn[2],recipientMatrix.choice])
+    assert.equal(held.turns,0,JSON.stringify(held));
+  for(const [item,target,expected] of [[recipientMatrix.singleZh,recipientMatrix.zh.b,"导出页修复按钮。"],[recipientMatrix.onlyZh,recipientMatrix.zh.b,"只改导出页的按钮，换成深色。"],[recipientMatrix.singleEn,recipientMatrix.en.b,"Fix Export Page."],...recipientMatrix.singleTailZh.map(item=>[item,recipientMatrix.zh.b,item.text]),...recipientMatrix.singleTailEn.map(item=>[item,recipientMatrix.en.b,item.text])]){
+    assert.deepEqual(item.claims,[target],JSON.stringify(item));assert.deepEqual(item.sends,[[target,"补充要求\n"+expected]],JSON.stringify(item));assert.equal(item.turns,1);
+  }
+  for(const comparison of [recipientMatrix.compareZh,recipientMatrix.compareEn]){
+    assert.deepEqual(comparison.claims,[],JSON.stringify(comparison));assert.deepEqual(comparison.sends,[],JSON.stringify(comparison));assert.equal(comparison.newWorkers,0);
+    assert.equal(comparison.tail,"两页设计差异仍需根据现有资料核对，本次没有修改。",JSON.stringify(comparison));
+  }
+  assert.equal(recipientMatrix.reference.claims.length,1,JSON.stringify(recipientMatrix.reference));assert.equal(recipientMatrix.reference.claims[0],recipientMatrix.zh.a);
+  for(const valid of [recipientMatrix.natural,recipientMatrix.shared,recipientMatrix.english,recipientMatrix.reference,recipientMatrix.singleZh,recipientMatrix.onlyZh,recipientMatrix.singleEn,...recipientMatrix.singleTailZh,...recipientMatrix.singleTailEn]){
+    assert.equal(valid.replay,true,JSON.stringify(valid));assert.equal(valid.original,1);assert.equal(valid.newWorkers,0);assert.equal(valid.cancels,0);
+  }
+  console.log("PASS literal recipient roles: Chinese/English distinct exact spans, per-project compatible shared Lyra with no extra brain, incompatible executor/withdrawn/hold refuse, single reference retained; wrong-model single B corrected, unknown second work refused, comparisons answered");
   const heldScope=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
     const bot=()=>rt.bots().find(x=>x.id===id),api=window.__TAURI_INTERNALS__;
