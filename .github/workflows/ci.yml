@@ -73,7 +73,7 @@ jobs:
           node --test extensions/nova-chrome/worker.test.mjs scripts/chrome-tools.test.mjs scripts/jianlai-tools.test.mjs scripts/automation-schema.test.mjs
           node bench/automation-fixtures/run-bench.mjs --self-test
           node --test scripts/thread-history-paging.test.mjs scripts/session-switch.test.mjs scripts/thread-snapshot-cache.test.mjs scripts/fork-thread.test.mjs scripts/session-export.test.mjs
-          node --test scripts/process-display.test.mjs
+          node --test scripts/process-display.test.mjs scripts/bot-work-reply.test.mjs
 
       - name: Python delta generator unit tests
         run: python -m unittest discover -s scripts -p "test_generate_deltas.py" -v
@@ -93,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           unset NOVA_AUTOMATION_MCP_URL NOVA_AUTOMATION_MCP_TOKEN
-          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: automation_mcp tool_experience session_diagnostics visual_guard history_native::tests threads::tests vega::; do
+          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: automation_mcp tool_experience session_diagnostics visual_guard history_native::tests threads::tests personal_bot::tests::delegated_receipt vega::; do
             cargo test --manifest-path src-tauri/Cargo.toml --lib "$filter"
           done
 

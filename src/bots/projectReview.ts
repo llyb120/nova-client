@@ -10,7 +10,7 @@ export type ReviewEvidence = { cwd: string; terminal: boolean; prompts: Followup
 type Correction = { path: string; at: number };
 
 export function reviewable(task: Task) {
-  return !!task.linked && !task.adopted && !task.supersededBy && task.terminal !== "command"
+  return !!task.linked && !task.adopted && !task.supersededBy && !task.unconfirmedInput && task.terminal !== "command"
     && !!task.project && !!task.dispatchedText && !isScratchLikePath(task.project)
     && ["interrupted", "syncing", "corrected", "done", "failed", "cancelled"].includes(task.phase);
 }

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyReport, buildDependencyContext, evaluateDependencies, line, newBot, workInput } from "../src/bots/conversation.ts";
+import { reviewable } from "../src/bots/projectReview.ts";
+import { applyReport, buildDependencyContext, evaluateDependencies, exactDispatchedInput, guardWorkStatus, line, newBot, unconfirmWorkInput, workInput, workStatusLabel } from "../src/bots/conversation.ts";
 
 function receive(answer, { background = true, delayed = false, question = "现在怎么样了？" } = {}) {
   const bot = newBot({ name: "助手", remember: false });
@@ -110,5 +111,73 @@ test("native incomplete delivery retains the worker but never marks a dependency
     const lines = bot.lines.length;
     applyReport(bot, task, report);
     assert.equal(bot.lines.length, lines, "repeated status polling must not publish a second failure");
+  }
+});
+
+test("a missing or ambiguous delegated input cannot advance a cursor, report a result or satisfy dependencies", () => {
+  for (const binding of ["missing", "ambiguous", "request"]) {
+    const bot = newBot({name:"助手",remember:true});
+    const task = {id:"work",title:"核查",request:"current",after:8,started:1,phase:"running",linked:true,
+      target:{agentKind:"lyra",model:"test"},project:"/synthetic/project",dependencyResult:"stale answer",
+      ...(binding==="missing"?{}:{dispatchedText:"the original worker input"})};
+    bot.tasks.push(task);
+    line(bot,"user","original raw chat may differ",undefined,task.request);
+    const raw = {running:false,cursor:12,target:task.target,report:{id:12,reason:"end_turn",answer:"UNRELATED SUCCESS"},
+      ...(binding==="missing"?{}:{inputBinding:binding})};
+    const receipt = guardWorkStatus(raw,exactDispatchedInput(task));
+    assert.equal(receipt.report,null);
+    assert.equal(receipt.inputBinding,binding);
+    unconfirmWorkInput(bot,task,receipt.inputBinding);
+    assert.equal(task.after,8);
+    assert.equal(task.phase,"interrupted");
+    assert.equal(task.unconfirmedInput,binding);
+    assert.equal(workStatusLabel(task),"结果待核对");
+    assert.equal(task.dependencyResult,undefined);
+    assert.equal(evaluateDependencies(bot,[task.id]).status,"blocked");
+    assert.equal(reviewable(task),false);
+    assert.doesNotMatch(JSON.stringify(bot),/UNRELATED SUCCESS|stale answer/);
+    assert.match(task.lastReceipt.result,/未确认交付.*未自动重试/);
+    const count=bot.lines.length;
+    unconfirmWorkInput(bot,task,binding);
+    assert.equal(bot.lines.length,count);
+  }
+});
+test("the matching durable worker text and registered modern receipt follow the existing success path",()=>{
+  const bot=newBot({name:"助手",remember:false});
+  const task={id:"a",title:"调查",phase:"running",request:"r2",after:7,started:1,linked:true,
+    target:{agentKind:"lyra",model:"test"},dispatchedText:" exact display input "};
+  bot.tasks.push(task);
+  assert.equal(exactDispatchedInput(task)," exact display input ");
+  assert.equal(exactDispatchedInput(task," exact display input ")," exact display input ");
+  assert.equal(exactDispatchedInput(task,"different input"),undefined);
+  assert.equal(exactDispatchedInput({dispatchedText:"  "}),undefined);
+  const receipt=guardWorkStatus({running:false,cursor:9,target:task.target,inputBinding:null,report:{id:9,reason:"end_turn",answer:"结果：正确完成。"}},exactDispatchedInput(task));
+  applyReport(bot,task,receipt.report);
+  assert.equal(task.phase,"done"); assert.equal(task.after,9);
+  assert.equal(evaluateDependencies(bot,[task.id]).status,"ready");
+});
+
+test("uncertain live native work remains observed until the host really stops",()=>{
+  const bot=newBot({name:"助手",remember:true});
+  const task={id:"w",title:"调查",phase:"starting",request:"r",after:8,started:1,linked:true,
+    target:{agentKind:"lyra",model:"test"},dependencyResult:"prior answer"};
+  bot.tasks.push(task);
+  assert.equal(unconfirmWorkInput(bot,task,"missing","starting"),true);
+  assert.equal(task.phase,"starting"); assert.equal(evaluateDependencies(bot,[task.id]).status,"waiting");
+  assert.equal(unconfirmWorkInput(bot,task,"missing","running"),true);
+  assert.equal(task.phase,"running"); assert.match(workStatusLabel(task),/执行中.*结果待核对/);
+  assert.equal(evaluateDependencies(bot,[task.id]).status,"waiting");
+  assert.equal(task.lastReceipt,undefined); assert.equal(task.after,8); assert.equal(reviewable(task),false);
+  assert.equal(unconfirmWorkInput(bot,task,"missing","running"),false);
+  assert.equal(bot.lines.length,0);
+  unconfirmWorkInput(bot,task,"missing","idle");
+  assert.equal(task.phase,"interrupted"); assert.equal(task.after,8);
+  assert.equal(evaluateDependencies(bot,[task.id]).status,"blocked"); assert.equal(bot.lines.length,1);
+});
+test("CLI and other executor retain their own legacy receipt semantics",()=>{
+  for(const [agentKind,terminal] of [["lyra","antigravity"],["lyra","codex"],["antigravity",undefined]]){
+    const report={id:3,reason:"end_turn",answer:"旧执行器合法结果"};
+    const receipt=guardWorkStatus({running:false,cursor:3,target:{agentKind,model:"test"},terminal,inputBinding:"missing",report},undefined);
+    assert.equal(receipt.inputBinding,null); assert.deepEqual(receipt.report,report);
   }
 });
