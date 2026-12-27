@@ -78,6 +78,9 @@ jobs:
       - name: Python delta generator unit tests
         run: python -m unittest discover -s scripts -p "test_generate_deltas.py" -v
 
+      - name: Python macOS release safety tests
+        run: python -m unittest discover -s scripts -p "test_macos_release_guard.py" -v
+
       - name: Rust nova-delta unit tests
         run: cargo test --manifest-path crates/nova-delta/Cargo.toml
 
