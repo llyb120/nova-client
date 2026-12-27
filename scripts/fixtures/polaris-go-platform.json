@@ -1,0 +1,6 @@
+{
+  "go.mod": "module example.invalid/polaris-pair\ngo 1.20\n",
+  "svc/entry.go": "package svc\n\nfunc StartEntry() string {\n    return selectNativeLabel()\n}\n",
+  "svc/entry_windows.go": "//go:build windows\n\npackage svc\n\nfunc selectNativeLabel() string {\n    return \"WINDOWS_ONLY_861\"\n}\n",
+  "svc/entry_linux.go": "//go:build linux\n\npackage svc\n\nfunc selectNativeLabel() string {\n    return \"LINUX_ONLY_962\"\n}\n"
+}

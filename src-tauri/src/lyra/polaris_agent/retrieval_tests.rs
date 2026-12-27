@@ -309,3 +309,95 @@ fn lyra_architecture_returns_implementations_from_whole_files_and_bulk_prefixes(
         }
     }
 }
+
+// Same package and same-stem mutually exclusive platform helpers. The model
+// selects the entry once; the host must return all six required source lines
+// in the first assembly and never substitute the other target's body.
+fn go_platform_pair() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../scripts/fixtures/polaris-go-platform.json")).unwrap();
+    for (file, source) in fixture.as_object().unwrap() {
+        put(dir.path(), file, source.as_str().unwrap());
+    }
+    dir
+}
+
+fn go_platform_entry() -> Selection {
+    Selection { file: "svc/entry.go".into(), symbols: vec!["StartEntry".into()], ..Default::default() }
+}
+
+fn go_platform_assembly(target: &str, compact: bool) {
+    let dir = go_platform_pair();
+    let ws = Workspace::open(dir.path(), None, &["svc/entry.go".into()]).unwrap();
+    let task = format!("分析 svc/entry.go 的 StartEntry 调用链，仅目标 GOOS={target} GOARCH=amd64 CGO_ENABLED=0");
+    let brief_start = Instant::now();
+    let brief = (!compact).then(|| ws.briefing(&task, &[]));
+    let brief_ms = brief.as_ref().map_or(0, |_| brief_start.elapsed().as_millis());
+    let assemble_start = Instant::now();
+    let output = if let Some(brief) = brief {
+        ws.assemble_focused(&[go_platform_entry()], &[], &brief.evidence)
+    } else {
+        ws.assemble_compact(&[go_platform_entry()], &[], CompactAssembleOptions {
+            task: &task, max_total_bytes: 9 * 1024, want_tests: false,
+        })
+    }.unwrap();
+    let active = if target == "windows" { "WINDOWS_ONLY_861" } else { "LINUX_ONLY_962" };
+    let inactive = if target == "windows" { "LINUX_ONLY_962" } else { "WINDOWS_ONLY_861" };
+    let entry = ["func StartEntry() string {", "    return selectNativeLabel()", "}"];
+    let return_line = format!("    return \"{active}\"");
+    let helper = ["func selectNativeLabel() string {", return_line.as_str(), "}"];
+    let exact = |line: &str, n: usize| {
+        if compact { output.text.contains(&format!("{n}|{line}")) }
+        else { output.text.lines().any(|l| l == line) }
+    };
+    let entry_ok = if compact { entry.iter().enumerate().all(|(i, line)| exact(line, i + 3)) }
+        else { output.text.contains(&entry.join("\n")) };
+    let helper_ok = if compact { helper.iter().enumerate().all(|(i, line)| exact(line, i + 5)) }
+        else { output.text.contains(&helper.join("\n")) };
+    eprintln!("GO_PLATFORM_PAIR target={target} compact={compact} entry_lines={} helper_lines={} wrong={} files={} brief_ms={brief_ms} assemble_ms={} fixed_selections=1 model_requests=0",
+        if entry_ok { 3 } else { 0 }, if helper_ok { 3 } else { 0 },
+        output.text.contains(inactive), output.file_count, assemble_start.elapsed().as_millis());
+    assert!(entry_ok && helper_ok, "missing exact first-assembly body: {}", output.text);
+    assert!(output.text.contains(&format!("entry_{target}.go")), "wrong source: {}", output.text);
+    assert!(!output.text.contains(inactive), "inactive target leaked: {}", output.text);
+    assert_eq!(output.text.matches(entry[0]).count(), 1);
+    assert_eq!(output.text.matches(helper[0]).count(), 1);
+    assert_eq!(output.file_count, 2, "{}", output.text);
+}
+
+#[test]
+fn go_platform_pair_windows_focused_first_assembly() { go_platform_assembly("windows", false); }
+#[test]
+fn go_platform_pair_linux_focused_first_assembly() { go_platform_assembly("linux", false); }
+#[test]
+fn go_platform_pair_windows_compact_first_assembly() { go_platform_assembly("windows", true); }
+#[test]
+fn go_platform_pair_linux_compact_first_assembly() { go_platform_assembly("linux", true); }
+
+#[test]
+fn go_platform_pair_unknown_never_guesses_and_explicit_comparison_keeps_both() {
+    let dir = go_platform_pair();
+    let ws = Workspace::open(dir.path(), None, &["svc/entry.go".into()]).unwrap();
+    for compact in [false, true] {
+        let run = |task: &str, select: &[Selection]| {
+            if compact {
+                ws.assemble_compact(select, &[], CompactAssembleOptions {
+                    task, max_total_bytes: 9 * 1024, want_tests: false,
+                })
+            } else {
+                let brief = ws.briefing(task, &[]);
+                ws.assemble_focused(select, &[], &brief.evidence)
+            }.unwrap()
+        };
+        let unknown = run("分析 svc/entry.go 的 StartEntry 调用链，目标平台未知", &[go_platform_entry()]);
+        assert!(unknown.text.contains("func StartEntry()"));
+        assert!(!unknown.text.contains("WINDOWS_ONLY_861") && !unknown.text.contains("LINUX_ONLY_962"), "do not guess: {}", unknown.text);
+        let select = [go_platform_entry(),
+            Selection { file: "svc/entry_windows.go".into(), symbols: vec!["selectNativeLabel".into()], ..Default::default() },
+            Selection { file: "svc/entry_linux.go".into(), symbols: vec!["selectNativeLabel".into()], ..Default::default() }];
+        let comparison = run("比较 GOOS=windows 与 GOOS=linux 两个实现", &select);
+        assert_eq!(comparison.text.matches("WINDOWS_ONLY_861").count(), 1);
+        assert_eq!(comparison.text.matches("LINUX_ONLY_962").count(), 1);
+        assert_eq!(comparison.file_count, 3);
+    }
+}
