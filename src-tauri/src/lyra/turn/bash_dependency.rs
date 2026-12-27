@@ -56,9 +56,14 @@ struct JobLedger {
     terminals: HashMap<u64, CompletedJob>,
 }
 
+// An optional, private proof slot for the sole terminal contract in this
+// batch. It is never part of a canonical receipt, model prompt or job ledger.
+type TerminalProof = Arc<Mutex<Option<crate::lyra::tools::ToolOutcome>>>;
+
 pub(super) struct Plan {
     nodes: Vec<Node>,
     ledger: Mutex<JobLedger>,
+    terminal_proof: Option<TerminalProof>,
 }
 
 fn handle_source(value: &Value) -> Option<usize> {
@@ -161,7 +166,20 @@ impl Plan {
         Self { nodes, ledger: Mutex::new(JobLedger {
             sources: vec![None; calls.len()],
             terminals: HashMap::new(),
-        }) }
+        }), terminal_proof: None }
+    }
+
+    pub(super) fn hold_terminal_contract(&mut self) {
+        debug_assert_eq!(self.nodes.len(), 1);
+        self.nodes[0].hold = true;
+        self.nodes[0].follows = true;
+        self.terminal_proof = Some(Arc::new(Mutex::new(None)));
+    }
+
+    // None: legacy scheduling; Some(None): held, but no authentic terminal
+    // proof (interrupted, failure, or unavailable archive).
+    pub(super) fn take_terminal_proof(&self) -> Option<Option<crate::lyra::tools::ToolOutcome>> {
+        self.terminal_proof.as_ref().map(|slot| slot.lock().unwrap().take())
     }
 
     // Record the already-drained, authoritative native receipt; no extra
@@ -248,35 +266,47 @@ impl Plan {
     pub(super) async fn scope<F: Future>(&self, i: usize, steer: &Steer, terminal: Option<CompletedJob>, run: F) -> F::Output {
         let node = self.nodes[i];
         if node.hold || node.follows || terminal.is_some() {
-            CURRENT.scope((node, steer.clone(), terminal), run).await
+            CURRENT.scope((node, steer.clone(), terminal, self.terminal_proof.clone()), run).await
         } else {
             run.await
         }
     }
 }
 
-tokio::task_local! { static CURRENT: (Node, Steer, Option<CompletedJob>); }
+tokio::task_local! { static CURRENT: (Node, Steer, Option<CompletedJob>, Option<TerminalProof>); }
 
 pub(in crate::lyra) fn await_exit() -> bool {
-    CURRENT.try_with(|(n, _, _)| n.hold).unwrap_or(false)
+    CURRENT.try_with(|(n, _, _, _)| n.hold).unwrap_or(false)
 }
 
 pub(in crate::lyra) fn yield_for_steer() -> bool {
     CURRENT
-        .try_with(|(n, q, _)| n.hold && !q.lock().unwrap().is_empty())
+        .try_with(|(n, q, _, _)| n.hold && !q.lock().unwrap().is_empty())
         .unwrap_or(false)
 }
 
 pub(super) fn stale_after_permission() -> Option<&'static str> {
     CURRENT
-        .try_with(|(n, q, _)| n.follows && !q.lock().unwrap().is_empty())
+        .try_with(|(n, q, _, _)| n.follows && !q.lock().unwrap().is_empty())
         .unwrap_or(false)
         .then_some(STALE)
 }
 
+pub(in crate::lyra) fn terminal_contract() -> bool {
+    CURRENT.try_with(|(_, _, _, proof)| proof.is_some()).unwrap_or(false)
+}
+
+// Only the authorized native execute/govern path can publish the actual
+// bounded, drained output after it has safely preserved its normal receipt.
+pub(in crate::lyra) fn record_terminal_proof(outcome: crate::lyra::tools::ToolOutcome) {
+    let _ = CURRENT.try_with(|(_, _, _, proof)| {
+        if let Some(slot) = proof { *slot.lock().unwrap() = Some(outcome); }
+    });
+}
+
 // Invoked only inside the authorized native bash_poll tool entrypoint.
 pub(in crate::lyra) fn completed_poll(session: &str, id: u64) -> Option<crate::lyra::tools::ToolOutcome> {
-    CURRENT.try_with(|(_, _, terminal)| {
+    CURRENT.try_with(|(_, _, terminal, _)| {
         let job = terminal.as_ref()?;
         if job.id != id || job.session != session { return None; }
         Some(crate::lyra::tools::ToolOutcome {
