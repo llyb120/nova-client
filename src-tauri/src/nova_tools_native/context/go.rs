@@ -125,6 +125,237 @@ pub(super) fn resolve<'a>(index: &'a IndexView, name: &str, file: &str, qualifie
     found.next().is_none().then_some(first)
 }
 
+
+// Narrow explicit target support for Windows/Linux assembly. No host defaults,
+// environment lookup, filename guess about the task, or compiler invocation.
+#[derive(Debug)]
+pub(super) struct BuildTarget {
+    os: String,
+    arch: Option<String>,
+    cgo: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applicability { Active, Inactive, Unknown }
+
+use self::Applicability::*;
+
+impl Applicability {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Inactive, _) | (_, Inactive) => Inactive,
+            (Active, Active) => Active,
+            _ => Unknown,
+        }
+    }
+    fn negate(self) -> Self {
+        match self { Active => Inactive, Inactive => Active, Unknown => Unknown }
+    }
+}
+
+fn known_os(s: &str) -> bool {
+    matches!(s, "aix" | "android" | "darwin" | "dragonfly" | "freebsd" | "hurd" |
+        "illumos" | "ios" | "js" | "linux" | "nacl" | "netbsd" | "openbsd" |
+        "plan9" | "solaris" | "wasip1" | "windows" | "zos")
+}
+
+fn known_arch(s: &str) -> bool {
+    matches!(s, "386" | "amd64" | "amd64p32" | "arm" | "arm64" | "loong64" |
+        "mips" | "mipsle" | "mips64" | "mips64le" | "mips64p32" | "mips64p32le" |
+        "ppc64" | "ppc64le" | "riscv64" | "s390x" | "sparc64" | "wasm" |
+        // Go's internal/syslist.KnownArch includes retired filename tags
+        // as well as currently buildable targets.
+        "armbe" | "arm64be" | "ppc" | "riscv" | "s390" | "sparc")
+}
+
+fn matches_flag(value: Option<&str>, tag: &str) -> Applicability {
+    match value { Some(v) if v == tag => Active, Some(_) => Inactive, None => Unknown }
+}
+
+impl BuildTarget {
+    pub(super) fn from_task(task: &str) -> Option<Self> {
+        // Additional build tags can even change the OS/arch tag set. This
+        // narrow resolver does not infer that configuration from prose.
+        if task.contains("-tags") || task.contains("GOFLAGS") { return None; }
+        static ASSIGN: OnceLock<Regex> = OnceLock::new();
+        // Find every assignment, including malformed/dynamic values. Only an
+        // entire literal token can establish a target; never accept a prefix
+        // of a token or silently drop a later unsupported assignment.
+        let re = ASSIGN.get_or_init(|| Regex::new(r"\b(GOOS|GOARCH|CGO_ENABLED)\s*=").unwrap());
+        let mut values = HashMap::<String, String>::new();
+        for cap in re.captures_iter(task) {
+            let rest = task[cap.get(0)?.end()..].trim_start();
+            let value = rest.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；' | '。' | '、' | ')' | '）')).next()?;
+            if value.is_empty() || !value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') { return None; }
+            if values.get(&cap[1]).is_some_and(|v| v.as_str() != value) { return None; }
+            values.insert(cap[1].into(), value.into());
+        }
+        let os = values.remove("GOOS")?;
+        if !matches!(os.as_str(), "windows" | "linux") { return None; }
+        let arch = values.remove("GOARCH");
+        if arch.as_deref().is_some_and(|arch| !known_arch(arch) ||
+            matches!(arch, "armbe" | "arm64be" | "ppc" | "riscv" | "s390" | "sparc")) { return None; }
+        let cgo = match values.remove("CGO_ENABLED").as_deref() {
+            Some("0") => Some(false), Some("1") => Some(true), Some(_) => return None, None => None,
+        };
+        Some(Self { os, arch, cgo })
+    }
+
+    fn tag(&self, tag: &str) -> Applicability {
+        if known_os(tag) {
+            matches_flag(Some(self.os.as_str()), tag)
+        } else if known_arch(tag) {
+            matches_flag(self.arch.as_deref(), tag)
+        } else if tag == "unix" {
+            if self.os == "linux" { Active } else { Inactive }
+        } else if tag == "cgo" {
+            match self.cgo { Some(true) => Active, Some(false) => Inactive, None => Unknown }
+        } else {
+            // Custom tags/toolchain/Go version/compiler/architecture features
+            // are not implied by an OS. No optimistic assumption.
+            Unknown
+        }
+    }
+
+    fn simple_constraint(&self, expr: &str) -> Applicability {
+        // Bare atoms and simple conjunctions only; no OR, parentheses or
+        // compound negation approximation.
+        if expr.contains(['(', ')', '|']) || expr.trim().is_empty() { return Unknown; }
+        let mut result = Active;
+        for raw in expr.split("&&") {
+            let atom = raw.trim();
+            let (negate, name) = atom.strip_prefix('!').map_or((false, atom), |s| (true, s.trim()));
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+                return Unknown;
+            }
+            let part = self.tag(name);
+            result = result.and(if negate { part.negate() } else { part });
+        }
+        result
+    }
+
+    fn file_name(&self, file: &str) -> Applicability {
+        let Some(name) = Path::new(file).file_name().and_then(|s| s.to_str()) else { return Unknown; };
+        if name.starts_with(['.', '_']) { return Inactive; }
+        if name.ends_with("_test.go") { return Unknown; }
+        // Go's build.goodOSArchFile uses the basename before the first dot,
+        // not the final-extension stem. An intervening dot can alter suffix
+        // applicability, so this must match the compiler's convention.
+        let Some(stem) = name.split('.').next() else { return Unknown; };
+        if stem.ends_with("_test") { return Unknown; }
+        let Some((prefix, suffix)) = stem.rsplit_once('_') else { return Active; };
+        let mut result = Active;
+        if known_arch(suffix) {
+            result = result.and(self.tag(suffix));
+            if let Some((_, os)) = prefix.rsplit_once('_').filter(|(_, os)| known_os(os)) {
+                result = result.and(self.tag(os));
+            }
+        } else if known_os(suffix) {
+            result = result.and(self.tag(suffix));
+        }
+        result
+    }
+
+    fn file<'l>(&self, file: &str, lines: &'l [String], entry: &FileEntry) -> (Applicability, Option<&'l str>) {
+        let filename = self.file_name(file);
+        // Go implicitly excludes C-importing files when cgo is disabled;
+        // its actual parsed import, not a textual occurrence of "C", matters.
+        let uses_cgo = entry.imports.iter().any(|i| i.from == "C");
+        let cgo = if uses_cgo { self.tag("cgo") } else { Active };
+        let eligible = filename.and(cgo);
+        if eligible == Inactive { return (Inactive, None); }
+        // Only actual leading Go comments may supply constraints. A marker
+        // inside a block comment or after package cannot become a build tag.
+        let mut expr = None;
+        let mut legacy = false;
+        let mut in_block = false;
+        let mut separated = false;
+        let mut package = None;
+        for line in lines {
+            let line = line.trim().trim_start_matches('\u{feff}');
+            if in_block {
+                if let Some((_, rest)) = line.split_once("*/") {
+                    if !rest.trim().is_empty() { return (Unknown, None); }
+                    in_block = false;
+                }
+                continue;
+            }
+            if let Some(content) = line.strip_prefix("/*") {
+                if let Some((_, rest)) = content.split_once("*/") {
+                    if !rest.trim().is_empty() { return (Unknown, None); }
+                } else { in_block = true; }
+                continue;
+            }
+            if let Some(raw) = line.strip_prefix("package").filter(|r| r.starts_with(char::is_whitespace)) {
+                package = raw.split_whitespace().next().map(|v| v.trim_end_matches(';'));
+                break;
+            }
+            if let Some(raw) = line.strip_prefix("//go:build") {
+                if expr.is_some() || !raw.starts_with(char::is_whitespace) { return (Unknown, None); }
+                expr = Some(raw.trim());
+            } else if line.starts_with("// +build") || line.starts_with("//+build") {
+                legacy = true;
+            } else if line.is_empty() {
+                separated |= expr.is_some();
+            } else if !line.starts_with("//") { return (Unknown, None); }
+        }
+        // No speculative interpretation of legacy-only/dual directives or
+        // malformed/unseparated source. Filename constraints still exclude
+        // known others. Check actual package identity on selected definitions.
+        if package.is_none() || legacy || (expr.is_some() && !separated) { return (Unknown, None); }
+        (eligible.and(expr.map_or(Active, |e| self.simple_constraint(e))), package)
+    }
+
+}
+
+/// Only the existing same-package/receiver lookup may use a known target.
+/// Imports keep their original exact module binding; unknown constraints
+/// cannot turn ambiguous definitions into a path-ordered guess.
+pub(super) fn resolve_known_target<'a>(
+    index: &'a IndexView, name: &str, file: &str, qualifier: Option<&str>, module: &str,
+    caller: &Symbol, target: &BuildTarget, lines: &HashMap<String, Arc<Vec<String>>>,
+    package_complete: bool,
+) -> Option<&'a Definition> {
+    let recv = receiver(&caller.sig);
+    if qualifier.is_some_and(|q| !recv.as_ref().is_some_and(|r| r.0 == q)) {
+        return resolve(index, name, file, qualifier, module, caller);
+    }
+    // Do not make a platform-dependent choice in a partial package,
+    // even if the source budget happened to load only one variant. The
+    // original unique ordinary (target-independent) definitions can still
+    // be assembled without pretending to resolve a platform ambiguity.
+    if !package_complete {
+        let def = resolve(index, name, file, qualifier, module, caller)?;
+        let source = lines.get(&def.file)?;
+        let entry = index.files.get(&def.file)?;
+        let ordinary = ["windows", "linux"].into_iter().all(|os| {
+            BuildTarget { os: os.into(), arch: None, cgo: None }.file(&def.file, source, entry).0 == Active
+        });
+        return ordinary.then_some(def);
+    }
+    let (caller_active, package) = target.file(file, lines.get(file)?, index.files.get(file)?);
+    if caller_active != Active { return None; }
+    let package = package?;
+    let own = Path::new(file).parent()?;
+    let owner = qualifier.and_then(|_| recv.as_ref().map(|r| r.1.as_str()));
+    let definitions = index.defs.get(name)?;
+    let defs = definitions.iter().filter(|d| d.file.ends_with(".go")
+        && Path::new(&d.file).parent() == Some(own)
+        && match owner {
+            Some(t) => receiver(&d.symbol.sig).is_some_and(|r| r.1 == t),
+            None => d.symbol.kind != "method",
+        });
+    let mut active = None;
+    for def in defs {
+        match target.file(&def.file, lines.get(&def.file)?, index.files.get(&def.file)?) {
+            (Inactive, _) => {},
+            (Active, Some(p)) if active.is_none() && p == package => active = Some(def),
+            _ => return None,
+        }
+    }
+    active
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2353,6 +2353,7 @@ impl Workspace {
                 &mut file_entries,
                 &mut dep_ranges,
                 &mut implementations,
+                evidence.map(|ev| ev.task.as_str()),
             );
         }
 
@@ -2665,7 +2666,7 @@ impl Workspace {
         add_range_seeds(&file_order, &primary_ranges, &file_entries, &mut seeds);
         let mut deps = HashMap::new();
         if !seeds.is_empty() {
-            self.collect_compact_deps(&seeds, &mut file_lines, &mut file_entries, &mut deps, &mut Vec::new());
+            self.collect_compact_deps(&seeds, &mut file_lines, &mut file_entries, &mut deps, &mut Vec::new(), Some(opts.task));
         }
         let mut final_files: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
         for rel in &file_order {
@@ -2806,7 +2807,9 @@ impl Workspace {
         file_entries: &mut HashMap<String, Arc<FileEntry>>,
         dep_ranges: &mut HashMap<String, Vec<(usize, usize)>>,
         implementations: &mut Vec<(String, usize, usize)>,
+        task: Option<&str>,
     ) {
+        let go_target = task.filter(|_| seeds.iter().any(|(rel, _)| rel.ends_with(".go"))).and_then(go::BuildTarget::from_task);
         static IDENT_RE: OnceLock<Regex> = OnceLock::new();
         let ident_re = IDENT_RE.get_or_init(|| Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b").unwrap());
 
@@ -2920,6 +2923,34 @@ impl Workspace {
             }
         }
 
+        // The pre-existing same-stem loader deliberately has a 16-source
+        // budget. A known platform cannot prove uniqueness when other
+        // package files were omitted. Only inspect the existing admitted
+        // names/loaded sources; never expand the file/body-read budget.
+        let mut go_complete: HashMap<PathBuf, bool> = HashMap::new();
+        if go_target.is_some() {
+            for (rel, _, _) in &seed_codes {
+                if rel.ends_with(".go") {
+                    if let Some(dir) = Path::new(rel).parent() {
+                        go_complete.insert(dir.to_path_buf(), self.files.len() < MAX_PROJECT_FILES);
+                    }
+                }
+            }
+            for f in &self.allowed {
+                if f.ends_with(".go") && !f.ends_with("_test.go") {
+                    if let Some(complete) = Path::new(f).parent().and_then(|dir| go_complete.get_mut(dir)) {
+                        *complete &= file_entries.contains_key(f) && file_lines.contains_key(f);
+                    }
+                }
+            }
+        }
+        // A cached/ignore-filtered admitted file list is not itself a
+        // proof of the package's real current names. Only before a *new*
+        // same-package ambiguous choice, check one confined directory's
+        // name metadata, at most 32 entries, once per package. Never read
+        // an unadmitted source, follow a directory outside root, or expand
+        // the existing 16-source body budget. Uncertainty keeps ambiguity.
+        let mut go_dir_complete: HashMap<PathBuf, bool> = HashMap::new();
         let mut go_mod_cache: HashMap<String, String> = HashMap::new();
         for (rel, sym, code) in &seed_codes {
             let go_module = if rel.ends_with(".go") {
@@ -2958,7 +2989,38 @@ impl Workspace {
                     if trimmed.ends_with('.') && qualifier.is_none() {
                         None
                     } else {
-                        go::resolve(&index, name, rel, qualifier, &go_module, sym)
+                        if let Some(target) = &go_target {
+                            let own = Path::new(rel).parent();
+                            let complete = own.and_then(|dir| go_complete.get(dir)).copied().unwrap_or(false);
+                            let complete = if complete && qualifier.map_or(true, |q|
+                                go::receiver(&sym.sig).is_some_and(|r| r.0 == q)) {
+                                let dir = own.unwrap();
+                                let ambiguous = index.defs.get(name).is_some_and(|defs| defs.iter()
+                                    .filter(|d| d.file.ends_with(".go") && Path::new(&d.file).parent() == Some(dir))
+                                    .take(2).count() == 2);
+                                if ambiguous {
+                                    *go_dir_complete.entry(dir.to_path_buf()).or_insert_with(|| {
+                                        let Ok(path) = dunce::canonicalize(self.root.join(dir)) else { return false; };
+                                        if !path.starts_with(&self.root) { return false; }
+                                        let Ok(entries) = fs::read_dir(path) else { return false; };
+                                        entries.enumerate().all(|(i, entry)| {
+                                            if i >= 32 { return false; }
+                                            let Ok(entry) = entry else { return false; };
+                                            let name = entry.file_name();
+                                            let Some(name) = name.to_str() else { return false; };
+                                            if !name.ends_with(".go") || name.ends_with("_test.go") || name.starts_with(['.', '_']) {
+                                                return true;
+                                            }
+                                            let file = normalize_rel(&dir.join(name).to_string_lossy());
+                                            self.allowed.contains(&file) && file_entries.contains_key(&file) && file_lines.contains_key(&file)
+                                        })
+                                    })
+                                } else { true }
+                            } else { complete };
+                            go::resolve_known_target(&index, name, rel, qualifier, &go_module, sym, target, file_lines, complete)
+                        } else {
+                            go::resolve(&index, name, rel, qualifier, &go_module, sym)
+                        }
                     }
                 } else if before.trim_end().ends_with('.') || before.trim_end().ends_with("::") {
                     None
