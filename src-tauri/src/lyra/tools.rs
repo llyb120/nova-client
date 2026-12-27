@@ -1995,8 +1995,44 @@ pub async fn execute(
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
 ) -> ToolOutcome {
     let owner = archive_dir.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
-    let outcome = execute_inner(root, name, args, shell, cancelled, &owner, session_id, progress).await;
-    govern(outcome, name, call_id, archive_dir)
+    let mut outcome = execute_inner(root, name, args, shell, cancelled, &owner, session_id, progress).await;
+    if name != "bash"
+        || !super::turn::bash_dependency::terminal_contract()
+        || !outcome.details.as_ref().is_some_and(|d| d["exitCode"].is_i64())
+    {
+        return govern(outcome, name, call_id, archive_dir);
+    }
+
+    // This special case exists only for a held, authorized native terminal
+    // contract. Keep the real bounded tool output private until the normal
+    // preview/archiving operation has succeeded. Never reopen a path supplied
+    // by the model or test a synthetic elision notice as stdout.
+    let governed = govern(ToolOutcome {
+        content: outcome.content.clone(),
+        details: outcome.details.clone(),
+        is_error: outcome.is_error,
+    }, name, call_id, archive_dir);
+    let archive_failed = governed.details.as_ref().is_some_and(|d|
+        d["originalBytes"].as_u64().is_some_and(|n| n > TOOL_OUTPUT_CONTEXT_MAX_BYTES as u64)
+            && d["archivedToolOutput"].is_null());
+    if archive_failed {
+        // Other tools retain their original governance. Here the original
+        // bounded result is the only surviving evidence; do not elide it or
+        // pretend that the command failed. The model receives the real result,
+        // but cannot shortcut based on an unpreserved source.
+        if let Some(details) = outcome.details.as_mut() {
+            details["terminalContractUnavailable"] = json!("archive_failed");
+            details["originalBytes"] = governed.details.as_ref().unwrap()["originalBytes"].clone();
+        }
+        return outcome;
+    }
+    let trustworthy = !outcome.is_error
+        && outcome.details.as_ref().is_some_and(|d|
+            d["exitCode"].as_i64() == Some(0) && d["terminalContractUnavailable"].is_null());
+    if trustworthy {
+        super::turn::bash_dependency::record_terminal_proof(outcome);
+    }
+    governed
 }
 
 /// 检索范围独立于会话 cwd；绝对文件路径须属于显式指定的项目，不能串到另一仓库。
@@ -3993,6 +4029,12 @@ async fn execute_inner(
                         "exitCode":code, "executionStartedAt":started_at, "executionEndedAt":ended_at
                     });
                     let visible = clamp_tool_output_text(&text);
+                    if super::turn::bash_dependency::terminal_contract() && visible != text {
+                        // The existing hard output bound still applies; a
+                        // truncated receipt cannot establish this contract.
+                        details["terminalContractUnavailable"] = json!("output_truncated");
+                        details["terminalContractOutputTruncated"] = json!(true);
+                    }
                     if let Some(rows) = sections.filter(|_| visible == text) { details["ctfSections"] = rows; }
                     let mut outcome = ToolOutcome::text(visible).with_details(details);
                     outcome.is_error = code != 0;

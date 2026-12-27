@@ -1057,7 +1057,7 @@ async fn native_speculative_reads_reconcile_canonical_final_calls() {
         stale.reconcile(&final_call);
         assert!(!stale.runs.contains_key("same"), "a completed A read cannot satisfy final B arguments");
         let (receipts, paused) =
-            super::run_tools_with_speculative(&mut s, &final_call, &mut stale, &mut |_| {}, None).await;
+            super::run_test_scheduler(&mut s, &final_call, &mut stale, &mut |_| {}, None).await;
         assert!(paused.is_none());
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0]["isError"], false, "{receipts:?}");
@@ -1071,7 +1071,7 @@ async fn native_speculative_reads_reconcile_canonical_final_calls() {
         reuse.reconcile(&exact);
         assert!(reuse.runs.contains_key("reuse"), "equivalent complete arguments should be reused");
         let (receipts, paused) =
-            super::run_tools_with_speculative(&mut s, &exact, &mut reuse, &mut |_| {}, None).await;
+            super::run_test_scheduler(&mut s, &exact, &mut reuse, &mut |_| {}, None).await;
         assert!(paused.is_none());
         assert_eq!(receipts.len(), 1);
         assert!(receipts[0]["content"].to_string().contains("original-A-fixture-content"));
@@ -1100,7 +1100,7 @@ async fn native_speculative_reads_reconcile_canonical_final_calls() {
         dependent.reconcile(&chain);
         assert!(!dependent.runs.contains_key("dependent"));
         let mut finished = Vec::new();
-        let (receipts, paused) = super::run_tools_with_speculative(
+        let (receipts, paused) = super::run_test_scheduler(
             &mut s, &chain, &mut dependent,
             &mut |event| if let TurnEvent::ToolEnd { id, .. } = event { finished.push(id) },
             None,
@@ -1149,7 +1149,7 @@ async fn native_speculative_reads_do_not_reuse_across_final_directory_barrier() 
         ];
         pool.reconcile(&calls);
         let mut ended = Vec::new();
-        let (receipts, paused) = super::run_tools_with_speculative(
+        let (receipts, paused) = super::run_test_scheduler(
             &mut s, &calls, &mut pool,
             &mut |event| if let TurnEvent::ToolEnd { id, .. } = event { ended.push(id) },
             None,
