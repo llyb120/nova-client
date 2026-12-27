@@ -666,7 +666,7 @@ export function appendInput(
 
 export type Decision =
   | { action: "chat"; reply: string; title: ""; form?: AskForm; choices?: RouteChoice[]; matterId?: string; needsAnswer?: true }
-  | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice; waitFor?: string[]; resolvedRequest?: string }
+  | { action: "continue"; title: string; stepTitle?: string; matterId?: string; threadId: string; scopedAmendment?: true; background?: boolean; brief?: string; acceptance?: string; reply?: string; cwd?: string; executorHint?: string; resolved?: RouteChoice; waitFor?: string[]; resolvedRequest?: string }
   | { action: "start"; title: string; stepTitle?: string; background?: boolean; brief?: string; acceptance?: string; cwd?: string; reply?: string; executorHint?: string; waitFor?: string[]; resolvedRequest?: string };
 
 const cleanStr = (v: unknown, max = 400): string | undefined => {

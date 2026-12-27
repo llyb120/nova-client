@@ -57,7 +57,16 @@ try {
           push({type:"tool",kind,status:"completed",rawInput});
           push({type:"turn",stopReason:"bot_handoff"});
         };
-        if(input==="查一下文件同步完了没有") {
+        if(input==="持续运行日报表" || input==="持续运行导出页"){
+          call("bot_dispatch",{action:"start",title:input.replace("持续运行",""),prompt:input});
+        } else if(input==="这次只改日报表，把表头换成中文；其他照常。"){
+          call("bot_dispatch",{action:"continue",matter_id:window.wrongMatter,prompt:"错误：发给导出页",
+            cwd:"/wrong-project",executor_hint:"wrong-model",step_title:"错误变动",wait_for:[window.wrongMatter]});
+        } else if(input.startsWith("只改日报表")){
+          call("bot_dispatch",{action:"continue",matter_id:window.correctMatter,cwd:"/wrong-project"});
+        } else if(input==="日报表和导出页都要改，把表头换成中文。" || input==="请在日报表和导出页分别修复表头" || input==="请把日报表和导出页的表头都换成中文"){
+          call("bot_dispatch",{action:"continue",matter_id:window.wrongMatter});
+        } else if(input==="查一下文件同步完了没有") {
           call("bot_dispatch",{action:"start",title:"查看文件同步状态",delivery:"answer"});
         } else if(input==="查查看我今天一共提交了多少代码") {
           call("bot_dispatch",{action:"start",title:"统计今日提交代码量",prompt:"持续运行，统计各仓库提交行数"});
@@ -331,6 +340,78 @@ try {
   assert.equal(early.tasks.length,1);
   assert.equal(early.calls.filter(c=>c.cmd==="cancel_turn").length,0);
   assert.equal(early.calls.filter(c=>c.cmd==="send_prompt" && c.threadId===early.tasks[0].id).length,2);
+  // Real Starlink host action and ordinary Bot dispatch, with a controlled
+  // provider and synthetic native bridge. No real model or files are used.
+  const amendment=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const text="这次只改日报表，把表头换成中文；其他照常。",req=crypto.randomUUID();
+    await rt.createBot("定向补充",id);
+    const bot=()=>rt.bots().find(x=>x.id===id);
+    const base={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+    await rt.send(id,"持续运行日报表",{...base,cwd:"/synthetic",model:"test/worker"},a);
+    await rt.send(id,"持续运行导出页",{...base,cwd:"/wrong-project",model:"test/manual"},b);
+    window.wrongMatter=b;window.correctMatter=a;
+    const before=window.calls.length,turns=window.intentPrompts.length;
+    const msg={kind:"send",id,revision:bot().revision,request:req,text,images:[]};
+    // Delay one status read that began with A's original request/cursor.
+    // Release it only after the host has accepted the new A request.
+    const api=window.__TAURI_INTERNALS__,baseInvoke=api.invoke,release=Promise.withResolvers(),returned=Promise.withResolvers();
+    let held=false;
+    api.invoke=async(cmd,args={})=>{
+      const result=await baseInvoke(cmd,args);
+      if(!held && cmd==="bot_work_status" && args.threadId===a && result){
+        held=true;await release.promise;returned.resolve();
+        return {...result,running:false,report:{id:args.after+30,reason:"end_turn",answer:"结果：旧版日报表结论"}};
+      }
+      return result;
+    };
+    const ack=await window.viewerBotAction(msg);
+    for(let i=0;i<250 && bot().pending;i++)await new Promise(r=>setTimeout(r,20));
+    const again=await window.viewerBotAction(msg);
+    release.resolve();
+    if(held) await returned.promise;
+    await new Promise(r=>setTimeout(r,100));
+    api.invoke=baseInvoke;
+    return {id,a,b,req,ack,again,held,stale:bot().lines.some(l=>l.text.includes("旧版日报表结论")),turns:window.intentPrompts.length-turns,calls:window.calls.slice(before),
+      jobs:bot().tasks.map(t=>({id:t.id,req:t.request,phase:t.phase,project:t.project,model:t.target.model})),tail:bot().lines.at(-1)?.text};
+  });
+  assert.equal(amendment.ack,true);assert.equal(amendment.again,true);
+  assert.equal(amendment.held,true);assert.equal(amendment.stale,false,"in-flight old status must not overwrite the newer input");
+  assert.equal(amendment.turns,1,"one brain turn for the amendment including viewer replay");
+  assert.equal(amendment.jobs.length,2,amendment.tail);
+  const [a,b]=amendment.jobs;
+  assert.deepEqual([a.id,a.req,a.project,a.model],[amendment.a,amendment.req,"/synthetic","test/worker"]);
+  assert.deepEqual([b.id,b.req,b.phase,b.project,b.model],[amendment.b,amendment.b,"running","/wrong-project","test/manual"]);
+  assert.deepEqual(amendment.calls.filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId),[amendment.a]);
+  assert.equal(amendment.calls.filter(c=>c.botLink || c.cmd==="cancel_turn").length,0);
+  const writes=amendment.calls.filter(c=>c.cmd==="send_prompt" && [a.id,b.id].includes(c.threadId));
+  assert.equal(writes.length,1);assert.match(writes[0].text,/表头换成中文/);
+  assert.doesNotMatch(writes[0].text,/wrong-project|wrong-model|错误变动|发给导出页/);
+  const reviewerCases=await page.evaluate(async({id,a,b})=>{
+    const rt=await import("/src/bots/runtime.ts"),bot=()=>rt.bots().find(x=>x.id===id);
+    const from=window.calls.length,turns=window.intentPrompts.length;
+    const texts=["只改日报表，把表头换成中文，保留原分组。","只改日报表的表头，换成中文。","只改日报表，把表头换成中文，同时保留原分组。","只改日报表，导出页不用动，把表头换成中文"];
+    for(const text of texts){
+      for(let i=0;i<250 && bot().tasks.find(t=>t.id===a)?.phase!=="done";i++)await new Promise(r=>setTimeout(r,20));
+      await rt.send(id,text,undefined,crypto.randomUUID(),[],{kind:"task",id:a,title:"日报表"});
+    }
+    const split=window.calls.length;
+    await rt.send(id,"日报表和导出页都要改，把表头换成中文。");
+    await rt.send(id,"请在日报表和导出页分别修复表头",undefined,crypto.randomUUID(),[],{kind:"task",id:b,title:"导出页"});
+    await rt.send(id,"请把日报表和导出页的表头都换成中文",undefined,crypto.randomUUID(),[],{kind:"task",id:a,title:"日报表"});
+    const until=window.calls.length,tail=bot().lines.at(-1)?.text;
+    await rt.send(id,"只改日报表，等导出页完成后再把表头换成中文",undefined,crypto.randomUUID(),[],{kind:"task",id:a,title:"日报表"});
+    const deferred=bot().tasks.at(-1);
+    const writes=window.calls.slice(from,split).filter(c=>c.cmd==="send_prompt" && (c.threadId===a || c.threadId===b));
+    return {texts,writes,after:window.calls.slice(split,until).filter(c=>c.botLink || c.cmd==="claim_bot_input" ||
+      (c.cmd==="send_prompt" && (c.threadId===a || c.threadId===b))),
+      tail,queued:{parent:deferred.matter?.id,phase:deferred.phase,deps:deferred.dependsOn},turns:window.intentPrompts.length-turns};
+  },{id:amendment.id,a:a.id,b:b.id});
+  assert.deepEqual(reviewerCases.writes.map(c=>c.threadId),reviewerCases.texts.map(()=>a.id),reviewerCases.tail);
+  for(let i=0;i<reviewerCases.texts.length;i++)assert.ok(reviewerCases.writes[i].text.includes(reviewerCases.texts[i]));
+  assert.deepEqual(reviewerCases.after,[]);assert.match(reviewerCases.tail,/多项工作.*没有派发/);
+  assert.equal(reviewerCases.turns,8);assert.deepEqual(reviewerCases.queued,{parent:a.id,phase:"queued",deps:[b.id]});
+  console.log("PASS named amendment: wrong matter corrected, only intended session steered, remote replay deduped");
   const git=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
     await rt.createBot("事项进度",id);
