@@ -1090,7 +1090,7 @@ async fn models_data(
 ) -> Result<Value, String> {
     let mut config_value = roots.load_config(request.get("alkaidServerConfig").cloned())?;
     // 预设 provider（Command Code / OpenCode 等）按需拉取远端模型列表，更新后重新加载。
-    let refreshed = super::presets::refresh(http, roots.nova(), &config_value, false).await;
+    let refreshed = super::presets::refresh(http, roots.nova(), &super::presets::saved_config(roots.nova())?, false).await;
     if refreshed.unwrap_or_else(|error| {
         eprintln!("[lyra] {error}");
         false

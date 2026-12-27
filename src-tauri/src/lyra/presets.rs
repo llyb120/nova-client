@@ -101,7 +101,7 @@ async fn local_model_pages(request: reqwest::RequestBuilder, codex: bool) -> Res
     Ok(json!({ "data": entries }))
 }
 
-async fn fetch_local_models(http: &reqwest::Client, provider: Value, catalog: &mut Option<Value>, env: &std::collections::HashMap<String, String>) -> Result<Map<String, Value>, String> {
+async fn fetch_local_models(http: &reqwest::Client, mut provider: Value, catalog: &mut Option<Value>, env: &std::collections::HashMap<String, String>) -> Result<Map<String, Value>, String> {
     // 凭据读取是文件 IO/macOS 钥匙串（最长约 5s），不能阻塞 async 运行时。
     let request = {
         let (http, provider, env) = (http.clone(), provider.clone(), env.clone());
@@ -109,9 +109,16 @@ async fn fetch_local_models(http: &reqwest::Client, provider: Value, catalog: &m
             .map_err(|_| "读取本地登录失败")??
     };
     let (list, meta) = tokio::join!(local_model_pages(request, provider["localAuth"] == "codex"), async {
-        if catalog.is_none() { get_json(http, "https://models.dev/api.json", "").await.ok() } else { None }
+        if catalog.is_none() { models_dev_directory(http).await.ok() } else { None }
     });
     if let Some(meta) = meta { *catalog = Some(meta); }
+    // The cache is the directory, not a copy of settings. The import command still
+    // preserves manual CLI fields; expand re-applies saved overrides after reading this cache.
+    for row in provider["models"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+        if let Some(m) = row.as_object_mut() {
+            for key in ["name","limit","providerOutputCap","providerContextCap","fieldSources"] { m.remove(key); }
+        }
+    }
     // 失败交给统一刷新流程保留旧缓存，不能把完整列表缩回本地选中的一个模型。
     Ok(convert_local(provider, "", &list?, catalog.as_ref())?["provider"]["models"].as_object().unwrap().clone())
 }
@@ -134,8 +141,9 @@ fn convert_local(mut provider: Value, selected: &str, list: &Value, catalog: Opt
         if claude && claude_alias_family(id).is_some() { continue; }
         if !entries.iter().any(|entry| entry["id"] == id.as_str()) { entries.push(json!({ "id": id })); }
     }
-    let preset_id = PRESETS.iter().find(|p| provider["options"]["baseURL"].as_str()
-        .is_some_and(|url| !p.base_url.is_empty() && url.trim_end_matches('/') == p.base_url)).map(|p| p.id).unwrap_or("");
+    let url=provider["options"]["baseURL"].as_str().unwrap_or("");
+    let preset_id = provider_for_endpoint(catalog, url).or_else(|| PRESETS.iter()
+        .find(|p| !p.base_url.is_empty() && url.trim_end_matches('/') == p.base_url).map(|p| p.id)).unwrap_or("");
     let mut models = convert(&json!({ "data": entries }), None, catalog, preset_id);
     for (id, model) in &mut models {
         if model["reasoning"] == true {
@@ -160,8 +168,17 @@ fn convert_local(mut provider: Value, selected: &str, list: &Value, catalog: Opt
                 let mut model = models[id].clone();
                 model["localModel"] = json!(format!("{id}{}", if alias.ends_with("[1m]") { "[1m]" } else { "" }));
                 if alias.ends_with("[1m]") {
-                    if !model["limit"].is_object() { model["limit"] = json!({}); }
-                    model["limit"]["context"] = json!(1_000_000);
+                    // Claude CLI's 1M selection is a specific native transport contract,
+                    // not proof of the base model's output limit for this variant.
+                    let exact = format!("{id}[1m]");
+                    if let Some(obj) = model.as_object_mut() {
+                        obj.remove("limit");
+                        obj.remove("providerOutputCap");
+                        if let Some(limit) = catalog_limits(catalog.and_then(|c| c["anthropic"]["models"].as_object()), catalog, &exact) {
+                            obj.insert("limit".into(), limit);
+                        }
+                    }
+                    model["providerContextCap"] = json!(1_000_000);
                 }
                 models.insert(alias.clone(), model);
             }
@@ -186,6 +203,7 @@ fn merge_local_models(models: &mut Map<String, Value>, explicit: &Map<String, Va
     for (id, local) in explicit {
         let model = models.entry(id.clone()).or_insert_with(|| json!({}));
         for (field, value) in local.as_object().into_iter().flatten() {
+            if matches!(field.as_str(),"providerOutputCap"|"providerContextCap") && model.get(field).and_then(output_tokens).is_some() { continue; }
             if let Some(values) = value.as_object() {
                 let mut merged = model[field].as_object().cloned().unwrap_or_default();
                 merged.extend(values.clone());
@@ -350,6 +368,159 @@ fn read_cache(nova_root: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+// Account-scoped data is never looked up by display name/model id alone.
+// No credentials are serialized into the cache. Decode env placeholders on use.
+fn connection_key(provider: &Value) -> String {
+    let preset = preset_of(provider);
+    let opt = &provider["options"];
+    let env = super::config::process_env();
+    let val = |s: &str| crate::lyra_complete::resolve_env_string(s, &env).unwrap_or_default();
+    let url = opt["baseURL"].as_str().or_else(|| opt["baseUrl"].as_str()).filter(|s| !s.is_empty())
+        .or_else(|| preset.map(|p| p.base_url)).unwrap_or("");
+    let mut headers = Map::new();
+    for (k, v) in opt["headers"].as_object().into_iter().flatten() {
+        headers.insert(k.to_lowercase(), v.as_str().map(|v| json!(val(v))).unwrap_or_else(|| v.clone()));
+    }
+    let url=val(url);
+    let endpoint=normalized_endpoint(&url).unwrap_or(url);
+    fingerprint(&["catalog-v21", preset.map_or("", |p| p.id),
+        provider["api"].as_str().unwrap_or(DEFAULT_API), &endpoint, &val(opt["apiKey"].as_str().unwrap_or("")),
+        &json!(headers).to_string(), if opt["autoRoute"] == true { "route" } else { "" }])
+}
+
+pub(crate) fn saved_config(root: &Path) -> Result<Value, String> {
+    let path = root.join("alkaid/config.jsonc");
+    match std::fs::read_to_string(path) {
+        Ok(text) => crate::lyra_complete::parse_jsonc(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({ "provider": {} })),
+        Err(e) => Err(format!("读取配置失败：{e}")),
+    }
+}
+
+// A transient catalog outage must not replace this exact connection's last
+// models.dev observation with a provider budget. Successful catalog misses are authoritative.
+fn same_resolved_route(new: &Value, old: &Value) -> bool {
+    ["localModel", "relayModel", "relayPath", "relayPreset", "relayApi"].iter().all(|k| new[*k] == old[*k])
+        && new["api"].as_str().zip(old["api"].as_str()).is_none_or(|(n,o)| n==o)
+        && ["/options/baseURL","/options/baseUrl","/options/headers","/options/apiKey"].iter()
+            .all(|k| new.pointer(k) == old.pointer(k))
+}
+fn has_private_model_route(row:&Value)->bool {
+    row.pointer("/options/baseURL").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+        || row.pointer("/options/baseUrl").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+        || row.pointer("/options/headers").and_then(Value::as_object).is_some_and(|v| !v.is_empty())
+}
+
+
+fn retain_omitted_hard_caps(models: &mut Map<String, Value>, previous: &Value) {
+    if !previous["connection"].is_string() { return; }
+    for (id, m) in models {
+        let Some(prior) = previous["models"].get(id).filter(|p| same_resolved_route(m, p)) else { continue };
+        for key in ["providerOutputCap", "providerContextCap"] {
+            if output_tokens(&m[key]).is_none() {
+                if let Some(n) = output_tokens(&prior[key]) { m[key] = json!(n); }
+            }
+        }
+    }
+}
+
+fn model_selection(p: &Value) -> Vec<String> {
+    flatten_model_map(&p["models"]).into_iter().map(|(id,row)| {
+        fingerprint(&[&id,&row["localModel"].to_string(),&row["relayModel"].to_string(),
+            &row["relayPath"].to_string(),&row["relayPreset"].to_string(),&row["relayApi"].to_string(),
+            &row["api"].to_string(),&row["options"]["baseURL"].to_string(),&row["options"]["baseUrl"].to_string(),
+            &row["options"]["headers"].to_string(),&row["options"]["apiKey"].to_string()])
+    }).collect()
+}
+
+fn retain_directory_on_outage(models: &mut Map<String, Value>, previous: &Value, providers_missing: bool) {
+    if !previous["connection"].is_string() { return; }
+    for (id, m) in models {
+        if let Some(limit) = previous["models"].get(id).filter(|p| same_resolved_route(m,p)).and_then(|m| m.get("limit")).filter(|l| l.is_object()) {
+            for key in ["context", "output"] {
+                if let Some(n) = output_tokens(&limit[key]) {
+                    if providers_missing || output_tokens(&m["limit"][key]).is_none() {
+                        m["limit"][key]=json!(n); m["catalogStaleFields"][key]=json!(true);
+                        m["catalogStale"] = json!(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Local/relay connections also depend on credentials outside config.jsonc.
+// Compute identities only; never refresh or write a credential here.
+fn cache_scope(root: &Path, p: &Value) -> Option<String> {
+    let base = connection_key(p);
+    match preset_of(p).and_then(|p| local_source(p.id)) {
+        None => Some(base),
+        Some("server-support") => {
+            let s = crate::settings::Settings::load(&root.to_path_buf());
+            let server = crate::relay::resolve_relay_server(&s.relay_server);
+            (!server.is_empty() && !s.relay_token.trim().is_empty()).then(|| fingerprint(&[&base, &server, s.relay_token.trim()]))
+        }
+        Some("codebuddy") => {
+            let env = super::config::process_env();
+            let endpoint = env.get("NOVA_CODEBUDDY_ENDPOINT").map(String::as_str).unwrap_or("");
+            if let Some(key) = env.get("CODEBUDDY_AUTH_TOKEN").or(env.get("CODEBUDDY_API_KEY")).filter(|s| !s.trim().is_empty()) {
+                return Some(fingerprint(&[&base, endpoint, key]));
+            }
+            let session = ["codebuddy-login.json", "workbuddy-login.json"].into_iter()
+                .find_map(|name| std::fs::read_to_string(root.join(name)).ok())?;
+            Some(fingerprint(&[&base, endpoint, &session]))
+        }
+        Some(source) => {
+            let env = super::config::process_env();
+            let (native, _) = local_provider::load(source, &env).ok()?;
+            let login = if native["localAuth"].is_string() { local_auth_fingerprint(source, &env).ok()? } else { String::new() };
+            Some(fingerprint(&[&base, &connection_key(&native), &login]))
+        }
+    }
+}
+
+pub(crate) fn preserve_saved_caps_on_save(root: &Path, config: &mut Value) -> Result<(),String> {
+    let previous=saved_config(root)?;
+    let Some(providers)=config["provider"].as_object_mut() else { return Ok(()) };
+    for (id,new) in providers {
+        let prior=previous["provider"].get(id).filter(|p| connection_key(p)==connection_key(new));
+        let prior_rows=prior.map(|p| flatten_model_map(&p["models"])).unwrap_or_default();
+        fn scrub(node:&mut Value,prefix:&str,old:&Map<String,Value>) {
+            let Some(rows)=node.as_object_mut() else { return };
+            for (id,row) in rows {
+                let key=if prefix.is_empty() { id.to_string() } else { format!("{prefix}/{id}") };
+                if !super::config::is_model_config(row) { scrub(row,&key,old);continue; }
+                let trusted=old.get(&key).filter(|m| same_resolved_route(row,m) && row["api"]==m["api"]);
+                let Some(m)=row.as_object_mut() else {continue};
+                for field in ["providerOutputCap","providerContextCap"] {
+                    m.remove(field);
+                    if let Some(v)=trusted.and_then(|m| output_tokens(&m[field])) { m.insert(field.into(),json!(v)); }
+                }
+            }
+        }
+        if let Some(models)=new.get_mut("models") { scrub(models,"",&prior_rows); }
+    }
+    Ok(())
+}
+fn scoped_cache(mut cache: Value, config: &Value, root: &Path) -> Value {
+    if let Some(entries) = cache.as_object_mut() {
+        entries.retain(|id, entry| config["provider"].get(id).is_some_and(|p| {
+            entry["connection"].as_str().is_some_and(|key| cache_scope(root, p).as_deref() == Some(key))
+        }));
+    }
+    cache
+}
+
+pub(crate) fn saved_catalogs(root: &Path, expected_providers: &Value) -> Result<Value, String> {
+    let saved = saved_config(root)?;
+    let saved_providers = &saved["provider"];
+    let cache = scoped_cache(read_cache(root), &saved, root);
+    Ok(Value::Object(cache.as_object().into_iter().flatten()
+        .filter(|(id, e)| e["connection"].is_string() && expected_providers.get(*id)
+            .zip(saved_providers.get(*id)).is_some_and(|(expected, current)| connection_key(expected) == connection_key(current)))
+        .filter_map(|(id, e)| e.get("models").map(|m| (id.clone(), m.clone()))).collect()))
+}
+
 /// 剥离模型 ID 末尾的日期快照后缀（-YYYY-MM-DD / -YYYYMMDD / -YYMMDD / -MMDD）。
 pub(super) fn strip_date_snapshot_suffix(id: &str) -> Option<&str> {
     let bytes = id.as_bytes();
@@ -429,25 +600,27 @@ pub(super) fn flatten_model_map(node: &Value) -> Map<String, Value> {
     out
 }
 
+fn apply_cached_limits(own: &mut Map<String, Value>, cached: &Map<String, Value>) {
+    for field in ["providerOutputCap", "providerContextCap"] {
+        if let Some(cap) = cached.get(field).and_then(output_tokens) { own.insert(field.into(), json!(cap)); }
+    }
+    for field in ["context", "output"] {
+        let explicit = own.get("limit").and_then(|l| l.get(field)).and_then(output_tokens);
+        if explicit.is_none() {
+            if let Some(n) = cached.get("limit").and_then(|l| l.get(field)).and_then(output_tokens) {
+                let limit = own.entry("limit").or_insert_with(|| json!({}));
+                if let Some(limit) = limit.as_object_mut() { limit.insert(field.into(), json!(n)); }
+            }
+        }
+    }
+}
+
 fn backfill_cached_model_fields(exp_obj: &mut Map<String, Value>, cached: &Map<String, Value>) {
-    for inherited_key in ["api", "modalities", "providerOutputCap"] {
+    for inherited_key in ["api", "modalities", "name"] {
         if !exp_obj.contains_key(inherited_key) {
             if let Some(val) = cached.get(inherited_key) {
                 exp_obj.insert(inherited_key.into(), val.clone());
             }
-        }
-    }
-    if let Some(cached_limit) = cached.get("limit").and_then(Value::as_object) {
-        let mut limit = exp_obj.get("limit").and_then(Value::as_object).cloned().unwrap_or_default();
-        for key in ["context", "output"] {
-            if !limit.contains_key(key) || (key == "output" && limit.get(key).and_then(output_tokens).is_none()) {
-                if let Some(val) = cached_limit.get(key) {
-                    limit.insert(key.into(), val.clone());
-                }
-            }
-        }
-        if !limit.is_empty() {
-            exp_obj.insert("limit".into(), Value::Object(limit));
         }
     }
     let cached_has_variants = cached.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
@@ -473,27 +646,32 @@ fn backfill_cached_model_fields(exp_obj: &mut Map<String, Value>, cached: &Map<S
     }
 }
 
+fn clear_auto_fields(model: &mut Value) {
+    let Some(obj) = model.as_object_mut() else { return };
+    let Some(fields) = obj.get("fieldSources").and_then(Value::as_object).cloned() else { return };
+    if fields.get("name").and_then(Value::as_str) == Some("auto") { obj.remove("name"); }
+    if let Some(limit) = obj.get_mut("limit").and_then(Value::as_object_mut) {
+        for k in ["context", "output"] { if fields.get(k).and_then(Value::as_str) == Some("auto") { limit.remove(k); } }
+    }
+}
+
 /// 合并预设缓存与显式模型：手写字段始终优先覆盖缓存（保留自定义显示名、限额、选项），
 /// 同时消除嵌套/平铺或仅大小写不同的重复键，并在手写条目未显式禁用思考或自定义 variants 时补齐缓存能力。
 fn merge_preset_models(models: &mut Map<String, Value>, explicit: &Map<String, Value>) {
     for (id, exp) in explicit {
-        let matched_cache_key = if models.contains_key(id) {
-            Some(id.clone())
-        } else {
-            models
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(id) && !explicit.contains_key(*k))
-                .cloned()
+        let matched_cache_key = if models.contains_key(id) { Some(id.clone()) } else {
+            let mut matches = models.keys().filter(|k| k.eq_ignore_ascii_case(id));
+            let key = matches.next().filter(|k| !explicit.contains_key(*k)).cloned();
+            if matches.next().is_none() && explicit.keys().filter(|k| k.eq_ignore_ascii_case(id)).count() == 1 { key } else { None }
         };
         let mut merged = exp.clone();
+        if matched_cache_key.as_ref().is_some_and(|k| k!=id) && exp["name"].as_str().is_some_and(|n| !n.trim().is_empty()) {
+            merged["explicitModel"] = json!(true);
+        }
         if let (Some(cache_key), Some(exp_obj)) = (&matched_cache_key, merged.as_object_mut()) {
             if let Some(cached) = models.get(cache_key).and_then(Value::as_object) {
                 backfill_cached_model_fields(exp_obj, cached);
-            }
-        }
-        if let Some(cache_key) = matched_cache_key {
-            if &cache_key != id {
-                models.remove(&cache_key);
+                if cache_key == id && !has_private_model_route(exp) { apply_cached_limits(exp_obj,cached); }
             }
         }
         models.insert(id.clone(), merged);
@@ -508,22 +686,17 @@ fn enrich_non_preset_tree(node: &mut Value, prefix: &str, cached: Option<&Map<St
             enrich_non_preset_tree(value, &full_id, cached);
             continue;
         }
+        clear_auto_fields(value);
         let cached_entry = cached.and_then(|c| {
-            c.get(&full_id)
-                .or_else(|| c.iter().find(|(k, _)| k.eq_ignore_ascii_case(&full_id)).map(|(_, v)| v))
+            exact_key(c, &full_id)
                 .and_then(Value::as_object)
         });
         if let Some(cached_entry) = cached_entry {
+            let private_route=has_private_model_route(value);
             if let Some(obj) = value.as_object_mut() {
                 // 自定义 provider 也会缓存 models.dev，手填值仍优先，且不借用原厂协议。
-                if let Some(output) = cached_entry.get("limit").and_then(model_limit_output) {
-                    let limit = obj.entry("limit").or_insert_with(|| json!({}));
-                    if let Some(fields) = limit.as_object_mut() {
-                        if fields.get("output").and_then(output_tokens).is_none() {
-                            fields.insert("output".into(), json!(output));
-                        }
-                    }
-                }
+                if cached.and_then(|c| c.get(&full_id)).is_some() && !private_route { apply_cached_limits(obj,cached_entry); }
+                if let Some(name) = cached_entry.get("name") { obj.entry("name").or_insert_with(|| name.clone()); }
                 let cached_has_variants = cached_entry.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
                 let exp_has_variants = obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
                 let reasoning_disabled = obj.get("reasoning") == Some(&json!(false))
@@ -565,6 +738,7 @@ fn collect_leaf_model_ids(node: &Value, prefix: &str, out: &mut Vec<String>) {
 
 /// 补齐预设 provider 的默认值并合并缓存的模型（同步，供 load_config 调用）。
 pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
+    let cache = scoped_cache(read_cache(nova_root), config, nova_root);
     let Some(providers) = config.get_mut("provider").and_then(Value::as_object_mut) else {
         return;
     };
@@ -573,12 +747,12 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
         !matches!(provider["preset"].as_str(), Some("antigravity" | "devin"))
             && !matches!(provider["api"].as_str(), Some("antigravity" | "devin"))
     });
-    let cache = read_cache(nova_root);
     let env = super::config::process_env();
     for (id, provider) in providers.iter_mut() {
-        let explicit = flatten_model_map(&provider["models"]);
+        let mut explicit = flatten_model_map(&provider["models"]);
+        for model in explicit.values_mut() { clear_auto_fields(model); }
         let Some(preset) = preset_of(provider) else {
-            let cached = cache.pointer(&format!("/{id}/models")).and_then(Value::as_object);
+            let cached = cache.get(id.as_str()).and_then(|entry| entry.get("models")).and_then(Value::as_object);
             if let Some(models_val) = provider.get_mut("models") {
                 enrich_non_preset_tree(models_val, "", cached);
             }
@@ -590,7 +764,9 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
                 Ok(mut local) => {
                     let cached_models = cache[id.as_str()]["models"].as_object().cloned().unwrap_or_default();
                     let mut models = cached_models.clone();
-                    merge_local_models(&mut models, local["models"].as_object().unwrap());
+                    let mut imported = local["models"].as_object().unwrap().clone();
+                    for entry in imported.values_mut() { clear_auto_fields(entry); }
+                    merge_local_models(&mut models, &imported);
                     if local["localAuth"] == "claude-code" {
                         let mut explicit = explicit.clone();
                         for (id, model) in &mut explicit {
@@ -648,7 +824,7 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
         {
             options["baseURL"] = json!(preset.base_url);
         }
-        let mut models = cache.pointer(&format!("/{id}/models")).and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut models = cache.get(id.as_str()).and_then(|entry| entry.get("models")).and_then(Value::as_object).cloned().unwrap_or_default();
         merge_preset_models(&mut models, &explicit);
         for (mid, entry) in models.iter_mut() {
             if explicit.contains_key(mid) {
@@ -694,7 +870,7 @@ fn align_opendesign_eco(models: &mut Map<String, Value>) {
         };
         // 基础模型的接口硬上限只适用于它自己的 ID。
         let mut inherited = base.as_object().cloned().unwrap_or_default();
-        inherited.remove("providerOutputCap");
+        for field in ["limit", "providerOutputCap", "providerContextCap"] { inherited.remove(field); }
         if let Some(own) = eco.as_object_mut() {
             backfill_cached_model_fields(own, &inherited);
             if own.get("reasoning") != Some(&Value::Bool(false)) {
@@ -725,11 +901,34 @@ fn local_auth_fingerprint(source: &str, env: &std::collections::HashMap<String, 
 /// 拉取过期（超过 TTL 或 Base URL/Key 变化）的预设 provider 模型列表并写回缓存，失败保留旧缓存。
 /// force（设置页「获取模型」）无视 TTL 立即拉取，并把失败原因返回给调用方；返回缓存是否有更新。
 pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &Value, force: bool) -> Result<bool, String> {
-    let Some(providers) = config.get("provider").and_then(Value::as_object) else { return Ok(false) };
+    refresh_inner(http, nova_root, config, force, true, None).await.map(|(changed, _)| changed)
+}
+
+pub(crate) async fn fetch_for_settings(http: &reqwest::Client, root: &Path, id: &str, draft: &Value) -> Result<(bool, Value), String> {
+    fetch_for_settings_with_catalog(http, root, id, draft, None).await
+}
+
+async fn fetch_for_settings_with_catalog(http: &reqwest::Client, root: &Path, id: &str, draft: &Value, catalog: Option<Value>) -> Result<(bool, Value), String> {
+    let saved = saved_config(root)?;
+    // Same connection: fetch the saved provider, never persist unsaved manual IDs or other fields.
+    // New/changed connection: still permit a preview, but never commit it on behalf of the saved one.
+    let provider = saved["provider"].get(id).filter(|p| connection_key(p) == connection_key(draft));
+    let config = json!({ "provider": { id: provider.unwrap_or(draft) } });
+    let (changed, result) = refresh_inner(http, root, &config, true, provider.is_some(), catalog).await?;
+    Ok((changed, result[id]["models"].clone()))
+}
+
+async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value, force: bool,
+    persist: bool, mut models_dev: Option<Value>) -> Result<(bool, Value), String> {
+    let Some(providers) = config.get("provider").and_then(Value::as_object) else { return Ok((false, json!({}))) };
+    let started = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
     let env = super::config::process_env();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mut cache = read_cache(nova_root);
-    let mut models_dev: Option<Value> = None;
+    let mut cache = scoped_cache(read_cache(nova_root), config, nova_root);
+    // Remember what was fetched, not whichever external account happens to exist at commit time.
+    let launch_scopes: std::collections::HashMap<_, _> = providers.iter()
+        .filter_map(|(id, p)| cache_scope(nova_root, p).map(|scope| (id.as_str(), scope))).collect();
+    let mut updated = Vec::new();
     let mut changed = false;
     let mut errors = Vec::new();
     for (id, provider) in providers {
@@ -748,18 +947,21 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
             }
             let api_str = provider["api"].as_str().unwrap_or(DEFAULT_API);
             let models_sig = leaf_ids.join(",");
-            let print = fingerprint(&["19", "manual", api_str, &models_sig]);
+            let print = fingerprint(&["20", "manual", api_str, &models_sig]);
             if !force && cache_fresh(&cache[id.as_str()], &print, now) {
                 continue;
             }
             if models_dev.is_none() {
-                if let Ok(meta) = get_json(http, "https://models.dev/api.json", "").await {
+                if let Ok(meta) = models_dev_directory(http).await {
                     models_dev = Some(meta);
                 }
             }
-            let no_catalog = models_dev.is_none();
+            let no_catalog = incomplete_directory(models_dev.as_ref());
             let data: Vec<Value> = leaf_ids.iter().map(|mid| json!({ "id": mid })).collect();
-            let mut models = convert(&json!({ "data": data }), None, models_dev.as_ref(), "");
+            let base = provider["options"]["baseURL"].as_str().or(provider["options"]["baseUrl"].as_str()).unwrap_or("");
+            let base = crate::lyra_complete::resolve_env_string(base,&env).unwrap_or_default();
+            let owner = provider_for_endpoint(models_dev.as_ref(), &base).unwrap_or("");
+            let mut models = convert(&json!({ "data": data }), None, models_dev.as_ref(), owner);
             if api_str != DEFAULT_API {
                 for (mid, model) in &mut models {
                     if model["reasoning"] == true {
@@ -779,7 +981,9 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                     }
                 }
             }
-            cache[id.as_str()] = json!({ "fingerprint": print, "fetchedAt": now, "models": models, "noCatalog": no_catalog });
+            cache[id.as_str()] = json!({ "fingerprint": print, "fetchedAt": now, "models": models,
+                "noCatalog": no_catalog, "providersMissing": models_dev.as_ref().is_none_or(|c| c[PARTIAL]=="providers") });
+            updated.push(id.clone());
             changed = true;
             continue;
         };
@@ -838,14 +1042,28 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
         } else { String::new() };
         // 刷新旧的输出上限（包含 server-support 中转的 OpenDesign）。
         let explicit_models_sig = if local_source(preset.id).is_none() { provider["models"].to_string() } else { String::new() };
-        let print = fingerprint(&["19", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
+        let print = fingerprint(&["20", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
             provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
         if !force && cache_fresh(&cache[id.as_str()], &print, now) {
             continue;
         }
         let mut team_meta: Option<(String, String, String)> = None;
         let result = if preset.id == "codebuddy" {
-            super::codebuddy_provider::models(&provider["options"], force).await
+            let result = super::codebuddy_provider::models(&provider["options"], force).await;
+            if result.is_ok() && models_dev.is_none() {
+                models_dev = models_dev_directory(http).await.ok();
+            }
+            result.map(|mut models| {
+                for (id, m) in &mut models {
+                    if let Some(obj) = m.as_object_mut() {
+                        obj.remove("limit");
+                        if let Some(limit) = catalog_limits(models_dev.as_ref().and_then(|c| c["codebuddy"]["models"].as_object()), models_dev.as_ref(), id) {
+                            obj.insert("limit".into(), limit);
+                        }
+                    }
+                }
+                models
+            })
         } else if preset.id == "server-support" {
             match fetch_team_models(
                 http,
@@ -864,12 +1082,18 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
         } else if local_source(preset.id).is_some() {
             fetch_local_models(http, provider.clone(), &mut models_dev, &env).await
         } else {
-            fetch_models(http, preset, &base_url, &api_key, &mut models_dev).await
+            match super::config::resolve_headers(&Value::Null, provider, &env) {
+                Ok(headers) => fetch_models_with_headers(http, preset, &base_url, &api_key, &mut models_dev, &headers, false).await,
+                Err(err) => Err(err),
+            }
         };
         match result {
             Ok(models) => {
-                let no_catalog = models_dev.is_none();
+                let no_catalog = incomplete_directory(models_dev.as_ref());
                 let mut models = models;
+                if provider["localAuth"].is_string() {
+                    for model in models.values_mut() { model["nativeSubscription"] = json!(true); }
+                }
                 if local_source(preset.id).is_none() {
                     let mut extra_ids = Vec::new();
                     if let Some(models_val) = provider.get("models") {
@@ -881,8 +1105,9 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                         .map(|mid| json!({ "id": mid }))
                         .collect();
                     if !missing.is_empty() {
-                        let meta = models_dev.as_ref().and_then(|all| all.get(preset.id));
-                        let extra = convert(&json!({ "data": missing }), meta, models_dev.as_ref(), preset.id);
+                        let actual=actual_catalog_provider(models_dev.as_ref(),preset,&base_url);
+                        let meta = models_dev.as_ref().and_then(|all| all.get(actual));
+                        let extra = convert_with_capacity(&json!({ "data": missing }), meta, models_dev.as_ref(), preset.id,actual);
                         for (mid, entry) in extra {
                             models.entry(mid).or_insert(entry);
                         }
@@ -898,7 +1123,8 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                         }
                     }
                 }
-                let mut entry = json!({ "fingerprint": print, "fetchedAt": now, "models": models, "noCatalog": no_catalog });
+                let mut entry = json!({ "fingerprint": print, "fetchedAt": now, "models": models,
+                    "noCatalog": no_catalog, "providersMissing": models_dev.as_ref().is_none_or(|c| c[PARTIAL]=="providers") });
                 if let Some((relay_path, relay_preset, relay_api)) = team_meta {
                     entry["relayPath"] = json!(relay_path);
                     if !relay_preset.is_empty() {
@@ -909,33 +1135,121 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                     }
                 }
                 cache[id.as_str()] = entry;
+                updated.push(id.clone());
                 changed = true;
             }
             Err(error) if force => errors.push(format!("{id}：{error}")),
             Err(error) => eprintln!("[lyra] 拉取 {id} 模型列表失败：{error}"),
         }
     }
+    if !errors.is_empty() && updated.is_empty() { return Err(errors.join("；")); }
+    if !persist { changed = false; }
     if changed {
-        let path = cache_path(nova_root);
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::create_dir_all(path.parent().unwrap())
-            .and_then(|_| std::fs::write(&tmp, cache.to_string()))
-            .and_then(|_| std::fs::rename(&tmp, &path));
-        written.map_err(|error| format!("写入模型缓存失败：{error}"))?;
+        static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = COMMIT.lock().map_err(|_| "模型目录写入被中断")?;
+        let dir = nova_root.join("alkaid");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(dir.join("models-cache.lock")).map_err(|e| e.to_string())?;
+        file_lock.lock().map_err(|e| e.to_string())?;
+        let saved = saved_config(nova_root)?;
+        let mut merged = read_cache(nova_root);
+        changed = false;
+        for id in updated {
+            let Some(key) = launch_scopes.get(id.as_str()).map(String::as_str) else { continue };
+            let current = saved["provider"].get(&id);
+            if current.and_then(|p| cache_scope(nova_root, p)).as_deref() != Some(key)
+                || current.is_none_or(|p| model_selection(p) != model_selection(&providers[&id])) {
+                if force { errors.push(format!("{id}：获取期间已保存的接入或模型选择发生变化，请重新获取。")); }
+                continue;
+            }
+            if merged[&id]["started"].as_u64().unwrap_or(0) > started {
+                if merged[&id]["connection"] == key { cache[&id] = merged[&id].clone(); }
+                continue;
+            }
+            let previous=merged[&id]["connection"].as_str()==Some(key)
+                && ["relayPath","relayPreset","relayApi"].iter().all(|f| merged[&id][*f]==cache[&id][*f]);
+            let no_catalog=cache[&id]["noCatalog"]==true;
+            let providers_missing=cache[&id]["providersMissing"]==true;
+            if let Some(rows) = cache[&id]["models"].as_object_mut() {
+                if previous {
+                    retain_omitted_hard_caps(rows, &merged[&id]);
+                    if no_catalog { retain_directory_on_outage(rows,&merged[&id],providers_missing); }
+                }
+                // Cold-cache migration trusts only the same persisted provider and exact model.
+                let saved_provider=current.unwrap();
+                if preset_of(saved_provider).and_then(|p| local_source(p.id)).is_none() {
+                    let saved_rows=flatten_model_map(&saved_provider["models"]);
+                    retain_omitted_hard_caps(rows,&json!({"connection":key,"models":saved_rows}));
+                }
+            }
+            cache[&id]["connection"] = json!(key);
+            cache[&id]["started"] = json!(started);
+            merged[&id] = cache[&id].clone();
+            changed = true;
+        }
+        if changed {
+            use std::io::Write;
+            let path = cache_path(nova_root);
+            let dir = path.parent().unwrap();
+            let write = || -> std::io::Result<()> {
+                std::fs::create_dir_all(dir)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+                tmp.write_all(merged.to_string().as_bytes())?;
+                tmp.persist(&path)?;
+                Ok(())
+            };
+            write().map_err(|e| format!("写入模型目录失败：{e}"))?;
+        }
     }
-    if errors.is_empty() { Ok(changed) } else { Err(errors.join("；")) }
+    if errors.is_empty() { Ok((changed, cache)) } else { Err(errors.join("；")) }
 }
 
 const NO_CATALOG_CACHE_TTL_SECS: u64 = 5 * 60;
 
+// api.json describes a provider SKU; models.json is the independent original lab catalog.
+const LAB_INDEX: &str = "/nova/labs";
+const PARTIAL: &str = "/nova/partial";
+fn directory_entries(providers: Option<Value>, labs: Option<Value>) -> Result<Value,String> {
+    let providers = providers.filter(|v| v.as_object().is_some_and(|m| m.values().any(|p| p["models"].is_object())));
+    let raw_labs = labs.as_ref().and_then(Value::as_object);
+    let mut exact = Map::new();
+    let mut lookup = Map::new();
+    for (id, row) in raw_labs.into_iter().flatten() {
+        let Some((owner,slug))=id.split_once('/') else { continue };
+        if owner.is_empty() || slug.is_empty() || slug.contains('/') || row["id"].as_str()!=Some(id) { continue; }
+        // Even entries with no limits take part in collision detection.
+        exact.insert(id.clone(), row["limit"].clone());
+        for candidate in [id.as_str(), slug] {
+            let key=candidate.to_ascii_lowercase();
+            if lookup.contains_key(&key) { lookup.insert(key,Value::Null); }
+            else { lookup.insert(key,json!(id)); }
+        }
+    }
+    let no_providers=providers.is_none(); let no_labs=exact.is_empty();
+    if no_providers && no_labs { return Err("models.dev 两份目录均不可用".into()); }
+    let mut out=providers.unwrap_or_else(|| json!({}));
+    out[LAB_INDEX]=json!({"exact":exact,"lookup":lookup});
+    if no_providers || no_labs { out[PARTIAL]=json!(if no_providers {"providers"} else {"labs"}); }
+    Ok(out)
+}
+async fn models_dev_directory(http: &reqwest::Client) -> Result<Value,String> {
+    let (p,l)=tokio::join!(get_json(http,"https://models.dev/api.json",""),get_json(http,"https://models.dev/models.json",""));
+    directory_entries(p.ok(),l.ok())
+}
+fn incomplete_directory(c: Option<&Value>) -> bool { c.is_none_or(|v| v[PARTIAL].is_string()) }
+fn lab_limit<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    let idx=&catalog?[LAB_INDEX];
+    if let Some(m)=idx["exact"].get(id) { return Some(m); }
+    if id.contains('/') { return None; }
+    let key=idx["lookup"].get(id.to_ascii_lowercase())?.as_str()?;
+    if key.split_once('/').is_none_or(|(_,slug)| slug != id) { return None; }
+    idx["exact"].get(key)
+}
+
 fn cache_fresh(entry: &Value, print: &str, now: u64) -> bool {
     let ttl = if entry["noCatalog"] == true { NO_CATALOG_CACHE_TTL_SECS } else { CACHE_TTL_SECS };
     entry["fingerprint"] == print && now.saturating_sub(entry["fetchedAt"].as_u64().unwrap_or(0)) < ttl
-}
-
-/// 缓存中某 provider 的模型（设置页「获取模型」后展示）。
-pub(crate) fn cached_models(nova_root: &Path, id: &str) -> Value {
-    read_cache(nova_root).get(id).map(|entry| entry["models"].clone()).unwrap_or_else(|| json!({}))
 }
 
 async fn get_json(http: &reqwest::Client, url: &str, api_key: &str) -> Result<Value, String> {
@@ -943,6 +1257,10 @@ async fn get_json(http: &reqwest::Client, url: &str, api_key: &str) -> Result<Va
     if !api_key.is_empty() {
         request = request.bearer_auth(api_key);
     }
+    read_json(request, url).await
+}
+
+async fn read_json(request: reqwest::RequestBuilder, url: &str) -> Result<Value, String> {
     let response = request.send().await.map_err(|e| format!("{url}：{e}"))?;
     let status = response.status();
     if !status.is_success() {
@@ -1209,6 +1527,30 @@ pub(crate) fn server_scene_models(config: &Value) -> Option<Value> {
     Some(json!({"lightweight": selected, "coding": selected, "computer": selected}))
 }
 
+fn normalized_endpoint(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(url.scheme(),"http"|"https") || url.host_str().is_none() || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return None; }
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+fn actual_catalog_provider<'a>(catalog: Option<&'a Value>, preset: &Preset, endpoint: &str) -> &'a str {
+    if let Some(provider)=provider_for_endpoint(catalog,endpoint) { return provider; }
+    if !preset.base_url.is_empty() && normalized_endpoint(endpoint)==normalized_endpoint(preset.base_url)
+        && catalog.and_then(|c| c[preset.id]["api"].as_str()).is_none_or(|url| normalized_endpoint(url)==normalized_endpoint(endpoint)) {
+        return preset.id;
+    }
+    ""
+}
+
+fn provider_for_endpoint<'a>(catalog: Option<&'a Value>, base_url: &str) -> Option<&'a str> {
+    let target = normalized_endpoint(base_url)?;
+    let mut hits = catalog?.as_object()?.iter().filter(|(_, v)| v["api"].as_str()
+        .and_then(normalized_endpoint).as_deref() == Some(target.as_str()));
+    let (id, _) = hits.next()?;
+    hits.next().is_none().then_some(id.as_str())
+}
+
 async fn fetch_models(
     http: &reqwest::Client,
     preset: &Preset,
@@ -1216,29 +1558,45 @@ async fn fetch_models(
     api_key: &str,
     models_dev: &mut Option<Value>,
 ) -> Result<Map<String, Value>, String> {
+    fetch_models_with_headers(http, preset, base_url, api_key, models_dev, &Map::new(), true).await
+}
+
+async fn fetch_models_with_headers(http: &reqwest::Client, preset: &Preset, base_url: &str, api_key: &str,
+    models_dev: &mut Option<Value>, headers: &Map<String, Value>, authenticated_relay: bool) -> Result<Map<String, Value>, String> {
     if base_url.is_empty() {
         return Err("缺少 Base URL".into());
     }
-    let list = get_json(http, &format!("{}/models", base_url.trim_end_matches('/')), api_key).await;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let list = if headers.is_empty() { get_json(http, &url, api_key).await } else {
+        let mut req = super::provider::local_api_client().get(&url).timeout(Duration::from_secs(30));
+        if !api_key.is_empty() && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+            req = req.bearer_auth(api_key);
+        }
+        for (k, v) in headers {
+            if let Some(v) = v.as_str() { req = req.header(k.as_str(), v); }
+        }
+        read_json(req, &url).await
+    };
     if models_dev.is_none() {
-        match get_json(http, "https://models.dev/api.json", "").await {
+        match models_dev_directory(http).await {
             Ok(meta) => *models_dev = Some(meta),
             Err(error) if preset.models_dev && list.is_err() => return Err(error),
             // 兼容端点以自己的 /models 为准，补充能力信息失败不能使列表不可用。
             Err(error) => eprintln!("[lyra] 模型能力信息暂不可用：{error}"),
         }
     }
-    if !preset.models_dev {
-        let catalog_id = if preset.id == "server-support" { "commandcode" } else { preset.id };
-        return Ok(convert(&list?, None, models_dev.as_ref(), catalog_id));
-    }
-    let meta = models_dev.as_ref().and_then(|all| all.get(preset.id)).cloned().unwrap_or_default();
-    // Coding Plan、Anthropic 协议端点等常不提供 /models，此时整份用 models.dev 的列表。
-    let list = list.unwrap_or_else(|error| {
-        eprintln!("[lyra] {}：{error}，改用 models.dev 模型列表", preset.id);
-        Value::Null
-    });
-    Ok(convert(&list, Some(&meta), models_dev.as_ref(), preset.id))
+    // Authenticated relay descriptors explicitly identify one upstream route; ordinary
+    // provider capacities must be chosen using the actual normalized endpoint instead.
+    let catalog_id = if authenticated_relay && preset.id != "server-support" { preset.id }
+        else { actual_catalog_provider(models_dev.as_ref(),preset,base_url) };
+    let meta = models_dev.as_ref().and_then(|all| all.get(catalog_id));
+    let fallback = preset.models_dev && (!catalog_id.is_empty() && meta.is_some());
+    let list = match list {
+        Ok(list) => list,
+        Err(error) if fallback => { eprintln!("[lyra] {}：{error}，改用已匹配的 models.dev 模型列表",preset.id);Value::Null },
+        Err(error)=>return Err(error),
+    };
+    Ok(convert_with_capacity(&list, meta, models_dev.as_ref(), preset.id, catalog_id))
 }
 
 const BUILTIN_CAPABILITIES_RAW: &str = include_str!("builtin_model_capabilities.json");
@@ -1269,22 +1627,6 @@ fn enrich_single_builtin_capability(id: &str, model: &mut Value, reasoning_only:
         return;
     };
     if !reasoning_only {
-        if let Some(blimit) = builtin.get("limit").and_then(Value::as_object) {
-            let mut limit = obj.get("limit").and_then(Value::as_object).cloned().unwrap_or_default();
-            if !limit.contains_key("context") {
-                if let Some(ctx) = blimit.get("context") {
-                    limit.insert("context".into(), ctx.clone());
-                }
-            }
-            if !limit.contains_key("output") {
-                if let Some(out) = blimit.get("output") {
-                    limit.insert("output".into(), out.clone());
-                }
-            }
-            if !limit.is_empty() {
-                obj.insert("limit".into(), Value::Object(limit));
-            }
-        }
         if !obj.contains_key("modalities") {
             if let Some(mods) = builtin.get("modalities") {
                 obj.insert("modalities".into(), mods.clone());
@@ -1589,10 +1931,6 @@ pub(super) fn output_tokens(value: &Value) -> Option<u64> {
     (1..=9_007_199_254_740_991).contains(&tokens).then_some(tokens)
 }
 
-fn model_limit_output(limit: &Value) -> Option<u64> {
-    output_tokens(&limit["output"])
-}
-
 // 只有当前端点明确返回的最大值才是硬上限。output_budget 是建议预算。
 fn live_output_limit(entry: &Value) -> Option<u64> {
     [&entry["top_provider"]["max_completion_tokens"], &entry["max_output_tokens"],
@@ -1600,27 +1938,41 @@ fn live_output_limit(entry: &Value) -> Option<u64> {
         .into_iter().filter_map(output_tokens).min()
 }
 
-fn catalog_output(info: &Value) -> Option<u64> {
-    model_limit_output(&info["limit"])
+// Limits are provider-scoped facts. Use the provider's exact model first; only an
+// explicit canonical binding or an unambiguous origin may supply a missing field.
+// Capability fallbacks below deliberately do not participate in this lookup.
+fn exact_key<'a>(map: &'a Map<String, Value>, id: &str) -> Option<&'a Value> {
+    if let Some(value) = map.get(id) { return Some(value); }
+    let mut hits = map.iter().filter(|(key, _)| key.eq_ignore_ascii_case(id));
+    let (_, value) = hits.next()?;
+    hits.next().is_none().then_some(value)
 }
 
-fn output_base<'a>(id: &'a str, preset_id: &str) -> Option<&'a str> {
-    if preset_id == "opendesign" && strip_date_snapshot_suffix(id).unwrap_or(id)
-        .eq_ignore_ascii_case("deepseek-v4.1-flash-eco") {
-        return Some("deepseek-v4.1-flash");
-    }
-    variant_base(id)
+fn catalog_limits(known: Option<&Map<String, Value>>, catalog: Option<&Value>, id: &str) -> Option<Value> {
+    catalog_limits_for(known, catalog, id, &Value::Null)
 }
-
-fn provider_output(known: Option<&Map<String, Value>>, id: &str) -> Option<u64> {
-    let models = known?;
-    if let Some(exact) = models.get(id) {
-        return catalog_output(exact);
+fn catalog_limits_for(known: Option<&Map<String, Value>>, catalog: Option<&Value>, id: &str, live: &Value) -> Option<Value> {
+    if known.is_some_and(|m| !m.contains_key(id) && m.keys().filter(|k| k.eq_ignore_ascii_case(id)).count() > 1) {
+        return None;
     }
-    let mut matches = models.iter().filter(|(k, _)| k.eq_ignore_ascii_case(id));
-    let (_, model) = matches.next()?;
-    if matches.next().is_some() { return None; }
-    catalog_output(model)
+    let own = known.and_then(|models| models.get(id));
+    let canonical = own.and_then(|m| m["canonical_model_id"].as_str())
+        .or_else(|| live["canonical_model_id"].as_str()).unwrap_or(id);
+    let qualified;
+    let candidate=if !canonical.contains('/') {
+        if let Some(owner)=live["owned_by"].as_str().map(str::trim).filter(|s| !s.is_empty() && !s.contains('/')) {
+            qualified=format!("{owner}/{canonical}"); &qualified
+        } else { canonical }
+    } else { canonical };
+    let origin = lab_limit(catalog, candidate);
+    let mut limit = Map::new();
+    for key in ["context", "output"] {
+        if let Some(v) = own.and_then(|m| output_tokens(&m["limit"][key]))
+            .or_else(|| origin.and_then(|limit| output_tokens(&limit[key]))) {
+            limit.insert(key.into(), json!(v));
+        }
+    }
+    (!limit.is_empty()).then_some(Value::Object(limit))
 }
 
 // 目录里只借用基础模型的推理能力；同列表里的原模型由 convert 末尾整体补齐。
@@ -1641,8 +1993,10 @@ fn npm_api(npm: &str) -> Option<&'static str> {
 /// /models 列表 + 可选 models.dev provider 条目 → Lyra models 配置。
 /// 账号列表决定可用性，models.dev 补齐缺失能力。
 fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_id: &str) -> Map<String, Value> {
-    // 兼容端点也优先使用自身的目录条目；其他渠道的输出上限不代表当前端点。
-    let meta = meta.or_else(|| catalog.and_then(|all| all.get(preset_id)));
+    convert_with_capacity(list,meta,catalog,preset_id,preset_id)
+}
+fn convert_with_capacity(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_id: &str, capacity_provider: &str) -> Map<String, Value> {
+    let meta = meta.or_else(|| catalog.and_then(|all| all.get(capacity_provider)));
     let known = meta.and_then(|m| m["models"].as_object());
     let provider_npm = meta.and_then(|m| m["npm"].as_str()).unwrap_or("");
     let null = Value::Null;
@@ -1657,7 +2011,6 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
     }
     let mut out = Map::new();
     let mut skip_reasoning_ids = std::collections::HashSet::new();
-    let mut budgets = std::collections::HashMap::new();
     for (id, entry) in entries {
         // ponytail: jev-* 是 /systemone 决策模型而非对话模型，按前缀排除；上游加新的非对话模型时再扩充。
         if id.starts_with("jev-") {
@@ -1707,35 +2060,12 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
         if let Some(name) = present_model_name(entry).or(catalog_name) {
             model["name"] = json!(name);
         }
-        let metadata = if preset_id == "opendesign" { &entry["metadata"] } else { &null };
-        let context = entry["context_length"].as_u64()
-            .or_else(|| metadata["context_limit"].as_u64().filter(|n| *n > 0))
-            .or_else(|| info.and_then(|i| i.pointer("/limit/context")).and_then(Value::as_u64));
-        let cap = live_output_limit(entry);
-        if let Some(cap) = cap { model["providerOutputCap"] = json!(cap); }
-        let output = cap
-            .or_else(|| provider_output(known, id))
-            .or_else(|| info.and_then(catalog_output))
-            .or_else(|| {
-                // 渠道条目可能只有能力描述。仅补缺失的输出，不改协议、档位或名称。
-                let canonical = provider_info?["canonical_model_id"].as_str().unwrap_or(id);
-                catalog_model(catalog, canonical).and_then(catalog_output)
-            });
-        if output.is_none() {
-            if let Some(budget) = output_tokens(&metadata["output_budget"]) {
-                budgets.insert(id, budget);
-            }
-        }
-        let mut limit = json!({});
-        if let Some(context) = context.filter(|n| *n > 0) {
-            limit["context"] = json!(context);
-        }
-        if let Some(output) = output.filter(|n| *n > 0) {
-            limit["output"] = json!(output);
-        }
-        if limit.as_object().is_some_and(|l| !l.is_empty()) {
-            model["limit"] = limit;
-        }
+        // The model directory and the actual endpoint are two different sources.
+        if let Some(limit) = catalog_limits_for(known, catalog, id, entry) { model["limit"] = limit; }
+        if let Some(cap) = live_output_limit(entry) { model["providerOutputCap"] = json!(cap); }
+        let context_cap = output_tokens(&entry["context_length"]).into_iter()
+            .chain((preset_id == "opendesign").then(|| output_tokens(&entry["metadata"]["context_limit"])).flatten()).min();
+        if let Some(cap) = context_cap { model["providerContextCap"] = json!(cap); }
         let has_image = |v: Option<&Value>| v.and_then(Value::as_array)
             .is_some_and(|input| input.iter().any(|v| v.as_str() == Some("image")));
         // 空数组或 null 不能短路目录补齐；OpenDesign 的 /models 常给支持视觉的模型默认填 ["text"]，
@@ -1805,14 +2135,9 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
         }
         out.insert(id.to_string(), model);
     }
-    // 变体（如 deepseek-v4-flash-fast）常缺模态、输出上限等元数据，缺什么沿用原模型；1M 变体的上下文按变体本身（缺省 1M）。
+    // Sibling variants may share capabilities, never limits or endpoint constraints.
     let ids: Vec<String> = out.keys().cloned().collect();
     for id in ids {
-        let model = out.get_mut(&id).unwrap();
-        if (id.ends_with("[1m]") || id.ends_with("-1m")) && model.pointer("/limit/context").is_none() {
-            if !model["limit"].is_object() { model["limit"] = json!({}); }
-            model["limit"]["context"] = json!(1_000_000);
-        }
         let Some(base) = variant_base(&id).and_then(|b| out.get(b)).cloned() else { continue };
         let model = out.get_mut(&id).unwrap();
         for field in ["modalities", "reasoning", "options", "variants"] {
@@ -1820,26 +2145,8 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
                 if let Some(value) = base.get(field) { model[field] = value.clone(); }
             }
         }
-        for key in ["context", "output"] {
-            if model.pointer(&format!("/limit/{key}")).is_none() {
-                if let Some(value) = base.pointer(&format!("/limit/{key}")) {
-                    if !model["limit"].is_object() { model["limit"] = json!({}); }
-                    model["limit"][key] = value.clone();
-                }
-            }
-        }
     }
     if preset_id == "opendesign" { align_opendesign_eco(&mut out); }
-    // 变体也可能单独出售。先沿用同一列表的基础模型，再查目录，最后才使用网关预算。
-    for (id, model) in &mut out {
-        if model.pointer("/limit/output").is_some() { continue; }
-        let output = output_base(id, preset_id).and_then(|base| {
-            provider_output(known, base).or_else(|| catalog_model(catalog, base).and_then(catalog_output))
-        }).or_else(|| budgets.get(id.as_str()).copied());
-        if let Some(output) = output {
-            model["limit"]["output"] = json!(output);
-        }
-    }
     if preset_id != "codebuddy" {
         for (id, model) in out.iter_mut() {
             if !skip_reasoning_ids.contains(id) {
@@ -1938,6 +2245,14 @@ pub(crate) fn cache_mtime(nova_root: &Path) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
+    fn bind_fixture(root: &std::path::Path, config: &Value) {
+        let mut cache = read_cache(root);
+        for (id, entry) in cache.as_object_mut().unwrap() {
+            if let Some(p) = config["provider"].get(id) { entry["connection"] = json!(cache_scope(root, p)); }
+        }
+        if cache_path(root).exists() { std::fs::write(cache_path(root), cache.to_string()).unwrap(); }
+    }
+
     use super::*;
 
     fn subscription_env(source: &str, root: &Path) -> std::collections::HashMap<String, String> {
@@ -2080,7 +2395,7 @@ mod tests {
             if codex {
                 assert_eq!(models.as_object().unwrap().len(), 2);
                 assert_eq!(models["gpt-test"]["name"], "GPT Test");
-                assert_eq!(models["gpt-test"]["limit"]["context"], 272000);
+                assert_eq!(models["gpt-test"]["providerContextCap"], 272000);
                 assert_eq!(models["gpt-test"]["modalities"]["input"], json!(["text","image"]));
                 assert_eq!(models["gpt-test"]["variants"]["xhigh"]["reasoningEffort"], "xhigh");
                 assert_eq!(models["gpt-test"]["options"]["supportsThinkingToggle"], false);
@@ -2182,6 +2497,8 @@ mod tests {
             "reasoning":true,"limit":{"context":200000,"output":64000},"modalities":{"input":["text","image"]},
             "reasoning_options":[{"type":"effort","values":["low","high"]}]
         }}}});
+        let catalog=directory_entries(Some(catalog),Some(json!({"anthropic/claude-sonnet-2":{
+            "id":"anthropic/claude-sonnet-2","limit":{"context":200000,"output":64000}}}))).unwrap();
         let converted = convert_local(provider.clone(), "sonnet[1m]", &list, Some(&catalog)).unwrap();
         let models = converted["provider"]["models"].as_object().unwrap();
         for alias in provider["models"].as_object().unwrap().keys() {
@@ -2189,7 +2506,9 @@ mod tests {
             assert_eq!(models[alias]["localModel"], format!("claude-{family}-2{}", if alias.ends_with("[1m]") { "[1m]" } else { "" }));
             assert_eq!(models[alias]["options"]["reasoningEffort"], "high");
         }
-        assert_eq!(models["sonnet[1m]"]["limit"], json!({"context":1000000,"output":64000}));
+        assert_eq!(models["sonnet[1m]"]["providerContextCap"], 1000000);
+        assert!(models["sonnet[1m]"].get("providerOutputCap").is_none());
+        assert_eq!(models["sonnet"]["limit"]["output"], 64000);
         assert_eq!(models["sonnet"]["variants"]["low"]["reasoningEffort"], "low");
         assert_eq!(models["sonnet"]["modalities"]["input"], json!(["text","image"]));
         let config = json!({"provider":{"local":converted["provider"]}});
@@ -2255,6 +2574,7 @@ mod tests {
             }}});
             let mut ruled = config.clone();
             ruled["provider"]["local"]["contextRules"] = json!([{ "keyword": "M", "context": 100000 }]);
+            bind_fixture(&root, &ruled);
             expand(&mut ruled, &root);
             let selected = super::super::config::resolve_model(&ruled, Some("local/m/variant/high"), &Default::default()).unwrap();
             assert_eq!(selected.model.context_window, 100000, "{source}: rule overrides cached context");
@@ -2372,6 +2692,7 @@ mod tests {
         for token in ["alice/first", "alice/rotated"] {
             std::fs::write(dir.path().join("settings.json"), json!({ "relayServer": " http://localhost:8320/ ", "relayToken": token }).to_string()).unwrap();
             let mut config = raw.clone();
+            bind_fixture(dir.path(), &config);
             expand(&mut config, dir.path());
             let provider = &config["provider"]["team"];
             assert_eq!(provider["options"]["baseURL"], "http://localhost:8320/cc");
@@ -2434,6 +2755,7 @@ mod tests {
         )
         .unwrap();
         let mut config = json!({ "provider": { "server-support": { "preset": "server-support" } } });
+        bind_fixture(dir.path(), &config);
         expand(&mut config, dir.path());
 
         let claude = super::super::config::resolve_model(
@@ -2472,6 +2794,7 @@ mod tests {
         )
         .unwrap();
         let mut custom_config = json!({ "provider": { "server-support": { "preset": "server-support" } } });
+        bind_fixture(dir.path(), &custom_config);
         expand(&mut custom_config, dir.path());
         let custom = super::super::config::resolve_model(
             &custom_config,
@@ -2552,6 +2875,7 @@ mod tests {
         )
         .unwrap();
         let mut config = json!({ "provider": { "server-support": { "preset": "server-support" } } });
+        bind_fixture(dir.path(), &config);
         expand(&mut config, dir.path());
 
         assert_eq!(
@@ -2649,10 +2973,11 @@ env_key = "TEST_KEY"
                     socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
                 }
             });
-            let mut catalog = Some(json!({ "test": { "models": { "selected": {
+            let mut catalog = Some(json!({ "openai": { "models": { "selected": {
                 "reasoning": true, "limit": {"context": 100000},
                 "reasoning_options": [{"type":"effort","values":["low","high"]}]
             } } } }));
+            catalog=Some(directory_entries(catalog.take(),Some(json!({"example/selected":{"id":"example/selected","limit":{"context":100000}}}))).unwrap());
             let models = tokio::time::timeout(Duration::from_secs(5), fetch_local_models(
                 &reqwest::Client::builder().no_proxy().build().unwrap(), provider.clone(), &mut catalog, &env
             )).await.unwrap().unwrap();
@@ -2718,8 +3043,8 @@ env_key = "TEST_KEY"
             { "id": "odd", "supported_endpoints": ["/systemone"] },
         ]});
         let models = convert(&cc, None, None, "");
-        assert_eq!(models["claude-opus-5-5"], json!({ "api": "anthropic-messages", "name": "Claude Opus 5.5", "limit": { "context": 1000000 } }));
-        assert_eq!(models["deepseek/deepseek-v4-pro"], json!({ "limit": { "context": 1000000 } }));
+        assert_eq!(models["claude-opus-5-5"], json!({ "api": "anthropic-messages", "name": "Claude Opus 5.5", "providerContextCap": 1000000 }));
+        assert_eq!(models["deepseek/deepseek-v4-pro"], json!({ "providerContextCap": 1000000 }));
         assert!(!models.contains_key("jev-1") && !models.contains_key("odd"));
 
         let zen = json!({ "data": [{ "id": "gpt-6" }, { "id": "glm-5.3" }, { "id": "gemini-4" }, { "id": "new-model" }] });
@@ -2779,10 +3104,12 @@ env_key = "TEST_KEY"
         assert_eq!(resolved.model.max_output_tokens, 384_000);
         // /models 的显式值仍优先，不能被目录中的旧上限压低。
         list["data"][0]["top_provider"] = json!({ "max_completion_tokens": 393_216 });
-        assert_eq!(convert(&list, None, Some(&catalog), "commandcode")[id]["limit"]["output"], 393_216);
-        assert_eq!(convert(&list, None, Some(&catalog), "unknown")[id]["limit"]["output"], 393_216);
+        assert_eq!(convert(&list, None, Some(&catalog), "commandcode")[id]["limit"]["output"], 384_000);
+        assert_eq!(convert(&list, None, Some(&catalog), "unknown")[id]["providerOutputCap"], 393_216);
         list["data"][0].as_object_mut().unwrap().remove("top_provider");
-        assert_eq!(convert(&list, None, Some(&catalog), "unknown")[id]["limit"]["output"], 1_048_576);
+        assert!(convert(&list,None,Some(&catalog),"unknown")[id].get("limit").is_none(),"another provider's channel row is not the lab");
+        let catalog=directory_entries(Some(catalog),Some(json!({id:{"id":id,"limit":{"output":1_048_576}}}))).unwrap();
+        assert_eq!(convert(&list,None,Some(&catalog),"unknown")[id]["limit"]["output"],1_048_576);
     }
 
     #[test]
@@ -2794,6 +3121,7 @@ env_key = "TEST_KEY"
             "cc": { "preset": "commandcode", "options": { "apiKey": "k" }, "models": { "b": { "name": "mine" } } },
             "plain": { "api": "openai-completions", "options": { "baseURL": "x" }, "models": { "m": {} } },
         }});
+        bind_fixture(&root, &config);
         expand(&mut config, &root);
         let cc = &config["provider"]["cc"];
         assert_eq!(cc["options"]["baseURL"], "https://api.commandcode.ai/provider/v1");
@@ -2827,6 +3155,8 @@ env_key = "TEST_KEY"
         } });
         let mut config = raw.clone();
         super::super::config::validate_context_rules(&config).unwrap();
+        bind_fixture(root.path(), &config);
+        let cache_text = std::fs::read_to_string(cache_path(root.path())).unwrap();
         expand(&mut config, root.path());
         let cc = &config["provider"]["cc"]["models"];
         assert_eq!(cc["vendor/HAIKU-new"]["limit"]["context"], 100000);
@@ -2859,6 +3189,7 @@ env_key = "TEST_KEY"
         let mut config = json!({ "provider": {
             "od": { "preset": "opendesign", "options": { "apiKey": "test-key" } }
         }});
+        bind_fixture(root.path(), &config);
         expand(&mut config, root.path());
         let provider = &config["provider"]["od"];
         assert_eq!(provider["name"], "OpenDesign");
@@ -2887,6 +3218,7 @@ env_key = "TEST_KEY"
             "deepseek-v4.1-flash-eco": { "limit": { "context": 1_048_000, "output": 128_000 } }
         } } }).to_string()).unwrap();
         let mut config = json!({ "provider": { "od": { "preset": "opendesign" } } });
+        bind_fixture(root.path(), &config);
         expand(&mut config, root.path());
         let models = &config["provider"]["od"]["models"];
         let eco = &models["deepseek-v4.1-flash-eco"];
@@ -2905,6 +3237,131 @@ env_key = "TEST_KEY"
     }
 
     #[test]
+    fn independent_lab_feed_exact_duplicates_partial_or_unavailable() {
+        let p=json!({"host":{"models":{"own":{"limit":{"output":500}},"mapped":{"canonical_model_id":"lab/a"}}}});
+        let labs=json!({"lab/a":{"id":"lab/a","limit":{"context":1000,"output":600}},
+            "lab/bare":{"id":"lab/bare","limit":{"output":5}},"another/bare":{"id":"another/bare","limit":{"output":7}},
+            "lab/invalid":{"id":"different/name","limit":{"output":99}}});
+        let both=directory_entries(Some(p.clone()),Some(labs.clone())).unwrap();
+        let raw=json!({"data":[{"id":"own"},{"id":"mapped"},{"id":"a"},{"id":"bare"},{"id":"lab/bare"},
+            {"id":"a-eco"},{"id":"a-1214"},{"id":"route/a"},{"id":"lab/invalid"},
+            {"id":"live-alias","canonical_model_id":"another/bare"},{"id":"bare2","owned_by":"lab","canonical_model_id":"lab/a"}]});
+        let rows=convert(&raw,None,Some(&both),"host");
+        assert_eq!(rows["own"]["limit"]["output"],500);assert_eq!(rows["mapped"]["limit"]["context"],1000);
+        assert_eq!(rows["a"]["limit"]["output"],600);assert_eq!(rows["lab/bare"]["limit"]["output"],5);
+        assert_eq!(rows["live-alias"]["limit"]["output"],7);
+        for id in ["bare","a-eco","a-1214","route/a","lab/invalid"] { assert!(rows[id].get("limit").is_none(),"{id}"); }
+        let partial=directory_entries(Some(p),None).unwrap();
+        let mut rows=convert(&raw,None,Some(&partial),"host");
+        let previous=json!({"connection":"p","models":{"own":{"limit":{"output":999}},"mapped":{"limit":{"context":1000,"output":600}}}});
+        assert!(incomplete_directory(Some(&partial))); retain_directory_on_outage(&mut rows,&previous,false);
+        assert_eq!(rows["own"]["limit"]["output"],500,"fresh provider wins");
+        assert_eq!(rows["mapped"]["limit"]["output"],600);assert_eq!(rows["mapped"]["catalogStaleFields"]["output"],true);
+        assert!(directory_entries(None,None).is_err());
+        assert!(!incomplete_directory(Some(&both)));
+    }
+
+    #[test]
+    fn exact_limits_reject_other_routes_and_ambiguous_models() {
+        let c=json!({"a":{"api":"https://gw/v1","models":{"same":{"limit":{"output":2}}}},
+            "b":{"api":"https://gw/v2","models":{"same":{"limit":{"output":3}}}},
+            "openai":{"models":{"same":{"limit":{"output":4}}}},
+            "deepseek":{"models":{"same":{"limit":{"output":5}}}}});
+        assert_eq!(provider_for_endpoint(Some(&c), "https://gw/v1/"),Some("a"));
+        assert_eq!(provider_for_endpoint(Some(&c), "https://gw/"),None);
+        let list=json!({"data":[{"id":"same","max_completion_tokens":1},{"id":"same-1214","metadata":{"output_budget":2}}]});
+        for (id,n) in [("a",2),("b",3)] {
+            let rows=convert(&list,None,Some(&c),id);
+            assert_eq!(rows["same"]["limit"]["output"],n);
+            assert_eq!(rows["same"]["providerOutputCap"],1);
+            assert!(rows["same-1214"].get("limit").is_none());
+        }
+        assert!(convert(&list,None,Some(&c),"unlisted")["same"].get("limit").is_none());
+        assert!(catalog_limits(None,Some(&c),"unrelated/same").is_none());
+        let mut rows = convert(&list, None, None, "a");
+        let previous = json!({"connection":"checked","models":{"same":{"limit":{"output":2},"providerOutputCap":99}}});
+        retain_directory_on_outage(&mut rows, &previous, true);
+        assert_eq!(rows["same"]["limit"]["output"],2);
+        assert_eq!(rows["same"]["providerOutputCap"],1);
+        assert_eq!(rows["same"]["catalogStale"],true);
+    }
+
+    #[tokio::test]
+    async fn refresh_saved_fields_real_http_without_saving_draft_or_reusing_wrong_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root=tempfile::tempdir().unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/v1",listener.local_addr().unwrap());
+        let saved=json!({"preset":"openai-compatible","name":"saved","options":{"baseURL":url,"apiKey":"fixture-one","headers":{"X-Route":"fixture-channel"}},
+            "models":{"m":{"name":"Outdated automatic","fieldSources":{"name":"auto","context":"auto","output":"manual"},
+                "limit":{"context":111,"output":120000}},"legacy":{"limit":{"context":98}}}});
+        let cfg=json!({"provider":{"p":saved},"unrelated":"safe"});
+        let config_file=root.path().join("alkaid/config.jsonc");
+        std::fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+        std::fs::write(&config_file,cfg.to_string()).unwrap();
+        let cat=json!({"source":{"api":url,"models":{"m":{"name":"New name","limit":{"context":800000,"output":384000}}}}});
+        let mut renamed_cfg=cfg.clone();
+        renamed_cfg["provider"]["p"]["models"]=json!({"B":{"limit":{"output":7}}});
+        let race_file=config_file.clone();
+        let task=tokio::spawn(async move {
+            for phase in 0..4 {
+                let (mut sock,_)=listener.accept().await.unwrap();
+                let mut data=Vec::new();
+                while !data.windows(4).any(|w| w==b"\r\n\r\n") {
+                    let mut chunk=[0;1024]; let n=sock.read(&mut chunk).await.unwrap(); assert!(n>0);
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                let text=String::from_utf8(data).unwrap().to_lowercase();assert!(text.starts_with("get /v1/models "));
+                assert!(text.contains("x-route: fixture-channel"));
+                let cap=if text.contains("bearer fixture-one") {32000} else {17};
+                if phase == 2 { std::fs::write(&race_file,renamed_cfg.to_string()).unwrap(); }
+                let body=if phase == 1 { json!({"data":[{"id":"m","metadata":{"output_budget":999999}}]}) }
+                    else { json!({"data":[{"id":"m","context_length":1048000,"max_completion_tokens":cap}]}) }.to_string();
+                sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let http=reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut draft=saved.clone();draft["name"]=json!("not saved");draft["models"]["unsaved"]=json!({});
+        let (committed,result)=fetch_for_settings_with_catalog(&http,root.path(),"p",&draft,Some(cat.clone())).await.unwrap();
+        assert!(committed);assert_eq!(result["m"]["limit"],json!({"context":800000,"output":384000}));
+        assert_eq!(result["m"]["providerOutputCap"],32000);assert!(result.get("unsaved").is_none());
+        assert_eq!(saved_catalogs(root.path(),&cfg["provider"]).unwrap()["p"],result);
+        let another=json!({"p":{"preset":"openai-compatible","options":{"apiKey":"another-route"}}});
+        assert!(saved_catalogs(root.path(),&another).unwrap().get("p").is_none(),"do not show a later provider in an earlier form");
+        let mut reopened=saved_config(root.path()).unwrap();assert_eq!(reopened,cfg);
+        expand(&mut reopened,root.path());
+        let row=&reopened["provider"]["p"]["models"]["m"];
+        assert_eq!(row["name"],"New name");assert_eq!(row["limit"],json!({"context":800000,"output":120000}));
+        let req=super::super::config::resolve_model(&reopened,Some("p/m"),&Default::default()).unwrap();
+        assert_eq!(req.model.max_output_tokens,32000);assert_eq!(req.model.context_window,800000);
+        assert_eq!(reopened["provider"]["p"]["models"]["legacy"]["limit"]["context"],98);
+        // Cold next click: the provider omitted both limits. Its previous exact constraints survive,
+        // even though the current models.dev output is larger and a budget was returned.
+        let (_,sparse)=fetch_for_settings_with_catalog(&http,root.path(),"p",&draft,Some(cat.clone())).await.unwrap();
+        assert_eq!(sparse["m"]["providerOutputCap"],32000,"an omitted hard cap is not a cap removal");
+        assert_eq!(sparse["m"]["providerContextCap"],1048000);
+        assert_eq!(sparse["m"]["limit"]["output"],384000);
+        let mut reopened=saved_config(root.path()).unwrap(); expand(&mut reopened,root.path());
+        assert_eq!(super::super::config::resolve_model(&reopened,Some("p/m"),&Default::default()).unwrap().model.max_output_tokens,32000);
+        let before=std::fs::read(cache_path(root.path())).unwrap();
+        // A different saved manual ID on the same account while the fetch was in flight is not target A.
+        assert!(fetch_for_settings_with_catalog(&http,root.path(),"p",&draft,Some(cat.clone())).await.is_err());
+        assert_eq!(std::fs::read(cache_path(root.path())).unwrap(),before);
+        assert!(saved_config(root.path()).unwrap()["provider"]["p"]["models"].get("B").is_some());
+        std::fs::write(&config_file,cfg.to_string()).unwrap();
+        draft["options"]["apiKey"]=json!("fixture-two");
+        let (committed, preview)=fetch_for_settings_with_catalog(&http,root.path(),"p",&draft,Some(cat)).await.unwrap();
+        assert!(!committed);assert_eq!(preview["m"]["providerOutputCap"],17);
+        assert_eq!(std::fs::read(cache_path(root.path())).unwrap(),before);
+        assert_eq!(saved_config(root.path()).unwrap(),cfg);
+        // Replacing a saved provider never exposes an older account's catalog.
+        let new_cfg=json!({"provider":{"p":draft}});
+        std::fs::write(&config_file,new_cfg.to_string()).unwrap();
+        assert!(saved_catalogs(root.path(),&new_cfg["provider"]).unwrap().get("p").is_none());
+        task.await.unwrap();
+    }
+
+    #[test]
     fn output_limits_keep_endpoint_caps_and_manual_preferences_separate() {
         let catalog = json!({
             "deepseek": { "models": { "deepseek-flash": {
@@ -2913,10 +3370,12 @@ env_key = "TEST_KEY"
             } } },
             "gateway": { "models": {
                 "deepseek-v4.1-flash-1214": { "canonical_model_id": "deepseek/deepseek-v4.1-flash-1214" },
-                "Mixed": { "limit": { "output": 88000 } }
+                "mixed": { "limit": { "output": 88000 } }
             } }
         });
         let id = "deepseek-v4.1-flash-1214";
+        let key=format!("deepseek/{id}");
+        let catalog=directory_entries(Some(catalog),Some(json!({key.clone():{"id":key,"limit":{"output":393216}}}))).unwrap();
         let list = json!({ "data": [
             { "id": id, "metadata": { "output_budget": 32000 } },
             { "id": "mixed", "top_provider": { "max_completion_tokens": 0 }, "max_output_tokens": -1 },
@@ -2929,9 +3388,9 @@ env_key = "TEST_KEY"
         let mut models = convert(&list, None, Some(&catalog), "gateway");
         assert_eq!(models[id]["limit"]["output"], 393216);
         assert_eq!(models["mixed"]["limit"]["output"], 88000);
-        assert_eq!(models["foo"]["limit"]["output"], 4096);
-        assert_eq!(models["alias"]["limit"]["output"], 8192);
-        assert_eq!(models["other"]["limit"]["output"], 32768);
+        assert_eq!(models["foo"]["providerOutputCap"], 4096);
+        assert_eq!(models["alias"]["providerOutputCap"], 8192);
+        assert_eq!(models["other"]["providerOutputCap"], 32768);
         assert!(models["bad"].get("limit").is_none());
         let manual = json!({ "foo": { "limit": { "output": 64000 } }, "alias": { "limit": { "output": 1024 } } });
         merge_preset_models(&mut models, manual.as_object().unwrap());
@@ -2949,19 +3408,20 @@ env_key = "TEST_KEY"
     }
 
     #[test]
-    fn output_limits_cover_standalone_variants_and_eco_snapshots() {
+    fn standalone_variants_and_eco_snapshots_never_inherit_base_limits() {
         let base = "deepseek-v4.1-flash";
         let eco = "deepseek-v4.1-flash-eco-1214";
         let catalog = json!({ "deepseek": { "models": { base: { "limit": { "output": 393216 } } } } });
         for id in [eco, "deepseek-v4.1-flash-fast"] {
             let models = convert(&json!({ "data": [{ "id": id, "metadata": { "output_budget": 32000 } }] }),
                 None, Some(&catalog), "opendesign");
-            assert_eq!(models[id]["limit"]["output"], 393216);
+            assert!(models[id].get("limit").is_none());
             assert!(!models.contains_key(base));
         }
         let mut models = convert(&json!({ "data": [{ "id": base }, { "id": eco, "max_output_tokens": 8192 }] }),
             None, Some(&catalog), "opendesign");
-        assert_eq!(models[eco]["limit"]["output"], 8192);
+        assert!(models[eco].get("limit").is_none());
+        assert_eq!(models[eco]["providerOutputCap"], 8192);
         models.get_mut(eco).unwrap()["limit"]["output"] = json!(2048);
         align_opendesign_eco(&mut models);
         assert_eq!(models[eco]["limit"]["output"], 2048);
@@ -2997,7 +3457,7 @@ env_key = "TEST_KEY"
     }
 
     #[test]
-    fn opendesign_prefers_catalog_output_to_budget_and_keeps_live_context_and_protocol() {
+    fn opendesign_directory_uses_catalog_for_both_limits_and_keeps_live_protocol() {
         let mut list = json!({ "data": [{ "id": "m",
             "architecture": { "input_modalities": ["text", "image"] },
             "metadata": { "context_limit": 1_000_000, "output_budget": 32_000 }
@@ -3005,9 +3465,10 @@ env_key = "TEST_KEY"
         let catalog = json!({ "anthropic": { "npm": "@ai-sdk/anthropic", "models": {
             "m": { "limit": { "context": 200_000, "output": 64_000 } }
         } } });
+        let catalog=directory_entries(Some(catalog),Some(json!({"lab/m":{"id":"lab/m","limit":{"context":200000,"output":64000}}}))).unwrap();
         let models = convert(&list, None, Some(&catalog), "opendesign");
-        assert_eq!(models["m"]["limit"], json!({ "context": 1_000_000, "output": 64_000 }));
-        assert_eq!(convert(&list, None, None, "opendesign")["m"]["limit"]["output"], 32_000);
+        assert_eq!(models["m"]["limit"], json!({ "context": 200_000, "output": 64_000 }));
+        assert!(convert(&list, None, None, "opendesign")["m"].get("limit").is_none());
         assert_eq!(models["m"]["modalities"]["input"], json!(["text", "image"]));
         assert!(models["m"].get("api").is_none());
         assert_eq!(convert(&list, None, Some(&catalog), "openai-compatible")["m"]["limit"],
@@ -3153,7 +3614,7 @@ env_key = "TEST_KEY"
         ] {
             let list = json!({ "data": [{ "id": id, "max_output_tokens": 131072 }] });
             let models = convert(&list, Some(&meta), None, preset);
-            assert_eq!(models[id]["limit"]["output"], 131072, "{id}");
+            assert_eq!(models[id]["providerOutputCap"], 131072, "{id}");
             let config = json!({ "provider": { "p": { "api": DEFAULT_API,
                 "options": { "baseURL": "https://example.test", "temperature": 0.7, "topP": 0.3 }, "models": models } } });
             let resolved = super::super::config::resolve_model(&config, Some(&format!("p/{id}")), &Default::default()).unwrap();
@@ -3179,7 +3640,7 @@ env_key = "TEST_KEY"
             { "id": "embedding", "supported_parameters": [] }
         ] }), Some(&meta), None, "openrouter");
         assert_eq!(models.len(), 1);
-        assert_eq!(models["fresh"]["limit"]["output"], 64000);
+        assert_eq!(models["fresh"]["providerOutputCap"], 64000);
         assert_eq!(models["fresh"]["modalities"]["input"], json!(["text", "image"]));
         assert_eq!(models["fresh"]["options"]["thinkingFormat"], "openrouter");
         assert_eq!(models["fresh"]["options"]["supportsThinkingToggle"], false);
@@ -3210,7 +3671,7 @@ env_key = "TEST_KEY"
                 for field in ["reasoning", "variants", "options"] {
                     assert_eq!(models[&id][field], models[base][field], "{id}: {field}");
                 }
-                assert_eq!(models[&id]["limit"]["context"], 1_000_000, "{id}: 1M 变体上下文按变体");
+                assert!(models[&id].pointer("/limit/context").is_none(), "{id}: no inferred context");
                 let config = json!({"provider":{"local":imported["provider"]}});
                 let choices = super::super::config::model_options(&config);
                 if base == "claude-haiku-4-5" {
@@ -3227,7 +3688,7 @@ env_key = "TEST_KEY"
                 let direct = convert(&json!({"data":[entry]}), None, Some(&catalog), "commandcode");
                 assert_eq!(direct[&id]["variants"], models[&id]["variants"]);
                 assert_eq!(direct[&id]["options"], models[&id]["options"]);
-                assert_eq!(direct[&id]["limit"]["context"], 1_000_000);
+                assert_eq!(direct[&id]["providerContextCap"], 1_000_000);
                 entry["reasoning_options"] = json!([{"type":"effort","values":["max"]}]);
                 let explicit = convert_local(provider, &id, &json!({"data":[entry]}), Some(&catalog)).unwrap();
                 let model = &explicit["provider"]["models"][&id];
@@ -3260,7 +3721,7 @@ env_key = "TEST_KEY"
             {"id":"deepseek/deepseek-v4-flash-fast","context_length":1_000_000}
         ]}), None, None, "commandcode");
         assert_eq!(flash["deepseek/deepseek-v4-flash-fast"]["modalities"], flash["deepseek/deepseek-v4-flash"]["modalities"]);
-        assert_eq!(flash["deepseek/deepseek-v4-flash-fast"]["limit"]["output"], 393216);
+        assert!(flash["deepseek/deepseek-v4-flash-fast"].pointer("/limit/output").is_none());
         assert_eq!(models["gpt-6-astra"]["api"], "openai-responses");
         assert!(!models.contains_key("gpt-6.1-sol"));
         assert_eq!(models["claude-opus-5-5"]["options"]["thinkingFormat"], "anthropic");
@@ -3688,6 +4149,7 @@ env_key = "TEST_KEY"
             }
         });
 
+        bind_fixture(root.path(), &config);
         expand(&mut config, root.path());
         assert_eq!(config["provider"]["compat"]["models"]["gpt-5.4"]["name"], "My Default GPT-5.4");
         assert_eq!(config["provider"]["compat"]["models"]["gpt-5.4"]["limit"]["context"], 128000);
@@ -3808,6 +4270,7 @@ env_key = "TEST_KEY"
             }
         });
 
+        bind_fixture(root.path(), &config);
         expand(&mut config, root.path());
         let options = super::super::config::model_options(&config);
 
@@ -3853,7 +4316,11 @@ env_key = "TEST_KEY"
         assert_eq!(mj_gpt.len(), 2);
         assert_eq!(mj_gpt[0]["name"], "梦嘉 / 我的 GPT-5.4 · Low");
         assert_eq!(mj_gpt[0]["_meta"]["codex.ai/supportsImages"], true);
-        assert_eq!(mj_gpt[0]["_meta"]["contextWindow"], 272_000);
+        assert_eq!(mj_gpt[0]["_meta"]["contextWindow"], 200_000, "a differently cased manually configured ID has no verified directory capacity");
+        let original=super::super::config::resolve_model(&config,Some("梦嘉/openai/gpt-5.4"),&Default::default()).unwrap();
+        assert_eq!(original.model.context_window,272_000,"the exact original route remains available");
+        let alias=super::super::config::resolve_model(&config,Some("梦嘉/OpenAI/GPT-5.4"),&Default::default()).unwrap();
+        assert_eq!(alias.model.context_window,200_000);
 
         // 5. 历史会话已保存带日期快照的 ID 时，resolve_model 仍可正常解析
         let resolved_dated = super::super::config::resolve_model(
@@ -3864,5 +4331,134 @@ env_key = "TEST_KEY"
         .unwrap();
         assert_eq!(resolved_dated.model.id, "deepseek-v4.1-flash-1214");
         assert_eq!(resolved_dated.thinking_level.as_deref(), Some("high"));
+    }
+}
+
+#[cfg(test)]
+mod directory_scope_regressions {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn read_request(sock:&mut tokio::net::TcpStream) {
+        let mut data=Vec::new();
+        while !data.windows(4).any(|v| v==b"\r\n\r\n") {
+            let mut chunk=[0;1024];let n=sock.read(&mut chunk).await.unwrap();
+            assert!(n>0);data.extend_from_slice(&chunk[..n]);
+        }
+        assert!(String::from_utf8_lossy(&data).starts_with("GET /v1/models "));
+    }
+    async fn reply(sock:&mut tokio::net::TcpStream,body:Value) {
+        let body=body.to_string();
+        sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    }
+    async fn endpoint(records:Vec<Value>)->(String,tokio::task::JoinHandle<()>) {
+        let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/v1",l.local_addr().unwrap());
+        let t=tokio::spawn(async move {
+            for record in records {let(mut sock,_)=l.accept().await.unwrap();read_request(&mut sock).await;reply(&mut sock,record).await;}
+        });(url,t)
+    }
+    fn config(root:&Path,provider:&Value) {
+        let f=root.join("alkaid/config.jsonc");std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f,json!({"provider":{"gw":provider}}).to_string()).unwrap();
+    }
+    fn actual_output(root:&Path,model:&str)->u64 {
+        let mut cfg=saved_config(root).unwrap();expand(&mut cfg,root);
+        super::super::config::resolve_model(&cfg,Some(&format!("gw/{model}")),&Default::default()).unwrap().model.max_output_tokens
+    }
+    fn http()->reqwest::Client {reqwest::Client::builder().no_proxy().build().unwrap()}
+    #[tokio::test]
+    async fn exact_custom_endpoint_and_native_catalog_fallback() {
+        for preset in ["commandcode","opencode"] {
+            let(url,t)=endpoint(vec![json!({"data":[{"id":"sku"}]}),json!({"data":[{"id":"sku"}]})]).await;
+            let r=tempfile::tempdir().unwrap();
+            let provider=json!({"preset":preset,"options":{"baseURL":url,"apiKey":"fixture"},"models":{"sku":{}}});
+            config(r.path(),&provider);
+            let catalog=json!({preset:{"api":"https://other.example/v1","models":{"sku":{"limit":{"context":500000,"output":90000}}}},
+                "actual":{"api":format!("{url}/"),"models":{"sku":{"limit":{"context":200000,"output":64000}}}}});
+            let(_,rows)=fetch_for_settings_with_catalog(&http(),r.path(),"gw",&provider,Some(catalog.clone())).await.unwrap();
+            assert_eq!(rows["sku"]["limit"],json!({"context":200000,"output":64000}));
+            assert_eq!(actual_output(r.path(),"sku"),64000);
+            // No recognized URL: preset's channel quota must not leak in even with its catalog present;
+            // only separately identified original catalog specifications may fill the missing field.
+            let unknown=directory_entries(Some(catalog),Some(json!({"lab/sku":{"id":"lab/sku","limit":{"output":12345}}}))).unwrap();
+            let mut unknown=unknown;unknown["actual"]["api"]=json!("https://elsewhere.example/v1");
+            let (_,rows)=fetch_for_settings_with_catalog(&http(),r.path(),"gw",&provider,Some(unknown)).await.unwrap();
+            assert_eq!(rows["sku"]["limit"]["output"],12345);t.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn cold_saved_constraints_only_same_connection_and_latest_explicit_wins() {
+        let(url,t)=endpoint(vec![json!({"data":[{"id":"sku"}]}),json!({"data":[{"id":"sku","max_output_tokens":40000}]}),json!({"data":[{"id":"sku"}]}),json!({"data":[{"id":"sku"}]})]).await;
+        let r=tempfile::tempdir().unwrap();
+        let provider=json!({"preset":"openai-compatible","options":{"baseURL":url,"apiKey":"fixture-A"},
+            "models":{"sku":{"providerOutputCap":32000,"providerContextCap":1048000,"fieldSources":{"output":"manual"},"limit":{"output":384000}}}});
+        config(r.path(),&provider);
+        let catalog=json!({"actual":{"api":url,"models":{"sku":{"limit":{"context":1000000,"output":384000}}}}});
+        assert!(!cache_path(r.path()).exists());
+        let(_,rows)=fetch_for_settings_with_catalog(&http(),r.path(),"gw",&provider,Some(catalog.clone())).await.unwrap();
+        assert_eq!(rows["sku"]["providerOutputCap"],32000);
+        assert_eq!(actual_output(r.path(),"sku"),32000);
+        let(_,rows)=fetch_for_settings_with_catalog(&http(),r.path(),"gw",&provider,Some(catalog.clone())).await.unwrap();
+        assert_eq!(rows["sku"]["providerOutputCap"],40000);
+        let(_,rows)=fetch_for_settings_with_catalog(&http(),r.path(),"gw",&provider,Some(catalog.clone())).await.unwrap();
+        assert_eq!(rows["sku"]["providerOutputCap"],40000);assert_eq!(actual_output(r.path(),"sku"),40000);
+        let mut changed=provider.clone();changed["options"]["apiKey"]=json!("fixture-B");
+        let mut next=json!({"provider":{"gw":changed}});
+        preserve_saved_caps_on_save(r.path(),&mut next).unwrap();
+        assert!(next["provider"]["gw"]["models"]["sku"].get("providerOutputCap").is_none());
+        assert_eq!(next["provider"]["gw"]["models"]["sku"]["limit"]["output"],384000);
+        config(r.path(),&next["provider"]["gw"]);
+        let (_,rows)=fetch_for_settings_with_catalog(&http(),r.path(),"gw",&next["provider"]["gw"],Some(catalog)).await.unwrap();
+        assert!(rows["sku"].get("providerOutputCap").is_none());
+        assert_eq!(actual_output(r.path(),"sku"),384000);t.await.unwrap();
+    }
+    #[tokio::test]
+    async fn omitted_inflight_constraint_reads_latest_persisted_value_at_commit() {
+        use tokio::sync::oneshot;
+        let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/v1",l.local_addr().unwrap());
+        let r=tempfile::tempdir().unwrap();
+        let provider=json!({"preset":"openai-compatible","options":{"baseURL":url,"apiKey":"fixture"},"models":{"sku":{}}});
+        config(r.path(),&provider);
+        let catalog=json!({"actual":{"api":url,"models":{"sku":{"limit":{"output":384000}}}}});
+        // Seed the previously authoritative higher cap.
+        let path=cache_path(r.path());let identity=cache_scope(r.path(),&provider).unwrap();
+        std::fs::write(path,json!({"gw":{"connection":identity,"models":{"sku":{"providerOutputCap":64000}}}}).to_string()).unwrap();
+        let (seen_a_tx,seen_a)=oneshot::channel();let (release_a,go_a)=oneshot::channel();
+        let (seen_b_tx,seen_b)=oneshot::channel();let (release_b,go_b)=oneshot::channel();
+        let server=tokio::spawn(async move {
+            let (mut a,_)=l.accept().await.unwrap(); read_request(&mut a).await;seen_a_tx.send(()).unwrap();
+            let (mut b,_)=l.accept().await.unwrap(); read_request(&mut b).await;seen_b_tx.send(()).unwrap();
+            go_a.await.unwrap();reply(&mut a,json!({"data":[{"id":"sku","max_output_tokens":32000}]})).await;
+            go_b.await.unwrap();reply(&mut b,json!({"data":[{"id":"sku","metadata":{"output_budget":999999}}]})).await;
+        });
+        let run=||{
+            let (p,c,root)=(provider.clone(),catalog.clone(),r.path().to_path_buf());
+            tokio::spawn(async move{fetch_for_settings_with_catalog(&http(),&root,"gw",&p,Some(c)).await.unwrap()})
+        };
+        let a=run();seen_a.await.unwrap();
+        let b=run();seen_b.await.unwrap();
+        release_a.send(()).unwrap(); let(_,a)=a.await.unwrap();assert_eq!(a["sku"]["providerOutputCap"],32000);
+        release_b.send(()).unwrap(); let(_,b)=b.await.unwrap();assert_eq!(b["sku"]["providerOutputCap"],32000);
+        assert_eq!(actual_output(r.path(),"sku"),32000);server.await.unwrap();
+    }
+    #[test]
+    fn similar_ids_are_not_capacity_aliases_and_saved_scope_stays_exact() {
+        let mut rows=json!({"sku":{"limit":{"context":888000,"output":384000},"providerOutputCap":12345,"reasoning":true,"variants":{"high":{"reasoningEffort":"high"}}}}).as_object().unwrap().clone();
+        let manual=json!({"SKU":{"name":"别名","fieldSources":{"name":"manual"}}});
+        merge_preset_models(&mut rows,manual.as_object().unwrap());
+        assert!(rows["SKU"].get("limit").is_none());assert!(rows["SKU"].get("providerOutputCap").is_none());
+        assert_eq!(rows["SKU"]["reasoning"],true);assert_eq!(rows["sku"]["providerOutputCap"],12345);
+        let mut explicit=manual.clone();enrich_non_preset_tree(&mut explicit,"",Some(&rows));
+        assert!(explicit["SKU"].get("limit").is_none());assert!(explicit["SKU"].get("providerOutputCap").is_none());
+        let catalog=json!({"actual":{"models":{"sku":{"limit":{"output":384000}}}}});
+        let out=convert(&json!({"data":[{"id":"sku"},{"id":"SKU"}]}),None,Some(&catalog),"actual");
+        assert_eq!(out["sku"]["limit"]["output"],384000);assert!(out["SKU"].get("limit").is_none());
+        let r=tempfile::tempdir().unwrap();let p=json!({"preset":"openai-compatible","options":{"baseURL":"http://127.0.0.1/v1","apiKey":"fixture"},"models":{"sku":{"providerOutputCap":12345,"limit":{"output":384000}}}});
+        config(r.path(),&p);
+        let mut cfg=json!({"provider":{"gw":p}});
+        cfg["provider"]["gw"]["models"]["sku"]["options"]["baseURL"]=json!("http://127.0.0.1/other");
+        preserve_saved_caps_on_save(r.path(),&mut cfg).unwrap();
+        assert!(cfg["provider"]["gw"]["models"]["sku"].get("providerOutputCap").is_none());
     }
 }

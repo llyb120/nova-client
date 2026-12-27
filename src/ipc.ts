@@ -411,6 +411,8 @@ export const api = {
   refreshLyraConfig: () => invoke<void>("refresh_lyra_config"),
   /** 设置页图形化编辑 Lyra config.jsonc；保存后后端立即重载。 */
   getLyraConfig: () => invoke<Record<string, any>>("get_lyra_config"),
+  getLyraCatalogs: (providers: Record<string, any>) =>
+    invoke<Record<string, Record<string, any>>>("get_lyra_catalogs", { providers }),
   getLyraPresets: () => invoke<Preset[]>("get_lyra_presets"),
   fetchLyraModels: (id: string, provider: Record<string, any>) =>
     invoke<Record<string, any>>("fetch_lyra_models", { id, provider }),

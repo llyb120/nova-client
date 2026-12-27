@@ -4261,12 +4261,12 @@ fn refresh_lyra_config(state: State<'_, AppState>) {
 /// 设置页图形化编辑：读取 config.jsonc（不存在时返回空配置）。
 #[tauri::command]
 fn get_lyra_config() -> Result<Value, String> {
-    let path = lyra::config::nova_root().join("alkaid").join("config.jsonc");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => lyra_complete::parse_jsonc(&text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({ "provider": {} })),
-        Err(error) => Err(format!("读取 Lyra 配置失败：{error}")),
-    }
+    lyra::presets::saved_config(&lyra::config::nova_root())
+}
+
+#[tauri::command]
+fn get_lyra_catalogs(providers: Value) -> Result<Value, String> {
+    lyra::presets::saved_catalogs(&lyra::config::nova_root(), &providers)
 }
 
 /// 设置页的自适应 provider 预设列表。
@@ -4301,21 +4301,21 @@ async fn lyra_login_poll(state: State<'_, AppState>, preset: String, site: Strin
 async fn fetch_lyra_models(state: State<'_, AppState>, id: String, provider: Value) -> Result<Value, String> {
     let http = lyra::provider::http_client();
     let root = lyra::config::nova_root();
-    lyra::presets::refresh(&http, &root, &json!({ "provider": { id.clone(): provider } }), true).await?;
-    // 已保存的 provider 立刻在模型选择器中可见。
-    state.lyra.notify_config_changed();
-    Ok(lyra::presets::cached_models(&root, &id))
+    let (persisted, models) = lyra::presets::fetch_for_settings(&http, &root, &id, &provider).await?;
+    if persisted { state.lyra.notify_config_changed(); }
+    Ok(models)
 }
 
 /// 写回 config.jsonc 并立即重载。手写的 JSONC（含注释）首次被覆盖前备份为 config.jsonc.bak。
 #[tauri::command]
-fn save_lyra_config(app: tauri::AppHandle, state: State<'_, AppState>, config: Value) -> Result<(), String> {
+fn save_lyra_config(app: tauri::AppHandle, state: State<'_, AppState>, mut config: Value) -> Result<(), String> {
     if state.settings.lock().unwrap().simple_mode { return Err("简易模式下无法修改 Provider 配置".into()); }
     if !config.get("provider").is_some_and(Value::is_object) {
         return Err("Lyra 配置缺少 provider".into());
     }
     lyra::mcp::validate_config(&config)?;
     lyra::config::validate_context_rules(&config)?;
+    lyra::presets::preserve_saved_caps_on_save(&lyra::config::nova_root(),&mut config)?;
     let dir = lyra::config::nova_root().join("alkaid");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Lyra 配置目录失败：{e}"))?;
     let path = dir.join("config.jsonc");
@@ -6272,6 +6272,7 @@ pub fn run() {
             get_model_options,
             refresh_lyra_config,
             get_lyra_config,
+            get_lyra_catalogs,
             get_lyra_presets,
             fetch_lyra_models,
             lyra_login_status,

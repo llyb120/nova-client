@@ -166,6 +166,9 @@ pub(super) fn is_model_config(value: &Value) -> bool {
             "reasoning",
             "modalities",
             "limit",
+            "fieldSources",
+            "providerOutputCap",
+            "providerContextCap",
             "options",
             "variants",
             "api",
@@ -356,11 +359,12 @@ fn explicit_human_name<'a>(id: &str, model: &'a Value) -> Option<&'a str> {
         .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(id))
 }
 
-fn merge_duplicate_model_value(winner: &mut Value, other: &Value, prefer_other: bool) {
+fn merge_duplicate_model_value(winner: &mut Value, other: &Value, prefer_other: bool, same_id:bool) {
     let (Some(win_obj), Some(other_obj)) = (winner.as_object_mut(), other.as_object()) else {
         return;
     };
     for (key, val) in other_obj {
+        if !same_id && matches!(key.as_str(),"limit"|"providerOutputCap"|"providerContextCap") { continue; }
         match win_obj.get_mut(key) {
             None => {
                 win_obj.insert(key.clone(), val.clone());
@@ -389,13 +393,13 @@ fn deduped_model_entries(
     let mut exact: Vec<(String, Value)> = Vec::new();
     for (id, val) in model_entries(provider) {
         if let Some((_, existing)) = exact.iter_mut().find(|(eid, _)| eid == &id) {
-            merge_duplicate_model_value(existing, val, true);
+            merge_duplicate_model_value(existing, val, true, true);
         } else {
             exact.push((id, val.clone()));
         }
     }
 
-    let entry_score = |id: &str, model: &Value| -> (bool, bool, bool, bool, bool, usize, u64) {
+    let entry_score = |id: &str, model: &Value| -> (bool, bool, bool, bool, bool, bool, usize, u64) {
         let full = format!("{provider_id}/{id}");
         let is_selected = selected_base.is_some_and(|sel| sel == full);
         let not_local_alias = model.get("localModel").is_none();
@@ -412,6 +416,7 @@ fn deduped_model_entries(
             .unwrap_or(0);
         (
             is_selected,
+            model["explicitModel"]==true,
             not_local_alias,
             has_human_name,
             is_undated,
@@ -458,11 +463,11 @@ fn deduped_model_entries(
         {
             if entry_score(&id, &model) > entry_score(existing_id, existing_model) {
                 let mut next = model;
-                merge_duplicate_model_value(&mut next, existing_model, false);
+                merge_duplicate_model_value(&mut next, existing_model, false, false);
                 *existing_id = id;
                 *existing_model = next;
             } else {
-                merge_duplicate_model_value(existing_model, &model, false);
+                merge_duplicate_model_value(existing_model, &model, false, false);
             }
         } else {
             out.push((id, model));
@@ -494,6 +499,12 @@ fn deduped_model_entries(
 }
 
 /// 模型选择器枚举，与 alkaidModelOptions 输出保持一致。
+fn effective_capacity(model: &Value, field: &str, cap_key: &str, native: bool, fallback: u64) -> u64 {
+    let cap = super::presets::output_tokens(&model[cap_key]);
+    super::presets::output_tokens(&model["limit"][field])
+        .or(if native { cap } else { None }).unwrap_or(fallback).min(cap.unwrap_or(u64::MAX))
+}
+
 pub fn model_options(config: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let Some(providers) = config.get("provider").and_then(Value::as_object) else {
@@ -525,10 +536,8 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 .and_then(Value::as_array)
                 .map(|input| input.iter().any(|v| v.as_str() == Some("image")))
                 .unwrap_or(false);
-            let context_window = model
-                .pointer("/limit/context")
-                .and_then(Value::as_u64)
-                .unwrap_or(200_000);
+            let native = provider["localAuth"].is_string() || model["api"] == "codebuddy" || provider["api"] == "codebuddy";
+            let context_window = effective_capacity(&model, "context", "providerContextCap", native, 200_000);
             let meta = json!({
                 "codex.ai/supportsImages": supports_images,
                 "contextWindow": context_window,
@@ -906,6 +915,7 @@ pub fn resolve_model(
     // clear_thinking 清除先前轮次，不免除当前工具调用链的 reasoning_content 回传要求。
     let requires_reasoning_content = requires_reasoning_content || clear_thinking == Some(false);
     let relay_preset = model["relayPreset"].as_str().or_else(|| provider["relayPreset"].as_str());
+    let native = provider["localAuth"].is_string() || api == "codebuddy";
     Ok(Resolved {
         model: ResolvedModel {
             provider: provider_id.to_string(),
@@ -924,15 +934,8 @@ pub fn resolve_model(
             base_url,
             headers,
             reasoning,
-            context_window: model
-                .pointer("/limit/context")
-                .and_then(Value::as_u64)
-                .unwrap_or(200_000),
-            max_output_tokens: model
-                .pointer("/limit/output")
-                .and_then(super::presets::output_tokens)
-                .unwrap_or(32_000)
-                .min(super::presets::output_tokens(&model["providerOutputCap"]).unwrap_or(u64::MAX)),
+            context_window: effective_capacity(model, "context", "providerContextCap", native, 200_000),
+            max_output_tokens: effective_capacity(model, "output", "providerOutputCap", native, 32_000),
             service_tier,
             temperature,
             top_p,

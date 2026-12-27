@@ -53,27 +53,47 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
         name: '日常模型', preset: 'commandcode',
         options: { apiKey: 'sk-example', headers: { 'X-Project': 'nova' }, temperature: 0.7 },
         models: {
-          'gpt-5': { name: 'GPT-5', limit: { context: 128000, output: 32000 }, variants: { high: { reasoningEffort: 'high' } } },
+          'gpt-5': { name: 'GPT-5', fieldSources:{context:'manual',output:'manual'}, providerContextCap:200000, providerOutputCap:32000, limit: { context: 800000, output: 384000 }, variants: { high: { reasoningEffort: 'high' } } },
           'claude-sonnet': { name: 'Claude Sonnet' },
         },
       },
       'local-codex': { name: '本地 Codex', preset: 'local-codex', models: { codex: {} } },
     },
   };
-  const calls = { saved: [], fetched: [], refresh: 0 };
+  const calls = { saved: [], fetched: [], refresh: 0, reads: 0 };
+  let holdNextRead=false;
+  const deferredReads=[];
+  window.fixtureHoldRead=()=>{holdNextRead=true};
+  window.fixtureHeldCount=()=>deferredReads.length;
+  window.fixtureReleaseRead=()=>{const resolve=deferredReads.shift();resolve?.()};
+  window.fixtureSetCap=(out,ctx)=>{config.provider.primary.models["gpt-5"].providerOutputCap=out;config.provider.primary.models["gpt-5"].providerContextCap=ctx};
   api.lyraLoginStatus = async () => ({ ok: true });
-  api.getLyraConfig = async () => structuredClone(config);
+  api.getLyraConfig = async () => {calls.reads++;const value=structuredClone(config);if(holdNextRead){holdNextRead=false;return new Promise(resolve=>deferredReads.push(()=>resolve(value)))}return value};
+  api.getLyraCatalogs = async () => JSON.parse(localStorage.getItem("fixture-model-cache") || "{}");
   api.getLyraPresets = async () => [
     { id: 'commandcode', name: 'Command Code', baseURL: 'https://api.commandcode.ai/provider/v1' },
     { id: 'local-codex', name: '本地 Codex', baseURL: '', local: true },
     { id: 'codebuddy', name: 'CodeBuddy（本地 API）', baseURL: '', local: true },
     { id: 'openai-compatible', name: 'OpenAI 兼容', baseURL: '' },
   ];
-  api.saveLyraConfig = async next => { config = structuredClone(next); calls.saved.push(config); };
+  api.saveLyraConfig = async next => {
+    const old=config;config=structuredClone(next);
+    // Match backend ownership of the legacy cap, not an unsaved draft.
+    for(const field of ["providerOutputCap","providerContextCap"]){
+      delete config.provider.primary.models["gpt-5"][field];
+      if(old.provider.primary.options.apiKey===config.provider.primary.options.apiKey && old.provider.primary.models["gpt-5"][field]!=null)
+        config.provider.primary.models["gpt-5"][field]=old.provider.primary.models["gpt-5"][field];
+    }
+    calls.saved.push(structuredClone(config));
+  };
   api.refreshLyraConfig = async () => { calls.refresh++; };
   api.fetchLyraModels = async (id, provider) => {
     calls.fetched.push({ id, provider });
-    return Object.fromEntries(Array.from({ length: 18 }, (_, i) => ['fetched-' + i, { name: '自动获取模型' + i + '-' + 'long-model-name-'.repeat(5) }]));
+    const result = Object.fromEntries(Array.from({ length: 18 }, (_, i) => ['fetched-' + i, { name: '自动获取模型' + i + '-' + 'long-model-name-'.repeat(5) }]));
+    result['bound-model'] = { name:'Updated exact model', limit:{context:900000,output:384000}, providerOutputCap:32000 };
+    result['gpt-5'] = {name:'GPT-5 fresh',limit:{context:900000,output:384000},providerContextCap:300000,providerOutputCap:48000};
+    if (provider.options.apiKey === 'sk-example') localStorage.setItem('fixture-model-cache', JSON.stringify({[id]:result}));
+    return result;
   };
   window.testCalls = () => calls;
   render(() => <div class="modal-backdrop"><div class="modal settings-modal">
@@ -117,6 +137,41 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     assert.equal(await primary.evaluate(el => el.open), true, "first provider is immediately usable");
     assert.equal(await providers.nth(1).evaluate(el => el.open), false, "other providers stay compact");
     assert.equal(await primary.locator("details.lyra-model").first().evaluate(el => el.open), false);
+    const coldModel=primary.locator("details.lyra-model").first();
+    const shown=async()=> (await coldModel.innerText()).replace(/,/g,"");
+    const output=coldModel.getByLabel("最大输出",{exact:true});
+    const context=coldModel.getByLabel("上下文窗口",{exact:true});
+    await coldModel.locator(":scope > summary").click();
+    assert.match(await shown(),/生效：32000 tokens（端点上限（已保存）/);
+    assert.match(await shown(),/生效：200k tokens（端点上限（已保存）/);
+    assert.equal(await output.inputValue(),"384000");
+    assert.equal(await context.inputValue(),"800000");
+    await output.fill("16000");
+    assert.match(await shown(),/生效：16000 tokens（手动设置）.*端点上限（已保存） 32000/);
+    await output.fill("");
+    assert.match(await shown(),/生效：32000 tokens（目录未收录，默认）.*端点上限（已保存） 32000/);
+    await output.fill("384000");
+    await context.fill("");
+    assert.match(await shown(),/生效：200k tokens（目录未收录，默认）.*端点上限（已保存） 200k/);
+    await context.fill("800000");
+    // A displayed cap is not inherited by a model whose name happens to look similar.
+    const modelId=coldModel.getByPlaceholder("如 gpt-5");
+    await modelId.fill("GPT-5");
+    assert.doesNotMatch(await shown(),/端点上限（已保存）/);
+    assert.match(await shown(),/生效：384000 tokens（手动设置）/);
+    await modelId.fill("gpt-5");
+    assert.match(await shown(),/生效：32000 tokens（端点上限（已保存）/);
+    const providerKey=primary.getByLabel("API Key",{exact:true});
+    await providerKey.fill("sk-edited");
+    assert.doesNotMatch(await shown(),/端点上限（已保存）/);
+    await providerKey.fill("sk-example");
+    assert.match(await shown(),/生效：32000 tokens（端点上限（已保存）/);
+    const base=primary.getByLabel("Base URL",{exact:true});
+    await base.fill("https://other.example/v1");
+    assert.doesNotMatch(await shown(),/端点上限（已保存）/);
+    await base.fill("");
+    assert.match(await shown(),/生效：200k tokens（端点上限（已保存）/);
+    await coldModel.locator(":scope > summary").click();
     const advanced = primary.locator("details.lyra-advanced").filter({ has: page.getByLabel("ID", { exact: true }) });
     assert.equal(await advanced.evaluate(el => el.open), false, "advanced fields start collapsed");
     await page.evaluate(() => document.fonts.ready);
@@ -128,6 +183,21 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     await primary.locator("section.lyra-models").evaluate(el => el.scrollIntoView({ block: "start" }));
     await page.screenshot({ path: `${screenshots}/ink-dark-models.png`, fullPage: true, animations: "disabled" });
 
+    // Fetch and close without saving: a real remounted Solid panel reads the refreshed catalog.
+    await primary.getByRole("button", { name:"获取模型", exact:true }).click();
+    await page.waitForFunction(() => !!localStorage.getItem("fixture-model-cache"));
+    assert.equal(await page.evaluate(() => window.testCalls().saved.length), 0);
+    await page.reload({waitUntil:"domcontentloaded"});
+    await coldModel.locator(":scope > summary").click();
+    assert.match(await shown(),/生效：48000 tokens（端点上限；手动设置：384000/);
+    assert.match(await shown(),/生效：300k tokens（端点上限；手动设置：800k/);
+    assert.equal(await output.inputValue(),"384000");
+    assert.equal(await context.inputValue(),"800000");
+    await coldModel.locator(":scope > summary").click();
+    await primary.locator(".lyra-model-catalog summary").click();
+    assert.match(await primary.locator(".lyra-model-catalog").innerText(), /Updated exact model/);
+    assert.match((await primary.locator(".lyra-model-catalog").innerText()).replace(/,/g,""), /384000[\s\S]*32000/);
+    assert.equal(await page.evaluate(() => window.testCalls().saved.length), 0);
     await primary.getByLabel("API Key", { exact: true }).fill("sk-edited");
     await advanced.locator(":scope > summary").press("Enter");
     const rules = advanced.getByRole("region", { name: "模型上下文规则", exact: true });
@@ -203,6 +273,47 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     await page.evaluate(() => window.testSave());
     assert.equal(await page.evaluate(() => window.testCalls().saved.length), 1, "unchanged forms do not save again");
 
+    // Race reproducer: old request held, latest reload applies first.
+    await page.evaluate(()=>localStorage.removeItem("fixture-model-cache"));
+    await page.locator(".lyra-file-settings > summary").click();
+    const reloadButton=page.getByRole("button",{name:"从文件重新加载"});
+    const waitCap=async(out,ctx)=>page.waitForFunction(({out,ctx})=>{
+      const text=document.querySelector("details.lyra-model")?.textContent.replace(/,/g,"")||"";
+      return text.includes("生效："+out+" tokens（端点上限（已保存）")&&text.includes("生效："+ctx+"k tokens（端点上限（已保存）");
+    },{out,ctx});
+    const hold=async(out,ctx,n)=>{
+      await page.evaluate(({out,ctx})=>{window.fixtureSetCap(out,ctx);window.fixtureHoldRead()},{out,ctx});
+      await reloadButton.click();
+      await page.waitForFunction(n=>window.fixtureHeldCount()===n,n);
+    };
+    await hold(24000,140000,1);
+    await page.evaluate(()=>window.fixtureSetCap(16000,120000));
+    await reloadButton.click();await waitCap(16000,120);
+    await page.evaluate(()=>window.fixtureReleaseRead());await page.waitForTimeout(150);
+    await waitCap(16000,120);
+    // Reverse order: an old response must not apply even temporarily while
+    // the newest requested reload is still waiting.
+    await hold(23000,130000,1);
+    await hold(15000,110000,2);
+    await page.evaluate(()=>window.fixtureReleaseRead());await page.waitForTimeout(150);
+    await waitCap(16000,120);
+    await page.evaluate(()=>window.fixtureReleaseRead());await waitCap(15000,110);
+    // Edit during a pending reload; never overwrite new user input.
+    await hold(21000,130000,1);
+    await primary.getByLabel("API Key",{exact:true}).fill("edited-while-reading");
+    await page.evaluate(()=>window.fixtureReleaseRead());await page.waitForTimeout(150);
+    assert.equal(await primary.getByLabel("API Key",{exact:true}).inputValue(),"edited-while-reading");
+    assert.doesNotMatch((await coldModel.textContent()).replace(/,/g,""),/端点上限（已保存）/);
+    await primary.getByLabel("API Key",{exact:true}).fill("sk-edited");
+    // A real write must not be blocked by an older optional save-read.
+    // Its reread is held while a later reload becomes authoritative.
+    await page.evaluate(()=>{window.fixtureSetCap(22000,130000);window.fixtureHoldRead();window.pendingSave=window.testSave()});
+    await page.waitForFunction(()=>window.fixtureHeldCount()===1);
+    await page.evaluate(()=>window.fixtureSetCap(14000,100000));
+    await reloadButton.click();await waitCap(14000,100);
+    await page.evaluate(async()=>{window.fixtureReleaseRead();await window.pendingSave});
+    await waitCap(14000,100);
+
     await page.setViewportSize({ width: 420, height: 900 });
     await page.evaluate(() => {
       document.documentElement.dataset.theme = "ink-light";
@@ -215,8 +326,9 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     assert.deepEqual(overflow, [], "expanded form does not overflow on narrow windows");
     await page.screenshot({ path: `${screenshots}/narrow-expanded.png`, fullPage: true, animations: "disabled" });
     await rules.screenshot({ path: `${screenshots}/narrow-context-rules.png`, animations: "disabled" });
+    const previousRefreshes=await page.evaluate(()=>window.testCalls().refresh);
     await page.locator("details.lyra-file-settings").getByRole("button", { name: "从文件重新加载", exact: true }).click();
-    await page.waitForFunction(() => window.testCalls().refresh === 1);
+    await page.waitForFunction(previous=>window.testCalls().refresh === previous+1,previousRefreshes);
     assert.deepEqual(errors, []);
     console.log("Lyra settings: hierarchy, keyboard collapse, edit persistence, model fetch, automatic/pasted login, add/delete, serialization and narrow layout passed");
     console.log(`Screenshots: ${screenshots}`);

@@ -94,34 +94,125 @@ function serializeContextRules(rules: ContextRuleDraft[]) {
   });
 }
 
-export function contextPreview(p: ProviderDraft, id: string, name?: string, catalogContext = 200_000): string {
-  const manual = p.models.find((m) => m.id.trim() === id);
-  const explicit = Number(manual?.context);
-  const format = (tokens: number) => `${tokens % 1000 === 0 ? `${tokens / 1000}k` : tokens.toLocaleString()} tokens`;
-  if (Number.isFinite(explicit) && explicit > 0) return `${format(Math.floor(explicit))}（手动设置）`;
-  // 普通预设的手填模型整体覆盖目录；本地预设按字段合并。
-  const inheritsCatalog = !manual || isLocalPreset(p.preset);
-  const modelName = manual?.name.trim() || (inheritsCatalog ? name : "") || id;
+type CatalogField = "name" | "context" | "output";
+const original = (m: ModelDraft, k: CatalogField) =>
+  String((k === "name" ? m.raw.name : m.raw.limit?.[k]) ?? "").trim();
+
+export function fieldOrigin(m: ModelDraft, k: CatalogField): "manual" | "auto" | "legacy" {
+  if (!m[k].trim()) return "auto";
+  if (m.raw.fieldSources?.[k] === "manual" || m[k].trim() !== original(m, k)) return "manual";
+  return "legacy";
+}
+const originText = (m: ModelDraft, k: CatalogField) =>
+  fieldOrigin(m, k) === "legacy" ? "旧配置，来源未知" : "手动设置";
+export function editModelField(m: ModelDraft, k: CatalogField, value: string) {
+  m[k] = value;
+  m.raw = { ...m.raw, fieldSources: { ...m.raw.fieldSources, [k]: value.trim() ? "manual" : "auto" } };
+}
+
+/** Same exact-first matching as the Rust merge; a case-fold only connects a unique pair. */
+export function pairedModelId(id: string, from: string[], to: string[]): string | undefined {
+  if (to.includes(id)) return id;
+  const fold = id.toLowerCase(), candidates = to.filter(k => k.toLowerCase() === fold);
+  if (candidates.length !== 1 || from.includes(candidates[0]) || from.filter(k => k.toLowerCase() === fold).length !== 1) return;
+  return candidates[0];
+}
+export function directoryFor(p: ProviderDraft, id: string, models?: Record<string, Record<string, any>>) {
+  if (!models) return;
+  const key = pairedModelId(id, p.models.map(m => m.id.trim()), Object.keys(models));
+  if (key === undefined) return;
+  const manual=p.models.find(m=>m.id.trim()===id);
+  const privateRoute=manual && (manual.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || manual.headers.length > 0);
+  if (key!==id || privateRoute) {
+    const { limit,providerContextCap,providerOutputCap,catalogStaleFields,...display }=models[key];
+    return display;
+  }
+  return models[key];
+}
+function matchingManual(p: ProviderDraft, id: string, _catalogIds?: string[]) {
+  if (!p.models.length) return;
+  return p.models.find(m => m.id.trim() === id);
+}
+
+export function contextPreview(p: ProviderDraft, id: string, name?: string, catalogContext?: number, cap?: number, nativeSubscription = false, catalogIds?: string[], savedCap?: number): string {
+  const m = matchingManual(p, id, catalogIds);
+  const format = (n: number) => n % 1000 === 0 ? `${n / 1000}k` : n.toLocaleString();
+  if (m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) {
+    catalogContext=undefined;cap=undefined;
+  }
+  cap=validCap(cap);
+  const capLabel = cap ? "端点上限" : savedCap ? "端点上限（已保存）" : "端点上限";
+  cap ??= savedCap;
+  const modelName = m?.name.trim() || name || id;
   const rule = p.contextRules.find(({ keyword }) => {
     const word = keyword.trim().toLowerCase();
     return word && (id.toLowerCase().includes(word) || modelName.toLowerCase().includes(word));
   });
-  if (rule) {
-    const context = parseContextTokens(rule.context);
-    return context === null ? "上下文规则值无效" : `${format(context)}（规则：${rule.keyword.trim()}）`;
-  }
-  return `${format(inheritsCatalog ? catalogContext : 200_000)}（模型目录／默认）`;
+  const manual = m && parseContextTokens(m.context);
+  const native = p.preset === "codebuddy" || p.api === "codebuddy" || nativeSubscription;
+  const tokens = manual || (rule ? parseContextTokens(rule.context) : catalogContext || (native && cap) || 200000);
+  if (!tokens) return "上下文规则值无效";
+  const source = manual && m ? originText(m, "context") : rule ? `规则：${rule.keyword.trim()}` :
+    catalogContext ? "目录" : native && cap ? "目录未收录，本地接入端上限" : "目录未收录，默认";
+  return cap && cap < tokens ? `${format(cap)} tokens（${capLabel}；${source}：${format(tokens)}）` :
+    `${format(tokens)} tokens（${source}）${cap ? ` · ${capLabel} ${format(cap)}` : ""}`;
 }
 
-export function outputPreview(p: ProviderDraft, id: string, catalog?: Record<string, any>): string {
-  const manual = Number((p.models.find(m => m.id.trim() === id) ??
-    p.models.find(m => m.id.trim().toLowerCase() === id.toLowerCase()))?.output);
-  const override = Number.isSafeInteger(manual) && manual > 0;
-  const output = override ? manual : catalog?.limit?.output;
-  const cap = catalog?.providerOutputCap;
-  const capped = cap > 0 && cap < output;
-  const source = capped ? "服务商限制" : override ? "手动设置" : output ? "模型目录" : "默认";
-  return `${(capped ? cap : output || 32000).toLocaleString()} tokens（${source}）`;
+export function outputPreview(p: ProviderDraft, id: string, catalog?: Record<string, any>, catalogIds?: string[], savedCap?: number): string {
+  const m = matchingManual(p, id, catalogIds);
+  const override = m && Number(m.output);
+  if(m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) catalog=undefined;
+  const freshCap = validCap(catalog?.providerOutputCap);
+  const cap = freshCap ?? savedCap;
+  const capLabel = freshCap ? "端点上限" : savedCap ? "端点上限（已保存）" : "端点上限";
+  const native = p.preset === "codebuddy" || p.api === "codebuddy" || catalog?.nativeSubscription === true;
+  const value = override || catalog?.limit?.output || (native && cap) || 32000;
+  const source = override && m ? originText(m, "output") : catalog?.limit?.output ? "目录" :
+    native && cap ? "目录未收录，本地接入端上限" : "目录未收录，默认";
+  return cap && cap < value ? `${cap.toLocaleString()} tokens（${capLabel}；${source}：${value.toLocaleString()}）` :
+    `${value.toLocaleString()} tokens（${source}）${cap ? ` · ${capLabel} ${cap.toLocaleString()}` : ""}`;
+}
+
+// Private, in-memory identity for discarding stale UI results. Never logged or persisted.
+export const connectionViewKey = (p: ProviderDraft) =>
+  JSON.stringify([p.id.trim(), p.preset, p.api, p.baseURL.trim(), p.apiKey, p.headers, p.autoRoute]);
+
+// The raw model object is editable and travels with a draft; it cannot itself
+// authorize an old endpoint constraint after that draft's route is changed.
+// Capture only the last configuration read from the backend, independently of
+// the draft and fetched-directory store. Local login identities must continue
+// to come from the backend's account-scoped discovery, not a raw legacy cap.
+type EndpointCaps = { context?: number; output?: number };
+type SavedEndpointObservation = { connection: string; models: Map<string, { route: string; caps: EndpointCaps }> };
+export type SavedEndpointObservations = Map<string, SavedEndpointObservation>;
+const modelRouteViewKey = (m: ModelDraft) => JSON.stringify([
+  ...["localModel", "relayModel", "relayPath", "relayPreset", "relayApi", "api"].map(k => m.raw[k] ?? null),
+  m.fields.filter(f => ["baseURL", "baseUrl", "apiKey"].includes(f.key.trim())), m.headers,
+]);
+const validCap = (value: unknown) => {
+  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value.trim()))) return;
+  const n=Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+};
+export function captureSavedEndpointObservations(providers: ProviderDraft[]): SavedEndpointObservations {
+  const observations: SavedEndpointObservations = new Map();
+  for (const p of providers) {
+    if (isLocalPreset(p.preset)) continue;
+    const models: SavedEndpointObservation["models"] = new Map();
+    for (const m of p.models) {
+      const caps = { context: validCap(m.raw.providerContextCap), output: validCap(m.raw.providerOutputCap) };
+      if (m.id.trim() && (caps.context || caps.output)) models.set(m.id.trim(), { route: modelRouteViewKey(m), caps });
+    }
+    if (models.size) observations.set(p.id.trim(), { connection: connectionViewKey(p), models });
+  }
+  return observations;
+}
+export function savedEndpointCaps(p: ProviderDraft, id: string, observations: SavedEndpointObservations): EndpointCaps {
+  const saved = observations.get(p.id.trim());
+  const matching = p.models.filter(m => m.id.trim() === id);
+  if (!saved || saved.connection !== connectionViewKey(p) || matching.length !== 1) return {};
+  const record = saved.models.get(id);
+  return record && record.route === modelRouteViewKey(matching[0]) ? record.caps : {};
 }
 
 const MODEL_LEAF_KEYS = [
@@ -134,6 +225,9 @@ const MODEL_LEAF_KEYS = [
   "api",
   "cost",
   "localModel",
+  "fieldSources",
+  "providerOutputCap",
+  "providerContextCap",
 ];
 
 function flattenRawModels(models: unknown, prefix = ""): Record<string, Record<string, any>> {
@@ -174,11 +268,11 @@ export function modelDraft(id: string, raw: Record<string, any>): ModelDraft {
   const options = isObject(raw.options) ? raw.options : {};
   return {
     id,
-    name: raw.name ?? "",
+    name: raw.fieldSources?.name === "auto" ? "" : raw.name ?? "",
     reasoning: typeof raw.reasoning === "boolean" ? raw.reasoning : hasVariants(raw),
     image: Array.isArray(raw.modalities?.input) && raw.modalities.input.includes("image"),
-    context: raw.limit?.context?.toString() ?? "",
-    output: raw.limit?.output?.toString() ?? "",
+    context: raw.fieldSources?.context === "auto" ? "" : raw.limit?.context?.toString() ?? "",
+    output: raw.fieldSources?.output === "auto" ? "" : raw.limit?.output?.toString() ?? "",
     headers: toKv(options.headers),
     fields: fieldsOf(options, ["headers"]),
     raw,
@@ -225,6 +319,14 @@ function setOrDelete(target: Record<string, any>, key: string, value: unknown) {
 function serializeModel(m: ModelDraft) {
   const out: Record<string, any> = { ...m.raw };
   setOrDelete(out, "name", m.name.trim());
+  const sources = { ...m.raw.fieldSources };
+  for (const key of ["name", "context", "output"] as const) {
+    const origin = fieldOrigin(m, key);
+    if (origin === "manual") sources[key] = origin;
+    // Absence means follow the catalog. Never infer intent from equality to a fetched value.
+    if (origin === "auto") delete sources[key];
+  }
+  setOrDelete(out, "fieldSources", sources);
   // 与后端一致：未显式声明时，有 variants 即视为支持思考；仅与默认不同才写出。
   if (m.reasoning === hasVariants(m.raw)) delete out.reasoning;
   else out.reasoning = m.reasoning;

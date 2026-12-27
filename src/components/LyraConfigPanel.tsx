@@ -6,6 +6,14 @@ import {
   APIS,
   configFromDraft,
   contextPreview,
+  directoryFor,
+  pairedModelId,
+  editModelField,
+  fieldOrigin,
+  connectionViewKey,
+  captureSavedEndpointObservations,
+  savedEndpointCaps,
+  type SavedEndpointObservations,
   createHttpMcpStarterDraft,
   createStdioMcpStarterDraft,
   draftFromConfig,
@@ -948,28 +956,57 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
   const [dirty, setDirty] = createSignal(false);
   const [presets, setPresets] = createSignal<Preset[]>([]);
   let raw: Record<string, any> = {};
+  const [savedEndpoints, setSavedEndpoints] = createSignal<SavedEndpointObservations>(new Map());
   let root: HTMLElement | undefined;
 
+  // Reload and post-save reads may finish out of order. Only the newest read
+  // is allowed to replace the configuration and its endpoint observations.
+  let configReadGen = 0;
+  let draftRevision = 0;
+  let viewRevision = 0;
+  let writing: Promise<void> | undefined;
+  const currentRead = (gen: number) => !disposed && configReadGen === gen;
+
   const load = async () => {
+    const gen = ++configReadGen;
+    const revision = viewRevision;
+    const current = () => currentRead(gen) && viewRevision === revision;
     setError("");
     setProbeNotice("");
     setImportNotice("");
     probeAllGen++;
     cardProbeGen.clear();
     try {
-      raw = await api.getLyraConfig();
-      const next = draftFromConfig(raw);
+      // A reload requested during a save must read after the write, but must
+      // not wait on that save's optional post-write observation read.
+      if (writing) await writing.catch(() => {});
+      if (!current()) return;
+      const readRaw = await api.getLyraConfig();
+      if (!current()) return;
+      const next = draftFromConfig(readRaw);
+      const cached = await api.getLyraCatalogs(readRaw.provider ?? {}).catch(() => ({} as Record<string, any>));
+      if (!current()) return;
+      const observed = captureSavedEndpointObservations(next.providers);
+      const nextFetched = Object.fromEntries(next.providers.filter(p => cached[p.id]).map(p =>
+        [p.id, { key: connectionViewKey(p), models: cached[p.id] }]));
       initiallyOpenMcpUids.clear();
-      const servers = mcpServerDrafts(raw.mcpServers).map((item, idx) => allocateMcpEntry(item, idx === 0));
+      const servers = mcpServerDrafts(readRaw.mcpServers).map((item, idx) => allocateMcpEntry(item, idx === 0));
+      // Invalidate fetch responses issued for the previous configuration.
+      generations.clear();
       flush(() => {
+        raw = readRaw;
+        setSavedEndpoints(observed);
+        setFetched(reconcile(nextFetched));
         setDraft(reconcile(next));
         setMcpRows(reconcile(servers));
         setProbeByUid(reconcile({}));
         setLoaded(true);
         setLoadSeq((n) => n + 1);
+        setDirty(next.providers.some((p) => p.preset !== (readRaw.provider?.[p.id]?.preset ?? "")));
       });
-      setDirty(next.providers.some((p) => p.preset !== (raw.provider?.[p.id]?.preset ?? "")));
+      return gen;
     } catch (e) {
+      if (!current()) return;
       // 解析失败时不允许保存，避免用空配置覆盖手写文件。
       setLoaded(false);
       setError(`${String(e)}（请修正 config.jsonc 后重新加载）`);
@@ -1174,36 +1211,70 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
   // 手动改过 config.jsonc 后使用：重读文件（丢弃未保存的图形修改）并让后端重载。
   const reload = async () => {
     if (dirty() && !(await confirm("放弃未保存的修改并从文件重新加载？", { kind: "warning" }))) return;
-    await load();
+    const gen = await load();
+    if (gen === undefined || !currentRead(gen)) return;
     try {
       await api.refreshLyraConfig();
+      if (!currentRead(gen)) return;
       setReloadMsg("已重载配置，模型列表刷新中…");
-      setTimeout(() => setReloadMsg(""), 4000);
+      setTimeout(() => { if (currentRead(gen)) setReloadMsg(""); }, 4000);
     } catch (e) {
-      setReloadMsg(`刷新失败：${String(e)}`);
+      if (currentRead(gen)) setReloadMsg(`刷新失败：${String(e)}`);
     }
   };
 
+  const markEdited = () => {
+    draftRevision++;
+    viewRevision++;
+    setDirty(true);
+  };
   const edit = (fn: (d: LyraDraft) => void) => {
     setDraft(fn);
-    setDirty(true);
+    markEdited();
   };
 
   props.onSaver(async () => {
-    if (!loaded()) return;
-    if (!dirty()) return;
+    // Serialize writes, not optional observation reads. Never acknowledge a
+    // newer edit as saved just because a previous write finished.
+    while (writing) await writing;
+    if (disposed || !loaded() || !dirty()) return;
     const invalid = validate(draft.providers, presets());
     if (invalid) throw new Error(`Lyra 配置：${invalid}`);
     const mcpDrafts = snapshot(mcpRows).map(({ name, json }) => ({ name, json }));
     const config = configFromDraft(raw, { ...snapshot(draft), mcpServers: JSON.stringify(mcpServersFromDrafts(mcpDrafts)) });
-    await api.saveLyraConfig(config);
+    const gen = ++configReadGen;
+    const revision = draftRevision;
+    const write = api.saveLyraConfig(config);
+    writing = write;
+    try {
+      await write;
+    } finally {
+      if (writing === write) writing = undefined;
+    }
+    if (disposed) return;
+    // Actual writes are serialized, and reloads requested during a write wait
+    // before reading. Invalidate observations of the pre-write config even if
+    // a newer read is waiting or is later canceled by an input edit.
+    setSavedEndpoints(new Map());
+    if (draftRevision === revision) setDirty(false);
+    if (!currentRead(gen)) return;
     raw = config;
-    setDirty(false);
+    // Never promote the submitted draft to trusted endpoint observations.
+    const persisted = await api.getLyraConfig().catch(() => undefined);
+    if (currentRead(gen) && persisted) {
+      try {
+        const confirmed = captureSavedEndpointObservations(draftFromConfig(persisted).providers);
+        raw = persisted;
+        setSavedEndpoints(confirmed);
+      } catch {
+        // Save succeeded; unavailable observations remain unknown.
+      }
+    }
   });
 
   const editMcp = (fn: (rows: McpRowEntry[]) => void) => {
     setMcpRows(fn);
-    setDirty(true);
+    markEdited();
   };
 
   const updateMcpRow = (
@@ -1404,19 +1475,28 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
     setImportNotice(`已导入 ${preview.count} 个 MCP 服务器（点击底部「保存」生效）`);
   };
 
-  // 「获取模型」结果，按 provider ID 记录；只用于展示，模型本身由后端缓存合并。
-  const [fetched, setFetched] = createStore<Record<string, { busy?: boolean; error?: string; models?: Record<string, any> }>>({});
+  const [fetched, setFetched] = createStore<Record<string, { key?: string; busy?: boolean; error?: string; models?: Record<string, any> }>>({});
+  const generations = new Map<string, number>();
+  let fetchSerial = 0;
+  const resultFor = (p: ProviderDraft) => {
+    const result = fetched[p.id.trim()];
+    return result?.key === connectionViewKey(p) ? result : undefined;
+  };
   const fetchModels = async (p: ProviderDraft) => {
-    const id = p.id.trim();
-    if (!id) return setFetched(s => { s[""] = { error: "请先填写 Provider ID" }; });
-    setFetched(s => { Object.assign(s[id] ??= {}, { busy: true, error: undefined }); });
+    const id = p.id.trim(), key = connectionViewKey(p);
+    if (!id) return setFetched(s => { s[""] = { key, error: "请先填写 Provider ID" }; });
+    viewRevision++;
+    const gen = ++fetchSerial;
+    generations.set(id, gen);
+    const current = () => !disposed && generations.get(id) === gen && draft.providers.some(x => connectionViewKey(x) === key);
+    setFetched(s => { s[id] = { ...(resultFor(p) ?? {}), key, busy: true, error: undefined }; });
     try {
-      const models = await api.fetchLyraModels(id, serializeProvider(snapshot(p)));
-      setFetched(s => { (s[id] ??= {}).models = models; });
+      const models = await api.fetchLyraModels(id, serializeProvider({ ...snapshot(p), contextRules: [] }));
+      if (current()) setFetched(s => { s[id] = { key, models }; });
     } catch (e) {
-      setFetched(s => { (s[id] ??= {}).error = String(e); });
+      if (current()) setFetched(s => { s[id] = { ...s[id], busy: false, error: String(e) }; });
     } finally {
-      setFetched(s => { (s[id] ??= {}).busy = false; });
+      if (!disposed && generations.get(id) === gen && fetched[id]?.busy) setFetched(s => { s[id].busy = false; });
     }
   };
 
@@ -1561,13 +1641,20 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                         添加模型
                       </button>
                     </div>
-                    <Show when={preset()}>
+                    <Show when={preset() || p().models.some(m => m.id.trim())}>
                       {(() => {
-                        const result = () => fetched[p().id.trim()];
-                        const names = () => Object.entries(result()?.models ?? {}).map(([mid, m]) => m?.name || mid);
+                        const result = () => resultFor(p());
+                        const names = createMemo(() => Object.keys(result()?.models ?? {}));
+                        const overrides = createMemo(() => new Map(p().models.map(m => [m.id.trim(), m])));
+                        const overrideName = (id: string) => {
+                          const manual = overrides();
+                          if (!manual.size) return;
+                          const key = manual.has(id) ? id : pairedModelId(id, names(), [...manual.keys()]);
+                          return key === undefined ? undefined : manual.get(key)?.name;
+                        };
                         return (
                           <div class="lyra-fetch">
-                            <span class="field-hint">{p().preset === "server-support" ? "使用已保存的团队中转地址和 token，无需填写 Key。" : p().preset === "codebuddy" ? "使用 Nova 登录并原生直连，无需 CLI 或 Key。" : local() ? "沿用本机认证，无需填写 Key。" : "填写 API Key 后获取可用模型。"}模型每 6 小时自动更新，同 ID 的手动配置优先。</span>
+                            <span class="field-hint">{p().preset === "server-support" ? "使用已保存的团队中转地址和 token，无需填写 Key。" : p().preset === "codebuddy" ? "使用 Nova 登录并原生直连，无需 CLI 或 Key。" : local() ? "沿用本机认证，无需填写 Key。" : p().preset ? "填写 API Key 后获取可用模型。" : "按已配置的模型 ID 查询 models.dev。"}获取后自动更新；手动修改的字段单独保留。</span>
                             <button type="button" class="btn secondary" disabled={result()?.busy} onClick={() => void fetchModels(p())}>
                               {result()?.busy ? "获取中…" : "获取模型"}
                             </button>
@@ -1582,9 +1669,10 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                               <details class="lyra-model-catalog">
                                 <summary>查看模型列表</summary>
                                 <div class="lyra-model-names"><For each={Object.entries(result()?.models ?? {})}>{([id, model]) => (
-                                  <span>{model?.name || id}
-                                    <small class="field-hint" style={{ display: "block" }}>上下文 {contextPreview(p(), id, model?.name, model?.limit?.context)}</small>
-                                    <small class="field-hint" style={{ display: "block" }}>输出上限 {outputPreview(p(), id, model)}</small>
+                                  <span>{overrideName(id) || model?.name || id}
+                                    <small class="field-hint" style={{ display: "block" }}>models.dev：上下文 {model?.limit?.context?.toLocaleString() ?? "未知"}{model?.catalogStaleFields?.context ? "（上次目录）" : ""} · 输出 {model?.limit?.output?.toLocaleString() ?? "未知"}{model?.catalogStaleFields?.output ? "（上次目录）" : ""}</small>
+                                    <small class="field-hint" style={{ display: "block" }}>生效上下文 {contextPreview(p(), id, model?.name, model?.limit?.context, model?.providerContextCap, model?.nativeSubscription, names(), savedEndpointCaps(p(), id, savedEndpoints()).context)}</small>
+                                    <small class="field-hint" style={{ display: "block" }}>生效输出 {outputPreview(p(), id, model, names(), savedEndpointCaps(p(), id, savedEndpoints()).output)}</small>
                                   </span>
                                 )}</For></div>
                               </details>
@@ -1596,11 +1684,18 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                     <For keyed={false} each={p().models}>
                       {(m, mi) => {
                         const setM = (fn: (m: ModelDraft) => void) => setP((x) => fn(x.models[mi]));
+                        const found = () => directoryFor(p(), m().id.trim(), resultFor(p())?.models);
+                        const savedCaps = () => savedEndpointCaps(p(), m().id.trim(), savedEndpoints());
+                        const resetField = (field: "name" | "context" | "output") => (
+                          <Show when={m()[field].trim()}>
+                            <small class="field-hint">{fieldOrigin(m(), field) === "legacy" ? "旧配置，来源未知" : "手动设置"} · <button type="button" class="link-btn" onClick={() => setM(x => editModelField(x, field, ""))}>跟随目录</button></small>
+                          </Show>
+                        );
                         const initiallyOpen = !m().id;
                         return (
                           <details class="lyra-model" open={initiallyOpen}>
                             <summary>
-                              <span class="lyra-provider-title">{m().name || m().id || "未命名模型"}</span>
+                              <span class="lyra-provider-title">{m().name || found()?.name || m().id || "未命名模型"}</span>
                               <span class="field-hint">手动配置</span>
                               <button
                                 type="button"
@@ -1621,16 +1716,20 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                                 </label>
                                 <label class="backend-field">
                                   <span class="field-label">显示名称</span>
-                                  <input class="field-input" value={m().name} onInput={(e) => setM((x) => (x.name = e.currentTarget.value))} />
+                                  <input class="field-input" placeholder={found()?.name || "留空跟随目录"} value={m().name} onInput={(e) => setM((x) => editModelField(x, "name", e.currentTarget.value))} />
+                                  {resetField("name")}
                                 </label>
                                 <label class="backend-field">
                                   <span class="field-label">上下文窗口</span>
-                                  <input class="field-input" aria-label="上下文窗口" inputmode="numeric" placeholder="128000" value={m().context} onInput={(e) => setM((x) => (x.context = e.currentTarget.value))} />
-                                  <span class="field-hint">生效：{contextPreview(p(), m().id.trim(), m().name, fetched[p().id.trim()]?.models?.[m().id.trim()]?.limit?.context)}</span>
+                                  <input class="field-input" aria-label="上下文窗口" inputmode="numeric" placeholder={String(found()?.limit?.context ?? "留空跟随目录")} value={m().context} onInput={(e) => setM((x) => editModelField(x, "context", e.currentTarget.value))} />
+                                  <span class="field-hint">生效：{contextPreview(p(), m().id.trim(), m().name, found()?.limit?.context, found()?.providerContextCap, found()?.nativeSubscription, undefined, savedCaps().context)}</span>
+                                  {resetField("context")}
                                 </label>
                                 <label class="backend-field">
                                   <span class="field-label">最大输出</span>
-                                  <input class="field-input" inputmode="numeric" placeholder="留空跟随模型目录" value={m().output} onInput={(e) => setM((x) => (x.output = e.currentTarget.value))} />
+                                  <input class="field-input" aria-label="最大输出" inputmode="numeric" placeholder={String(found()?.limit?.output ?? "留空跟随目录")} value={m().output} onInput={(e) => setM((x) => editModelField(x, "output", e.currentTarget.value))} />
+                                  <span class="field-hint">生效：{outputPreview(p(), m().id.trim(), found(), undefined, savedCaps().output)}</span>
+                                  {resetField("output")}
                                 </label>
                               </div>
                               <div class="backend-card-head">
