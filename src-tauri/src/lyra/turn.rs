@@ -6278,6 +6278,142 @@ pub(crate) mod tests {
         );
     }
 
+
+    const LONG_NATIVE_MARKER: &str = "NOVA_CTF_NATIVE_VERIFIED_194";
+    const LONG_NATIVE_OTHER: &str = "NOVA_CTF_NATIVE_OTHER_271";
+    const LONG_NATIVE_REPLY: &str = "CTF_LONG_NATIVE_FINAL_COMMIT";
+    const LONG_NATIVE_FALLBACK: &str = "CTF_LONG_NATIVE_PROVIDER_FALLBACK";
+    const LONG_NATIVE_WAIT: &str = "CTF_LONG_NATIVE_PROVIDER_WAITING";
+    const LONG_NATIVE_CALL: &str = "ctf_native_long_bash";
+
+    // This is the real native shell + real run_turn path; only the model's
+    // HTTP/SSE responses are controlled. The model asks once for one command.
+    // The command really crosses the 10s native background threshold.
+    async fn ctf_native_long_final_if_case(exit: i32, emitted: &'static str, expect_commit: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let command = match &shell.kind {
+            crate::lyra::prompt::ShellKind::Bash => format!(
+                "set -e; printf '%s\\n' launch >> ctf-launch-sentinel.txt; sleep 11; printf '%s\\n' '{emitted}'; exit {exit}"
+            ),
+            crate::lyra::prompt::ShellKind::PowerShell => format!(
+                "& {{ $ErrorActionPreference = 'Stop'; Add-Content -LiteralPath 'ctf-launch-sentinel.txt' -Encoding ascii -Value 'launch'; Start-Sleep -Seconds 11; Write-Output '{emitted}'; exit {exit} }}"
+            ),
+        };
+        let mut first = Some(vec![json!({
+            "choices": [{
+                "delta": {"tool_calls": [{
+                    "index": 0, "id": LONG_NATIVE_CALL,
+                    "function": {"name": "bash", "arguments": json!({
+                        "command": command, "timeout": 20, "detach": false,
+                        "_final_if": {
+                            "when": {"exitCode": 0, "stdoutContains": LONG_NATIVE_MARKER},
+                            "reply": LONG_NATIVE_REPLY
+                        }
+                    }).to_string()}
+                }]},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+        })]);
+        // Don't fake an exit or count mentions in the original tool arguments.
+        // On a later request, respond as a waiting model only if the real
+        // terminal receipt has not arrived. This tolerates 2 or 3 legacy
+        // POSTs (the command may finish just before the next sample).
+        let (url, bodies) = responding_server(5, move |body| {
+            if let Some(response) = first.take() { return Some(response); }
+            let request: Value = serde_json::from_str(body).unwrap();
+            let observed = request["messages"].as_array().unwrap().iter().any(|message| {
+                let text = crate::lyra::history::text_content(&message["content"]);
+                (message["role"] == "tool"
+                    || (message["role"] == "user" && text.contains("[后台命令交付]")))
+                    && text.lines().any(|line| line.trim() == emitted)
+            });
+            text_reply(if observed { LONG_NATIVE_FALLBACK } else { LONG_NATIVE_WAIT })
+        }).await;
+        let mut s = test_session(url, dir.path().to_path_buf());
+        // test_session has a shared default ID; use a real distinct workspace
+        // identity to avoid accidental adoption of other parallel test jobs.
+        s.session_id = format!("ctf-final-long-{}", dir.path().file_name().unwrap().to_string_lossy());
+        s.ctf_enabled = true;
+        s.read_only = false;
+        s.shell = Some(shell);
+        s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+
+        let start = std::time::Instant::now();
+        let mut starts = 0usize;
+        let mut commits = 0usize;
+        let out = tokio::time::timeout(Duration::from_secs(45), run_turn(
+            &mut s,
+            Some(user_message("只执行一次验证命令，依据真实最终退出和输出汇报", &[])),
+            &mut |event| match event {
+                TurnEvent::ToolStart { id, name, .. } if id == LONG_NATIVE_CALL && name == "bash" => starts += 1,
+                TurnEvent::MessageEnd { usage } if usage["finalCommit"] == true => commits += 1,
+                _ => {}
+            }
+        )).await.expect("the local test turn must settle");
+        let elapsed = start.elapsed();
+        let posts = bodies.lock().unwrap().len();
+        assert!(out.error.is_none() && !out.cancelled && out.pending_confirmation.is_none(), "{out:?}");
+        assert!(elapsed >= Duration::from_secs(10), "not an actual long native run: {elapsed:?}");
+        assert_eq!(starts, 1, "the original bash must not be dispatched twice");
+        let launch = std::fs::read_to_string(dir.path().join("ctf-launch-sentinel.txt")).unwrap();
+        assert_eq!(launch.lines().collect::<Vec<_>>(), ["launch"], "duplicate real process launch: {launch:?}");
+        assert!(crate::lyra::tools::pending_bash_all(&s.session_id).is_empty(), "terminal claim while bash still pending");
+
+        // Verify exit code + exact emitted line in canonical original tool
+        // result, or in actual automatic background delivery for that job.
+        // The assistant reply/command arguments can never satisfy this check.
+        let messages = s.history.items();
+        let job = messages.iter().find_map(|m| {
+            (m["role"] == "toolResult" && m["toolCallId"] == LONG_NATIVE_CALL && m["toolName"] == "bash")
+                .then(|| m["details"]["jobId"].as_u64()).flatten()
+        });
+        let job_exit = job.map(|id| format!("[后台任务 {id} 已完成] exit={exit}"));
+        let receipts = messages.iter().filter(|m| {
+            let text = crate::lyra::history::text_content(&m["content"]);
+            let actual_terminal = (m["role"] == "toolResult" && m["toolCallId"] == LONG_NATIVE_CALL
+                && m["toolName"] == "bash" && m["details"]["exitCode"].as_i64() == Some(i64::from(exit)))
+                || (m["role"] == "user" && text.contains("[后台命令交付]")
+                    && job_exit.as_ref().is_some_and(|expected| text.lines().any(|line| line.trim() == expected.as_str())));
+            actual_terminal && text.lines().any(|line| line.trim() == emitted)
+        }).count();
+        assert_eq!(receipts, 1, "missing/duplicate actual matching native terminal receipt");
+        let last = messages.last().unwrap();
+        let reply = crate::lyra::history::text_content(&last["content"]);
+        assert_eq!(last["role"], "assistant");
+        eprintln!("CTF_NATIVE_LONG_FINAL_IF exit={exit} emitted={emitted} expect_commit={expect_commit} model_posts={posts} starts={starts} exact_receipts={receipts} job_yielded={} final_commits={commits} ms={}",
+            job.is_some(), elapsed.as_millis());
+        if expect_commit {
+            assert_eq!(posts, 1, "the sole validated terminal contract must not ask the model to acknowledge or wait");
+            assert_eq!(commits, 1);
+            assert_eq!(last["usage"]["finalCommit"], true);
+            assert_eq!(reply, LONG_NATIVE_REPLY);
+        } else {
+            assert!((2..=3).contains(&posts), "unmet native guard must return actual evidence to the model, posts={posts}");
+            assert_eq!(commits, 0);
+            assert_eq!(reply, LONG_NATIVE_FALLBACK);
+            assert!(!messages.iter().any(|m| m["role"] == "assistant"
+                && crate::lyra::history::text_content(&m["content"]) == LONG_NATIVE_REPLY),
+                "failed/absent evidence must never emit the terminal reply");
+        }
+    }
+
+    #[tokio::test]
+    async fn ctf_native_long_final_if_verified_exit_needs_one_post() {
+        ctf_native_long_final_if_case(0, LONG_NATIVE_MARKER, true).await;
+    }
+
+    #[tokio::test]
+    async fn ctf_native_long_final_if_nonzero_exit_keeps_model_fallback() {
+        ctf_native_long_final_if_case(7, LONG_NATIVE_MARKER, false).await;
+    }
+
+    #[tokio::test]
+    async fn ctf_native_long_final_if_missing_marker_keeps_model_fallback() {
+        ctf_native_long_final_if_case(0, LONG_NATIVE_OTHER, false).await;
+    }
+
     #[tokio::test]
     async fn speculative_pool_v2_continues_non_conflicting_reads_after_earlier_write_and_chains_mcp_when() {
         let dir = tempfile::tempdir().unwrap();
