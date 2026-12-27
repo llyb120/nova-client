@@ -917,3 +917,251 @@ fn search_receipts_cannot_satisfy_dependencies_or_authorize_writes() {
         );
     }
 }
+
+// Native provider deltas are allowed to interleave slots. Starting B is not
+// proof that the earlier A has finished sending its arguments. Use real
+// loopback SSE and the normal turn executor, never a fabricated tool result.
+#[tokio::test]
+async fn native_speculative_reads_wait_for_complete_interleaved_arguments() {
+    for interleaved in [false, true] {
+        for ctf in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "actual-A-unique-content").unwrap();
+            std::fs::write(dir.path().join("b.txt"), "actual-B-unique-content").unwrap();
+            let (listener, url) = fixture().await;
+            let mut s = test_session(url, dir.path().to_owned());
+            s.session_id = uuid::Uuid::new_v4().to_string();
+            s.model.model.reasoning = true;
+            s.interleaved_tools_enabled = interleaved;
+            s.ctf_enabled = ctf;
+            s.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+            if ctf {
+                crate::lyra::tools::upgrade_tools_for_ctf(&mut s.tools);
+            }
+            assert!(s.read_only);
+            let server = async {
+                let (mut first_socket, first) = request(&listener).await;
+                stream(
+                    &mut first_socket,
+                    &[
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                            {"index":0,"id":"slot-a","type":"function","function":{"name":"read","arguments":"{\"path\":"}}
+                        ]},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                            {"index":1,"id":"slot-b","type":"function","function":{"name":"read","arguments":"{\"path\":\"b.txt\"}"}}
+                        ]},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                            {"index":0,"function":{"arguments":"\"a.txt\"}"}}
+                        ]},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+                            "usage":{"prompt_tokens":23,"completion_tokens":9,"total_tokens":32}}),
+                    ],
+                    true,
+                )
+                .await;
+                let (mut next_socket, next) = request(&listener).await;
+                let results = tool_messages(&next);
+                assert_eq!(results.len(), 2, "exactly one formal receipt per native call");
+                for (id, expected, forbidden) in [
+                    ("slot-a", "actual-A-unique-content", "actual-B-unique-content"),
+                    ("slot-b", "actual-B-unique-content", "actual-A-unique-content"),
+                ] {
+                    let matched: Vec<_> = results.iter().filter(|m| m["tool_call_id"] == id).collect();
+                    assert_eq!(matched.len(), 1, "{id}: {results:?}");
+                    let text = matched[0]["content"].to_string();
+                    assert!(text.contains(expected) && !text.contains(forbidden), "{id}: {text}");
+                    assert!(!text.contains("missing path") && !text.contains("__invalidJson"), "{text}");
+                }
+                assert_eq!(first["tools"], next["tools"], "the fast path must not rewrite tool definitions");
+                let initial = first["messages"].as_array().unwrap();
+                let replay = next["messages"].as_array().unwrap();
+                assert_eq!(&replay[..initial.len()], &initial[..], "initial system and message cache prefix changed");
+                stream(&mut next_socket, &[final_reply("done")], true).await;
+            };
+            let mut starts = Vec::new();
+            let mut ends = Vec::new();
+            let mut stats = Value::Null;
+            let mut sink = |event| match event {
+                TurnEvent::ToolStart { id, name, args } => {
+                    assert_eq!(name, "read");
+                    assert_eq!(args["path"], if id == "slot-a" { "a.txt" } else { "b.txt" });
+                    starts.push(id);
+                }
+                TurnEvent::ToolEnd { id, outcome } => {
+                    assert_eq!(outcome["isError"], false, "{id}: {outcome}");
+                    ends.push(id);
+                }
+                TurnEvent::Interleaved(report) => stats = report,
+                TurnEvent::PermissionRequest { .. } => panic!("ordinary read required an unexpected permission"),
+                _ => {}
+            };
+            let (_, result) = timeout(DEADLINE, async {
+                tokio::join!(
+                    server,
+                    run_turn(&mut s, Some(user_message("Read a.txt and b.txt.", &[])), &mut sink)
+                )
+            }).await.expect("two native reads must complete without a corrective model round");
+            drop(sink);
+            assert!(result.error.is_none() && !result.cancelled, "{result:?}");
+            starts.sort();
+            ends.sort();
+            assert_eq!(starts, vec!["slot-a".to_owned(), "slot-b".to_owned()]);
+            assert_eq!(ends, vec!["slot-a".to_owned(), "slot-b".to_owned()]);
+            if interleaved {
+                assert!(stats["native"].as_u64().is_some_and(|n| (1..=2).contains(&n)), "at least the complete independent read should reuse prefetch: {stats}");
+            }
+        }
+    }
+}
+
+async fn native_read_pool(s: &super::Session, id: &str, args: Value) -> super::SpeculativePool {
+    let mut pool = super::SpeculativePool::default();
+    let mut paths = super::predict::Paths::default();
+    let mut start = super::early::starter(s, s.http(), true, None);
+    start(id.to_owned(), "read".to_owned(), args, &mut pool, &mut paths);
+    pool
+}
+
+async fn wait_for_native_read(pool: &super::SpeculativePool, id: &str) {
+    timeout(DEADLINE, async {
+        loop {
+            if pool.runs.get(id).is_some_and(|run| run.handle.is_finished()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the actual prefetch read should finish");
+}
+
+#[tokio::test]
+async fn native_speculative_reads_reconcile_canonical_final_calls() {
+    for ctf in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "original-A-fixture-content").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "canonical-B-fixture-content").unwrap();
+        let mut s = test_session("http://127.0.0.1:1/v1".to_owned(), dir.path().to_owned());
+        s.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+        s.ctf_enabled = ctf;
+        if ctf {
+            crate::lyra::tools::upgrade_tools_for_ctf(&mut s.tools);
+        }
+        let a = json!({"path":"a.txt"});
+        let b = json!({"path":"b.txt"});
+
+        // This is a real early read from the ordinary (unmetered) scheduler,
+        // followed by its separately provided canonical final call. No
+        // impossible mutation of an already closed append-only JSON chunk.
+        let mut stale = native_read_pool(&s, "same", a.clone()).await;
+        wait_for_native_read(&stale, "same").await;
+        let final_call = vec![("same".to_owned(), "read".to_owned(), b.clone())];
+        stale.reconcile(&final_call);
+        assert!(!stale.runs.contains_key("same"), "a completed A read cannot satisfy final B arguments");
+        let (receipts, paused) =
+            super::run_tools_with_speculative(&mut s, &final_call, &mut stale, &mut |_| {}, None).await;
+        assert!(paused.is_none());
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["isError"], false, "{receipts:?}");
+        assert!(receipts[0]["content"].to_string().contains("canonical-B-fixture-content"));
+        assert!(!receipts[0]["content"].to_string().contains("original-A-fixture-content"));
+
+        let mut reuse = native_read_pool(&s, "reuse", json!({"path":"a.txt","offset":1})).await;
+        wait_for_native_read(&reuse, "reuse").await;
+        let equivalent: Value = serde_json::from_str(r#"{"offset":1,"path":"a.txt"}"#).unwrap();
+        let exact = vec![("reuse".to_owned(), "read".to_owned(), equivalent)];
+        reuse.reconcile(&exact);
+        assert!(reuse.runs.contains_key("reuse"), "equivalent complete arguments should be reused");
+        let (receipts, paused) =
+            super::run_tools_with_speculative(&mut s, &exact, &mut reuse, &mut |_| {}, None).await;
+        assert!(paused.is_none());
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0]["content"].to_string().contains("original-A-fixture-content"));
+        assert!(!reuse.runs.contains_key("reuse"));
+
+        for canonical in [
+            vec![("reject".to_owned(), "browser_view".to_owned(), json!({"screenshot":false}))],
+            vec![("reject".to_owned(), "read".to_owned(), a.clone()), ("reject".to_owned(), "read".to_owned(), b.clone())],
+            vec![("reject".to_owned(), "read".to_owned(), json!({"path":"a.txt","_after":[1]}))],
+            vec![("reject".to_owned(), "read".to_owned(), json!({"path":"a.txt","confirm":true}))],
+        ] {
+            let mut pool = native_read_pool(&s, "reject", a.clone()).await;
+            wait_for_native_read(&pool, "reject").await;
+            pool.reconcile(&canonical);
+            assert!(!pool.runs.contains_key("reject"), "must not reuse changed/ambiguous/dependent final call: {canonical:?}");
+        }
+
+        // If final arguments acquire a dependency, dispatch through the actual
+        // dependency scheduler rather than using a prior incomplete result.
+        let mut dependent = native_read_pool(&s, "dependent", a.clone()).await;
+        wait_for_native_read(&dependent, "dependent").await;
+        let chain = vec![
+            ("first".to_owned(), "read".to_owned(), a.clone()),
+            ("dependent".to_owned(), "read".to_owned(), json!({"path":"b.txt","_after":[1]})),
+        ];
+        dependent.reconcile(&chain);
+        assert!(!dependent.runs.contains_key("dependent"));
+        let mut finished = Vec::new();
+        let (receipts, paused) = super::run_tools_with_speculative(
+            &mut s, &chain, &mut dependent,
+            &mut |event| if let TurnEvent::ToolEnd { id, .. } = event { finished.push(id) },
+            None,
+        ).await;
+        assert!(paused.is_none());
+        assert_eq!(finished, vec!["first".to_owned(), "dependent".to_owned()]);
+        assert_eq!(receipts[1]["isError"], false);
+        assert!(receipts[1]["content"].to_string().contains("canonical-B-fixture-content"));
+
+        for invalid in [json!({}), json!({"path":null}), json!({"__invalidJson":"{\"path\":"})] {
+            let pool = native_read_pool(&s, "invalid", invalid).await;
+            assert!(pool.runs.is_empty(), "missing required path never starts speculative execution");
+        }
+    }
+}
+
+// A later complete read may have been speculated before the final call list
+// reveals an intervening directory barrier. Reusing it after the barrier would
+// attach valid content from the wrong working directory to the final receipt.
+#[tokio::test]
+async fn native_speculative_reads_do_not_reuse_across_final_directory_barrier() {
+    for ctf in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let next = dir.path().join("next");
+        std::fs::create_dir(&next).unwrap();
+        std::fs::write(dir.path().join("value.txt"), "before-directory-content").unwrap();
+        std::fs::write(next.join("value.txt"), "after-directory-content").unwrap();
+        let mut s = test_session("http://127.0.0.1:1/v1".to_owned(), dir.path().to_owned());
+        s.tools.extend(crate::lyra::tools::tool_set(true, false, true));
+        s.ctf_enabled = ctf;
+        if ctf {
+            crate::lyra::tools::upgrade_tools_for_ctf(&mut s.tools);
+        }
+        let args = json!({"path":"value.txt"});
+        let mut pool = super::SpeculativePool::default();
+        let mut paths = super::predict::Paths::default();
+        let mut start = super::early::starter(&s, s.http(), true, None);
+        start("before".to_owned(), "read".to_owned(), args.clone(), &mut pool, &mut paths);
+        start("after".to_owned(), "read".to_owned(), args.clone(), &mut pool, &mut paths);
+        wait_for_native_read(&pool, "before").await;
+        wait_for_native_read(&pool, "after").await;
+        let calls = vec![
+            ("before".to_owned(), "read".to_owned(), args.clone()),
+            ("switch".to_owned(), "change_working_directory".to_owned(), json!({"path":"next"})),
+            ("after".to_owned(), "read".to_owned(), args),
+        ];
+        pool.reconcile(&calls);
+        let mut ended = Vec::new();
+        let (receipts, paused) = super::run_tools_with_speculative(
+            &mut s, &calls, &mut pool,
+            &mut |event| if let TurnEvent::ToolEnd { id, .. } = event { ended.push(id) },
+            None,
+        ).await;
+        assert!(paused.is_none());
+        assert_eq!(ended, vec!["before".to_owned(), "switch".to_owned(), "after".to_owned()]);
+        assert_eq!(receipts.len(), 3);
+        assert!(receipts.iter().all(|receipt| receipt["isError"] == false), "{receipts:?}");
+        assert!(receipts[0]["content"].to_string().contains("before-directory-content"));
+        let after = receipts[2]["content"].to_string();
+        assert!(after.contains("after-directory-content") && !after.contains("before-directory-content"), "{after}");
+        assert_eq!(s.cwd, next);
+        assert!(!pool.runs.contains_key("before"), "valid same-scope prefetch must still be consumed");
+    }
+}
