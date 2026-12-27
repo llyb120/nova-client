@@ -11,6 +11,24 @@ assert.deepEqual(segments.map(s => [s.type, s.id]), [["process", 1], ["item", 4]
 assert.deepEqual(segments.flatMap(s => s.type === "process" ? s.items : [s.item]), items);
 assert.equal(processSummary(segments[0].items), "读取文件 ×1、修改文件 ×1");
 assert.equal(processSummary([tool(1, "read"), tool(2, "read", "failed")]), "读取文件 ×2（1 项失败）");
+// Runtime-projected explicit terminal status, not textual error guessing.
+const receiptFixture = Array.from({length:33}, (_, i) => ({
+  ...tool(i + 1, "read", i < 29 ? "failed" : "completed"),
+  toolCallId: `fixture-${i}`, ts: i, locations: [],
+  rawOutput: i < 29 ? { isError: true, details: { reason: "synthetic missing path" }} : {},
+  content: [{type:"content", content:{type:"text", text:i < 29 ? "missing path" : "read complete"}}],
+}));
+assert.equal(processSummary(receiptFixture), "读取文件 ×33（29 项失败）");
+// A reused provider ID is not a duplicate UI row: each real invocation has
+// its own persisted local row id, with the original toolCallId retained.
+assert.equal(processSummary([
+  {...receiptFixture[0], toolCallId:"reused"},
+  {...receiptFixture[32], toolCallId:"reused"},
+]), "读取文件 ×2（1 项失败）");
+assert.deepEqual(processLiveLines([receiptFixture[0], receiptFixture[32]]),
+  ["失败 · read file.ts", "已完成 · read file.ts"]);
+assert.equal(processSummary([{...tool(1, "read"), content:[{type:"content",content:{type:"text",text:"missing path is an error"}}]}]),
+  "读取文件 ×1");
 assert.equal(processSummary([tool(1, "execute"), tool(2, "execute"), tool(3, "execute")]), "执行命令 ×3");
 assert.equal(processSummary([tool(1, "execute"), tool(2, "read"), tool(3, "execute")]), "执行命令 ×2、读取文件 ×1");
 assert.equal(processSummary([thought(1)]), "分析思路");

@@ -94,6 +94,15 @@ fn send_error(error: impl Into<String>) {
 /// 事件出口：stdio 子进程写 stdout，进程内运行写 mpsc 通道。
 pub(super) type Emit = Arc<dyn Fn(&Value) + Send + Sync>;
 
+// A Stage may keep one emitter through several native turns/self-healing
+// sinks. IDs must not restart at one with each sink. This sequence is only
+// a process-local presentation key; provider IDs and history stay unchanged.
+fn next_tool_invocation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        .expect("tool presentation sequence exhausted") + 1
+}
+
 fn stdout_emit() -> Emit {
     Arc::new(|value: &Value| send(value))
 }
@@ -332,6 +341,7 @@ fn turn_event_sink_with_permissions<'a>(
     let mut current_text = String::new();
     let mut current_thinking = String::new();
     let mut started_tools = std::collections::HashMap::new();
+    let mut terminal_tools = std::collections::HashSet::new();
     move |event| match event {
         TurnEvent::Steer(message) => emit(&json!({ "type": "steer", "message": message })),
         TurnEvent::ExecutorModel(model) => emit(&json!({"type":"executor_model", "model":model})),
@@ -376,7 +386,11 @@ fn turn_event_sink_with_permissions<'a>(
         }
         TurnEvent::ToolStart { id, name, args } => {
             if name == crate::lyra::scene::TOOL { return; }
-            let item = started_tool_item(&id, &name, &args);
+            let mut item = started_tool_item(&id, &name, &args);
+            // Provider IDs can repeat on later real calls. Only the host
+            // presentation key is unique; the original tool ID stays intact.
+            item["toolInvocation"] = json!(next_tool_invocation());
+            terminal_tools.remove(&id);
             started_tools.insert(id, item.clone());
             emit(&json!({ "type": "item", "item": item }));
         }
@@ -398,10 +412,19 @@ fn turn_event_sink_with_permissions<'a>(
         }
         TurnEvent::ToolEnd { id, outcome } => {
             if outcome["toolName"] == crate::lyra::scene::TOOL { return; }
+            // Seal this invocation before emitting the receipt: late
+            // progress/parallel or repeated end events cannot reopen it.
+            // Keep only IDs, not another copy of large completed payloads.
+            if !terminal_tools.insert(id.clone()) { return; }
             let started = started_tools
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| json!({ "id": id, "type": "mcp_tool_call", "server": "Lyra" }));
+                .remove(&id)
+                .unwrap_or_else(|| {
+                    let mut item = json!({ "id": id, "type": "mcp_tool_call", "server": "Lyra", "toolInvocation": next_tool_invocation() });
+                    if let Some(name) = outcome.get("toolName").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+                        item["tool"] = json!(name);
+                    }
+                    item
+                });
             emit(&json!({ "type": "item", "item": completed_tool_item(&started, &outcome) }));
             if let Some(cwd) = outcome.get("details").and_then(|d| d.get("workingDirectory")).and_then(Value::as_str) {
                 emit(&json!({ "type": "working_directory_changed", "cwd": cwd }));
