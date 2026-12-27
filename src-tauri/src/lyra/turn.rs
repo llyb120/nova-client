@@ -2421,7 +2421,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let meter = interleave.as_ref().filter(|_| !marked && interleaved::supported(s)).map(|p| &p.meter);
             let early_yield = meter.is_some() && calls.len() == 1 && calls[0].1 == "bash" && calls[0].2["detach"] != true
                 && calls[0].2.as_object().is_some_and(|args| args.keys().all(|k| !k.starts_with('_')));
-            let run = run_tools_with_terminal_evidence(s, &calls, &mut speculative, on_event, meter.map(|m| (&searches, m)), !stream_failed);
+            let run = run_tools_with_speculative(s, &calls, &mut speculative, on_event, meter.map(|m| (&searches, m)), !stream_failed);
             let (mut results, pending_confirmation, terminal_proof) = if early_yield {
                 crate::lyra::tools::EARLY_BASH_YIELD.scope((), run).await
             } else { run.await };
@@ -3168,7 +3168,7 @@ async fn run_tools(
     on_event: Sink<'_>,
 ) -> Vec<Value> {
     let mut empty = SpeculativePool::default();
-    run_tools_with_speculative(s, calls, &mut empty, on_event, None).await.0
+    run_test_scheduler(s, calls, &mut empty, on_event, None).await.0
 }
 
 // Shared leaf execution. This function has no scheduling, interpolation or
@@ -3390,7 +3390,7 @@ fn hold_native_terminal_contract(
 }
 
 #[cfg(test)]
-async fn run_tools_with_speculative(
+async fn run_test_scheduler(
     s: &mut Session,
     calls: &[(String, String, Value)],
     speculative: &mut SpeculativePool,
@@ -3398,13 +3398,13 @@ async fn run_tools_with_speculative(
     experiment: Option<(&background::Jobs,&overlap::Meter)>,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>) {
     let (results, paused, _) =
-        run_tools_with_terminal_evidence(s, calls, speculative, on_event, experiment, true).await;
+        run_tools_with_speculative(s, calls, speculative, on_event, experiment, true).await;
     (results, paused)
 }
 
 /// 原生调用按依赖就绪即启动，长任务不阻塞无关短链；完成即上报、按原序入史。
 /// 若命中未确认的高风险操作且策略为 `ConfirmPolicy::McpPause`，安全收口剩余项并返回暂停凭证。
-async fn run_tools_with_terminal_evidence(
+async fn run_tools_with_speculative(
     s: &mut Session,
     calls: &[(String, String, Value)],
     speculative: &mut SpeculativePool,
@@ -4100,6 +4100,7 @@ pub(crate) async fn run_tools_for_tests(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use super::run_tools_with_speculative as run_tools_with_terminal_evidence;
     use crate::lyra::config::ResolvedModel;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
