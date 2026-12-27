@@ -1,4 +1,4 @@
-import { phases, stopped, taskMatter, type ChatLine, type Task } from "./conversation.ts";
+import { phases, stopped, taskMatter, compoundRequestSource, compoundContextLine, hasCompoundRequestBinding, type ChatLine, type Task } from "./conversation.ts";
 import { readClarification } from "./clarification.ts";
 import { publicText, sensitive } from "./privacy.ts";
 
@@ -34,16 +34,32 @@ export async function priorMatterContext(
   const excluded = new Set(tasks.filter(t => !allowed.has(t.id)).flatMap(requestIds));
   const cache = new Map<string, ChatLine | null | undefined>(visible.map(l => [l.id, l]));
   let remaining = 6;
-  async function lookup(id: string) {
+  const ownerOf = (id:string) => recent.find(t => t.request === id || t.priorRequests?.includes(id));
+  const rootTask = original ? ownerOf(original) : undefined;
+  const originalRead = original && rootTask ? compoundRequestSource(rootTask, original)?.root ?? original : original;
+  async function readRow(id:string) {
     if (excluded.has(id)) return;
     if (!cache.has(id)) {
-      const reserveRoot = original && id !== original && !cache.has(original);
+      const reserveRoot = originalRead && id !== originalRead && !cache.has(originalRead);
       if (remaining <= (reserveRoot ? 1 : 0)) return;
       remaining--;
       cache.set(id, await read(id));
     }
     const l = cache.get(id);
-    if (l?.id === id && (!l.task || allowed.has(l.task)) && (!l.topicTask || allowed.has(l.topicTask))) return l;
+    if (l?.id === id) return l;
+  }
+  async function lookup(id: string) {
+    const l = await readRow(id);
+    if (l && !l.topicTasks?.length && (!l.task || allowed.has(l.task)) && (!l.topicTask || allowed.has(l.topicTask))) return l;
+  }
+  async function userRequest(task:Task, request:string) {
+    if (excluded.has(request)) return;
+    const source = compoundRequestSource(task, request);
+    if (!source) return hasCompoundRequestBinding(task,request)?undefined:lookup(request);
+    const root = await readRow(source.root);
+    // An archived worker must still read and verify the original user row,
+    // never use a generated worker prompt or reconstruct a sibling's span.
+    if (root) return compoundContextLine(source, root);
   }
   const seen = new Set<string>();
   const turns: string[] = [];
@@ -57,8 +73,8 @@ export async function priorMatterContext(
   const notes: string[] = [];
   let title = "";
   for (const request of requests) {
-    const task = recent.find(t => t.request === request || t.priorRequests?.includes(request))!;
-    const row = await lookup(request);
+    const task = ownerOf(request)!;
+    const row = await userRequest(task, request);
     if (row?.role !== "user" || row.preference ||
         (row.topicTask && row.topicTask !== task.id) || (row.task && row.task !== task.id)) continue;
     const text = excerpt(row.text, 420);

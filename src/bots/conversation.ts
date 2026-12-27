@@ -1,4 +1,6 @@
 import type { Compound } from "./compound.ts";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { newBrowserUuid as uuid } from "../browserUuid.ts";
 import { matchesAgyModel } from "../agyModel.ts";
 import type { SessionProfile } from "../newSession";
@@ -125,12 +127,23 @@ export type QueuedTaskSpec = {
   sourceId?: string;
   hasImages?: boolean;
 };
+// Host-only, persisted with the actual claimed native input. This is a
+// recipient-specific view of one original human line, not another chat line
+// or a send receipt. Unknown execution never becomes confirmed by this link.
+export type CompoundRequestSource = {
+  root: string; request: string; task: string; matter: string;
+  start: number; end: number; text: string; at?: number; privateContext?: true;
+  rootDigest: string; witness: string;
+};
 export type Task = {
   id: string; title: string; stepTitle?: string; phase: keyof typeof phases; target: WorkTarget; confirmed?: string;
   terminal?: TerminalMenuMode; menuId?: string; sessionName?: string; agyAccountId?: string; attention?: string;
   request: string; after: number; started: number; updatedAt?: number; completedAt?: number; linked: boolean; approval?: boolean;
   /** Earlier human request IDs when several inputs share a work session. */
   priorRequests?: string[];
+  /** Exact, host-claimed spans of composite inputs. Bounded with priorRequests;
+   * never shown in a paired viewer task or used to re-submit work. */
+  compoundSources?: CompoundRequestSource[];
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
   /** This dispatch cannot be uniquely attached to a native user item. */
   unconfirmedInput?: WorkInputBinding;
@@ -400,15 +413,88 @@ export function workMatters(tasks: Task[], context?: MatterActivityContext) {
     .sort((a, b) => matterActivityTime(b, context) - matterActivityTime(a, context));
 }
 
+const sourceDigest = (text:string) => bytesToHex(sha256(new TextEncoder().encode(text)));
+function compoundSourceWitness(s: Omit<CompoundRequestSource,"witness">) {
+  // Detect a changed identity, offset, fragment or original. Local consistency
+  // witness only; not protection against full database rewrites.
+  return sourceDigest(JSON.stringify(["nova-bot-compound-input-v1",s.root,s.request,s.task,s.matter,
+    s.start,s.end,s.text,s.rootDigest,s.at ?? null,s.privateContext===true]));
+}
+/** Called by the host only in the authorized, native-claimed journal edit. */
+export function createCompoundRequestSource(task:Task, request:string, original:ChatLine, start:number, end:number):CompoundRequestSource {
+  const s:Omit<CompoundRequestSource,"witness">={root:original.id,request,task:task.id,matter:taskMatter(task).id,
+    start,end,text:original.text.slice(start,end),at:original.at,rootDigest:sourceDigest(original.text),
+    ...(original.privateContext?{privateContext:true as const}:{})};
+  return {...s,witness:compoundSourceWitness(s)};
+}
+// No inference from titles, the current worker's generated message, or an
+// old root that merely listed several recipients. Only a durable host binding
+// whose child UUID belongs to this task's retained request history qualifies.
+export function hasCompoundRequestBinding(task:Task, request:string) {
+  return Array.isArray(task.compoundSources)&&task.compoundSources.some(s=>s?.request===request);
+}
+export function compoundRequestSource(task: Task, request: string): CompoundRequestSource | undefined {
+  if (task.request !== request && !task.priorRequests?.includes(request)) return;
+  const matches = Array.isArray(task.compoundSources) ? task.compoundSources.filter(s => s?.request === request) : [];
+  const s = matches.length === 1 ? matches[0] : undefined;
+  if (!s || s.task !== task.id || s.matter !== taskMatter(task).id || typeof s.root !== "string" || !s.root || s.root === request ||
+      typeof s.text !== "string" || !s.text.trim() || sensitive(s.text) || publicText(s.text) !== s.text.trim() ||
+      !Number.isSafeInteger(s.start) || !Number.isSafeInteger(s.end) || s.start < 0 || s.end > 12000 ||
+      s.end <= s.start || s.end - s.start !== s.text.length ||
+      typeof s.rootDigest!=="string" || !/^[a-f0-9]{64}$/.test(s.rootDigest) ||
+      typeof s.witness!=="string" || compoundSourceWitness(s)!==s.witness) return;
+  return s;
+}
+
+// Project only from an actual original user row, including for old roots.
+// Never inject the retained copy by itself, even with a valid witness.
+export function compoundContextLine(s: CompoundRequestSource, root?: ChatLine): ChatLine | undefined {
+  if (!root || root.id !== s.root || root.role !== "user" || typeof root.text!=="string" || root.preference || root.attachmentCount ||
+      sensitive(root.text) || compoundSourceWitness(s)!==s.witness || sourceDigest(root.text)!==s.rootDigest ||
+      root.text.slice(s.start,s.end) !== s.text ||
+      (root.topicTasks?.length ? !Array.isArray(root.topicTasks) || !root.topicTasks.includes(s.task) :
+        !!(root.task && root.task !== s.task || root.topicTask && root.topicTask !== s.task))) return;
+  return { id:s.request, role:"user", text:root.text.slice(s.start,s.end), topicTask:s.task, at:s.at,
+    ...(s.privateContext || root.privateContext ? {privateContext:true} : {}) };
+}
+
 // The native conversation does not observe host-side status replies or
 // worker completions. Restore the human thread without replaying other work.
-export function focusContext(bot: Pick<Bot, "tasks" | "lines">, focus: Task, current?: string) {
-  const matterId = taskMatter(focus).id;
-  const steps = bot.tasks.filter(t => taskMatter(t).id === matterId && (!stopped(t.phase) || !!t.supersededBy));
-  const ids = new Set(steps.map(t => t.id));
-  const requests = new Set(steps.map(t => t.request));
-  const turns = bot.lines.filter(l => l.id !== current && l.role === "user" && !l.preference &&
-    (l.topicTask ? ids.has(l.topicTask) : requests.has(l.id)) && !sensitive(l.text));
+function focusScope(bot: Pick<Bot,"tasks"|"lines">, focus:Task, current?:string) {
+  const matterId=taskMatter(focus).id;
+  const steps=bot.tasks.filter(t=>taskMatter(t).id===matterId&&(!stopped(t.phase)||!!t.supersededBy));
+  const ids=new Set(steps.map(t=>t.id));
+  const requests=new Set(steps.flatMap(t=>[t.request,...(t.priorRequests??[])]));
+  const excluded=new Set(bot.tasks.filter(t=>!ids.has(t.id)).flatMap(t=>[t.request,...(t.priorRequests??[])]));
+  const seen=new Set<string>(), compoundRequests=new Set<string>(), sources:CompoundRequestSource[]=[];
+  for(const task of steps)for(const request of [...(task.priorRequests??[]),task.request]){
+    if(hasCompoundRequestBinding(task,request))compoundRequests.add(request);
+    if(seen.has(request)||excluded.has(request)||request===current)continue;
+    seen.add(request);
+    const source=compoundRequestSource(task,request);
+    if(source&&source.root!==current&&!excluded.has(source.root))sources.push(source);
+  }
+  return {matterId,ids,requests,excluded,compoundRequests,sources};
+}
+export function focusContext(bot: Pick<Bot, "tasks" | "lines">, focus: Task, current?: string, readRoots?:ReadonlyMap<string,ChatLine>) {
+  const {matterId,ids,requests,excluded,compoundRequests,sources}=focusScope(bot,focus,current);
+  const byRoot = new Map<string, ChatLine[]>(), archived: ChatLine[] = [];
+  const visible = new Map(bot.lines.map(l => [l.id, l]));
+  for(const source of sources){
+    const original=visible.get(source.root)??readRoots?.get(source.root);
+    const row=compoundContextLine(source,original);
+    if(!row)continue;
+    if(visible.has(source.root))byRoot.set(source.root,[...(byRoot.get(source.root)??[]),row]);
+    else archived.push(row);
+  }
+  // Verified archived roots precede the visible tail; never replay siblings.
+  const turns = archived.sort((a,b) => (a.at ?? 0) - (b.at ?? 0));
+  for (const l of bot.lines) {
+    if (l.id === current) continue;
+    turns.push(...(byRoot.get(l.id) ?? []));
+    if (l.role === "user" && !l.preference && !l.topicTasks?.length && !excluded.has(l.id) && !compoundRequests.has(l.id) &&
+        (l.topicTask ? ids.has(l.topicTask) : requests.has(l.id)) && !sensitive(l.text) && !byRoot.has(l.id)) turns.push(l);
+  }
   const recentRequests = turns.slice(-3).map(l => publicText(l.text).slice(0, 300));
   const lastAnswer = focus.background && focus.phase === "done"
     ? bot.lines.findLast(l => l.role === "assistant" && l.topicTask === focus.id && !l.privateContext &&
@@ -419,6 +505,31 @@ export function focusContext(bot: Pick<Bot, "tasks" | "lines">, focus: Task, cur
     ...(recentRequests.length ? { recentRequests } : {}),
     ...(lastAnswer ? { lastAnswer: publicText(lastAnswer.text).slice(0, 800) } : {}),
   };
+}
+
+/** Fill only missing recent focus slots; at most three distinct exact
+ * archivable roots, with no raw fallback on missing or changed originals. */
+export async function focusContextWithHistory(bot:Pick<Bot,"tasks"|"lines">,focus:Task,current:string|undefined,
+    read:(id:string)=>Promise<ChatLine|null|undefined>) {
+  const base=focusContext(bot,focus,current);
+  let needed=3-(base.recentRequests?.length??0);
+  if(needed<=0)return base;
+  const visible=new Set(bot.lines.map(l=>l.id)), readRoots=new Map<string,ChatLine>();
+  const candidates=new Map<string,CompoundRequestSource[]>();
+  const {sources}=focusScope(bot,focus,current);
+  for(const source of sources.slice().sort((a,b)=>(b.at??0)-(a.at??0))){
+    if(!visible.has(source.root))candidates.set(source.root,[...(candidates.get(source.root)??[]),source]);
+  }
+  for(const [root,scoped] of [...candidates].slice(0,3)){
+    const original=await read(root).catch(()=>undefined);
+    if(!original)continue;
+    const linked=scoped.filter(s=>compoundContextLine(s,original)).length;
+    if(!linked)continue;
+    readRoots.set(root,original);
+    needed-=linked;
+    if(needed<=0)break;
+  }
+  return readRoots.size?focusContext(bot,focus,current,readRoots):base;
 }
 
 export type MatterDigestItem = {

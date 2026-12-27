@@ -96,6 +96,7 @@ jobs:
           test -x "$BOT_STORE_FIXTURE"
           node --test scripts/bot-compound.test.mjs scripts/bot-natural-dispatch.test.mjs
           node scripts/bot-natural-dispatch.ui.test.mjs
+          node scripts/bot-compound-context.ui.test.mjs
       - run: node scripts/workspace-panel.test.mjs
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
