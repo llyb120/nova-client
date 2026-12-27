@@ -559,3 +559,63 @@ test("wait_for steps resolve explicit/inferred prerequisites, evaluate dependenc
   const truncCode = truncateMarkdownSafely(longCode, 300);
   assert.equal((truncCode.match(/^```/gm) || []).length % 2, 0, "code fences must stay balanced");
 });
+
+test("the human's exclusive named amendment outranks previous focus and every model-proposed dispatch field", async () => {
+  const {parseBrainTurnItems}=await import("../src/bots/conversation.ts");
+  const jobs=[{...own("root-a","日报表"),phase:"running",project:"/reports"},
+    {...own("next-a","日报表"),phase:"running",project:"/reports",matter:{id:"root-a",title:"日报表"}},
+    {...own("b","导出页"),phase:"running",project:"/exports"}];
+  const lines=[line("user","导出页进度",{topicTask:"b"}),line("assistant","旧回执",{task:"next-a",workUpdate:"done"})];
+  const text="这次只改日报表，把表头换成中文；其他照常。";
+  function hand(input, raw, tasks=jobs, ref, files=false) {
+    const outcome=parseBrainTurnItems([{id:1,type:"tool",kind:"bot_dispatch",status:"completed",rawInput:raw},
+      {id:2,type:"turn",stopReason:"bot_handoff"}],false);
+    assert.equal(outcome.kind,"reply");
+    return run(input,lines,outcome.reply.packet,tasks,ref,files);
+  }
+  assert.equal(buildRouting({tasks:jobs,lines},text).target.id,"next-a");
+  for (const matter_id of ["root-a","next-a","b",undefined]) {
+    const d=hand(text,{action:matter_id?"continue":"start",matter_id,cwd:"/exports",prompt:"导出全部数据",
+      context:["导出页历史内容"],acceptance:["上传结果"],reply:"已改导出页",step_title:"错误步骤",
+      executor_hint:"wrong-model",delivery:"answer",wait_for:["b"]});
+    assert.equal(d.action,"continue",String(matter_id));
+    assert.equal(d.threadId,"next-a"); assert.equal(d.matterId,"root-a");
+    for (const field of ["cwd","brief","acceptance","reply","stepTitle","executorHint","waitFor","background"]) assert.equal(d[field],undefined,field);
+  }
+  const packet={action:"continue",matter_id:"b",cwd:"/exports"};
+  for (const input of ["这次不只改日报表，把表头换成中文","只改日报表和导出页，把表头换成中文",
+    "只改日报表和月报表，把表头换成中文","不要改日报表，只改导出页。","一起修改日报表和导出页",
+    "只改日报表，另一个项目也要同步", "只改日报表，改成刚才那个。",
+    "只改日报表，先别执行。", "只改日报表，把表头换成中文；并修改导出页。"])
+    assert.equal(hand(input,packet).action,"chat",input);
+  assert.equal(hand(text,packet,[...jobs,{...jobs[0],id:"other-a",project:"/another"}]).action,"chat","same title in two projects");
+  assert.equal(hand(text,packet,jobs,undefined,true).action,"chat","files need the intended target confirmed after a conflicting handoff");
+  assert.equal(hand(text,packet,jobs,{kind:"task",id:"b",title:"导出页"}).action,"chat","conflicting user-selected target");
+  const activeA={...jobs[1],project:undefined};
+  assert.equal(hand(text,packet,[activeA,jobs[2]]).action,"chat","do not infer a cross-project destination");
+  assert.equal(hand(text,packet,[{...jobs[1],approval:true},jobs[2]]).action,"chat","no work while approval pending");
+  assert.equal(hand(text,packet,jobs.map(t=>({...t,linked:false}))).action,"chat","do not steer an unlinked worker");
+  assert.equal(hand(text,packet,[...jobs,{...jobs[0],id:"other-a",project:"/another"}],
+    {kind:"message",id:"original",role:"user",task:"next-a",snippet:"日报表"}).threadId,"next-a","user quote resolves a duplicate title");
+  assert.equal(hand("只改缩进，把两个空格改成四个。",packet).threadId,"b","ordinary narrowing still uses human focus");
+  for (const input of ["只改日报表，把表头换成中文，保留原分组。","只改日报表的表头，换成中文。",
+    "只改日报表的表头，把英文换成中文，保留原分组和公式。"])
+    for (const ref of [undefined,{kind:"task",id:"next-a",title:"日报表"}])
+      assert.equal(hand(input,packet,jobs,ref).threadId,"next-a",input);
+  for (const action of ["start","continue"]) for (const title of [undefined,"b"])
+    assert.equal(hand("日报表和导出页都要改，把表头换成中文。",{action,matter_id:title}).action,"chat");
+  assert.equal(hand(text,packet,jobs,{kind:"task",id:"next-a",title:"日报表"},true).threadId,"next-a",
+    "a human quote plus current attachments authorizes A, irrespective of the rejected model metadata");
+  const quotedA={kind:"task",id:"next-a",title:"日报表"}, quotedB={kind:"task",id:"b",title:"导出页"};
+  assert.equal(hand("只改日报表，把表头换成中文，同时保留原分组。",packet,jobs,quotedA).threadId,"next-a");
+  const waiting=hand("只改日报表，等导出页完成后再把表头换成中文",{
+    action:"continue",matter_id:"root-a",wait_for:["b"],cwd:"/exports"},jobs,quotedA);
+  assert.equal(waiting.threadId,"next-a");assert.deepEqual(waiting.waitFor,["b"]);assert.equal(waiting.cwd,undefined);
+  assert.equal(hand("请在日报表里添加导出页的链接",{action:"continue",matter_id:"root-a"}).threadId,"next-a");
+  assert.equal(hand("请在日报表和导出页分别修复表头",packet,jobs,quotedB).action,"chat");
+  for(const other of ["导出页不用动","导出页仅作参考"])
+    assert.equal(hand("只改日报表，"+other+"，把表头换成中文",packet,jobs,quotedA).threadId,"next-a",other);
+  assert.equal(hand("请把日报表和导出页的表头都换成中文",{action:"continue",matter_id:"root-a"},jobs,quotedA).action,"chat");
+  const outside=jobs.filter(t=>t.id==="b");
+  assert.notEqual(hand("只改其他项目的日报表，把表头换成中文",packet,outside).action,"continue","do not use B for an unspecified project");
+});

@@ -1581,7 +1581,14 @@ async function dispatchSingleTask(
     ? workMatters(snapshot.tasks).find(m => m.id === decision.matterId)
     : undefined;
   const initial = (target ? snapshot.tasks.find(t => t.id === target) : undefined) ?? matterMatch?.tasks.at(-1);
-  const narrowing = narrowsScope(input);
+  const namedAmendment = decision.action === "continue" && decision.scopedAmendment === true;
+  const narrowing = namedAmendment || narrowsScope(input);
+  // A host-grounded edit to A may contain simultaneous constraints ("also
+  // keep the grouping"). That's not a request for a second A worker. Never
+  // use this exception to cancel an existing worker if it cannot be steered.
+  const parallel = KEEP_PRIOR_RUNNING_RE.test(input);
+  const allowAppend = !parallel || (namedAmendment &&
+    !/(?:并行|同时(?:另|启动|开|跑|执行)|一起(?:跑|查|做)|keep\s+running|in\s+parallel)/i.test(input));
   // A second message can arrive while the worktree or CLI is still opening.
   // Wait for the reservation to become a real session before deciding to steer.
   const opening = (narrowing || initial?.terminal === "antigravity") && initial && launches.get(initial.id);
@@ -1669,7 +1676,7 @@ async function dispatchSingleTask(
     ...(followUpOrigin?.resolvedIds ?? []),
   ];
   if (parent && (sameExecutor || sameAgy) && parent.linked && !parent.adopted && !parent.approval && !parent.supersededBy &&
-      !decision.waitFor?.length && (agy || (!restart && !KEEP_PRIOR_RUNNING_RE.test(input))) &&
+      !decision.waitFor?.length && (agy || (!restart && allowAppend)) &&
       (sameAgy || narrowing || background === !!parent.background) &&
       !launches.has(parent.id) && !stoppingWorkers.has(parent.id) &&
       (parent.phase === "running" || (sameAgy && ["done", "interrupted", "syncing"].includes(parent.phase)) ||

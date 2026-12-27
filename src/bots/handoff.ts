@@ -1,5 +1,5 @@
 import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
-import { active, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
+import { active, discussionOnly, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
 import { followUpOnly, narrowsScope, referencedId, type RoutingContext } from "./routing.ts";
 import { matchesOperation, operationPreference } from "./memory.ts";
 
@@ -58,6 +58,105 @@ const normPath = (raw: string) => {
   return /^[a-z]:/i.test(s) ? s.toLowerCase() : s;
 };
 
+const titleKey = (title: string) => title.normalize("NFKC").trim().toLocaleLowerCase();
+const editVerb = /(?:修复|修改|改动|改|更新|调整|编辑|替换|换|处理|重写|删除)/;
+
+// Detect a list of write recipients, not mere co-occurrence. "Add a link
+// to B in A" and "when B completes, update A" both have one destination.
+function jointlyChanges(text: string, route: RoutingContext) {
+  const names = [...new Set(route.matches.map(m => titleKey(m.title)))];
+  if (names.length < 2) return false;
+  let marked = titleKey(text).replaceAll("\u0001", "");
+  for (const name of names.sort((a, b) => b.length - a.length)) marked = marked.replaceAll(name, "\u0001");
+  const group = /\u0001[」”》"\s]*(?:(?:和|及|与|跟|以及|还有|、|,|&|and)[「“《"\s]*\u0001[」”》"\s]*)+/i.exec(marked);
+  if (!group) return false;
+  const before = marked.slice(0, group.index), after = marked.slice(group.index + group[0].length);
+  const predicate = after.split(/[,。;！？?!\n]/, 1)[0].trim();
+  // Commas also open contrast clauses: "only edit A, B is a reference".
+  // A comma alone is never proof of two write targets. A shared field can
+  // sit between an actual list and its predicate ("A and B's headers").
+  const sharedChange = new RegExp("^(?:的.{1,48}?)?(?:都|分别|各自|一起|共同|同时|均)(?:要|需要|得|应当|应该)?"+editVerb.source);
+  return sharedChange.test(predicate) || /^(?:的.{1,48}?)(?:改成|换成|更新为|替换为|改为)/.test(predicate) ||
+    (!group[0].includes(",") && new RegExp(editVerb.source + "(?:一下|这两个|这两项)?\\s*$").test(before));
+}
+
+// A literal exclusive amendment is a human choice, not a model-proposed
+// session ID. Resolve only a positive, single named object with an actual
+// instruction. Ordinary object-less narrowing still uses the existing focus.
+function namedAmendment(
+  input: string, bot: Bot, route: RoutingContext, ref: ReplyTarget | undefined,
+  packet: Record<string, unknown>, hasAttachments: boolean,
+): Decision | undefined {
+  const text = input.normalize("NFKC").trim();
+  const scope = /^(?:(?:请|帮我|这次|现在|先|就)\s*)*((?:不(?:是|要)?|别)?(?:只|仅)(?:要|需要)?(?:修改|改动|改|调整|处理))\s*(.*)$/s.exec(text);
+  const ask = (reply: string): Decision => ({action:"chat", title:"", reply});
+  const asksWhich = () => ask("你想改哪一项？可以直接引用那项工作的消息，其他工作先保持不变。");
+  if (route.matches.length > 1 && !route.named && !standalone.test(text) &&
+      !discussionOnly(text, packet.delivery === "answer") &&
+      (jointlyChanges(text, route) || (!ref && /(?:不要|别)(?:修改|改).+[,，;；].*(?:只|仅)改/.test(text))))
+    return ask("这条消息提到了多项工作，我还没有派发。你想先处理哪一项？");
+  if (!scope) return;
+  if (discussionOnly(input, packet.delivery === "answer")) return;
+  const projectChange = /(?:其他|另(?:外|一个)|别的|切换|跨)\s*(?:的)?(?:项目|仓库|工作区)|(?:^|[\s，,])(?:[a-z]:[\\/]|\/)[^\s]+/i.test(text);
+  const [subject, ...clauses] = scope[2].split(/[，,。;；:：!！\n]+/).map(x => x.trim()).filter(Boolean);
+  const name = subject?.replace(/^[「“《"](.+)[」”》"]$/, "$1").trim().toLocaleLowerCase();
+  if (!route.matches.length) {
+    // An unlinked/reserved worker cannot be borrowed. Conversely "only
+    // change indentation; use four spaces" names no matter, and remains
+    // an ordinary scope correction on the user's current work.
+    const unavailable = bot.tasks.some(t => !t.linked &&
+      taskMatter(t).title.normalize("NFKC").trim().toLocaleLowerCase() === name);
+    if (projectChange || unavailable || (!ref && /^[「“《"]/.test(subject ?? ""))) return asksWhich();
+    return;
+  }
+  const selected = referencedId(ref);
+  const recipients = route.matches.filter(m => name === titleKey(m.title) || name?.startsWith(titleKey(m.title) + "的"));
+  const candidate = recipients.length === 1 ? recipients[0] : selected ? recipients.find(c => c.id === selected) : undefined;
+  const task = candidate?.kind === "task" ? bot.tasks.find(t => t.id === candidate.id && t.linked) : undefined;
+  if (!task || !candidate || /^[不别]/.test(scope[1]) || projectChange ||
+      !task.project || task.approval || task.adopted || task.supersededBy || !["running","done"].includes(task.phase) ||
+      (ref && selected !== task.id && selected !== taskMatter(task).id)) return asksWhich();
+
+  const peers = route.matches.filter(m => titleKey(m.title) !== titleKey(candidate.title));
+  let waitFor: string[] | undefined;
+  if (hasWaitForCompletionIntent(text)) {
+    // Only bind an explicit, uniquely named waiting condition to a real
+    // dependency. A provider's wait_for on its own is never transferred.
+    const dependencyNames = peers.filter(m => clauses.some(c => {
+      const at = titleKey(c).indexOf(titleKey(m.title));
+      if (at < 0) return false;
+      const before = titleKey(c).slice(0, at), after = titleKey(c).slice(at + titleKey(m.title).length);
+      return /(?:等|待|^)[「“《"\s]*$/.test(before) && /^[」”》"\s]*(?:完成|结束|跑完|做完|处理完|修完|测试完|出结果|好了)/.test(after);
+    }));
+    if (dependencyNames.length !== 1 || peers.length !== 1 || dependencyNames[0].kind !== "task" ||
+        !bot.tasks.some(t => t.id === dependencyNames[0].id && t.linked)) return asksWhich();
+    waitFor = [dependencyNames[0].id];
+  } else if (peers.some(m => clauses.some(c => {
+    const clause = titleKey(c), name = titleKey(m.title), at = clause.indexOf(name);
+    if (at < 0) return false;
+    // "参考B"/"保留B" aren't requests to change B. An explicit second edit
+    // ("并修改B" or "B也要改") is outside this single dispatch.
+    const before = clause.slice(0, at), after = clause.slice(at + name.length);
+    return !/(?:不要|别|不必|不)(?:修改|改|动)$/.test(before) &&
+      (new RegExp(editVerb.source + "$").test(before) ||
+       new RegExp("^(?:也|还|同样)(?:要|需|得)?"+editVerb.source).test(after));
+  }))) return asksWhich();
+  // Punctuation separates qualifications as well as actions. Keep every
+  // word of the user's original message; a preservation clause doesn't
+  // introduce a second recipient or require a clarification.
+  const work = [name?.slice(titleKey(candidate.title).length + 1) ?? "", ...clauses].filter(c => c &&
+    !/^(?:其他|其余|其他的|其他事项)(?:照常|不变|不动|继续)(?:即可)?$/.test(c));
+  if (!work.some(c => workWords.test(c) || /(?:换成|替换|移到|加上|删除)/.test(c)) ||
+      work.some(c => /[?？]|(?:改成刚才|之前那个|照旧|同上|照上次|另一个项目|别的项目)/.test(c)))
+    return ask(`「${candidate.title}」具体要改哪一点？我还没有追加工作。`);
+  if (hasAttachments && !selected && packet.matter_id !== task.id && packet.matter_id !== taskMatter(task).id)
+    return ask("附件要发到哪项工作？请引用目标工作并附上文件，我还没有转发。");
+  // Rebuild the handoff even if the proposed ID matches: a correct ID does
+  // not authenticate the proposal's cwd, prompt, dependencies or executor.
+  // The dispatcher inherits this session's native profile/permissions.
+  return { action:"continue", threadId:task.id, matterId:taskMatter(task).id, title:candidate.title, resolved:candidate, scopedAmendment:true, ...(waitFor ? {waitFor} : {}) };
+}
+
 export function resolveHandoff(
   raw: NativeHandoff,
   bot: Bot,
@@ -75,6 +174,8 @@ export function resolveHandoff(
   if (p?.action !== "start" && p?.action !== "continue") {
     return { action:"chat", title:"", reply:"没有收到完整的工作请求，未执行。" };
   }
+  const named = namedAmendment(input, bot, route, ref, p, hasAttachments);
+  if (named) return named;
   const hasDotFields = typeof p.matter_id === "string"
     || typeof p.step_title === "string"
     || typeof p.prompt === "string"
