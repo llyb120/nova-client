@@ -1,3 +1,4 @@
+import type { Compound } from "./compound.ts";
 import { newBrowserUuid as uuid } from "../browserUuid.ts";
 import { matchesAgyModel } from "../agyModel.ts";
 import type { SessionProfile } from "../newSession";
@@ -87,6 +88,8 @@ export type ChatLine = {
   privateContext?: boolean;
   workUpdate?: WorkUpdate;
   topicTask?: string;
+  /** Explicitly multiple recipients: never treat a quote as a single focus. */
+  topicTasks?: string[];
   routeChoices?: { request: string; candidates: RouteChoice[]; hasAttachments?: boolean; stop?: boolean };
 };
 
@@ -191,6 +194,8 @@ export const followUpReasonLabels: Record<MatterFollowUpReason, string> = {
 export type Bot = BotSettings & MemoryBook & {
   id: string; revision: number; lines: ChatLine[]; tasks: Task[];
   selected?: string; pending?: string; context: Packet[];
+  /** Current host-only transaction; child IDs are never taken from model output. */
+  compound?: Compound;
   inbox?: { id: string; text: string; replyTo?: ReplyTarget; needsPayload?: boolean }[];
   // Host-only checkpoint for observing an already submitted turn after reload.
   // Never persist the prompt, uploads, or one-off executor credentials here.
@@ -1230,8 +1235,9 @@ function recordUpdate(task: Task, stage: WorkUpdate, text: string) {
   task.updates = [...(task.updates ?? []).slice(-31), { at: now, stage, text: summary }];
 }
 
-export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string) {
+export function workUpdate(bot: Bot, task: Task, stage: WorkUpdate, text: string, quiet = false) {
   recordUpdate(task, stage, text);
+  if (quiet) return;
   line(bot, "assistant", text, task.id);
   bot.lines[bot.lines.length - 1].workUpdate = stage;
 }

@@ -13,6 +13,7 @@ try {
   await server.listen();
   browser=await chromium.launch({executablePath:process.env.TEST_BROWSER||process.env.CHROMIUM_PATH||(existsSync("/usr/bin/chromium")?"/usr/bin/chromium":undefined)});
   const page=await browser.newPage({viewport:{width:1280,height:840}});
+  page.setDefaultNavigationTimeout(120000);
   await page.route("**/*",r=>new URL(r.request().url()).hostname==="127.0.0.1"?r.continue():r.abort());
   await page.exposeFunction("nativeBotStore",store.run);
   await page.addInitScript(nativeFixture);
@@ -64,7 +65,7 @@ try {
             cwd:"/wrong-project",executor_hint:"wrong-model",step_title:"错误变动",wait_for:[window.wrongMatter]});
         } else if(input.startsWith("只改日报表")){
           call("bot_dispatch",{action:"continue",matter_id:window.correctMatter,cwd:"/wrong-project"});
-        } else if(input==="日报表和导出页都要改，把表头换成中文。" || input==="请在日报表和导出页分别修复表头" || input==="请把日报表和导出页的表头都换成中文"){
+        } else if(input==="日报表和导出页都要改，把表头换成中文。" || input==="请在日报表和导出页分别修复表头" || input==="请把日报表和导出页的表头都换成中文" || input.startsWith("日报表：")){
           call("bot_dispatch",{action:"continue",matter_id:window.wrongMatter});
         } else if(input==="查一下文件同步完了没有") {
           call("bot_dispatch",{action:"start",title:"查看文件同步状态",delivery:"answer"});
@@ -396,9 +397,10 @@ try {
       await rt.send(id,text,undefined,crypto.randomUUID(),[],{kind:"task",id:a,title:"日报表"});
     }
     const split=window.calls.length;
-    await rt.send(id,"日报表和导出页都要改，把表头换成中文。");
-    await rt.send(id,"请在日报表和导出页分别修复表头",undefined,crypto.randomUUID(),[],{kind:"task",id:b,title:"导出页"});
-    await rt.send(id,"请把日报表和导出页的表头都换成中文",undefined,crypto.randomUUID(),[],{kind:"task",id:a,title:"日报表"});
+    // Preserve the fail-closed path for ambiguous *distribution* of an attachment.
+    for(const plural of ["日报表和导出页都要改，把表头换成中文。","请在日报表和导出页分别修复表头","请把日报表和导出页的表头都换成中文"]){
+      await rt.send(id,plural,undefined,crypto.randomUUID(),[{data:"AA==",mimeType:"image/png"}]);
+    }
     const until=window.calls.length,tail=bot().lines.at(-1)?.text;
     await rt.send(id,"只改日报表，等导出页完成后再把表头换成中文",undefined,crypto.randomUUID(),[],{kind:"task",id:a,title:"日报表"});
     const deferred=bot().tasks.at(-1);
@@ -409,9 +411,285 @@ try {
   },{id:amendment.id,a:a.id,b:b.id});
   assert.deepEqual(reviewerCases.writes.map(c=>c.threadId),reviewerCases.texts.map(()=>a.id),reviewerCases.tail);
   for(let i=0;i<reviewerCases.texts.length;i++)assert.ok(reviewerCases.writes[i].text.includes(reviewerCases.texts[i]));
-  assert.deepEqual(reviewerCases.after,[]);assert.match(reviewerCases.tail,/多项工作.*没有派发/);
+  assert.deepEqual(reviewerCases.after,[]);assert.match(reviewerCases.tail,/多项工作.*暂未派发/);
   assert.equal(reviewerCases.turns,8);assert.deepEqual(reviewerCases.queued,{parent:a.id,phase:"queued",deps:[b.id]});
   console.log("PASS named amendment: wrong matter corrected, only intended session steered, remote replay deduped");
+  const compound=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const bot=()=>rt.bots().find(x=>x.id===id);
+    await rt.createBot("两项分派",id);rt.select(id);
+    const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+    await rt.send(id,"持续运行日报表",{...settings,cwd:"/synthetic",model:"test/worker"},a);
+    await rt.send(id,"持续运行导出页",{...settings,cwd:"/wrong-project",model:"test/manual"},b);
+    const original=crypto.randomUUID(),text="日报表：把表头换成中文；导出页：修复按钮对齐。";
+    const from=window.calls.length,before=window.intentPrompts.length;
+    window.wrongMatter=b;
+    const msg={kind:"send",id,revision:bot().revision,request:original,text,images:[]};
+    await window.viewerBotAction(msg);
+    for(let i=0;i<600 && bot().pending;i++)await new Promise(r=>setTimeout(r,20));
+    const replay=await window.viewerBotAction(msg);
+    const calls=window.calls.slice(from);
+    return {a,b,replay,turns:window.intentPrompts.length-before,claims:calls.filter(c=>c.cmd==="claim_bot_input"),
+      workers:calls.filter(c=>c.cmd==="send_prompt" && [a,b].includes(c.threadId)),lines:bot().lines.slice(-2),jobs:bot().tasks.map(t=>({id:t.id,project:t.project,model:t.target.model}))};
+  });
+  assert.equal(compound.replay,true);assert.equal(compound.turns,1);
+  assert.deepEqual(compound.workers.map(c=>[c.threadId,c.text]),[[compound.a,"补充要求\n把表头换成中文"],[compound.b,"补充要求\n修复按钮对齐"]],JSON.stringify(compound.lines));
+  assert.equal(new Set(compound.claims.map(c=>c.requestId)).size,2);
+  assert.deepEqual(compound.jobs.map(j=>[j.id,j.project,j.model]),[[compound.a,"/synthetic","test/worker"],[compound.b,"/wrong-project","test/manual"]]);
+  assert.match(compound.lines.at(-1).text,/日报表.*已追加.*导出页.*已追加/);
+  console.log("PASS compound: one original chat line and one brain handoff; exactly one scoped amendment to each of two original workers, separate native request IDs, mobile replay does not re-send");
+  const heldScope=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const bot=()=>rt.bots().find(x=>x.id===id),api=window.__TAURI_INTERNALS__;
+    await rt.createBot("逐事项授权",id);rt.select(id);
+    const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+    await rt.send(id,"持续运行日报表",{...settings,cwd:"/synthetic",model:"test/worker"},a);
+    await rt.send(id,"持续运行导出页",{...settings,cwd:"/wrong-project",model:"test/manual"},b);
+    window.wrongMatter=b;
+    const base=api.invoke,journals=[];
+    api.invoke=async(cmd,args={})=>{
+      if(cmd==="personal_bot_store" && args.op?.kind==="commit" && args.op.body?.compound)
+        journals.push(structuredClone(args.op.body.compound));
+      return base(cmd,args);
+    };
+    const first={kind:"send",id,revision:bot().revision,request:crypto.randomUUID(),
+      text:"日报表：修改按钮；导出页：暂缓修复，不要现在修改。",images:[]};
+    const begin=window.calls.length,turns=window.intentPrompts.length;
+    await window.viewerBotAction(first);
+    for(let i=0;i<600&&bot().pending;i++)await new Promise(r=>setTimeout(r,20));
+    await window.viewerBotAction(first);
+    const result=(await window.nativeBotStore({kind:"read",id})).bot;
+    const middle=window.calls.length,turnMid=window.intentPrompts.length;
+    const firstJournal=journals.find(x=>x.request===first.request);
+    for(let i=0;i<600&&bot().tasks.find(t=>t.id===a)?.phase!=="done";i++)await new Promise(r=>setTimeout(r,20));
+    const second={kind:"send",id,revision:bot().revision,request:crypto.randomUUID(),
+      text:"日报表：修改按钮，不要覆盖原分组；导出页：修复表头，参考日报表。",images:[]};
+    await window.viewerBotAction(second);
+    for(let i=0;i<600&&bot().pending;i++)await new Promise(r=>setTimeout(r,20));
+    const secondResult=(await window.nativeBotStore({kind:"read",id})).bot;
+    api.invoke=base;
+    return {a,b,first,firstJournal,turns1:turnMid-turns,turns2:window.intentPrompts.length-turnMid,
+      firstClaims:window.calls.slice(begin,middle).filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId),
+      firstWrites:window.calls.slice(begin,middle).filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)).map(c=>[c.threadId,c.text]),
+      firstTail:result.lines.findLast(l=>l.topicTasks?.length&&l.role==="assistant")?.text,firstBRequest:result.tasks.find(t=>t.id===b).request,
+      secondWrites:window.calls.slice(middle).filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)).map(c=>[c.threadId,c.text]),
+      secondTail:secondResult.lines.findLast(l=>l.topicTasks?.length&&l.role==="assistant")?.text};
+  });
+  assert.deepEqual(heldScope.firstWrites,[[heldScope.a,"补充要求\n修改按钮"]],JSON.stringify(heldScope));
+  assert.deepEqual(heldScope.firstClaims,[heldScope.a]);assert.equal(heldScope.firstBRequest,heldScope.b);assert.equal(heldScope.turns1,1);
+  assert.deepEqual(heldScope.firstJournal.children.map(c=>[c.disposition,c.when,c.state]),[["execute-now","now","ready"],["defer","later","held"]]);
+  assert.equal(heldScope.firstJournal.children[1].request,undefined);assert.match(heldScope.firstTail,/日报表.*已追加.*导出页.*暂缓.*未派发/);
+  assert.deepEqual(heldScope.secondWrites,[[heldScope.a,"补充要求\n修改按钮，不要覆盖原分组"],[heldScope.b,"补充要求\n修复表头，参考日报表"]],JSON.stringify(heldScope));
+  assert.equal(heldScope.turns2,1);assert.match(heldScope.secondTail,/日报表.*已追加.*导出页.*已追加/);
+  console.log("PASS explicit per-recipient deferral: journal has no native UUID for held B, only A sent, no repeated send; new positive B authorization and local constraints remain intact");
+  const closedAuthorization=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const bot=()=>rt.bots().find(x=>x.id===id);
+    await rt.createBot("整项授权边界",id);rt.select(id);
+    const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+    await rt.send(id,"持续运行日报表",{...settings,cwd:"/synthetic",model:"test/worker"},a);
+    await rt.send(id,"持续运行导出页",{...settings,cwd:"/wrong-project",model:"test/manual"},b);
+    window.wrongMatter=b;
+    const api=window.__TAURI_INTERNALS__,base=api.invoke,journals=[];
+    api.invoke=async(cmd,args={})=>{
+      if(cmd==="personal_bot_store"&&args.op?.kind==="commit"&&args.op.body?.compound)
+        journals.push(structuredClone(args.op.body.compound));
+      return base(cmd,args);
+    };
+    const run=async(text)=>{
+      const from=window.calls.length,turns=window.intentPrompts.length;
+      const msg={kind:"send",id,revision:bot().revision,request:crypto.randomUUID(),text,images:[]};
+      await window.viewerBotAction(msg);
+      for(let i=0;i<600&&bot().pending;i++)await new Promise(r=>setTimeout(r,20));
+      await window.viewerBotAction(msg);
+      const saved=(await window.nativeBotStore({kind:"read",id})).bot,rows=window.calls.slice(from);
+      const journal=journals.find(j=>j.request===msg.request);
+      const result={text,turns:window.intentPrompts.length-turns,journal:journal?.children.map(c=>[c.target,c.disposition,c.when,c.state,c.request??null]),
+        claims:rows.filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId),
+        sends:rows.filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)).map(c=>[c.threadId,c.text]),
+        tail:saved.lines.findLast(l=>l.role==="assistant"&&l.topicTasks?.length&&journal?.children.every(c=>l.topicTasks.includes(c.target)))?.text??saved.lines.at(-1).text};
+      for(let i=0;i<600&&result.claims.includes(a)&&bot().tasks.find(t=>t.id===a)?.phase!=="done";i++)await new Promise(r=>setTimeout(r,20));
+      return result;
+    };
+    const results=[];
+    results.push(await run("日报表：修改标题；导出页：修复按钮，等我确认。"));
+    results.push(await run("日报表：修改标题；导出页：修复按钮，但先不要实际动手。"));
+    results.push(await run("日报表：修改标题；导出页：修复按钮，之后还有些事情要说明。"));
+    results.push(await run("日报表：修改标题；导出页：修复按钮等我发消息。"));
+    results.push(await run("日报表：修改标题；导出页：修复按钮先不要实际动手。"));
+    results.push(await run("日报表：修改标题不要覆盖原分组；导出页：修复按钮，不要提交。"));
+    for(let i=0;i<600&&bot().tasks.find(t=>t.id===b)?.phase!=="done";i++)await new Promise(r=>setTimeout(r,20));
+    // Unlinked B can be explicitly left untouched but must not be borrowed
+    // or turned into a second worker by a model's stale matter_id.
+    const {lines,...body}=(await window.nativeBotStore({kind:"read",id})).bot,expected=body.revision++;
+    body.tasks.find(t=>t.id===b).linked=false;
+    await window.nativeBotStore({kind:"commit",id,expected,body,wake:true,changes:[],append:[]});
+    rt.select(id);
+    for(let i=0;i<300&&bot().tasks.find(t=>t.id===b)?.linked;i++)await new Promise(r=>setTimeout(r,20));
+    if(bot().tasks.find(t=>t.id===b)?.linked)throw Error("unlinked fixture did not rehydrate");
+    results.push(await run("日报表：修改标题；导出页：修复按钮，待我授权。"));
+    results.push(await run("日报表：修改标题；导出页：修复按钮。"));
+    api.invoke=base;
+    return {a,b,results};
+  });
+  for(const [index,disposition,when,stateText] of [[0,"defer","condition",/条件.*未派发/],[1,"defer","later",/暂缓.*未派发/],
+      [2,"clarify","unspecified",/需明确.*未派发/],[3,"defer","condition",/条件.*未派发/],
+      [4,"defer","later",/暂缓.*未派发/],[6,"defer","condition",/条件.*未派发/]]){
+    const result=closedAuthorization.results[index];
+    assert.equal(result.turns,1);assert.deepEqual(result.claims,[closedAuthorization.a],JSON.stringify(result));
+    assert.deepEqual(result.sends,[[closedAuthorization.a,"补充要求\n修改标题"]]);
+    assert.deepEqual(result.journal[1],[closedAuthorization.b,disposition,when,"held",null]);assert.match(result.tail,stateText);
+  }
+  const approved=closedAuthorization.results[5];
+  assert.deepEqual(approved.claims,[closedAuthorization.a,closedAuthorization.b]);assert.equal(approved.turns,1);
+  assert.deepEqual(approved.sends,[[closedAuthorization.a,"补充要求\n修改标题不要覆盖原分组"],[closedAuthorization.b,"补充要求\n修复按钮，不要提交"]]);
+  assert.match(approved.tail,/日报表.*已追加.*导出页.*已追加/);
+  const noBorrow=closedAuthorization.results[7];assert.deepEqual(noBorrow.claims,[]);assert.deepEqual(noBorrow.sends,[]);
+  assert.equal(noBorrow.journal,undefined);assert.equal(noBorrow.turns,1);assert.match(noBorrow.tail,/暂未派发/);
+  console.log("PASS closed recipient authority: approval wait, generic do-not-act, unknown tail and held unlinked B have zero native UUID/claim/send; explicit A remains isolated; named field and stage prohibitions remain valid constraints");
+  // Crash with A's accepted native receipt stored and B explicitly held.
+  // Reload may complete the acknowledgement, not resurrect B's authority.
+  const heldCrash=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID();
+    const bot=()=>rt.bots().find(x=>x.id===id);
+    await rt.createBot("延期授权恢复",id);rt.select(id);
+    const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+    await rt.send(id,"持续运行日报表",{...settings,cwd:"/synthetic",model:"test/worker"},a);
+    await rt.send(id,"持续运行导出页",{...settings,cwd:"/wrong-project",model:"test/manual"},b);
+    window.wrongMatter=b;
+    const api=window.__TAURI_INTERNALS__,base=api.invoke,from=window.calls.length;
+    api.invoke=async(cmd,args={})=>{
+      const data=await base(cmd,args);
+      const plan=args?.op?.body?.compound;
+      if(cmd==="personal_bot_store"&&args.op?.kind==="commit"&&plan?.request===request&&plan.children[0].state==="submitted"&&plan.children[1].state==="held") {
+        window.heldCompoundHit=true;await new Promise(()=>{});
+      }
+      return data;
+    };
+    const msg={kind:"send",id,revision:bot().revision,request,text:"日报表：修改按钮；导出页：等日报表完成后再修复。",images:[]};
+    await window.viewerBotAction(msg);
+    for(let i=0;i<600&&!window.heldCompoundHit;i++)await new Promise(r=>setTimeout(r,20));
+    return {id,a,b,msg,hit:!!window.heldCompoundHit,claims:window.calls.slice(from).filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId)};
+  });
+  assert.equal(heldCrash.hit,true);assert.deepEqual(heldCrash.claims,[heldCrash.a]);
+  await page.reload({waitUntil:"domcontentloaded"});await installBrain();
+  const afterHeldCrash=await page.evaluate(async previous=>{
+    // An async predicate passed to waitForFunction can return a truthy
+    // Promise before the host listener is actually installed. Await each
+    // observation in this renderer, then send the duplicate exactly once.
+    const rt=await import("/src/bots/runtime.ts");
+    let ready=false;
+    for(let i=0;i<600&&!ready;i++){
+      const bot=rt.bots().find(x=>x.id===previous.id);
+      if(bot&&!bot.pending&&bot.lines.some(l=>l.role==="assistant"&&l.topicTasks?.length)){
+        try{
+          const view=await Promise.race([window.viewerBotAction({kind:"read",id:previous.id}),new Promise(resolve=>setTimeout(()=>resolve(null),1000))]);
+          ready=view?.bot?.id===previous.id;
+        }catch{}
+      }
+      if(!ready)await new Promise(r=>setTimeout(r,100));
+    }
+    if(!ready)throw Error("restored journal/relay did not become ready");
+    const ack=await window.viewerBotAction(previous.msg);
+    const stored=(await window.nativeBotStore({kind:"read",id:previous.id})).bot;
+    return {ack,turns:window.intentPrompts.length,claims:window.calls.filter(c=>c.cmd==="claim_bot_input"&&c.botId===previous.id),
+      sends:window.calls.filter(c=>c.cmd==="send_prompt"&&[previous.a,previous.b].includes(c.threadId)),bRequest:stored.tasks.find(t=>t.id===previous.b).request,
+      tail:stored.lines.findLast(l=>l.role==="assistant"&&l.topicTasks?.length)?.text};
+  },heldCrash);
+  assert.equal(afterHeldCrash.ack,true);assert.equal(afterHeldCrash.turns,0);assert.deepEqual(afterHeldCrash.claims,[]);assert.deepEqual(afterHeldCrash.sends,[]);
+  assert.equal(afterHeldCrash.bRequest,heldCrash.b);assert.match(afterHeldCrash.tail,/日报表.*已追加.*导出页.*条件.*未派发/);
+  console.log("PASS accepted A and held conditional B survive renderer restart without any new native claims, sends, or model requests");
+  const nativeBusy=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),queue=await import("/src/promptQueue.ts");
+    const id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID(), bot=()=>rt.bots().find(x=>x.id===id);
+    await rt.createBot("原生队列边界",id);rt.select(id);
+    const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+    await rt.send(id,"持续运行日报表",{...settings,cwd:"/synthetic",model:"test/worker"},a);
+    await rt.send(id,"持续运行导出页",{...settings,cwd:"/wrong-project",model:"test/manual"},b);
+    // Simulate an existing owned native session whose executor cannot
+    // directly steer a busy turn. The actual Bot storage is not mocked.
+    const {lines,...body}=(await window.nativeBotStore({kind:"read",id})).bot;
+    const expected=body.revision++;
+    body.tasks.find(t=>t.id===b).target.agentKind="codex";
+    await window.nativeBotStore({kind:"commit",id,expected,body,wake:true,changes:[],append:[]});
+    const api=window.__TAURI_INTERNALS__,base=api.invoke,queueWrites=[];
+    api.invoke=async(cmd,args={})=>{
+      if(cmd==="set_prompt_queue_pending" && args.threadId===b)queueWrites.push(args.pending);
+      const data=await base(cmd,args);
+      if(cmd==="bot_work_status" && args.threadId===b && data)return {...data,target:{...data.target,agentKind:"codex"}};
+      return data;
+    };
+    rt.select(id);
+    for(let i=0;i<300&&bot().tasks.find(t=>t.id===b)?.target.agentKind!=="codex";i++)await new Promise(r=>setTimeout(r,20));
+    if(bot().tasks.find(t=>t.id===b)?.target.agentKind!=="codex")throw Error("native status fixture did not rehydrate");
+    const from=window.calls.length,before=window.intentPrompts.length;
+    window.wrongMatter=b;
+    const msg={kind:"send",id,revision:bot().revision,request,text:"日报表：把表头换成中文；导出页：修复按钮对齐。",images:[]};
+    await window.viewerBotAction(msg);
+    for(let i=0;i<600&&bot().pending;i++)await new Promise(r=>setTimeout(r,20));
+    await window.viewerBotAction(msg);
+    const persisted=(await window.nativeBotStore({kind:"read",id})).bot,calls=window.calls.slice(from);
+    api.invoke=base;
+    return {id,a,b,msg,turns:window.intentPrompts.length-before,queueWrites,queue:queue.queuedPrompts().filter(p=>p.threadId===b),
+      claims:calls.filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId),workers:calls.filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)).map(c=>c.threadId),
+      pending:persisted.pending,tail:persisted.lines.at(-1).text,followUps:persisted.followUps??[],bRequest:persisted.tasks.find(t=>t.id===b).request};
+  });
+  assert.deepEqual(nativeBusy.claims,[nativeBusy.a],JSON.stringify(nativeBusy));
+  assert.deepEqual(nativeBusy.workers,[nativeBusy.a]);assert.equal(nativeBusy.turns,1);
+  assert.deepEqual(nativeBusy.queueWrites,[]);assert.deepEqual(nativeBusy.queue,[]);
+  assert.equal(nativeBusy.pending,undefined);assert.equal(nativeBusy.bRequest,nativeBusy.b);
+  assert.deepEqual(nativeBusy.followUps,[]);
+  assert.match(nativeBusy.tail,/日报表.*已追加.*导出页.*本次未追加/);
+  console.log("PASS busy non-steerable native worker does not reserve a request or enter a volatile renderer queue; only A is submitted, no whole-message retry");
+  // Crash *after* A's accepted child receipt is committed but before B has
+  // been reserved. The next renderer must drive B from SQLite, not the model.
+  const crash=await page.evaluate(async()=>{
+    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID();
+    const bot=()=>rt.bots().find(x=>x.id===id);
+    await rt.createBot("分派恢复",id);rt.select(id);
+    const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
+    await rt.send(id,"持续运行日报表",{...settings,cwd:"/synthetic",model:"test/worker"},a);
+    await rt.send(id,"持续运行导出页",{...settings,cwd:"/wrong-project",model:"test/manual"},b);
+    const base=window.__TAURI_INTERNALS__.invoke,from=window.calls.length,turns=window.intentPrompts.length;
+    window.__TAURI_INTERNALS__.invoke=async(cmd,args)=>{
+      const data=await base(cmd,args);
+      const plan=args?.op?.body?.compound;
+      if(cmd==="personal_bot_store" && args.op?.kind==="commit" && plan?.request===request && plan.children[0].state==="submitted" && plan.children[1].state==="ready"){
+        window.durableCompoundHit=true;await new Promise(()=>{});
+      }
+      return data;
+    };
+    const msg={kind:"send",id,revision:bot().revision,request,text:"日报表：把表头换成中文；导出页：修复按钮对齐。",images:[]};
+    await window.viewerBotAction(msg);
+    for(let i=0;i<600 && !window.durableCompoundHit;i++)await new Promise(r=>setTimeout(r,20));
+    return {id,a,b,msg,hit:!!window.durableCompoundHit,writes:window.calls.slice(from).filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)),turns:window.intentPrompts.length-turns};
+  });
+  assert.equal(crash.hit,true);assert.deepEqual(crash.writes.map(c=>c.threadId),[crash.a]);assert.equal(crash.turns,1);
+  await page.reload({waitUntil:"domcontentloaded"});await installBrain();
+  await page.waitForFunction(({id})=>window.calls.some(c=>c.cmd==="claim_bot_input"&&c.botId===id),{id:crash.id},{timeout:45000});
+  const restoredBatch=await page.evaluate(async({id,a,b,msg})=>{
+    const rt=await import("/src/bots/runtime.ts"),bot=()=>rt.bots().find(x=>x.id===id);
+    for(let i=0;i<600&&(!bot()||bot().pending);i++)await new Promise(r=>setTimeout(r,20));
+    await window.viewerBotAction(msg);
+    return {turns:window.intentPrompts.length,workers:window.calls.filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)),
+      claims:window.calls.filter(c=>c.cmd==="claim_bot_input"&&c.botId===id),tail:bot().lines.at(-1).text};
+  },crash);
+  assert.equal(restoredBatch.turns,0);assert.deepEqual(restoredBatch.workers.map(c=>[c.threadId,c.text]),[[crash.b,"补充要求\n修复按钮对齐"]]);
+  assert.deepEqual(restoredBatch.claims.map(c=>c.threadId),[crash.b]);assert.match(restoredBatch.tail,/日报表.*已追加.*导出页.*已追加/);
+  console.log("PASS real renderer restart after A's committed receipt before B: only B sent, original mobile ID deduped, zero model re-requests");
+  const noVolatileReplay=await page.evaluate(async previous=>{
+    const rt=await import("/src/bots/runtime.ts");
+    rt.select(previous.id);
+    for(let i=0;i<300&&!rt.bots().some(b=>b.id===previous.id);i++)await new Promise(r=>setTimeout(r,20));
+    const ack=await window.viewerBotAction(previous.msg);
+    const stored=(await window.nativeBotStore({kind:"read",id:previous.id})).bot;
+    return {ack,turns:window.intentPrompts.length,claims:window.calls.filter(c=>c.cmd==="claim_bot_input"&&c.botId===previous.id),
+      writes:window.calls.filter(c=>c.cmd==="send_prompt"&&[previous.a,previous.b].includes(c.threadId)),
+      bRequest:stored.tasks.find(t=>t.id===previous.b).request,roots:stored.lines.filter(l=>l.id===previous.msg.request).length};
+  },nativeBusy);
+  assert.equal(noVolatileReplay.ack,true);assert.equal(noVolatileReplay.turns,0);assert.equal(noVolatileReplay.roots,1);
+  assert.deepEqual(noVolatileReplay.claims,[]);assert.deepEqual(noVolatileReplay.writes,[]);assert.equal(noVolatileReplay.bRequest,nativeBusy.b);
+  console.log("PASS replay after renderer restart preserves reported busy child failure; no uncommitted queue or repeated send");
   const git=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
     await rt.createBot("事项进度",id);

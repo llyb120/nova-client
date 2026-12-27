@@ -1,3 +1,4 @@
+import { planCompound, recipientIntent, createJournal, boundChild, reserveChild, settleChild, recoverChildren, type DraftChild } from "./compound";
 import { answerDiscussion, checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
 import { isDirectStop, stopIntent } from "./stopIntent";
 import { forbidsDelegation } from "./quickTurn";
@@ -354,6 +355,7 @@ function edit(id:string,change:(b:Bot)=>void|false,create?:Bot,remove=false) {
     prepareBook(b);
     const changed = change(b);
     if (b.pendingTurn && b.pendingTurn.request !== b.pending) delete b.pendingTurn;
+    if (b.compound && b.pending !== b.compound.request) delete b.compound;
     return changed;
   }, create, remove);
 }
@@ -579,7 +581,7 @@ function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null
   }
   const line = reply.kind === "message" && (bot.lines.find(l => l.id === reply.id) ?? (historical?.id===reply.id ? historical : null));
   if (line) {
-    return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
+    return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" && !line.topicTasks?.length ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
   }
   const tracked = reply.kind === "message" ? bot.followUps?.find(f => f.request === reply.id) : undefined;
   if (tracked) {
@@ -1253,12 +1255,16 @@ function findReferencedFollowUp(
 }
 
 function recordUnresolvedAppeal(
-  bot: Pick<Bot, "followUps" | "lines" | "tasks">,
+  bot: Pick<Bot, "followUps" | "lines" | "tasks" | "compound">,
   requestId: string,
   reason: "failed" | "stopped",
   fallbackText?: string,
   fallbackAt?: number,
 ) {
+  if (bot.compound?.request===requestId && bot.compound.children.some(c=>["sending","submitted","unknown"].includes(c.state))) {
+    clearFollowUps(bot,[requestId]);
+    return;
+  }
   if (bot.tasks.some(t => t.request === requestId || t.priorRequests?.includes(requestId))) return;
   const entry = bot.lines.find(l => l.id === requestId && l.role === "user");
   if (entry?.preference) return;
@@ -1393,6 +1399,11 @@ async function stopOwnedWork(id: string, request: string, target: Task) {
   return true;
 }
 
+// A running non-Lyra worker accepts work via the renderer-only queue. A
+// compound child cannot be acknowledged or reserve its native UUID against
+// that queue: after restart the requested work could disappear permanently.
+class CompoundBusy extends Error {}
+
 // A task ID is the native session ID. Subsequent inputs get their own
 // durable request IDs and cursors, not another session or another spinner.
 async function appendWork(
@@ -1400,6 +1411,7 @@ async function appendWork(
   stepTitle: string | undefined, checkStopped: () => void, intendedCwd?: string,
   agy?: { model: string; only: boolean },
   resolvedFollowUpIds: readonly (string | undefined)[] = [],
+  compoundRoot?: string,
 ) {
   const threadId = parent.id;
   const live = await status(id, threadId, parent.after);
@@ -1408,12 +1420,14 @@ async function appendWork(
       (live.target.model !== parent.target.model && parent.terminal !== "antigravity") || live.target.agentKind !== parent.target.agentKind ||
       (live.terminal ?? undefined) !== parent.terminal) return false;
   // A correction in chat does not guarantee the worker actually moved.
-  if (parent.projectReview && (!live.cwd || normPath(live.cwd) !== normPath(intendedCwd))) return false;
+  if ((parent.projectReview || compoundRoot) && (!live.cwd || normPath(live.cwd) !== normPath(intendedCwd))) return false;
+  if (compoundRoot && ((live.reasoningEffort ?? "") !== (parent.target.reasoningEffort ?? "") || live.terminal || parent.terminal)) return false;
   if (live.report && live.report.id > parent.after) {
     await reconcile(id, parent);
     throw Error("原会话状态已变化，请查看最新结果后再补充。");
   }
   if (!live.running && !live.cursor) return false;
+  if (compoundRoot && live.running && parent.target.agentKind !== "lyra") throw new CompoundBusy();
   if (live.attention || state.permissions.some(p => p.threadId === threadId)) {
     throw Error("请先在原工作会话处理待确认项。");
   }
@@ -1458,7 +1472,7 @@ async function appendWork(
   const saved = await edit(id, bot => {
     checkStopped();
     const task = bot.tasks.find(t => t.id === threadId);
-    if (bot.pending !== request || !task || task.request !== parent.request ||
+    if (bot.pending !== (compoundRoot ?? request) || (compoundRoot && !bot.compound?.children.some(c=>c.request===request && c.state==="sending")) || !task || task.request !== parent.request ||
         task.after !== parent.after || task.phase !== parent.phase || task.supersededBy) return false;
     const previous = [...(task.priorRequests ?? []), task.request];
     task.priorRequests = previous.length > 5 ? [previous[0], ...previous.slice(-4)] : previous;
@@ -1483,8 +1497,7 @@ async function appendWork(
     delete task.question;
     delete task.questionSkipped;
     delete task.followUpDismissed;
-    delete bot.pending;
-    delete bot.pendingExecutor;
+    if (!compoundRoot) { delete bot.pending; delete bot.pendingExecutor; }
     clearFollowUps(bot, [request, ...resolvedFollowUpIds]);
     bot.selected = threadId;
     const entry = bot.lines.find(l => l.id === request && l.role === "user");
@@ -1501,6 +1514,10 @@ async function appendWork(
           && !hasAutoSendTerminalDraft(threadId) && !isTerminalPromptPendingStart(threadId)) {
         await dispatchTerminalQueuedPrompt(item, true);
       }
+    } else if (compoundRoot) {
+      // This branch never touches the renderer queue, even if native state
+      // changes after preflight. An ambiguous send is not replayed.
+      await api.sendPrompt(threadId, text, images);
     } else if (live.running && parent.target.agentKind !== "lyra") {
       enqueuePrompt(threadId, text, images, request);
     } else {
@@ -1532,8 +1549,9 @@ async function appendWork(
       const index = bot.tasks.findIndex(t => t.id === threadId && t.request === request);
       if (index < 0) return false;
       bot.tasks[index] = parent;
-      line(bot, "assistant", "未能确认补充已送达，请核对原工作会话。" + excerpt(String(error), 120), threadId);
+      if (!compoundRoot) line(bot, "assistant", "未能确认补充已送达，请核对原工作会话。" + excerpt(String(error), 120), threadId);
     });
+    if (compoundRoot) throw error;
     return true;
   }
   await edit(id, bot => {
@@ -1548,10 +1566,88 @@ async function appendWork(
     const target = change ? "「" + change + "」" : "补充要求";
     const message = agy ? (pending ? "已在原会话排队，切换到 " + agy.model + " 后继续。" : "已用 " + agy.model + " 在原会话继续。")
       : target + (pending ? "已在原工作会话排队。" : "已追加到原工作会话。");
-    workUpdate(bot, task, "dispatch", message);
+    workUpdate(bot, task, "dispatch", message, !!compoundRoot);
     bot.context.push({ role: "assistant", content: JSON.stringify({ action: "continue", matterId: taskMatter(task).id, stepTitle: task.stepTitle }) });
   });
   return true;
+}
+
+// One root human line, one stable native UUID per recipient. Register the
+// whole plan before any worker is contacted. Only untouched children may be
+// claimed after restart. Sending without a receipt is an unknown, not success.
+const activeCompounds = new Set<string>();
+async function deliverCompound(id:string, root:string, recovering:boolean) {
+  if (activeCompounds.has(id)) return true;
+  activeCompounds.add(id);
+  const generation=hostGeneration;
+  const current = () => bots().find(b=>b.id===id);
+  const check = () => {
+    if (!localBots() || generation!==hostGeneration || current()?.pending!==root ||
+      current()?.compound?.request!==root || stopRequested.get(id)?.stopped) throw Error("复合派发已停止");
+  };
+  try {
+    check();
+    const source=await storage.line(id,root);
+    if(!source || source.role!=="user" || source.attachmentCount || sensitive(source.text)){
+      await edit(id,b=>{
+        if(b.pending!==root || b.compound?.request!==root)return false;
+        const started=b.compound.children.some(c=>["sending","submitted","unknown"].includes(c.state));
+        line(b,"assistant",started?"无法核对原始指令。已停止其余分派，已经开始的工作没有重发。":"无法核对原始指令，未派发工作。");
+        recordUnresolvedAppeal(b,root,"failed");
+        delete b.pending;
+      });
+      return true;
+    }
+    if(recovering) await edit(id,b=>{
+      if(b.compound?.request!==root || b.pending!==root)return false;
+      recoverChildren(b.compound);
+    });
+    for(const child of current()?.compound?.children ?? []){
+      check();
+      if(child.state!=="ready")continue;
+      const saved=await edit(id,b=>{
+        if(b.pending!==root || b.compound?.request!==root || !reserveChild(b.compound,child.request))return false;
+      });
+      if(!saved)continue;
+      const task=boundChild(saved.tasks,child),text=source.text.slice(child.start,child.end);
+      let result:"submitted"|"busy"|"blocked"|"unknown"="blocked";
+      if(task && text && recipientIntent(text)?.disposition==="execute-now" && !launches.has(task.id) && !stoppingWorkers.has(task.id)){
+        try {
+          const pending=appendWork(id,task,child.request,text,[],undefined,check,task.project,undefined,[],root);
+          launches.set(task.id,pending);
+          try {
+            if(await pending) {
+              // Compound children use native send only. Never settle a
+              // renderer-memory queue as a durable dispatched request.
+              result="submitted";
+            }
+          } finally { if(launches.get(task.id)===pending)launches.delete(task.id); }
+        } catch(error) { result=error instanceof CompoundBusy ? "busy":"unknown"; }
+      }
+      check();
+      await edit(id,b=>{
+        if(b.pending!==root || b.compound?.request!==root || !settleChild(b.compound,child.request,result))return false;
+      });
+    }
+    check();
+    await edit(id,b=>{
+      if(b.pending!==root || b.compound?.request!==root || b.compound.children.some(c=>c.state==="ready" || c.state==="sending"))return false;
+      const text=b.compound.children.map(c=>{
+        const title=b.tasks.find(t=>t.id===c.target);
+        const state=c.state==="held"?(c.when==="condition"?"等待条件，未派发（需另行确认）":c.disposition==="defer"?"按要求暂缓，未派发":c.disposition==="clarify"?"需明确是否现在执行，未派发":"按要求保持不变，未派发"):c.state==="submitted"?"已追加":c.state==="busy"?"原会话正在运行，本次未追加（结束后仅补充此项）":c.state==="unknown"?"送达未确认，未重复发送":"未派发，原工作已变化";
+        return "「"+(title?taskMatter(title).title:"原工作")+"」"+state;
+      }).join("；")+"。";
+      line(b,"assistant",text);
+      b.lines[b.lines.length-1].topicTasks=b.compound.children.map(c=>c.target);
+      b.context.push({role:"assistant",content:text});
+      // A partial or unconfirmed handoff is not a wholly unstarted appeal.
+      // Offering a full-root retry could submit a completed child again.
+      if(b.compound.children.some(c=>c.state==="submitted" || c.state==="unknown") || b.compound.children.every(c=>c.state==="held"))clearFollowUps(b,[root]);
+      else recordUnresolvedAppeal(b,root,"failed",source.text,source.at);
+      delete b.pending;
+    });
+    return true;
+  } finally { activeCompounds.delete(id); }
 }
 
 async function dispatchSingleTask(
@@ -2869,6 +2965,7 @@ async function sendLocal(
       snapshot.lines.find(line => line.id === lineId) ?? await storage.line(id, lineId)) ?? {};
     if (clarification) extraPacket = { ...extraPacket, clarification };
     let historyMatches: ChatLine["historyMatches"];
+    let compoundPlan: DraftChild[] | undefined;
     const sendToWork = (handoff: NativeHandoff & { historyTexts?: string[] }): Decision => {
       if (resume?.pendingTurn?.needsFiles || resume?.pendingTurn?.needsProfile) {
         const missing = [resume.pendingTurn.needsFiles && "添加附件", resume.pendingTurn.needsProfile && "选择会话配置"].filter(Boolean);
@@ -2881,6 +2978,16 @@ async function sendLocal(
         ...(state.projects ?? []).map(p => p.path?.trim()).filter((p): p is string => !!p),
         ...continuableSessions().map(s => s.cwd?.trim()).filter((p): p is string => !!p),
       ])];
+      const plural=planCompound(snapshot,input,route);
+      if(plural && (action.packet.action==="start" || action.packet.action==="continue") &&
+        !firstAnswer && !clarification){
+        // The host parsed the entire explicitly addressed message, with
+        // current execution and hold dispositions per recipient. A hold on
+        // one item must not suppress a separate authorized item.
+        if(images.length || override || (reference && !plural.some(c=>c.target===referencedId(reference))))
+          return {action:"chat",title:"",reply:"这条消息涉及多项工作，请分别确认附件、会话设置或引用应归到哪一项。暂未派发。"};
+        compoundPlan=plural;
+      }
       return resolveHandoff(action, snapshot, request, input, reference, firstAnswer
         ? { ...route, target:undefined, matches:[], previous:undefined, follows:false, shortAnswer:false, uniqueWork:undefined, named:undefined }
         : route, images.length > 0, { knownCwds, historyTexts: handoff.historyTexts });
@@ -3032,6 +3139,16 @@ async function sendLocal(
       }
     }
 
+    if (compoundPlan) {
+      const saved=await edit(id,b=>{
+        if(b.pending!==request || b.compound)return false;
+        b.compound=createJournal(b,request,compoundPlan!,uuid);
+        delete b.pendingTurn;
+        const entry=b.lines.find(l=>l.id===request);
+        if(entry){ delete entry.topicTask; entry.topicTasks=compoundPlan!.map(c=>c.target); }
+      });
+      return saved ? await deliverCompound(id,request,false) : false;
+    }
     if (decision.action === "chat" && decision.needsAnswer) {
       const topic = reference ? referencedId(reference) : route.target?.id;
       const selectedModel = snapshot.brain?.mode === "lyra" ? snapshot.brain.profile?.model : undefined;
@@ -3230,6 +3347,9 @@ async function sendLocal(
     const work = bots().find(b => b.id === id)?.tasks.find(t => t.request === request);
     const observed = work && localBots() ? await firstStatus(id, work) : undefined;
     await edit(id, bot => {
+      // A failed/uncertain SQLite receipt is not an unstarted dispatch.
+      // Keep the journal so the host recovers only untouched children.
+      if(bot.pending===request && bot.compound?.request===request)return false;
       const task = bot.tasks.find(t => t.request === request);
       if (task) {
         if (observed) { task.linked = true; task.confirmed = observed.confirmed; }
@@ -3617,6 +3737,12 @@ async function reconcile(id: string, snapshot: Task) {
 async function recoverPending(bot: Bot) {
   const request = bot.pending;
   if (!request || busy.has(bot.id)) return;
+  if(bot.compound?.request===request) {
+    if(activeCompounds.has(bot.id))return;
+    busy.add(bot.id);
+    try{ await deliverCompound(bot.id,request,true); }finally{ busy.delete(bot.id);drainInbox(bot.id); }
+    return;
+  }
   const source = bot.lines.find(l => l.id === request && l.role === "user");
   if (source && bot.pendingTurn?.request === request && !bot.tasks.some(t => t.request === request)) {
     await sendLocal(bot.id, source.text, undefined, request, [], undefined, undefined, source.replyTo, bot);
