@@ -132,6 +132,8 @@ export type Task = {
   /** Earlier human request IDs when several inputs share a work session. */
   priorRequests?: string[];
   adopted?: boolean; background?: boolean; chain?: TaskChain; dispatchedText?: string;
+  /** This dispatch cannot be uniquely attached to a native user item. */
+  unconfirmedInput?: WorkInputBinding;
   matter?: { id: string; title: string };
   // Prerequisite task IDs that must complete (`done`) before this queued task launches.
   dependsOn?: string[];
@@ -223,11 +225,29 @@ export type Bot = BotSettings & MemoryBook & {
   /** Unresolved user appeals that have not yet landed in a Task, survived across 32-line pagination. */
   followUps?: MatterFollowUp[];
 };
+export type WorkInputBinding = "missing" | "ambiguous" | "request";
 export type WorkStatus = {
   running: boolean; cursor: number; target: WorkTarget; reasoningEffort?: string; confirmed?: string; cwd?: string;
   terminal?: TerminalMenuMode; attention?: string; roaming?: boolean; worktree?: boolean;
   report: { id: number; reason: string; answer: string; error?: string } | null;
+  inputBinding?: WorkInputBinding | null;
 };
+
+// Durable dispatchedText is the actual worker input (potentially including
+// acceptance, context and attachment instructions); the original chat line
+// cannot reconstruct it, nor can a retry substitute a different input.
+export function exactDispatchedInput(task?: Pick<Task, "dispatchedText">, override?: string): string | undefined {
+  const saved = task?.dispatchedText;
+  return saved?.trim() && (override === undefined || override === saved) ? saved : undefined;
+}
+
+export function guardWorkStatus(receipt: WorkStatus, expected?: string): WorkStatus {
+  if (receipt.terminal || receipt.target.agentKind !== "lyra") {
+    return receipt.inputBinding ? { ...receipt, inputBinding: null } : receipt;
+  }
+  const inputBinding = expected?.trim() ? receipt.inputBinding : "missing";
+  return inputBinding ? { ...receipt, inputBinding, report: null } : receipt;
+}
 
 export function newBot(settings: BotSettings, id = uuid()): Bot {
   return { ...settings, id, revision: 0, lines: [], memory: [], memoryVersion: 0, removed: {}, tasks: [], context: [], changes: [], conciergeContextStart: 0 };
@@ -252,9 +272,10 @@ export const stopped = (phase?: Task["phase"]) => phase === "cancelled" || phase
 export const missingRecord = (stage?: WorkUpdate, text?: string) =>
   stage === "interrupted" && !!text?.includes("未找到运行中的轮次或完成记录");
 export function workStatusLabel(task: Task) {
+  if (task.unconfirmedInput && task.phase === "running") return "执行中 · 结果待核对";
   if (task.phase === "waiting" && task.questionSkipped && !task.answeredBy) return "已跳过补充";
   const last = task.updates?.at(-1);
-  return task.phase === "interrupted" && missingRecord(last?.stage, last?.text) ? "结果待核对" : phases[task.phase];
+  return task.phase === "interrupted" && (task.unconfirmedInput || missingRecord(last?.stage, last?.text)) ? "结果待核对" : phases[task.phase];
 }
 
 // Keep the transcript and remembered preferences. Do not resend old provider
@@ -1273,8 +1294,42 @@ export function finish(bot: Bot, task: Task, phase: Task["phase"], text: string)
   workUpdate(bot, task, phase, phase === "done" ? text : task.title + " · " + phases[phase] + "\n" + text);
 }
 
+// No genuine receipt ID exists for an ambiguous dispatch, so do not move
+// the durable cursor or publish a guessed result. Dependencies stay blocked;
+// explicit later user instructions may still continue the retained session.
+export function unconfirmWorkInput(bot: Bot, task: Task, binding: WorkInputBinding, observation: "running" | "starting" | "idle" = "idle"): boolean {
+  const cause = binding === "missing" ? "原派发输入未留存" :
+    binding === "ambiguous" ? "原派发输入在工作会话中重复，无法唯一定位" : "当前请求与工作会话登记不一致";
+  const message = cause + "，未确认交付。原会话保留，未自动重试。";
+  if (observation !== "idle") {
+    // A real live or queued session must remain observable and stoppable.
+    // Never claim completion just because its purpose cannot yet be bound.
+    const phase = observation === "running" && task.phase !== "cancelling" ? "running" : task.phase;
+    if (task.unconfirmedInput === binding && task.phase === phase && task.dependencyResult === undefined && !task.lastReceipt) return false;
+    task.unconfirmedInput = binding;
+    task.phase = phase;
+    delete task.dependencyResult;
+    delete task.lastReceipt;
+    task.updatedAt = Math.max(validTimestamp(task.updatedAt), Date.now());
+    return true;
+  }
+  if (task.phase === "interrupted" && task.unconfirmedInput === binding && task.lastReceipt?.result === message) return false;
+  task.unconfirmedInput = binding;
+  delete task.dependencyResult;
+  delete task.approval;
+  task.lastReceipt = { taskId: task.id, title: task.title, phase: "interrupted",
+    result: message, verification: "未确认", at: Date.now() };
+  const matter = taskMatter(task);
+  bot.matterNotes = upsertMatterNote(bot.matterNotes, matter.id, matter.title, {
+    summary: message, nextStep: "查看原工作会话后再决定是否继续",
+  });
+  finish(bot, task, "interrupted", message);
+  return true;
+}
+
 export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus["report"]>, cliModels?: ModelOptions | null) {
   if (report.id <= task.after) return;
+  delete task.unconfirmedInput;
   task.after = report.id;
   const text = publicText(report.answer);
   const requested = !task.terminal && task.target.model.match(/\/variant\/(minimal|low|medium|high|xhigh|max|ultra)$/)?.[1];

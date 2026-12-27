@@ -987,6 +987,9 @@ function standaloneFollowUps(bot: View): MatterFollowUp[] {
 
 const missingResultText = "还没收到本轮结果。请打开工作会话核对，未重复执行。";
 function taskSummaryText(task: Task): string {
+  if (task.unconfirmedInput && active(task)) return task.phase === "starting"
+    ? "正在核对原工作会话，尚未确认交付。"
+    : "原工作会话仍在运行，交付归属待核对。";
   if (task.phase === "syncing") return "正在核对本轮工作记录，未重复执行。";
   if (task.phase === "queued") {
     const deps = task.waitForTitles?.filter(Boolean);
@@ -1051,7 +1054,7 @@ function resolveMatterStatus(bot: View, tasks: Task[]): { label: string; kind: M
     return { label: "需要关注", kind: "attention" };
   }
   if (tasks.some(active)) {
-    return { label: "进行中", kind: "running" };
+    return { label: tasks.some(t => active(t) && t.unconfirmedInput) ? "进行中 · 结果待核对" : "进行中", kind: "running" };
   }
   if (tasks.at(-1)?.phase === "syncing") return { label: phases.syncing, kind: "queued" };
   if (tasks.some(queued)) {

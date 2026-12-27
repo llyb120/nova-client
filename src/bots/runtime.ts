@@ -45,7 +45,7 @@ import {
   followUpTitle, hasAdditiveAppealCue, hasWaitForCompletionIntent, inspectBrainControlProgress, isAbandonFollowUpInput, isSubstantiveAppeal, mergeObservedControlProgress, parseBrainTurnItems,
   questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
   queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, summarizeCompletedControlWrite, unfinished, upsertFollowUp, workInput, workMatters, workUpdate,
-  missingRecord, retireLegacyCoordination, taskMatter,
+  missingRecord, retireLegacyCoordination, taskMatter, exactDispatchedInput, guardWorkStatus, unconfirmWorkInput,
   type Bot, type BotBrainConfig, type BotSettings, type BrainControlProgress, type BrainReply, type ChatLine, type Decision, type HistoryHit, type MatterFollowUp, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
 
@@ -746,10 +746,15 @@ async function status(botId: string, threadId: string, after: number, expectedOv
   if (!localBots()) throw Error("Bot 仅可在本机使用");
   const bot = bots().find(b => b.id === botId);
   const task = bot?.tasks.find(t => t.id === threadId);
-  const input = bot?.lines.find(l => l.id === task?.request && l.role === "user")?.text;
-  const expected = expectedOverride ?? task?.dispatchedText ?? (input ? workInput(input) : undefined);
-  const found = await invoke<WorkStatus | null>("bot_work_status", { botId, threadId, after, expected });
-  if (!found || !task || !localBots()) return found;
+  const exactExpected = exactDispatchedInput(task, expectedOverride);
+  const native = task?.target.agentKind === "lyra" && !task.terminal;
+  // Legacy CLI/ACP settlement has its own persisted positional transcript.
+  // Preserve its original fallback; never offer it as Lyra's exact input.
+  const input = !native ? bot?.lines.find(l => l.id === task?.request && l.role === "user")?.text : undefined;
+  const expected = native ? exactExpected : expectedOverride ?? task?.dispatchedText ?? (input ? workInput(input) : undefined);
+  const observed = await invoke<WorkStatus | null>("bot_work_status", { botId, threadId, after, expected, exactExpected, requestId: task?.request });
+  if (!observed || !task || !localBots()) return observed;
+  const found = guardWorkStatus(observed, exactExpected);
   const queued = terminalQueuedPrompts().find(p => p.id === task.request);
   if (queued || queuedPrompts().some(p => p.id === task.request)) {
     found.running = true;
@@ -763,7 +768,7 @@ async function status(botId: string, threadId: string, after: number, expectedOv
     found.report = null;
     return found;
   }
-  if (!found.terminal || found.terminal === "command") return found;
+  if (found.inputBinding || !found.terminal || found.terminal === "command") return found;
   // Read the same public transcript and PTY lifecycle as TerminalSessionView.
   // No screen scraping, agent-specific commands, or terminal output as input.
   const [turns, live] = await Promise.all([api.getAgyTerminalTurns(threadId), api.getTerminalCliState(threadId)]);
@@ -779,6 +784,14 @@ async function status(botId: string, threadId: string, after: number, expectedOv
     || (tab.lastInterruptAt > 0 && tab.lastInterruptAt >= task.started)
   );
   return projectTerminal(found, turns, live, effectiveTabStatus, task, expected, manuallyCancelled);
+}
+
+// A transport may not have started yet. An uncertain live dispatch is not a
+// terminal receipt and must remain under the ordinary observation loop.
+function inputBindingObservation(task: Task, receipt: WorkStatus): "running" | "starting" | "idle" {
+  if (receipt.running) return "running";
+  if (task.phase === "starting" && Date.now() - task.started < (receipt.worktree || receipt.roaming ? 90000 : 12000)) return "starting";
+  return "idle";
 }
 
 // Submission is authoritative. Give an already finished result a short window
@@ -942,7 +955,7 @@ async function launchWorkSession(params: {
             // Cannot confirm whether the work session was already created -> never risk duplicate dispatch.
             if (!probe.ok) return { action: "abort" };
             if (probe.observed) {
-              if (probe.observed.running || probe.observed.report) {
+              if (probe.observed.inputBinding || probe.observed.running || probe.observed.report) {
                 return { action: "resolved", value: probe.observed };
               }
               if (!probe.observed.terminal && !probe.observed.roaming && !probe.observed.worktree && probe.observed.cursor === 0) {
@@ -986,6 +999,8 @@ async function launchWorkSession(params: {
         if (work.terminal === "command") {
           workUpdate(bot, work, "dispatch", `已创建「${work.stepTitle || work.title}」。${manualNotice}`);
           work.phase = "waiting";
+        } else if (receipt?.inputBinding) {
+          unconfirmWorkInput(bot, work, receipt.inputBinding, inputBindingObservation(work, receipt));
         } else {
           if (!receipt?.report) acknowledge(bot, work, reply);
           if (receipt?.report) applyReport(bot, work, receipt.report, state.modelOptions.antigravity);
@@ -995,8 +1010,8 @@ async function launchWorkSession(params: {
           work.updatedAt = Math.max(work.updatedAt ?? 0, Date.now());
         }
       });
-      if (receipt?.report) void advanceQueuedTasks(id);
-      if (remember && (!background || receipt?.report?.answer)) {
+      if (receipt?.report || receipt?.inputBinding) void advanceQueuedTasks(id);
+      if (!receipt?.inputBinding && remember && (!background || receipt?.report?.answer)) {
         void maybeExtractMemories(id, request, input, receipt?.report?.answer || reply || `已安排任务：${taskTitle}`);
       }
       return true;
@@ -1015,7 +1030,8 @@ async function launchWorkSession(params: {
           return;
         }
         if (observed) { t.linked = true; t.confirmed = observed.confirmed; }
-        if (observed?.report) applyReport(bot, t, observed.report, state.modelOptions.antigravity);
+        if (observed?.inputBinding && observed.terminal !== "command") unconfirmWorkInput(bot, t, observed.inputBinding, inputBindingObservation(t, observed));
+        else if (observed?.report) applyReport(bot, t, observed.report, state.modelOptions.antigravity);
         else if (observed?.running) {
           t.phase = "running";
           acknowledge(bot, t, reply);
@@ -1484,6 +1500,7 @@ async function appendWork(
     if (task.projectReview) task.project = live.cwd;
     delete task.projectReview;
     task.dispatchedText = text;
+    delete task.unconfirmedInput;
     task.after = live.cursor;
     const now = Date.now();
     task.started = now;
@@ -1533,7 +1550,7 @@ async function appendWork(
           },
           beforeRetry: async () => {
             const afterSend = await bounded(status(id, threadId, live.cursor, text), 2500, "查询工作会话状态超时").catch(() => undefined);
-            if (!afterSend || afterSend.terminal || afterSend.roaming) return { action: "abort" };
+            if (!afterSend || afterSend.terminal || afterSend.roaming || afterSend.inputBinding) return { action: "abort" };
             if (afterSend.report || afterSend.cursor > live.cursor) return { action: "resolved", value: undefined };
             return { action: "retry" };
           },
@@ -3353,7 +3370,8 @@ async function sendLocal(
       const task = bot.tasks.find(t => t.request === request);
       if (task) {
         if (observed) { task.linked = true; task.confirmed = observed.confirmed; }
-        if (observed?.report) applyReport(bot, task, observed.report, state.modelOptions.antigravity);
+        if (observed?.inputBinding && observed.terminal !== "command") unconfirmWorkInput(bot, task, observed.inputBinding, inputBindingObservation(task, observed));
+        else if (observed?.report) applyReport(bot, task, observed.report, state.modelOptions.antigravity);
         else if (observed?.running) task.phase = "running";
         else finish(bot, task, observed === undefined ? "interrupted" : "failed", message + "\n未验证，未自动重试。");
       } else if (bot.pending === request) {
@@ -3656,6 +3674,33 @@ async function reconcile(id: string, snapshot: Task) {
   const repair = missingTerminalReceipt(snapshot);
   if ((snapshot.terminal === "command" && snapshot.phase === "waiting") || (!watched(snapshot) && !repair) || (launches.has(snapshot.id) && snapshot.phase === "starting")) return;
   const found = await status(id, snapshot.id, snapshot.after);
+  if (found?.inputBinding && found.terminal !== "command") {
+    let observation = inputBindingObservation(snapshot, found);
+    if (found.running) runningIdlePolls.delete(snapshot.id);
+    else if (snapshot.phase === "running" || snapshot.phase === "cancelling") {
+      const streak = (runningIdlePolls.get(snapshot.id) ?? 0) + 1;
+      runningIdlePolls.set(snapshot.id, streak);
+      // Preserve the existing native idle-settlement window: a transient
+      // idle notification must not end observation of uncertain work.
+      if (streak < 3) observation = "running";
+      else runningIdlePolls.delete(snapshot.id);
+    }
+    await edit(id, bot => {
+      const task = bot.tasks.find(t => t.id === snapshot.id);
+      if (!task || task.request !== snapshot.request || task.after !== snapshot.after ||
+          (repair ? !missingTerminalReceipt(task) : !watched(task))) return false;
+      // claim_bot_input commits before the new renderer task snapshot. Give
+      // an in-flight explicit continuation its normal chance to commit first.
+      // The untrusted receipt itself is withheld throughout this window.
+      if (found.inputBinding === "request" && bot.pending && bot.pending !== task.request && busy.has(id)) return false;
+      const wasLinked = task.linked;
+      task.linked = true;
+      const changed = unconfirmWorkInput(bot, task, found.inputBinding!, observation);
+      if (wasLinked && !changed) return false;
+    });
+    void advanceQueuedTasks(id);
+    return;
+  }
   if (repair && (found?.report?.reason !== "end_turn" || found.report.id <= snapshot.after || !found.report.answer.trim())) return;
   if (found?.running || found?.report) {
     runningIdlePolls.delete(snapshot.id);

@@ -996,53 +996,95 @@ fn incomplete_printed_tool_delivery(answer: &str) -> bool {
     printed_tool_record(next) && lines.all(printed_tool_record)
 }
 
-// Select just the public answer immediately preceding the first new turn marker.
-// Later manual turns must never be misattributed to this request after restart.
-fn report(items: &[Item], after: u64, expected: Option<&str>, native_delivery: bool) -> Option<Value> {
-    // A previous running turn can finish while this input is still queued.
-    let mut matched = expected.is_none();
+// A receipt is not evidence of a delegated input by itself. The saved
+// cursor and exact dispatched text must identify one user item. Native Bot
+// bindings currently have request IDs, not the resulting user item IDs;
+// identical post-cursor user inputs therefore leave the receipt unconfirmed.
+fn select_report(items: &[Item], after: u64, expected: Option<&str>, native_delivery: bool, unique: bool)
+    -> (Option<Value>, Option<&'static str>)
+{
+    let mut seen = false;
+    let mut matched = !unique && expected.is_none();
     let mut answer = "";
     let mut error = "";
+    let mut receipt = None;
     for item in items.iter().filter(|i| i.id() > after) {
         match item {
             Item::User { text, .. } => {
-                matched = expected.is_none_or(|input| text.trim() == input.trim());
+                let same = expected.is_none_or(|input| text.trim() == input.trim());
+                if same && seen && unique {
+                    return (None, Some("ambiguous"));
+                }
+                seen |= same;
+                matched = same;
                 answer = "";
                 error = "";
             }
-            Item::Assistant { text, .. } if !text.trim().is_empty() => answer = text,
-            Item::System { text, level, .. } if level == "error" && !text.trim().is_empty() => {
+            Item::Assistant { text, .. } if matched && receipt.is_none() && !text.trim().is_empty() => answer = text,
+            Item::System { text, level, .. } if matched && receipt.is_none() && level == "error" && !text.trim().is_empty() => {
                 error = text
             }
-            Item::Turn {
-                id, stop_reason, ..
-            } if matched => {
+            Item::Turn { id, stop_reason, .. } if matched && receipt.is_none() => {
                 // A native turn marker means transport/loop termination, not
                 // that the explicitly delegated work was actually delivered.
-                // This only applies to the exact matched Bot work turn, never
-                // an ordinary chat, legacy terminal or unspecified history.
-                if native_delivery && expected.is_some() && stop_reason == "end_turn"
-                    && incomplete_printed_tool_delivery(answer)
+                let payload = if native_delivery && stop_reason == "end_turn" &&
+                    incomplete_printed_tool_delivery(answer)
                 {
-                    return Some(json!({
+                    json!({
                         "id": id, "reason": "incomplete_delivery", "answer": "",
                         "error": "末段只有待执行的工具调用文字，并非真实工具回执或最终报告；未确认交付，未自动重试。"
-                    }));
-                }
-                let mut payload = json!({
-                    "id": id,
-                    "reason": stop_reason,
-                    "answer": report_excerpt(answer),
-                });
-                if !error.is_empty() {
-                    payload["error"] = json!(error.chars().take(400).collect::<String>());
-                }
-                return Some(payload);
+                    })
+                } else {
+                    let mut payload = json!({
+                        "id": id, "reason": stop_reason, "answer": report_excerpt(answer),
+                    });
+                    if !error.is_empty() {
+                        payload["error"] = json!(error.chars().take(400).collect::<String>());
+                    }
+                    payload
+                };
+                if !unique { return (Some(payload), None); }
+                // Keep looking only for duplicate matching user items. Later
+                // unrelated turns must not replace the first exact receipt.
+                receipt = Some(payload);
             }
             _ => {}
         }
     }
-    None
+    (receipt, None)
+}
+
+fn strict_delegated_receipt(thread: &Thread) -> bool {
+    thread.agent_kind == AgentKind::Lyra && thread.terminal_config.is_none()
+}
+
+fn work_receipt(thread: &Thread, binding: &Binding, after: u64, expected: Option<&str>, request: Option<&str>)
+    -> (Option<Value>, Option<&'static str>)
+{
+    // The independent CLI/ACP transcript and legacy executor have their own
+    // positional settlement rules. Do not impose Lyra's input contract on them.
+    if !strict_delegated_receipt(thread) {
+        if expected.is_none() && request.is_none() { return (None, None); }
+        return select_report(&thread.items, after, expected, false, false);
+    }
+    let Some(expected) = expected.filter(|x| !x.trim().is_empty()) else {
+        return (None, Some("missing"));
+    };
+    let Some(request) = request.filter(|r| !r.is_empty()) else {
+        return (None, Some("request"));
+    };
+    if binding.requests.last().map(String::as_str) != Some(request) ||
+        binding.requests.iter().filter(|r| r.as_str() == request).count() != 1
+    {
+        return (None, Some("request"));
+    }
+    select_report(&thread.items, after, Some(expected), true, true)
+}
+
+#[cfg(test)]
+fn report(items: &[Item], after: u64, expected: Option<&str>, native_delivery: bool) -> Option<Value> {
+    let expected = expected.filter(|x| !x.trim().is_empty())?;
+    select_report(items, after, Some(expected), native_delivery, true).0
 }
 
 #[cfg(test)]
@@ -1070,6 +1112,8 @@ pub fn bot_work_status(
     after: u64,
     expected: Option<String>,
     review_request: Option<String>,
+    request_id: Option<String>,
+    exact_expected: Option<String>,
 ) -> Value {
     let store = state.store.lock().unwrap();
     let row = if review_request.is_some() {
@@ -1103,13 +1147,23 @@ pub fn bot_work_status(
         };
         return json!({"cwd": thread.cwd, "prompts": prompts, "terminal": thread.terminal_config.is_some()});
     }
+    // Only this explicitly supplied durable dispatch text may authenticate a
+    // Lyra receipt. The older optional prompt is still used by other executors.
+    // Metadata-only existence lookup is not a settlement request.
+    let (receipt, input_binding) = if request_id.is_none() && expected.is_none() && exact_expected.is_none() {
+        (None, None)
+    } else {
+        let input = if strict_delegated_receipt(thread) { exact_expected.as_deref() } else { expected.as_deref() };
+        work_receipt(thread, binding, after, input, request_id.as_deref())
+    };
     json!({
         "confirmed":binding.confirmed,
         "cwd": thread.cwd,
         "reasoningEffort":thread.reasoning_effort,
         "running": crate::is_running(&state, thread),
         "cursor": thread.items.last().map(Item::id).unwrap_or_default(),
-        "report": report(&thread.items, after, expected.as_deref(), thread.agent_kind == AgentKind::Lyra && thread.terminal_config.is_none()),
+        "report": receipt,
+        "inputBinding": input_binding,
         "target": selection(thread),
         "terminal": thread.terminal_config.as_ref().map(|c| &c.mode),
         "roaming": thread.is_roaming_guest(),
@@ -1428,6 +1482,63 @@ mod tests {
     }
 
     #[test]
+    fn delegated_receipt_modern_exact_registration_succeeds_after_reopen() {
+        let (_dir, restored, id, after) = reopen_delegated_receipts();
+        let t = restored.get(&id).unwrap();
+        let (receipt, diagnostic) = work_receipt(t, t.bot_work.as_ref().unwrap(), after, Some("modern exact input"), Some(&id));
+        assert_eq!(diagnostic, None);
+        assert_eq!(receipt.unwrap()["answer"], "correct delegated report");
+        // Same text is not ambiguous when the actual persisted cursor fences
+        // off the earlier identical turn.
+        let fence = t.items.iter().filter(|i| matches!(i, Item::Turn { .. })).nth(2).unwrap().id();
+        let (second, diagnostic) = work_receipt(t, t.bot_work.as_ref().unwrap(), fence, Some("same prompt"), Some(&id));
+        assert_eq!(diagnostic, None);
+        assert_eq!(second.unwrap()["answer"], "another identical answer");
+    }
+
+    #[test]
+    fn delegated_receipt_keeps_legacy_cli_and_non_lyra_position_semantics() {
+        use crate::{settings::TerminalMenuMode, threads::TerminalSessionConfig};
+        let (_dir, restored, id, after) = reopen_delegated_receipts();
+        let source = restored.get(&id).unwrap();
+        let mut cli = source.clone();
+        cli.terminal_config = Some(TerminalSessionConfig { mode: TerminalMenuMode::Antigravity, ..Default::default() });
+        let mut legacy = source.clone();
+        legacy.agent_kind = AgentKind::Antigravity;
+        for thread in [&cli, &legacy] {
+            let binding = thread.bot_work.as_ref().unwrap();
+            assert!(!strict_delegated_receipt(thread));
+            assert_eq!(work_receipt(thread, binding, 0, None, None), (None, None));
+            let (first, diagnostic) = work_receipt(thread, binding, after, Some("same prompt"), Some("old-request"));
+            assert_eq!(diagnostic, None);
+            assert_eq!(first.unwrap()["answer"], "first identical answer");
+            let (fallback, diagnostic) = work_receipt(thread, binding, after, None, Some(&id));
+            assert_eq!(diagnostic, None);
+            assert_eq!(fallback.unwrap()["answer"], "correct delegated report");
+        }
+    }
+
+    #[test]
+    fn delegated_receipt_requires_current_unique_request_registration_after_reopen() {
+        let (_dir, restored, id, after) = reopen_delegated_receipts();
+        let t = restored.get(&id).unwrap();
+        let binding = t.bot_work.as_ref().unwrap();
+        assert_eq!(work_receipt(t, binding, 0, None, Some(&id)), (None, Some("missing")));
+        assert_eq!(work_receipt(t, binding, after, Some("modern exact input"), None), (None, Some("request")));
+        assert_eq!(work_receipt(t, binding, after, Some("modern exact input"), Some("stale")), (None, Some("request")));
+        assert_eq!(work_receipt(t, binding, after, Some("same prompt"), Some(&id)), (None, Some("ambiguous")));
+        let (receipt, diagnostic) = work_receipt(t, binding, after, Some("modern exact input"), Some(&id));
+        assert_eq!(diagnostic, None);
+        assert_eq!(receipt.unwrap()["answer"], "correct delegated report");
+        let mut corrupted = binding.clone();
+        corrupted.requests.push(id.clone());
+        assert_eq!(work_receipt(t, &corrupted, after, Some("modern exact input"), Some(&id)), (None, Some("request")));
+        let mut moved = binding.clone();
+        moved.requests.push("new-request".into());
+        assert_eq!(work_receipt(t, &moved, after, Some("modern exact input"), Some(&id)), (None, Some("request")));
+    }
+
+    #[test]
     fn report_uses_only_the_requested_turn_and_public_answer() {
         let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
         thread.push_user("private input".into(), vec![]);
@@ -1450,12 +1561,10 @@ mod tests {
             report(&thread.items, 0, Some("new input"), false).unwrap()["reason"],
             "cancelled"
         );
-        assert_eq!(report(&thread.items, 0, None, false).unwrap()["answer"], "result");
-        assert_eq!(report(&thread.items, first, None, false).unwrap()["answer"], "");
-        assert_eq!(
-            report(&thread.items, first, None, false).unwrap()["reason"],
-            "cancelled"
-        );
+        assert_eq!(report(&thread.items, 0, Some("private input"), false).unwrap()["answer"], "result");
+        assert!(report(&thread.items, 0, None, false).is_none());
+        assert!(report(&thread.items, first, None, false).is_none());
+        assert_eq!(report(&thread.items, first, Some("new input"), false).unwrap()["reason"], "cancelled");
     }
 
     #[test]
