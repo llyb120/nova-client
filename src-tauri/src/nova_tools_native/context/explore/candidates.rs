@@ -151,27 +151,28 @@ impl Workspace {
             }
         }
         let catalog = self.catalog(&files, task, hits, want_tests);
+        let protected = self.protect_named_overflow(task, explicit, &catalog);
         let mut selections = Vec::new();
         let mut per_file = HashMap::new();
         let mut rows = Vec::new();
         let heading = "\n## 可直接选择的候选定义（→ 为静态调用线索）\n";
         let mut remaining = 4800 - heading.len();
-        for &i in &catalog.order {
+        // Only a verified, fully resolved set of explicitly named definitions can
+        // borrow slots from the normal per-file diversity cap. Preserve legacy
+        // ordering and budgets for all other requests.
+        let order = catalog.order.iter().copied().filter(|i| protected.contains(i))
+            .chain(catalog.order.iter().copied().filter(|i| !protected.contains(i)));
+        for i in order {
             let node = &catalog.nodes[i];
             let file = &node.file;
             let count = per_file.entry(file).or_insert(0);
-            if *count >= 6 {
+            if *count >= 6 && !protected.contains(&i) {
                 continue;
             }
             let Ok(lines) = self.cached_lines(file) else {
                 continue;
             };
-            let sym = &node.sym;
-            let mut clue = clip_line(lines[sym.ln - 1].trim(), 100);
-            if let Some(n) = node.anchor.filter(|&n| n != sym.ln) {
-                clue.push_str(&format!(" | {n}: {}", clip_line(lines[n - 1].trim(), 88)));
-            }
-            let row = format!("[#{}] {file}:{}-{} {clue}", selections.len() + 1, sym.ln, sym.end);
+            let row = node.row(&lines, selections.len() + 1);
             if row.len() + 1 > remaining {
                 continue;
             }
@@ -209,6 +210,72 @@ impl Workspace {
         }
         selections
     }
+
+    // A named multi-definition request is not a broad file request. Require an
+    // exact identifier set in explicitly scoped, already nominated short files.
+    // Ambiguous, unknown, overly large, or unscoped requests retain the old ranker.
+    fn protect_named_overflow(&self, task: &str, explicit: &[String], catalog: &Catalog) -> HashSet<usize> {
+        const MAX_NAMED: usize = 12;
+        const MAX_NAMED_SOURCE_BYTES: usize = 8 * 1024;
+        if explicit.is_empty() { return HashSet::new(); }
+        let Some(names) = explicit_code_names(task, MAX_NAMED) else { return HashSet::new(); };
+        if names.len() <= 6 { return HashSet::new(); }
+
+        let mut protected = HashSet::new();
+        let mut per_file = HashMap::new();
+        let mut source_bytes = 0usize;
+        let mut row_bytes = 0usize;
+        for name in names {
+            let mut matches = catalog.nodes.iter().enumerate().filter(|(_, n)| n.sym.name == name);
+            let Some((i, node)) = matches.next() else { return HashSet::new(); };
+            if matches.next().is_some() || !node.unique || !node.exact
+                || !matches!(node.sym.kind.as_str(), "fn" | "method")
+                || !explicit.contains(&node.file)
+                || !(self.explicit.contains(&node.file) || task.contains(&node.file))
+            {
+                return HashSet::new();
+            }
+            let Ok(lines) = self.cached_lines(&node.file) else { return HashSet::new(); };
+            if lines.len() > MAX_FULL_SELECTION_LINES { return HashSet::new(); }
+            source_bytes += block_size(&node.file, &lines, node.sym.ln, node.sym.end);
+            // Use a two-digit row ID, so the worst-case protected set fits before
+            // emitting anything. Count the same row representation as the ranker.
+            row_bytes += node.row(&lines, MAX_NAMED).len() + 1;
+            if source_bytes > MAX_NAMED_SOURCE_BYTES
+                || row_bytes > 4800 - "\n## 可直接选择的候选定义（→ 为静态调用线索）\n".len()
+            {
+                return HashSet::new();
+            }
+            protected.insert(i);
+            *per_file.entry(&node.file).or_insert(0usize) += 1;
+        }
+        // No reason to reorder or borrow diversity slots when every file already
+        // fits the original per-file cap.
+        if per_file.values().any(|&count| count > 6) { protected } else { HashSet::new() }
+    }
+}
+
+// Code-like bare names and exact backtick names, excluding path pieces and
+// partial identifiers. This is intentionally conservative: unknown names
+// disqualify the whole exception, rather than rewarding keyword speculation.
+fn explicit_code_names(task: &str, limit: usize) -> Option<HashSet<&str>> {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    let word = WORD.get_or_init(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]{2,79}").unwrap());
+    let adjacent = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'\\' | b'.' | b':');
+    let bytes = task.as_bytes();
+    let mut names = HashSet::new();
+    for m in word.find_iter(task) {
+        let before = m.start().checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(m.end()).copied();
+        if before.is_some_and(adjacent) || after.is_some_and(adjacent) { continue; }
+        let name = m.as_str();
+        let quoted = before == Some(b'`') && after == Some(b'`');
+        if quoted || name.contains('_') || name.chars().skip(1).any(|c| c.is_ascii_uppercase()) {
+            names.insert(name);
+            if names.len() > limit { return None; }
+        }
+    }
+    Some(names)
 }
 
 struct Candidate {
@@ -225,6 +292,15 @@ struct Candidate {
 }
 
 impl Candidate {
+    fn row(&self, lines: &[String], id: usize) -> String {
+        let sym = &self.sym;
+        let mut clue = clip_line(lines[sym.ln - 1].trim(), 100);
+        if let Some(n) = self.anchor.filter(|&n| n != sym.ln) {
+            clue.push_str(&format!(" | {n}: {}", clip_line(lines[n - 1].trim(), 88)));
+        }
+        format!("[#{id}] {}:{}-{} {clue}", self.file, sym.ln, sym.end)
+    }
+
     fn selection(&self) -> Selection {
         let mut sel = Selection {
             file: self.file.clone(),
@@ -597,5 +673,34 @@ impl Workspace {
             );
         }
         ranges
+    }
+}
+
+#[cfg(test)]
+mod protected_name_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_names_are_token_bound_and_bounded() {
+        let names = explicit_code_names("find route_case_1, `route_case_2`, readFile, `save` in src/foo_bar.rs and C:\\work\\find_this.rs", 12).unwrap();
+        assert_eq!(names, HashSet::from(["route_case_1", "route_case_2", "readFile", "save"]));
+        assert!(explicit_code_names("name_one name_two name_three", 2).is_none());
+    }
+
+    #[test]
+    fn explicit_overflow_protection_is_only_for_resolved_named_requests() {
+        let d = tempfile::tempdir().unwrap();
+        let path = "handlers.rs";
+        let names = (0..8).map(|i| format!("handler_case_{i}")).collect::<Vec<_>>();
+        let src = names.iter().map(|n| format!("pub fn {n}() -> u32 {{ 123 }}\n")).collect::<String>();
+        std::fs::write(d.path().join(path), &src).unwrap();
+        let named = format!("Exact definitions {} in {path}", names.join(", "));
+        let ws = Workspace::open(d.path(), None, &[path.into()]).unwrap();
+        let rows = ws.briefing(&named, &[]);
+        assert_eq!(rows.candidates.len(), 8);
+        assert!(rows.candidates.iter().all(|s|s.file==path && names.contains(&s.symbols[0])));
+        assert_eq!(ws.briefing(&format!("{named} missing_handler"), &[]).candidates.len(), 6);
+        assert_eq!(ws.briefing("Explain the functions in handlers.rs", &[]).candidates.len(), 6);
+        assert!(rows.text.lines().filter(|r|r.starts_with("[#")).count()<=36);
     }
 }
