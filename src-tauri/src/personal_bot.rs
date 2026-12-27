@@ -1375,6 +1375,58 @@ mod tests {
         assert!(!report_excerpt(&private).contains("private"));
     }
 
+    // Real native persistence, not a fabricated completion marker. A Bot's
+    // request reservation survives SQLite reopen; the recorded user items
+    // are immutable history, not proof of which missing input was delegated.
+    fn reopen_delegated_receipts() -> (tempfile::TempDir, crate::ThreadStore, String, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::ThreadStore::load_runtime(dir.path().to_path_buf()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let target = ModelTarget { agent_kind: "lyra".into(), model: "local/worker".into() };
+        assert!(claim(&mut store, &id, "fixture-bot".into(), id.clone(), target.clone(), None,
+            || Thread::new(".".into(), AgentKind::Lyra, Some(target.model.clone()), None, None, false)).unwrap());
+        let after;
+        {
+            let t=store.get_mut(&id).unwrap();
+            let add = |t: &mut Thread, prompt: &str, answer: &str| {
+                let user=t.push_user(prompt.into(), vec![]);
+                t.items.push(Item::Assistant { id:user.id()+1, ts:0, text:answer.into() });
+                t.push_turn(1, None, "end_turn", false).id()
+            };
+            after=add(t,"unrelated manual input","unrelated manual answer");
+            add(t,"modern exact input","correct delegated report");
+            add(t,"same prompt","first identical answer");
+            add(t,"same prompt","another identical answer");
+        }
+        store.save_thread(&id);
+        crate::ThreadStore::write_persist_snapshot(&mut store.take_persist_snapshot().unwrap()).unwrap();
+        drop(store);
+        let db = nova_history_store::open(dir.path()).unwrap();
+        assert!(nova_history_store::has_record(&db, &id).unwrap());
+        drop(db);
+        let restored=crate::ThreadStore::load_runtime(dir.path().to_path_buf()).unwrap();
+        (dir, restored, id, after)
+    }
+
+    #[test]
+    fn delegated_receipt_missing_exact_input_cannot_complete_after_reopen() {
+        let (_dir, mut restored, id, after)=reopen_delegated_receipts();
+        let t=restored.get(&id).unwrap();
+        assert!(t.bot_work.is_some());
+        assert!(report(&t.items, 0, None, true).is_none(), "missing dispatch input cannot bind unrelated receipt");
+        assert!(report(&t.items, 0, Some("  "), true).is_none());
+        assert_eq!(report(&t.items,after,Some("modern exact input"),true).unwrap()["answer"],"correct delegated report");
+        assert!(report(&t.items,after,Some("never sent"),true).is_none());
+    }
+
+    #[test]
+    fn delegated_receipt_duplicate_exact_text_is_unconfirmed_after_reopen() {
+        let (_dir, mut restored, id, after)=reopen_delegated_receipts();
+        let t=restored.get(&id).unwrap();
+        assert!(report(&t.items,after,Some("same prompt"),true).is_none(),"two identical prompts cannot uniquely bind a delivery");
+        assert_eq!(report(&t.items,after,Some("modern exact input"),true).unwrap()["answer"],"correct delegated report");
+    }
+
     #[test]
     fn report_uses_only_the_requested_turn_and_public_answer() {
         let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
