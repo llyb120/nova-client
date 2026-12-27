@@ -150,3 +150,153 @@ test('A acknowledged, B not attempted: restore in a fresh host snapshot, only B 
   const old=boundChild(s.tasks,B);assert.equal(old?.id,'b');s.tasks[1].project='/new';assert.equal(boundChild(s.tasks,B),undefined);
  }finally{store.close()}
 });
+
+test('natural separately addressed edit clauses use two exact source spans and never fall back to A when B is unavailable',()=>{
+  for(const [text,parts] of [
+    ['继续修改日报表，同时修复导出页的按钮。',['继续修改日报表','同时修复导出页的按钮']],
+    ['日报表修改表头，导出页修复按钮。',['修改表头','修复按钮']],
+  ]) {
+    const state=bot();
+    const route=buildRouting(state,text);
+    assert.deepEqual(planCompound(state,text,route)?.map(c=>[c.target,c.disposition,text.slice(c.start,c.end)]),
+      [['a','execute-now',parts[0]],['b','execute-now',parts[1]]],text);
+    state.tasks[1].linked=false;state.tasks[1].phase='done';
+    const blockedRoute=buildRouting(state,text);
+    assert.equal(planCompound(state,text,blockedRoute),undefined);
+    for(const ref of [undefined,{kind:'task',id:'a',title:'日报表'}]){
+      const decision=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,ref,blockedRoute);
+      assert.equal(decision.action,'chat',text);
+    }
+  }
+});
+
+test('executor-prefixed shared edits cannot silently fall back to one surviving target',()=>{
+  const text='用 Lyra 修改日报表和导出页，表头换成中文。';
+  const state=bot();state.tasks[1].linked=false;state.tasks[1].phase='done';
+  const route=buildRouting(state,text);
+  assert.equal(planCompound(state,text,route),undefined,'one executor hint is not an inferred grant to two workers');
+  for(const ref of [undefined,{kind:'task',id:'a',title:'日报表'}]){
+    const decision=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,ref,route);
+    assert.equal(decision.action,'chat',text);
+  }
+});
+
+test('possessive results and adjacent clauses name independent recipients without losing exact text',()=>{
+  for(const [text,parts] of [
+    ['将日报表的表头换成中文，导出页的背景换成深色。',['表头换成中文','背景换成深色']],
+    ['请把日报表的表头换成中文，导出页改成深色。',['表头换成中文','改成深色']],
+    ['继续修改日报表同时修复导出页的按钮。',['继续修改日报表','同时修复导出页的按钮']],
+  ]) {
+    const state=bot(), route=buildRouting(state,text);
+    assert.deepEqual(planCompound(state,text,route)?.map(c=>[c.target,c.disposition,text.slice(c.start,c.end)]),
+      [['a','execute-now',parts[0]],['b','execute-now',parts[1]]],text);
+    state.tasks[1].linked=false;state.tasks[1].phase='done';
+    const blocked=buildRouting(state,text);
+    assert.equal(planCompound(state,text,blocked),undefined);
+    for(const ref of [undefined,{kind:'task',id:'a',title:'日报表'}])
+      assert.equal(resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,ref,blocked).action,'chat',text);
+  }
+});
+
+test('an unrecognized third directive is never absorbed by a natural two-recipient split',()=>{
+  for(const text of ['继续修改日报表同时修复导出页的按钮，同时修改未知页。','继续修改日报表同时修复导出页的按钮同时修改未知页。','日报表：修改按钮；导出页：修复表头；未知页：修改名称。']){
+    const state=bot(),route=buildRouting(state,text);
+    assert.equal(planCompound(state,text,route),undefined,text);
+    assert.equal(resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,undefined,route).action,'chat',text);
+  }
+});
+
+test('pure named preservation is not consent to edit the previous focus; conflicting exclusivity cannot fall back',()=>{
+  for(const text of ['不改导出页','现在只需要保持导出页原样。','仅保留导出页','只改日报表，导出页也修复按钮。']){
+    for(const linked of [true,false]){
+      const state=bot();state.tasks[1].linked=linked;
+      state.lines=[{id:'previous',role:'user',text:'调整日报表',topicTask:'a'}];
+      const route=buildRouting(state,text);
+      assert.equal(planCompound(state,text,route),undefined,text);
+      for(const ref of [undefined,{kind:'task',id:'a',title:'日报表'}])
+        assert.equal(resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,ref,route).action,'chat',text);
+    }
+  }
+});
+
+test('English recipient clauses close over every addressed edit; references are not separate edits',()=>{
+  const english=()=>{const x=bot();x.tasks[0].title='Daily Report';x.tasks[1].title='Export Page';return x};
+  const decide=(state,text,route)=>resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,undefined,route);
+  for(const [text,parts] of [
+    ['Update Daily Report headers, fix Export Page buttons.',['Update Daily Report headers','fix Export Page buttons']],
+    ['Continue editing Daily Report and fix the Export Page button.',['Continue editing Daily Report','and fix the Export Page button']],
+  ]){
+    const x=english();assert.deepEqual(plan(text,x)?.map(c=>[c.target,text.slice(c.start,c.end)]),[['a',parts[0]],['b',parts[1]]],text);
+    x.tasks[1].linked=false;assert.equal(plan(text,x),undefined,text);
+    assert.equal(decide(x,text,buildRouting(x,text)).action,'chat',text);
+  }
+  for(const text of ['Set Daily Report header to Chinese and Export Page background to dark.','Use Lyra to update Daily Report and Export Page.']){
+    const x=english();const route=buildRouting(x,text);
+    const p=plan(text,x);if(p)assert.deepEqual(p.map(c=>[c.target,c.disposition]),[['a','execute-now'],['b','execute-now']],text);
+    else assert.equal(decide(x,text,route).action,'chat',text);
+    x.tasks[1].linked=false;assert.equal(plan(text,x),undefined,text);assert.equal(decide(x,text,buildRouting(x,text)).action,'chat',text);
+  }
+  for(const text of ['Do not modify Export Page.','Leave Export Page unchanged.']){
+    const x=english();x.lines=[{id:'earlier',role:'user',text:'Update Daily Report',topicTask:'a'}];
+    assert.equal(plan(text,x),undefined,text);assert.equal(decide(x,text,buildRouting(x,text)).action,'chat',text);
+  }
+  for(const text of ['Only update Daily Report headers; leave Export Page unchanged.','Add a link to Export Page in Daily Report.','Fix Daily Report using Export Page as a reference.','Update Daily Report headers.']){
+    const x=english();const p=plan(text,x);if(p){assert.deepEqual(p.filter(c=>c.disposition==='execute-now').map(c=>c.target),['a'],text)}
+    else {const d=decide(x,text,buildRouting(x,text));assert.equal(d.action,'continue',text);assert.equal(d.threadId,'a',text)}
+  }
+});
+
+test('literal single positive recipient outranks a stale provider matter and never borrows a worker after unlink',()=>{
+  for(const [titles,text] of [
+    ...['导出页修复按钮。','导出页修复按钮，谢谢。','导出页修复按钮，保持其他内容不变。','修改导出页按钮，暂时不用提交。','导出页修复按钮，参考日报表。'].map(t=>[['日报表','导出页'],t]),
+    ...['Fix Export Page.','Fix Export Page, thanks.','Fix Export Page, keep other content unchanged.','Fix Export Page buttons, do not submit.'].map(t=>[['Daily Report','Export Page'],t])
+  ]){
+    for(const linked of [true,false]){
+      const state=bot();state.tasks.forEach((t,i)=>{t.title=titles[i]});state.tasks[1].linked=linked;
+      state.lines=[{id:'old-focus',role:'user',text:'继续第一项',topicTask:'a'}];
+      const route=buildRouting(state,text);
+      const proposal={handoff:true,packet:{action:'continue',matter_id:'a',cwd:'/wrong-project',prompt:'错误地发给第一项'}};
+      const d=resolveHandoff(proposal,state,'r',text,undefined,route);
+      if(linked){assert.equal(d.action,'continue',text);assert.equal(d.threadId,'b',text)}
+      else assert.equal(d.action,'chat',text);
+      const conflict=resolveHandoff(proposal,state,'r',text,{kind:'task',id:'a',title:titles[0]},route);
+      assert.equal(conflict.action,'chat',text);
+    }
+  }
+});
+
+test('an independent unidentified second command cannot collapse into the named first worker; a comparison is an answer',()=>{
+  const x=bot();x.tasks[0].title='Daily Report';x.tasks[1].title='Export Page';
+  for(const text of ['Update Daily Report; fix Unknown Page.','Update Daily Report and fix Unknown Page.','Update Daily Report, fix Unknown Page.']){
+    const d=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},x,'r',text,undefined,buildRouting(x,text));
+    assert.equal(d.action,'chat',text);
+  }
+  for(const text of ['继续修改日报表同时修复未知页的按钮。','继续修改日报表，同时修复未知页的按钮。']){
+    const state=bot();const d=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,undefined,buildRouting(state,text));
+    assert.equal(d.action,'chat',text);
+  }
+  for(const [state,text] of [[x,'Update Daily Report headers and footer.'],[bot(),'只改日报表，同时把表头换成中文。']]){
+    const d=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,undefined,buildRouting(state,text));
+    assert.equal(d.action,'continue',text);assert.equal(d.threadId,'a',text);
+  }
+  for(const comparison of ['Compare Daily Report and Export Page, no changes.','Please compare Daily Report and Export Page, no changes.']){
+    const answer=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},x,'r',comparison,undefined,buildRouting(x,comparison));
+    assert.equal(answer.action,'chat',comparison);assert.equal(answer.needsAnswer,true,JSON.stringify(answer));
+  }
+  const uncertainTail='导出页修复按钮，稍后还有其他要求。', u=bot(), ud=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},u,'r',uncertainTail,undefined,buildRouting(u,uncertainTail));
+  assert(ud.action==="chat"||ud.threadId==="b","unclear tail must not borrow A");
+  const zh=bot(),compareZh='对比日报表和导出页的设计差异，不用修改。';
+  const zhAnswer=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},zh,'r',compareZh,undefined,buildRouting(zh,compareZh));
+  assert.equal(zhAnswer.action,'chat');assert.equal(zhAnswer.needsAnswer,true,JSON.stringify(zhAnswer));
+});
+
+test('exclusive literal B field remains the selected work even if B is no longer linked',()=>{
+  for(const text of ['只改导出页，把按钮换成深色。','只改导出页的按钮，换成深色。','只改导出页的按钮，保持其他内容不变。']){
+    for(const linked of [true,false]){
+      const state=bot();state.tasks[1].linked=linked;state.lines=[{id:'old',role:'user',text:'修改日报表',topicTask:'a'}];
+      const route=buildRouting(state,text),result=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,undefined,route);
+      if(linked){assert(result.action==='chat'||result.threadId==='b',text);if(text.includes('换成深色'))assert.equal(result.threadId,'b',text)}
+      else assert.equal(result.action,'chat',text);
+    }
+  }
+});
