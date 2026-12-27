@@ -861,3 +861,143 @@ fn go_local_import_explicit_comparison_keeps_both_selected_bodies() {
         assert_eq!(count, 3, "{text}");
     }
 }
+
+
+#[test]
+fn go_local_import_respects_remaining_preexisting_source_budget() {
+    for compact in [false, true] {
+        let dir = go_local_import_fixture();
+        // The original same-stem selection already consumes 15 slots.
+        // The complete imported package would require two more bodies.
+        for n in 0..15 {
+            put(dir.path(), &format!("svc/entry_z_{n:02}.go"), &format!("package svc\n\nconst ExistingNoise{n} = {n}\n"));
+        }
+        put(dir.path(), "dao/second.go", "package dao\n\nconst AnotherUnrelated = 1\n");
+        go_local_import_assert_no_guess(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "remaining-shared-source-budget");
+    }
+}
+
+#[test]
+fn go_local_import_new_index_cannot_leak_to_a_different_shadowed_seed() {
+    for compact in [false, true] {
+        let dir = go_local_import_fixture();
+        put(dir.path(), "dao/fetch.go", "package dao\n\nfunc LoadTotal() int {\n    return 1729\n}\n\nfunc LoadExtra() int {\n    return 4319\n}\n");
+        put(dir.path(), "svc/shadow.go", &format!(
+            "package svc\n\nimport records \"{GO_LOCAL_IMPORT_PATH}\"\n\nfunc Shadowed(records LocalRecords) int {{\n    return records.LoadExtra()\n}}\n\nfunc UseRealImport() int {{\n    return records.LoadTotal()\n}}\n\ntype LocalRecords struct{{}}\n\nfunc (r LocalRecords) LoadExtra() int {{\n    return 914\n}}\n"
+        ));
+        let select = [go_local_import_entry(), Selection {
+            file: "svc/shadow.go".into(), symbols: vec!["Shadowed".into()], ..Default::default()
+        }];
+        let (text, count) = go_local_import_assemble(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, &select);
+        assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &["func LoadTotal() int {", "    return 1729", "}"], compact), "{text}");
+        assert!(text.contains("records.LoadExtra()"), "{text}");
+        assert!(!text.contains("return 4319"), "new package loaded for a valid call leaked into a shadowed call: {text}");
+        assert_eq!(count, 3, "{text}");
+    }
+}
+
+#[test]
+fn go_local_import_explicit_alias_binds_actual_package_without_default_name_guess() {
+    for compact in [false, true] {
+        for task in [GO_LOCAL_IMPORT_TASK, "分析 svc/entry.go 的 CheckoutTotal 调用链 GOOS=linux GOARCH=amd64 CGO_ENABLED=0"] {
+            let dir = go_local_import_fixture();
+            put(dir.path(), "dao/fetch.go", "package ledger\n\nfunc LoadTotal() int {\n    return 1729\n}\n");
+            let (text, count) = go_local_import_assemble(&go_local_import_workspace(dir.path()), task, compact, &[go_local_import_entry()]);
+            assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &["func LoadTotal() int {", "    return 1729", "}"], compact), "{text}");
+            assert_eq!(count, 2, "{text}");
+        }
+    }
+}
+
+#[test]
+fn go_local_import_never_follows_replacement_workspace_or_vendor_paths() {
+    for compact in [false, true] {
+        let replaced = go_local_import_fixture();
+        put(replaced.path(), "go.mod", &format!(
+            "module example.invalid/polaris-import\n\ngo 1.23\n\nreplace {GO_LOCAL_IMPORT_PATH} => ../external\n"
+        ));
+        go_local_import_assert_no_guess(&go_local_import_workspace(replaced.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "replace");
+        let workspace = go_local_import_fixture();
+        put(workspace.path(), "go.work", "go 1.23\n\nuse ./dao\n");
+        go_local_import_assert_no_guess(&go_local_import_workspace(workspace.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "workspace");
+        let vendored = go_local_import_fixture();
+        go_local_import_caller(vendored.path(), "import records \"example.invalid/polaris-import/vendor/dao\"", "records");
+        put(vendored.path(), "vendor/dao/fetch.go", "package dao\n\nfunc LoadTotal() int {\n    return 4319\n}\n");
+        go_local_import_assert_no_guess(&go_local_import_workspace(vendored.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "vendor");
+    }
+}
+
+
+#[test]
+fn go_local_import_range_only_cannot_hide_parameter_or_local_shadowing() {
+    for compact in [false, true] {
+        for (signature, prefix, line) in [("func CheckoutTotal() int {", "    records := LocalRecords{}\n", 7),
+            ("func CheckoutTotal(records LocalRecords) int {", "", 6)] {
+            let dir = go_local_import_fixture();
+            put(dir.path(), "svc/entry.go", &format!(
+                "package svc\n\nimport records \"{GO_LOCAL_IMPORT_PATH}\"\n\n{signature}\n{prefix}    return records.LoadTotal()\n}}\n\ntype LocalRecords struct{{}}\n\nfunc (r LocalRecords) LoadTotal() int {{\n    return 3141\n}}\n\nfunc UseRealImport() int {{\n    return records.LoadTotal()\n}}\n"
+            ));
+            let selection = Selection {file:"svc/entry.go".into(), start:Some(line), end:Some(line), ..Default::default()};
+            let (text, count) = go_local_import_assemble(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, &[selection]);
+            assert!(text.contains("return records.LoadTotal()"), "{text}");
+            assert!(!text.contains("return 1729"), "selected range hid a shadowed qualifier: {text}");
+            assert_eq!(count, 1, "{text}");
+        }
+    }
+}
+
+#[test]
+fn go_local_import_range_proves_full_scope_but_only_reads_selected_calls() {
+    for compact in [false, true] {
+        let dir = go_local_import_fixture();
+        put(dir.path(), "svc/entry.go", &format!("package svc\n\nimport records \"{GO_LOCAL_IMPORT_PATH}\"\n\nfunc CheckoutTotal() int {{\n    records.LoadExtra()\n    return records.LoadTotal()\n}}\n"));
+        put(dir.path(), "dao/fetch.go", "package dao\n\nfunc LoadTotal() int {\n    return 1729\n}\n\nfunc LoadExtra() int {\n    return 4319\n}\n");
+        let selection = Selection {file:"svc/entry.go".into(), start:Some(7), end:Some(7), ..Default::default()};
+        let (text, count) = go_local_import_assemble(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, &[selection]);
+        assert!(text.contains("return records.LoadTotal()"), "{text}");
+        assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &["func LoadTotal() int {", "    return 1729", "}"], compact), "{text}");
+        assert!(!text.contains("return 4319"), "full-scope binding leaked an unselected call: {text}");
+        assert_eq!(count, 2, "{text}");
+    }
+}
+
+#[test]
+fn go_local_import_large_package_cannot_consume_an_unbounded_new_read() {
+    for compact in [false, true] {
+        let dir = go_local_import_fixture();
+        // Within the legacy 2MiB single-file limit but above the total
+        // additional package-source budget; do not scan the new package.
+        put(dir.path(), "dao/large.go", &format!("package dao\n// {}\n", "x".repeat(1024 * 1024)));
+        let ws = go_local_import_workspace(dir.path());
+        assert!(ws.allowed.contains("dao/large.go"));
+        go_local_import_assert_no_guess(&ws, GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "additional-byte-budget");
+    }
+}
+
+
+#[test]
+fn go_local_import_nested_workspace_and_compound_cgo_are_not_guessed() {
+    for compact in [false, true] {
+        for path in ["svc/go.work", "dao/go.work"] {
+            let dir = go_local_import_fixture();
+            put(dir.path(), path, "go 1.23\n\nuse .\n");
+            go_local_import_assert_no_guess(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", path);
+        }
+        let dir = go_local_import_fixture();
+        put(dir.path(), "dao/fetch.go", "package dao\n\nimport (\"C\")\n\nfunc LoadTotal() int {\n    return 1729\n}\n");
+        go_local_import_assert_no_guess(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "compound-cgo");
+    }
+}
+
+
+#[test]
+fn go_local_import_real_build_header_after_commented_package_is_not_guessed() {
+    for compact in [false, true] {
+        let dir = go_local_import_fixture();
+        // A line spelling "package" in a leading block comment is not the
+        // declaration. !darwin is active on both Linux and Windows, but not
+        // target-independent; don't use it to fill the first packet.
+        put(dir.path(), "dao/fetch.go", "/*\npackage fake\n*/\n//go:build !darwin\n\npackage dao\n\nfunc LoadTotal() int {\n    return 1729\n}\n");
+        go_local_import_assert_no_guess(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "real-build-header");
+    }
+}
