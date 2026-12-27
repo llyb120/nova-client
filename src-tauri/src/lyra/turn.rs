@@ -6931,6 +6931,166 @@ pub(crate) mod tests {
         );
     }
 
+
+    // A native multi-file task with an explicit closed terminal dependency.
+    // Only model transport is scripted; filesystem reads and the long shell
+    // verification are the actual tools on the actual run_turn path.
+    async fn ctf_native_closed_read_batch_final_case(complete_deps: bool, missing_read: bool) {
+        const READ_A: &str = "closed_read_first";
+        const READ_B: &str = "closed_read_second";
+        const CHECK: &str = "closed_terminal_native_check";
+        const A: &str = "NOVA_FILE_FIRST_VALUE_283";
+        const B: &str = "NOVA_FILE_SECOND_VALUE_719";
+        const MARKER: &str = "NOVA_CLOSED_READ_BATCH_VERIFIED_381";
+        const FINAL: &str = "CLOSED_READ_BATCH_FINAL_COMMIT";
+        const WAITING: &str = "CLOSED_READ_BATCH_WAITING";
+        const FALLBACK: &str = "CLOSED_READ_BATCH_PROVIDER_RESULT";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("first.txt"), A).unwrap();
+        if !missing_read { std::fs::write(dir.path().join("second.txt"), B).unwrap(); }
+        let shell = crate::lyra::prompt::detect_shell();
+        let command = match &shell.kind {
+            crate::lyra::prompt::ShellKind::Bash => format!(
+                "set -e; printf '%s\\n' launch >> batch-terminal-start.txt; test \"$(cat first.txt)\" = '{A}'; test \"$(cat second.txt)\" = '{B}'; sleep 11; printf '%s\\n' '{MARKER}'; exit 0"
+            ),
+            crate::lyra::prompt::ShellKind::PowerShell => format!(
+                "& {{ $ErrorActionPreference = 'Stop'; Add-Content -LiteralPath 'batch-terminal-start.txt' -Encoding ascii -Value 'launch'; if ((Get-Content -Raw -LiteralPath 'first.txt') -ne '{A}' -or (Get-Content -Raw -LiteralPath 'second.txt') -ne '{B}') {{ exit 7 }}; Start-Sleep -Seconds 11; Write-Output '{MARKER}'; exit 0 }}"
+            ),
+        };
+        let deps = if complete_deps { json!([1, 2]) } else { json!([1]) };
+        let calls = vec![
+            json!({"index":0,"id":READ_A,"function":{"name":"read","arguments":json!({"path":"first.txt"}).to_string()}}),
+            json!({"index":1,"id":READ_B,"function":{"name":"read","arguments":json!({"path":"second.txt"}).to_string()}}),
+            json!({"index":2,"id":CHECK,"function":{"name":"bash","arguments":json!({
+                "command":command,"timeout":20,"detach":false,"_after":deps,
+                "_final_if":{"when":{"exitCode":0,"stdoutContains":MARKER},"reply":FINAL}
+            }).to_string()}}),
+        ];
+        let mut first = Some(vec![json!({
+            "choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}
+        })]);
+        let (url, posts) = responding_server(6, move |body| {
+            if let Some(reply) = first.take() { return Some(reply); }
+            if missing_read { return text_reply(FALLBACK); }
+            let request: Value = serde_json::from_str(body).unwrap();
+            // No counting the marker in model-authored command/arguments.
+            // The provider responds as waiting until the native terminal is
+            // actually delivered to it in a tool/host-background receipt.
+            let observed = request["messages"].as_array().unwrap().iter().any(|m| {
+                let text = crate::lyra::history::text_content(&m["content"]);
+                (m["role"] == "tool" || m["role"] == "user" && text.contains("[后台命令交付]"))
+                    && text.lines().any(|line| line.trim() == MARKER)
+            });
+            text_reply(if observed { FALLBACK } else { WAITING })
+        }).await;
+        let mut s = test_session(url, dir.path().to_path_buf());
+        s.session_id = format!("ctf-closed-read-terminal-{}", dir.path().file_name().unwrap().to_string_lossy());
+        s.ctf_enabled = true;
+        s.read_only = false;
+        s.shell = Some(shell);
+        s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+
+        let start = std::time::Instant::now();
+        let mut events = Vec::<(String, String)>::new();
+        let mut groups = Vec::<Vec<String>>::new();
+        let mut commits = 0usize;
+        let outcome = tokio::time::timeout(Duration::from_secs(45), run_turn(
+            &mut s,
+            Some(user_message("并行读取两份文件，再执行依赖这两个读取结果的实际验证，一次完成", &[])),
+            &mut |e| match e {
+                TurnEvent::ToolStart { id, .. } => events.push(("start".into(), id)),
+                TurnEvent::ToolEnd { id, .. } => events.push(("end".into(), id)),
+                TurnEvent::ToolParallel { ids } => groups.push(ids),
+                TurnEvent::MessageEnd { usage } if usage["finalCommit"] == true => commits += 1,
+                _ => {}
+            }
+        )).await.expect("the actual native turn must settle");
+        let elapsed = start.elapsed();
+        let count = posts.lock().unwrap().len();
+        assert!(outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none(), "{outcome:?}");
+
+        let receipts: Vec<_> = s.history.items().iter().filter(|m| m["role"] == "toolResult"
+            && m["toolCallId"].as_str().is_some_and(|id| matches!(id, READ_A | READ_B | CHECK))).collect();
+        assert_eq!(receipts.iter().map(|m| m["toolCallId"].as_str().unwrap()).collect::<Vec<_>>(),
+            [READ_A, READ_B, CHECK], "canonical tool receipts must retain original batch order exactly once");
+        assert_eq!(receipts[0]["toolName"], "read");
+        assert_eq!(receipts[1]["toolName"], "read");
+        assert_eq!(receipts[2]["toolName"], "bash");
+        assert_eq!(receipts[0]["isError"], false);
+        assert!(crate::lyra::history::text_content(&receipts[0]["content"]).contains(A));
+        assert_eq!(receipts[1]["isError"], missing_read);
+        if !missing_read {
+            assert!(crate::lyra::history::text_content(&receipts[1]["content"]).contains(B));
+        }
+        // These are scheduler-parallel native read admissions, not a claim
+        // about actual OS read overlap or measured real-model wall time.
+        assert!(groups.iter().any(|g| g.iter().any(|id| id == READ_A) && g.iter().any(|id| id == READ_B)),
+            "independent reads lost their same-batch scheduling: {groups:?}");
+        let pos = |kind: &str, id: &str| events.iter().position(|(k, v)| k == kind && v == id).unwrap();
+        if complete_deps && !missing_read {
+            assert!(pos("end", READ_A) < pos("start", CHECK));
+            assert!(pos("end", READ_B) < pos("start", CHECK));
+        }
+        let launches = std::fs::read_to_string(dir.path().join("batch-terminal-start.txt"))
+            .map_or(0, |v| v.lines().count());
+        let job = receipts[2]["details"]["jobId"].as_u64();
+        if missing_read {
+            assert_eq!(launches, 0, "failed native prerequisite must prevent the Bash side effect");
+            assert_eq!(receipts[2]["isError"], true);
+            assert!(job.is_none());
+            assert_eq!(commits, 0);
+            assert_eq!(count, 2);
+            return;
+        }
+        assert_eq!(launches, 1, "actual native verification command must launch only once");
+        assert_eq!(events.iter().filter(|(kind, id)| kind == "start" && id == CHECK).count(), 1);
+        assert!(elapsed >= Duration::from_secs(10), "not a real long native check: {elapsed:?}");
+        let job_exit = job.map(|id| format!("[后台任务 {id} 已完成] exit=0"));
+        let actual = s.history.items().iter().filter(|m| {
+            let text = crate::lyra::history::text_content(&m["content"]);
+            let is_terminal = (m["role"] == "toolResult" && m["toolCallId"] == CHECK
+                && m["toolName"] == "bash" && m["details"]["exitCode"].as_i64() == Some(0))
+                || (m["role"] == "user" && text.contains("[后台命令交付]")
+                    && job_exit.as_ref().is_some_and(|v| text.lines().any(|line| line.trim() == v.as_str())));
+            is_terminal && text.lines().any(|line| line.trim() == MARKER)
+        }).count();
+        assert_eq!(actual, 1, "missing or duplicate actual terminal exit-and-output receipt");
+        assert!(crate::lyra::tools::pending_bash_all(&s.session_id).is_empty());
+        let last = s.history.items().last().unwrap();
+        let last_text = crate::lyra::history::text_content(&last["content"]);
+        eprintln!("CTF_CLOSED_READ_BATCH complete_deps={complete_deps} posts={count} native_launches={launches} ordered_read_receipts=2 actual_terminal_receipts={actual} job_yielded={} final_commits={commits} ms={}",job.is_some(),elapsed.as_millis());
+        if complete_deps {
+            // Initially deliberately red on the current product. This is the
+            // target invariant, NOT evidence of current native test success.
+            assert_eq!(count, 1, "explicit closed read→terminal verification should not ask the model to wait or acknowledge");
+            assert!(job.is_none());
+            assert_eq!(commits, 1);
+            assert_eq!(last["usage"]["finalCommit"], true);
+            assert_eq!(last_text, FINAL);
+        } else {
+            assert!((2..=3).contains(&count), "incomplete declared dependency must keep existing model fallback");
+            assert!(job.is_some());
+            assert_eq!(commits, 0);
+            assert_eq!(last_text, FALLBACK);
+        }
+    }
+
+    #[tokio::test]
+    async fn ctf_native_closed_read_batch_terminal_needs_one_post() {
+        ctf_native_closed_read_batch_final_case(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn ctf_native_closed_read_batch_failed_prerequisite_never_launches() {
+        ctf_native_closed_read_batch_final_case(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn ctf_native_closed_read_batch_incomplete_dependencies_keep_legacy_yield() {
+        ctf_native_closed_read_batch_final_case(false, false).await;
+    }
+
     #[tokio::test]
     async fn speculative_pool_v2_continues_non_conflicting_reads_after_earlier_write_and_chains_mcp_when() {
         let dir = tempfile::tempdir().unwrap();
