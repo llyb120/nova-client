@@ -2585,6 +2585,40 @@ fn parse_dsml_invoke(
     ))
 }
 
+// A new slot does not close every earlier argument stream. Emit only the
+// contiguous complete prefix in native order; a later slot cannot be used
+// as an early execution barrier while an earlier slot still has partial JSON.
+fn emit_complete_tool_prefix(
+    calls: &[ToolCallAccum],
+    end: usize,
+    emitted: &mut usize,
+    supplied_tools: &[Value],
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+) {
+    while *emitted < end {
+        let done = &calls[*emitted];
+        if done.id.is_empty() || done.name.is_empty() {
+            break;
+        }
+        let Ok(arguments) = serde_json::from_str::<Value>(&done.arguments) else {
+            break;
+        };
+        let required = supplied_tools.iter()
+            .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some(done.name.as_str()))
+            .and_then(|tool| tool.pointer("/function/parameters/required").and_then(Value::as_array))
+            .into_iter().flatten().filter_map(Value::as_str);
+        if !crate::lyra::turn::native_arguments_ready(&done.name, &arguments, required) {
+            break;
+        }
+        *emitted += 1;
+        on_event(StreamEvent::ToolCallDone {
+            id: done.id.clone(),
+            name: done.name.clone(),
+            arguments,
+        });
+    }
+}
+
 fn finalize_tool_calls(calls: Vec<ToolCallAccum>, result: &mut StreamResult) {
     for call in calls {
         if call.name.is_empty() {
@@ -2755,19 +2789,7 @@ pub(super) async fn stream_completions(
                         slot
                     };
                     if slot >= calls.len() {
-                        if !calls.is_empty() && emitted_tool_done < calls.len() {
-                            let done_idx = calls.len() - 1;
-                            let done = &calls[done_idx];
-                            if !done.name.is_empty() {
-                                emitted_tool_done = calls.len();
-                                on_event(StreamEvent::ToolCallDone {
-                                    id: done.id.clone(),
-                                    name: done.name.clone(),
-                                    arguments: serde_json::from_str(&done.arguments)
-                                        .unwrap_or_else(|_| json!({ "__invalidJson": done.arguments })),
-                                });
-                            }
-                        }
+                        emit_complete_tool_prefix(&calls, calls.len(), &mut emitted_tool_done, &supplied_tools, on_event);
                         on_event(StreamEvent::ToolCallStart);
                     }
                     while calls.len() <= slot {
@@ -2784,6 +2806,11 @@ pub(super) async fn stream_completions(
                     {
                         accum.arguments.push_str(args);
                     }
+                    // A late fragment can complete a slot which was still
+                    // incomplete when a newer slot began. Preserve ordering.
+                    if slot + 1 < calls.len() {
+                        emit_complete_tool_prefix(&calls, calls.len() - 1, &mut emitted_tool_done, &supplied_tools, on_event);
+                    }
                 }
             }
         }
@@ -2795,18 +2822,8 @@ pub(super) async fn stream_completions(
                 finish_reason = Some(reason.to_string());
                 // Emit ToolCallDone for the trailing call as soon as finish_reason="tool_calls"
                 // arrives (before trailing usage/[DONE] frames) so read-only calls can overlap.
-                if !strict && reason == "tool_calls" && emitted_tool_done < calls.len() {
-                    for done in &calls[emitted_tool_done..] {
-                        if !done.name.is_empty() {
-                            on_event(StreamEvent::ToolCallDone {
-                                id: done.id.clone(),
-                                name: done.name.clone(),
-                                arguments: serde_json::from_str(&done.arguments)
-                                    .unwrap_or_else(|_| json!({ "__invalidJson": done.arguments })),
-                            });
-                        }
-                    }
-                    emitted_tool_done = calls.len();
+                if !strict && reason == "tool_calls" {
+                    emit_complete_tool_prefix(&calls, calls.len(), &mut emitted_tool_done, &supplied_tools, on_event);
                 }
             }
         }

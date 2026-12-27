@@ -570,8 +570,28 @@ fn value_contains_step_ref(val: &Value) -> bool {
     }
 }
 
+// An early event is only a candidate, not the authoritative call. In
+// particular a parser's invalid-JSON sentinel, a partial object, or a read
+// with no usable path must not launch work. The final ordinary dispatcher
+// retains responsibility for its usual validation and errors.
+pub(super) fn native_arguments_ready<'a>(
+    name: &str,
+    args: &Value,
+    required: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    args.is_object()
+        && args.get("__invalidJson").is_none()
+        && required.into_iter().all(|key| args.get(key).is_some_and(|v| !v.is_null()))
+        && (name != "read" || args.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty()))
+}
+
 /// 严格只读、无副作用、不占物理桌面锁且无本轮前置依赖的工具，允许在流式 `ToolCallDone` 到达时提前半轮投机派发。
 pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
+    if !native_arguments_ready(name, args, std::iter::empty::<&str>())
+        || args.get("confirm") == Some(&Value::Bool(true))
+    {
+        return false;
+    }
     let has_after = match args.get("_after") {
         None | Some(Value::Null) => false,
         Some(Value::Array(items)) => !items.is_empty(),
@@ -602,7 +622,10 @@ fn is_speculative_readonly_for(name: &str, args: &Value, ctf_enabled: bool) -> b
     if !ctf_enabled {
         return is_speculative_readonly(name, args);
     }
-    if args.get("_final_if").is_some_and(|v| !v.is_null()) {
+    if !native_arguments_ready(name, args, std::iter::empty::<&str>())
+        || args.get("confirm") == Some(&Value::Bool(true))
+        || args.get("_final_if").is_some_and(|v| !v.is_null())
+    {
         return false;
     }
     if name == "polaris" {
@@ -2138,8 +2161,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     part.get("arguments").cloned().unwrap_or_else(|| json!({})),
                 ));
             }
+            // All provider families and both dispatch paths must reconcile
+            // prefetched native work against the fully assembled final calls.
+            // An identical transport ID alone never authorizes reuse.
+            speculative.reconcile(&calls);
             if let Some(protocol) = interleave.as_mut() {
-                speculative.reconcile(&calls);
                 let mut this_batch = HashSet::new();
                 if calls.iter().any(|(_,name,args)| protocol.duplicate(name,args) ||
                     (marked && !this_batch.insert(normalized_call_signature(name,args)))) {
@@ -2689,24 +2715,44 @@ struct SpeculativePool {
 impl SpeculativePool {
     // A late delta can change parsed arguments. Never bind a completed
     // prediction to a different call merely because the transport reused an ID.
+    // Host-admitted scoped frame reads are transferred with their exact
+    // immutable ticket, not a provider-native estimate; never downgrade them
+    // to the unrestricted normal reader.
     fn reconcile(&mut self, calls: &[(String, String, Value)]) {
-        for (id, (name, args)) in self.identities.drain() {
-            let mut matches = calls.iter().filter(|(key, _, _)| key == &id);
-            if matches.next().is_some_and(|(_, n, a)| n == &name && a == &args) && matches.next().is_none() {
-                continue;
+        let stale: Vec<_> = self.runs.iter().filter_map(|(id, run)| {
+            if run.scoped {
+                return None;
             }
+            let Some((name, args)) = self.identities.get(id) else {
+                return Some(id.clone());
+            };
+            let mut matches = calls.iter().filter(|(key, _, _)| key == id);
+            if matches.next().is_some_and(|(_, n, a)| n == name && a == args)
+                && matches.next().is_none()
+            {
+                None
+            } else {
+                Some(id.clone())
+            }
+        }).collect();
+        for id in stale {
+            self.identities.remove(&id);
             if let Some(run) = self.runs.remove(&id) {
                 run.cancel.store(true, Ordering::SeqCst);
                 run.handle.abort();
             }
         }
+        let live = &self.runs;
+        self.identities.retain(|id, _| live.contains_key(id));
     }
 
     fn take(&mut self, id: &str) -> Option<SpeculativeRun> {
+        self.identities.remove(id);
         self.runs.remove(id)
     }
 
     fn abort_all(&mut self) {
+        self.identities.clear();
         for (_, run) in self.runs.drain() {
             run.cancel.store(true, Ordering::SeqCst);
             run.handle.abort();
@@ -3365,7 +3411,11 @@ async fn run_tools_with_speculative(
         let browser_headless = crate::browser::is_headless_for(&batch_owner);
         let mut batch_speculative: Vec<Option<SpeculativeRun>> = (0..calls.len()).map(|_| None).collect();
         for i in start..end {
-            let can_use_spec = deps[i].as_ref().is_ok_and(|d| d.is_empty())
+            // Native estimates captured the pre-barrier session state. A
+            // scope/confirmation barrier in the final calls may not have
+            // appeared in the prediction; never reuse across that boundary.
+            let can_use_spec = start == 0
+                && deps[i].as_ref().is_ok_and(|d| d.is_empty())
                 && is_speculative_readonly_for(&calls[i].1, &calls[i].2, shared.ctf_enabled)
                 && !(start..i).any(|j| tools_conflict_with_headless(&shared.cwd, &calls[j], &calls[i], browser_headless));
             if can_use_spec || speculative.runs.get(&calls[i].0).is_some_and(|r| r.scoped) {

@@ -8,7 +8,14 @@ pub(super) fn starter(
     enabled: bool,
     meter: Option<overlap::Meter>,
 ) -> impl FnMut(String, String, Value, &mut SpeculativePool, &mut predict::Paths) + Send + 'static {
-    let allowed_tools: HashSet<&'static str> = s.tools.iter().map(|t| t.name).collect();
+    // Only copy the declared required-field names (not the full tool
+    // definitions, and never modify the wire/cache prefix).
+    let allowed_tools: HashMap<&'static str, Vec<String>> = s.tools.iter().map(|t| (
+        t.name,
+        t.parameters.get("required").and_then(Value::as_array)
+            .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+    )).collect();
+    let confirmation_enabled = !matches!(&s.confirm_policy, ConfirmPolicy::Off);
     let spec_cwd = s.cwd.clone();
     let spec_shell = s.shell.clone();
     let spec_archive = s.archive_dir.clone();
@@ -33,6 +40,15 @@ pub(super) fn starter(
         if !speculative_open || id.is_empty() || spec_parent_cancel.load(Ordering::SeqCst) {
             return;
         }
+        let required = allowed_tools.get(name.as_str()).into_iter().flatten().map(String::as_str);
+        if !native_arguments_ready(&name, &arguments, required)
+            || (confirmation_enabled && crate::lyra::tools::detect_high_risk_action(&name, &arguments).is_some())
+        {
+            // An incomplete earlier slot is not a safe ordering boundary.
+            // Leave the entire uncertain suffix to the final native dispatcher.
+            speculative_open = false;
+            return;
+        }
         if spec_ctf {
             if tool_barrier(&name) {
                 barrier_seen = true;
@@ -48,7 +64,7 @@ pub(super) fn starter(
                     )
                 });
             streamed_calls.push(current_tuple);
-            let authorized = allowed_tools.contains(name.as_str())
+            let authorized = allowed_tools.contains_key(name.as_str())
                 && (matches!(name.as_str(), "read" | "polaris")
                     || screen_tool(&name)
                     || spec_shell.is_some());
@@ -63,7 +79,7 @@ pub(super) fn starter(
                 return;
             }
         } else {
-            let authorized = allowed_tools.contains(name.as_str())
+            let authorized = allowed_tools.contains_key(name.as_str())
                 && (name == "read" || screen_tool(&name) || spec_shell.is_some());
             if !authorized || !is_speculative_readonly(&name, &arguments) {
                 speculative_open = false;
@@ -78,11 +94,8 @@ pub(super) fn starter(
         } else {
             None
         };
-        if meter.is_some() {
-            speculative
-                .identities
-                .insert(id.clone(), (name.clone(), arguments.clone()));
-        }
+        // Metering is optional; binding work to its exact call is not.
+        speculative.identities.insert(id.clone(), (name.clone(), arguments.clone()));
         let tracker = meter.clone();
         let call_cancel = Arc::new(AtomicBool::new(false));
         let run_cancel = call_cancel.clone();
