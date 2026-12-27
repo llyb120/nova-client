@@ -160,7 +160,7 @@ export function nativeFixture() {
           const lastAsst = [...slice].reverse().find(i => i.type === "assistant" && i.text?.trim());
           const lastErr = [...slice].reverse().find(i => i.type === "system" && i.level === "error" && i.text?.trim());
           return {
-            confirmed: "test/resolved/variant/high", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
+            cwd:t.cwd, reasoningEffort:t.reasoningEffort, confirmed: "test/resolved/variant/high", running: t.running, cursor: t.items.length, target: { agentKind: t.agentKind, model: t.model },
             report: turn ? { id: turn.id, answer: lastAsst?.text || "", reason: turn.stopReason, ...(lastErr ? { error: lastErr.text } : {}) } : null,
           };
         }

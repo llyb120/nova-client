@@ -26,6 +26,7 @@ export const referencedId = (reply?: ReplyTarget) => reply?.kind === "message" ?
 export function latestVisibleHumanTurn(bot: Pick<Bot, "tasks" | "lines">): Bot["lastHumanTurn"] {
   const recentUser = bot.lines.findLast(l => l.role === "user" && !l.preference);
   if (!recentUser) return undefined;
+  if (recentUser.topicTasks?.length) return { id: recentUser.id };
   const task = recentUser.topicTask || referencedId(recentUser.replyTo) ||
     bot.tasks.find(t => t.linked && (t.id === recentUser.id || t.request === recentUser.id))?.id;
   return { id: recentUser.id, task };

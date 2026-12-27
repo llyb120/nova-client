@@ -1,3 +1,4 @@
+import { explicitGroupEdit } from "./compound.ts";
 import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
 import { active, discussionOnly, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
 import { followUpOnly, narrowsScope, referencedId, type RoutingContext } from "./routing.ts";
@@ -32,7 +33,7 @@ function sources(bot: Bot, current: string, task?: string): Source[] {
     const line = bot.lines[i];
     const topic = line.task ?? line.topicTask ?? referencedId(line.replyTo);
     if (line.role === "user") {
-      if (++humanTurns > 3 || (topic && topic !== task)) break;
+      if (++humanTurns > 3 || line.topicTasks?.length || (topic && topic !== task)) break;
     }
     const owner = line.role === "assistant" ? bot.lines[i-1] : line;
     const ownerTopic = owner?.task ?? owner?.topicTask ?? referencedId(owner?.replyTo);
@@ -40,7 +41,7 @@ function sources(bot: Bot, current: string, task?: string): Source[] {
       ? (!!owner?.privateContext || !!line.privateContext)
       : false;
     if (!owner || owner.role !== "user" || owner.preference ||
-        line.preference || blockedPrivate || line.workUpdate || line.task ||
+        line.preference || blockedPrivate || line.workUpdate || line.task || line.topicTasks?.length || owner.topicTasks?.length ||
         (ownerTopic && ownerTopic !== task) || (topic && topic !== task) ||
         sensitive(line.text) || publicText(line.text) !== line.text.trim()) continue;
     result.push({text: line.text.slice(0, 1800), role: line.role});
@@ -91,6 +92,7 @@ function namedAmendment(
   const scope = /^(?:(?:请|帮我|这次|现在|先|就)\s*)*((?:不(?:是|要)?|别)?(?:只|仅)(?:要|需要)?(?:修改|改动|改|调整|处理))\s*(.*)$/s.exec(text);
   const ask = (reply: string): Decision => ({action:"chat", title:"", reply});
   const asksWhich = () => ask("你想改哪一项？可以直接引用那项工作的消息，其他工作先保持不变。");
+  if (explicitGroupEdit(bot,input)) return ask("这条消息涉及多项工作，不能只派给其中一项。请分别确认每项的目标和改动，暂未派发。");
   if (route.matches.length > 1 && !route.named && !standalone.test(text) &&
       !discussionOnly(text, packet.delivery === "answer") &&
       (jointlyChanges(text, route) || (!ref && /(?:不要|别)(?:修改|改).+[,，;；].*(?:只|仅)改/.test(text))))
@@ -356,7 +358,7 @@ export function resolveHandoff(
   const forbidden = bot.lines
     .filter((l, i) => l.preference
       || (l.role === "assistant" && (l.privateContext || bot.lines[i - 1]?.privateContext))
-      || l.workUpdate
+      || l.workUpdate || l.topicTasks?.length
       || (l.task && l.task !== (result.action === "continue" ? result.threadId : undefined))
       || (l.topicTask && l.topicTask !== (result.action === "continue" ? result.threadId : undefined)))
     .map(l => l.text);
