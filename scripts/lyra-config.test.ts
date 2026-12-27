@@ -2,6 +2,13 @@ import assert from "node:assert";
 import {
   configFromDraft,
   contextPreview,
+  editModelField,
+  fieldOrigin,
+  pairedModelId,
+  directoryFor,
+  captureSavedEndpointObservations,
+  savedEndpointCaps,
+  modelDraft,
   outputPreview,
   createHttpMcpStarterDraft,
   createStdioMcpStarterDraft,
@@ -60,7 +67,7 @@ const edited = configFromDraft(raw, draft).provider.p;
 assert.deepEqual(edited.options.headers, { "X-A": "1", "X-B": "123" });
 assert.equal(edited.options.thinking_budget, 2048);
 assert.equal(edited.options.label, "abc");
-assert.deepEqual(edited.models.plain, { reasoning: true, limit: { context: 64000 } });
+assert.deepEqual(edited.models.plain, { reasoning: true, limit: { context: 64000 }, fieldSources: { context:"manual" } });
 
 draft.providers[0].models.push({ ...draft.providers[0].models[1], id: "plain" });
 assert.match(validate(draft.providers, []) ?? "", /重复/);
@@ -319,10 +326,10 @@ const ruleRaw = { provider: { p: {
 } } };
 const od = providerDraft("od", { preset: "opendesign", models: { Flash: { limit: { output: 66000 } } } });
 const fetched = { limit: { output: 393216 } };
-assert.equal(outputPreview(od, "flash", fetched), `${(66000).toLocaleString()} tokens（手动设置）`);
-assert.equal(outputPreview(od, "Flash", { ...fetched, providerOutputCap: 8192 }), `${(8192).toLocaleString()} tokens（服务商限制）`);
+assert.equal(outputPreview(od, "Flash", fetched), `${(66000).toLocaleString()} tokens（旧配置，来源未知）`);
+assert.equal(outputPreview(od, "Flash", { ...fetched, providerOutputCap: 8192 }), `${(8192).toLocaleString()} tokens（端点上限；旧配置，来源未知：${(66000).toLocaleString()}）`);
 od.models[0].output = "";
-assert.equal(outputPreview(od, "Flash", fetched), `${(393216).toLocaleString()} tokens（模型目录）`);
+assert.equal(outputPreview(od, "Flash", fetched), `${(393216).toLocaleString()} tokens（目录）`);
 assert.equal(serializeProvider(od).models.Flash.limit, undefined);
 
 const ruleBefore = JSON.stringify(ruleRaw);
@@ -334,16 +341,16 @@ ruleProvider.contextRules[0].context = "100k";
 assert.equal(serializeProvider(ruleProvider).contextRules[0].context, 100000);
 assert.equal(contextPreview(ruleProvider, "alias"), "100k tokens（规则：haiku）");
 assert.equal(contextPreview(ruleProvider, "vendor/HAIKU-new", "Other", 400000), "100k tokens（规则：haiku）");
-assert.equal(contextPreview(ruleProvider, "haiku-manual"), "64k tokens（手动设置）");
-assert.equal(contextPreview(ruleProvider, "other", "Other", 400000), "400k tokens（模型目录／默认）");
+assert.equal(contextPreview(ruleProvider, "haiku-manual"), "64k tokens（旧配置，来源未知）");
+assert.equal(contextPreview(ruleProvider, "other", "Other", 400000), "400k tokens（目录）");
 ruleProvider.contextRules.reverse();
 assert.equal(contextPreview(ruleProvider, "alias"), "200k tokens（规则：claude）");
 assert.deepEqual(serializeProvider(ruleProvider).contextRules.map((r: { keyword: string }) => r.keyword), ["claude", "haiku"]);
 ruleProvider.contextRules = [];
 assert.equal(Object.hasOwn(serializeProvider(ruleProvider), "contextRules"), false);
-assert.equal(contextPreview(ruleProvider, "alias", "", 400000), "200k tokens（模型目录／默认）");
+assert.equal(contextPreview(ruleProvider, "alias", "", 400000), "400k tokens（目录）");
 ruleProvider.preset = "local-codex";
-assert.equal(contextPreview(ruleProvider, "alias", "", 400000), "400k tokens（模型目录／默认）");
+assert.equal(contextPreview(ruleProvider, "alias", "", 400000), "400k tokens（目录）");
 ruleProvider.preset = "";
 for (const rule of [{ keyword: " ", context: "100k" }, { keyword: "haiku", context: "0" }, { keyword: "haiku", context: "bad" }]) {
   ruleProvider.contextRules = [rule];
@@ -533,3 +540,61 @@ assert.throws(() => importMcpServersFromJson("{}"), /未找到/);
 assert.throws(() => importMcpServersFromJson('{"mcpServers":{"bad":{}}}'), /MCP/);
 
 console.log("ok");
+
+// A manual override in one field must never freeze the other fields. Simulate saving/reopening the raw settings.
+for (const key of ["name", "context", "output"] as const) {
+  const draft = providerDraft("p", { preset:"opendesign", models:{ m:{name:"former",limit:{context:123,output:456},fieldSources:{name:"auto",context:"auto",output:"auto"}} } });
+  const model = draft.models[0];
+  editModelField(model, key, key === "name" ? "chosen" : "999");
+  const saved = serializeProvider(draft);
+  const reopened = providerDraft("p", saved);
+  for (const field of ["name", "context", "output"] as const)
+    assert.equal(fieldOrigin(reopened.models[0], field), field === key ? "manual" : "auto");
+  assert.deepEqual(saved.models.m.fieldSources, {[key]:"manual"});
+  const exact = {name:"new",limit:{context:800000,output:400000}, providerOutputCap:32000};
+  assert.match(contextPreview(reopened,"m", exact.name, exact.limit.context), key === "context" ? /999.*手动/ : /800k.*目录/);
+  assert.match(outputPreview(reopened,"m",exact), key === "output" ? /999.*手动/ : /32.000.*端点上限.*目录.*400.000/);
+  editModelField(reopened.models[0], key, "");
+  assert.deepEqual(serializeProvider(reopened).models.m, {});
+}
+
+assert.equal(pairedModelId("fLaSh",["fLaSh"],["FLASH"]),"FLASH");
+assert.equal(pairedModelId("fLaSh",["fLaSh","flAsh"],["FLASH"]),undefined);
+assert.equal(pairedModelId("fLaSh",["fLaSh"],["FLASH","flash"]),undefined);
+assert.equal(pairedModelId("FLASH",["FLASH","flash"],["FLASH","flash"]),"FLASH");
+assert.match(outputPreview({...od,preset:"codebuddy",models:[]}, "native", {providerOutputCap:128000}), /128.000.*目录未收录，本地接入端上限/);
+
+const exactRows = {sku:{limit:{output:384000,context:800000},providerOutputCap:32000,name:"sku"}};
+const cases = {...od,models:[modelDraft("SKU",{name:"手工别名"})]};
+assert.equal(directoryFor(cases,"SKU",exactRows)?.limit,undefined);
+assert.equal(directoryFor(cases,"SKU",exactRows)?.providerOutputCap,undefined);
+assert.equal(directoryFor(cases,"SKU",exactRows)?.name,"sku");
+assert.equal(directoryFor({...od,models:[]},"sku",exactRows)?.providerOutputCap,32000);
+
+
+// The saved observation lives outside the mutable form, and must not be
+// interpreted as either a catalog value or a capability of a different SKU.
+const cold = providerDraft("cold", { preset:"commandcode",options:{baseURL:"https://fixture.example/v1",apiKey:"fixture"},
+  models:{sku:{fieldSources:{context:"manual",output:"manual"},limit:{context:800000,output:384000},
+      providerContextCap:200000,providerOutputCap:"32000"}} });
+const coldObservations=captureSavedEndpointObservations([cold]);
+const caps=()=>savedEndpointCaps(cold,"sku",coldObservations);
+assert.deepEqual(caps(),{context:200000,output:32000});
+assert.match(contextPreview(cold,"sku",undefined,undefined,undefined,false,undefined,caps().context),/^200k tokens（端点上限（已保存）/);
+assert.match(outputPreview(cold,"sku",undefined,undefined,caps().output),/^32.000 tokens（端点上限（已保存）/);
+editModelField(cold.models[0],"output","16000");
+assert.match(outputPreview(cold,"sku",undefined,undefined,caps().output),/^16.000 tokens（手动设置）.*端点上限（已保存）/);
+editModelField(cold.models[0],"output","");
+assert.match(outputPreview(cold,"sku",undefined,undefined,caps().output),/^32.000 tokens（目录未收录，默认）.*端点上限（已保存）/);
+editModelField(cold.models[0],"output","384000");
+assert.match(outputPreview(cold,"sku",{limit:{output:384000},providerOutputCap:48000},undefined,caps().output),/^48.000 tokens（端点上限；手动设置/);
+assert.match(contextPreview(cold,"sku",undefined,900000,300000,false,undefined,caps().context),/^300k tokens（端点上限；手动设置/);
+cold.models[0].raw.providerOutputCap=999999;assert.equal(caps().output,32000);
+for(const key of ["apiKey","baseURL","id"] as const){
+  const prior=cold[key];cold[key]=prior+"-change";assert.deepEqual(caps(),{});cold[key]=prior;
+}
+cold.models[0].id="SKU";assert.deepEqual(savedEndpointCaps(cold,"SKU",coldObservations),{});cold.models[0].id="sku";
+cold.models[0].fields.push({key:"baseURL",value:"https://other.example"});
+assert.deepEqual(caps(),{});cold.models[0].fields.pop();
+cold.models[0].headers.push({key:"X-Route",value:"other"});assert.deepEqual(caps(),{});cold.models[0].headers.pop();
+assert.deepEqual(caps(),{context:200000,output:32000});

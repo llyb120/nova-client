@@ -208,6 +208,7 @@ fn convert(model: &Value) -> Value {
     let cap = super::presets::output_tokens(&model["maxOutputTokens"]);
     json!({ "name": model["name"].as_str().or_else(|| model["id"].as_str()).unwrap_or("CodeBuddy"),
         "providerOutputCap": cap,
+        "providerContextCap": model["contextWindow"]["defaultLength"].as_u64().or_else(|| model["maxAllowedSize"].as_u64()).or_else(|| model["maxInputTokens"].as_u64()),
         "limit": { "context": model["contextWindow"]["defaultLength"].as_u64().or_else(|| model["maxAllowedSize"].as_u64()).or_else(|| model["maxInputTokens"].as_u64()).unwrap_or(128000),
             "output": cap.unwrap_or(32000) },
         "modalities": { "input": if model["supportsImages"] == true { vec!["text","image"] } else { vec!["text"] } },
