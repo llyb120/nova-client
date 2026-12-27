@@ -300,3 +300,108 @@ test('exclusive literal B field remains the selected work even if B is no longer
     }
   }
 });
+
+test("scoped compound history refuses malformed/foreign/unretained bindings and never guesses an old composite root",async()=>{
+ const {focusContext,compoundRequestSource,createCompoundRequestSource,focusContextWithHistory}=await import("../src/bots/conversation.ts");
+ const {priorMatterContext}=await import("../src/bots/matterContext.ts");
+ const {snapshot,earlier}=await import("../src/bots/exchange.ts");
+ const state=bot(),root="original",requestA="child-a",requestB="child-b";
+ const spans=plan(raw,state);
+ state.lines=[{id:"a",role:"user",text:"日报表最初要求"},{id:"b",role:"user",text:"导出页最初要求"},
+   {id:root,role:"user",text:raw,topicTasks:["a","b"],at:12,
+    replyTo:{kind:"message",role:"assistant",task:"b",id:"private-quote",snippet:"只属于导出页的引用"}}];
+ for(const [i,t] of state.tasks.entries()){
+   const child=spans[i],request=i?requestB:requestA;
+   t.phase="done";t.priorRequests=[t.request];t.request=request;
+   t.compoundSources=[createCompoundRequestSource
+     ? createCompoundRequestSource(t,request,state.lines[2],child.start,child.end)
+     : {root,request,task:t.id,matter:t.id,start:child.start,end:child.end,text:raw.slice(child.start,child.end),at:12}];
+ }
+ const aPart=raw.slice(spans[0].start,spans[0].end),bPart=raw.slice(spans[1].start,spans[1].end);
+ const context=(x,task,visible=x.lines)=>priorMatterContext(x.tasks,task,async id=>x.lines.find(l=>l.id===id),visible);
+ const aOnly=(x)=>focusContext(x,x.tasks[0]).recentRequests.join("\n");
+ const normal=await context(state,state.tasks[0],[]);
+ assert(normal.includes(aPart));assert(!normal.includes(bPart)&&!normal.includes("只属于导出页的引用"));
+ assert(aOnly(state).includes(aPart)&&!aOnly(state).includes(bPart));
+ assert(!JSON.stringify(snapshot([state],state.id)).includes("compoundSources"));
+ assert(!JSON.stringify(earlier(state,"history",3)).includes("compoundSources"));
+ for(const tamper of [
+   x=>delete x.tasks[0].compoundSources,
+   x=>x.tasks[0].compoundSources[0].task="b",
+   x=>x.tasks[0].compoundSources[0].matter="b",
+   x=>x.tasks[0].compoundSources[0].start++,
+   x=>x.tasks[0].compoundSources[0].root="another-bot-message",
+   x=>x.tasks[0].compoundSources.push({...x.tasks[0].compoundSources[0]}),
+   x=>x.lines[2].topicTasks=["b"],
+   x=>x.lines[2].text=x.lines[2].text.replace(aPart,"修改其他内容"),
+ ]){
+   const bad=structuredClone(state);tamper(bad);
+   const restored=await context(bad,bad.tasks[0],[]);
+   assert(!restored.includes(aPart)&&!restored.includes(bPart),restored);
+ }
+ const foreign=structuredClone(state);foreign.tasks[1].priorRequests.push(requestA);
+ assert(!aOnly(foreign).includes(aPart));assert(!(await context(foreign,foreign.tasks[0])).includes(aPart));
+ const outOfHistory=structuredClone(state.tasks[0]);outOfHistory.request="newer";outOfHistory.priorRequests=["a"];
+ assert.equal(compoundRequestSource(outOfHistory,requestA),undefined);
+ const legacy=structuredClone(state);legacy.tasks[0].request=root;delete legacy.tasks[0].compoundSources;
+ assert(!aOnly(legacy).includes(raw));assert(!(await context(legacy,legacy.tasks[0])).includes(raw));
+ // The stored per-recipient witness does not use a sibling's private
+ // quote/semantic role and no extra user-message row is synthesized.
+ const old=structuredClone(state);old.lines=old.lines.slice(0,2);
+ assert(!aOnly(old).includes(aPart),"without a verified original row, archived focus must not trust its copy");
+ assert(!aOnly(old).includes(bPart));
+ const reads=[];
+ const history=await focusContextWithHistory(old,old.tasks[0],undefined,async id=>{reads.push(id);return state.lines.find(l=>l.id===id)});
+ assert(history.recentRequests.includes(aPart)&&!history.recentRequests.includes(bPart));
+ assert.deepEqual(reads,[root]);
+ assert(!(await context(old,old.tasks[0],[])).includes(aPart),"unavailable raw archive is not guessed when constructing a new worker's history");
+});
+
+
+function integrityState(makeSource) {
+ const state=bot(),root="integrity-root",parts=plan(raw,state);
+ state.lines=[{id:"a",role:"user",text:"日报表旧要求"},{id:"b",role:"user",text:"导出页旧要求"},
+   {id:root,role:"user",text:raw,topicTasks:["a","b"],at:123}];
+ for(const [i,t] of state.tasks.entries()){
+   const p=parts[i],request="child-"+t.id;t.phase="done";t.priorRequests=[t.request];t.request=request;
+   t.compoundSources=[makeSource?makeSource(t,request,state.lines[2],p.start,p.end):
+     {root,request,task:t.id,matter:t.id,start:p.start,end:p.end,text:raw.slice(p.start,p.end),at:123}];
+ }
+ return state;
+}
+test("same-root sibling span substitution cannot pass the original host claim binding",async()=>{
+ const {focusContext,createCompoundRequestSource}=await import("../src/bots/conversation.ts");
+ const {priorMatterContext}=await import("../src/bots/matterContext.ts");
+ const state=integrityState(createCompoundRequestSource),a=state.tasks[0],b=state.tasks[1],own=a.compoundSources[0],sibling=b.compoundSources[0];
+ const normal=focusContext(state,a).recentRequests;
+ assert(normal.includes(own.text)&&!normal.includes(sibling.text));
+ Object.assign(own,{start:sibling.start,end:sibling.end,text:sibling.text});
+ const text=focusContext(state,a).recentRequests.join("\n");
+ const prior=await priorMatterContext(state.tasks,a,async id=>state.lines.find(l=>l.id===id),state.lines);
+ assert(!text.includes(sibling.text)&&!prior.includes(sibling.text),JSON.stringify({text,prior}));
+ // A broken explicit child binding cannot evade verification by falling
+ // back to an ordinary line whose ID happens to equal the native child ID.
+ state.lines.push({id:a.request,role:"user",text:"错误的同编号消息",topicTask:a.id});
+ const wrong=focusContext(state,a).recentRequests.join("\n");
+ const wrongPrior=await priorMatterContext(state.tasks,a,async id=>state.lines.find(l=>l.id===id),state.lines);
+ assert(!wrong.includes("错误的同编号消息")&&!wrongPrior.includes("错误的同编号消息"));
+
+});
+test("archived focus does not trust an absent root or altered original under the old claimed span",async()=>{
+ const {focusContext,createCompoundRequestSource,focusContextWithHistory}=await import("../src/bots/conversation.ts");
+ const {priorMatterContext}=await import("../src/bots/matterContext.ts");
+ const normal=integrityState(createCompoundRequestSource),root=normal.lines[2],oldPart=normal.tasks[0].compoundSources[0].text;
+ const missing=structuredClone(normal);missing.lines=missing.lines.slice(0,2);
+ const noRoot=focusContext(missing,missing.tasks[0]);
+ assert(!noRoot.recentRequests.includes(oldPart),"copied text from an unavailable original entered focus");
+ const readFocus=async (x,lookup)=>focusContextWithHistory(x,x.tasks[0],undefined,lookup);
+ const reads=[];
+ const verified=await readFocus(missing,async id=>{reads.push(id);return id===root.id?root:undefined});
+ assert(verified.recentRequests.includes(oldPart));assert.deepEqual(reads,[root.id]);
+ const deleted=await readFocus(missing,async()=>undefined);assert(!deleted.recentRequests.includes(oldPart));
+ const badRoot={...root,text:root.text+"另有新限制。"};
+ const altered=await readFocus(missing,async()=>badRoot);assert(!altered.recentRequests.includes(oldPart));
+ assert(!(await priorMatterContext(missing.tasks,missing.tasks[0],async id=>id===root.id?badRoot:missing.lines.find(l=>l.id===id),[])).includes(oldPart));
+ const tampered=structuredClone(missing);tampered.tasks[0].compoundSources[0].root="nonexistent-root";
+ const bogus=await readFocus(tampered,async()=>undefined);assert(!bogus.recentRequests.includes(oldPart));
+});
