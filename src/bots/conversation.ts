@@ -1292,6 +1292,18 @@ export function applyReport(bot: Bot, task: Task, report: NonNullable<WorkStatus
   task.approval = report.reason === "needs_confirmation";
   if (task.approval) {
     finish(bot, task, "waiting", "需要审批，请打开工作会话确认。");
+  } else if (report.reason === "incomplete_delivery") {
+    // The native transcript is preserved, but a printed tool invocation is
+    // not a delivery. Do not publish it as an answer or satisfy dependencies.
+    const message = "工作会话已结束，末段仅是待执行的工具调用文字，未确认交付。原会话保留，未自动重试。";
+    delete task.dependencyResult;
+    task.lastReceipt = { taskId: task.id, title: task.title, phase: "interrupted",
+      result: message, verification: "未完成", at: Date.now() };
+    const matter = taskMatter(task);
+    bot.matterNotes = upsertMatterNote(bot.matterNotes, matter.id, matter.title, {
+      summary: message, nextStep: "查看原工作会话后继续未完成的工作",
+    });
+    finish(bot, task, "interrupted", message);
   } else if (report.reason === "aborted") {
     finish(bot, task, "interrupted", "工作中断，未自动重试。验证未完成。");
   } else if (/^(cancelled|force_cancelled)$/.test(report.reason)) {

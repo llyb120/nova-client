@@ -956,9 +956,49 @@ fn report_excerpt(answer: &str) -> String {
     format!("{start}\n…\n{}", &answer[end..])
 }
 
+// Some compatible providers print a tool protocol record in ordinary text
+// rather than emitting an actual structured tool call. The native loop must
+// not interpret it as executable. A *delegated* worker's delivery contract
+// requires a real answer, not a bare unexecuted tool record or a plan to read.
+// Restrict this diagnostic to the observed complete, unquoted protocol shape.
+fn printed_tool_record(line: &str) -> bool {
+    let Some(payload) = line.trim_end().strip_prefix("[Called tool ")
+        .and_then(|s| s.strip_suffix(']')) else { return false };
+    let Some((name, args)) = payload.split_once(' ') else { return false };
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+        return false;
+    }
+    let args = args.trim_start();
+    let args = args.strip_prefix("with ").unwrap_or(args);
+    // Parse only to recognize the protocol envelope. Never dispatch or retain
+    // the JSON arguments in the Bot receipt, and never parse a Markdown quote.
+    serde_json::from_str::<Value>(args).is_ok_and(|value| value.is_object())
+}
+
+fn incomplete_printed_tool_delivery(answer: &str) -> bool {
+    let mut lines = answer.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else { return false };
+    if printed_tool_record(first) {
+        return lines.all(printed_tool_record);
+    }
+    // A short, explicitly prospective lead is common immediately before the
+    // provider's malformed protocol record. Do NOT classify general prose,
+    // progress, completed findings, quotations or reports with embedded
+    // examples as missing delivery. Keep this bounded and deliberately narrow.
+    let lead = first.trim();
+    if lead.chars().take(241).count() > 240 ||
+        !["再补查", "先补查", "我先补查", "接下来补查"].iter().any(|p| lead.starts_with(*p)) ||
+        ["结论", "结果", "已完成", "已确认", "已核实", "已查明", "已查到", "已经", "发现", "证明"].iter().any(|p| lead.contains(*p))
+    {
+        return false;
+    }
+    let Some(next) = lines.next() else { return false };
+    printed_tool_record(next) && lines.all(printed_tool_record)
+}
+
 // Select just the public answer immediately preceding the first new turn marker.
 // Later manual turns must never be misattributed to this request after restart.
-fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
+fn report(items: &[Item], after: u64, expected: Option<&str>, native_delivery: bool) -> Option<Value> {
     // A previous running turn can finish while this input is still queued.
     let mut matched = expected.is_none();
     let mut answer = "";
@@ -977,6 +1017,18 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
             Item::Turn {
                 id, stop_reason, ..
             } if matched => {
+                // A native turn marker means transport/loop termination, not
+                // that the explicitly delegated work was actually delivered.
+                // This only applies to the exact matched Bot work turn, never
+                // an ordinary chat, legacy terminal or unspecified history.
+                if native_delivery && expected.is_some() && stop_reason == "end_turn"
+                    && incomplete_printed_tool_delivery(answer)
+                {
+                    return Some(json!({
+                        "id": id, "reason": "incomplete_delivery", "answer": "",
+                        "error": "末段只有待执行的工具调用文字，并非真实工具回执或最终报告；未确认交付，未自动重试。"
+                    }));
+                }
                 let mut payload = json!({
                     "id": id,
                     "reason": stop_reason,
@@ -991,6 +1043,11 @@ fn report(items: &[Item], after: u64, expected: Option<&str>) -> Option<Value> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_native_delivery_report(items: &[Item], expected: &str, native_delivery: bool) -> Value {
+    report(items, 0, Some(expected), native_delivery).expect("exact persisted delivery turn")
 }
 
 // Review only the first few human follow-ups to the latest dispatch. A later
@@ -1052,7 +1109,7 @@ pub fn bot_work_status(
         "reasoningEffort":thread.reasoning_effort,
         "running": crate::is_running(&state, thread),
         "cursor": thread.items.last().map(Item::id).unwrap_or_default(),
-        "report": report(&thread.items, after, expected.as_deref()),
+        "report": report(&thread.items, after, expected.as_deref(), thread.agent_kind == AgentKind::Lyra && thread.terminal_config.is_none()),
         "target": selection(thread),
         "terminal": thread.terminal_config.as_ref().map(|c| &c.mode),
         "roaming": thread.is_roaming_guest(),
@@ -1336,15 +1393,15 @@ mod tests {
         let first = thread.push_turn(1, None, "end_turn", false).id();
         thread.push_user("new input".into(), vec![]);
         thread.push_turn(1, None, "cancelled", false);
-        assert!(report(&thread.items, 0, Some("not sent")).is_none());
+        assert!(report(&thread.items, 0, Some("not sent"), false).is_none());
         assert_eq!(
-            report(&thread.items, 0, Some("new input")).unwrap()["reason"],
+            report(&thread.items, 0, Some("new input"), false).unwrap()["reason"],
             "cancelled"
         );
-        assert_eq!(report(&thread.items, 0, None).unwrap()["answer"], "result");
-        assert_eq!(report(&thread.items, first, None).unwrap()["answer"], "");
+        assert_eq!(report(&thread.items, 0, None, false).unwrap()["answer"], "result");
+        assert_eq!(report(&thread.items, first, None, false).unwrap()["answer"], "");
         assert_eq!(
-            report(&thread.items, first, None).unwrap()["reason"],
+            report(&thread.items, first, None, false).unwrap()["reason"],
             "cancelled"
         );
     }
