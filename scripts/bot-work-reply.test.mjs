@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyReport, buildDependencyContext, line, newBot, workInput } from "../src/bots/conversation.ts";
+import { applyReport, buildDependencyContext, evaluateDependencies, line, newBot, workInput } from "../src/bots/conversation.ts";
 
 function receive(answer, { background = true, delayed = false, question = "现在怎么样了？" } = {}) {
   const bot = newBot({ name: "助手", remember: false });
@@ -84,4 +84,31 @@ test("replies strip private reasoning, preserve visible text and keep failures a
   assert.throws(() => workInput("token=synthetic"));
   assert.equal(receive("失败：读取超时").task.phase, "failed");
   assert.equal(receive("待补充：要看哪个目录？").task.phase, "waiting");
+});
+
+
+test("native incomplete delivery retains the worker but never marks a dependency successful", () => {
+  for (const background of [true, false]) {
+    const bot = newBot({ name: "助手", remember: false });
+    const task = { id: "worker", title: "只读核查", phase: "running", after: 0, linked: true,
+      started: Date.now(), request: "request", background, target: { agentKind: "lyra", model: "test" },
+      dependencyResult: "prior attempt", lastReceipt: { taskId: "worker", title: "早期报告", phase: "done",
+        result: "旧结果", verification: "通过", at: Date.now() } };
+    bot.tasks.push(task);
+    line(bot, "user", "请核查配置后交报告。", undefined, task.request);
+    const report = { id: 8, reason: "incomplete_delivery", answer: "", error: "未确认交付" };
+    applyReport(bot, task, report);
+    assert.equal(task.phase, "interrupted");
+    assert.equal(task.linked, true);
+    assert.equal(task.after, 8);
+    assert.equal(task.lastReceipt.phase, "interrupted");
+    assert.equal(task.lastReceipt.verification, "未完成");
+    assert.equal(task.dependencyResult, undefined);
+    assert.equal(evaluateDependencies(bot, [task.id]).status, "blocked");
+    assert.match(bot.lines.at(-1).text, /未确认交付.*原会话保留.*未自动重试/);
+    assert.doesNotMatch(bot.lines.at(-1).text, /旧结果|synthetic command/);
+    const lines = bot.lines.length;
+    applyReport(bot, task, report);
+    assert.equal(bot.lines.length, lines, "repeated status polling must not publish a second failure");
+  }
 });
