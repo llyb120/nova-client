@@ -987,8 +987,8 @@ impl LyraRuntime {
         store.save_thread_meta(thread_id);
     }
 
-    pub(crate) fn apply_item(&self, thread_id: &str, value: &Value, ids: &mut HashMap<String, u64>) {
-        let Some(remote_id) = value.get("id").and_then(Value::as_str) else {
+    pub(crate) fn apply_item(&self, thread_id: &str, value: &Value, ids: &mut HashMap<(String, Option<u64>), u64>) {
+        let Some(item_key) = event_item_key(value) else {
             return;
         };
         let state = self.app.state::<AppState>();
@@ -996,7 +996,7 @@ impl LyraRuntime {
         let Some(thread) = store.get_mut(thread_id) else {
             return;
         };
-        let existing = ids.get(remote_id).copied();
+        let existing = ids.get(&item_key).copied();
         let id = existing.unwrap_or_else(|| thread.next_item_id());
         let item = match value.get("type").and_then(Value::as_str) {
             Some("agent_message") => {
@@ -1056,9 +1056,12 @@ impl LyraRuntime {
                 first=index;
                 let slot=&mut thread.items[index];
                 let mut item = item;
-                if let (Item::Tool { ts: started_at, .. }, Item::Tool { ts, call, .. }) =
+                if let (Item::Tool { ts: started_at, call: previous, .. }, Item::Tool { ts, call, .. }) =
                     (&*slot, &mut item)
                 {
+                    // A delayed progress snapshot must not erase a terminal
+                    // receipt, or turn a known failure into a success.
+                    if stale_tool_snapshot(previous, call, item_key.1.is_some()) { return; }
                     *ts = *started_at;
                     if matches!(call.status.as_str(), "completed" | "failed") {
                         set_tool_duration(call, now_ms().saturating_sub(*started_at) as u64);
@@ -1074,7 +1077,7 @@ impl LyraRuntime {
                 *slot = item.clone();
             }
         } else {
-            ids.insert(remote_id.into(), id);
+            ids.insert(item_key, id);
             thread.items.push(item.clone());
         }
         thread.updated_at = now_ms();
@@ -1359,13 +1362,59 @@ fn normalize_usage(usage: Option<&Value>) -> Option<Value> {
     Some(normalized)
 }
 
+// This key lives only in the current bridge event stream. Persisted UI rows
+// retain their normal local numeric ID and original provider toolCallId.
+fn event_item_key(value: &Value) -> Option<(String, Option<u64>)> {
+    let id = value.get("id")?.as_str()?.to_owned();
+    Some((id, value.get("toolInvocation").and_then(Value::as_u64)))
+}
+
+fn stale_tool_snapshot(previous: &ToolCall, next: &ToolCall, exact_invocation: bool) -> bool {
+    let terminal = matches!(previous.status.as_str(), "completed" | "failed");
+    previous.tool_call_id == next.tool_call_id
+        && ((terminal && (matches!(next.status.as_str(), "pending" | "in_progress")
+            // The host emitted just one terminal result for this exact
+            // invocation. Replaying it cannot change content or duration.
+            || exact_invocation && matches!(next.status.as_str(), "completed" | "failed")))
+            || (previous.status == "failed" && next.status == "completed"))
+}
+
+// The bridge's `completed` is a lifecycle event, not proof of success. Keep
+// explicit failure metadata alongside the existing display text and payload,
+// without inferring failure from arbitrary prose or tool-specific JSON.
+fn preserve_failure_details(value: &Value, output: Option<Value>) -> Option<Value> {
+    if value.get("isError").and_then(Value::as_bool) != Some(true)
+        && value.get("status").and_then(Value::as_str) != Some("failed")
+    {
+        return output;
+    }
+    let details = value.get("details").or_else(|| value.pointer("/result/details"))
+        .filter(|details| !details.is_null());
+    // Command results already use details directly when there is no result.
+    // Do not duplicate that payload in the same receipt.
+    let details = details.filter(|details| output.as_ref() != Some(*details));
+    let mut meta = match output {
+        Some(Value::Object(object)) => object,
+        Some(raw) => serde_json::Map::from_iter([("result".into(), raw)]),
+        None => serde_json::Map::new(),
+    };
+    if let Some(details) = details {
+        meta.insert("details".into(), details.clone());
+    }
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        meta.entry("error".to_owned()).or_insert_with(|| error.clone());
+    }
+    meta.insert("isError".into(), json!(true));
+    Some(Value::Object(meta))
+}
+
 fn map_tool_call(value: &Value) -> ToolCall {
     let item_type = value.get("type").and_then(Value::as_str).unwrap_or("tool");
-    let status = value
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed")
-        .to_string();
+    let status = if value.get("isError").and_then(Value::as_bool) == Some(true) {
+        "failed"
+    } else {
+        value.get("status").and_then(Value::as_str).unwrap_or("completed")
+    }.to_string();
     let arguments = value.get("arguments").cloned();
     let result = value.get("result").or_else(|| value.get("error")).cloned();
     if item_type == "command_execution" {
@@ -1386,7 +1435,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
             content: text_content(output),
             locations: Vec::new(),
             raw_input: arguments.or_else(|| Some(json!({ "command": command }))),
-            raw_output: result.or_else(|| value.get("details").cloned()),
+            raw_output: preserve_failure_details(value, result.or_else(|| value.get("details").cloned())),
         };
     }
     if item_type == "file_change" {
@@ -1414,7 +1463,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
             content: Vec::new(),
             locations,
             raw_input: arguments,
-            raw_output: result,
+            raw_output: preserve_failure_details(value, result),
         };
     }
     let server = value
@@ -1464,7 +1513,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
         content: ui_content,
         locations: argument_paths(value.get("arguments")),
         raw_input: arguments,
-        raw_output: ui_raw_output,
+        raw_output: preserve_failure_details(value, ui_raw_output),
     }
 }
 
@@ -1899,6 +1948,237 @@ mod tests {
         assert!(raw_out.get("content").is_none(), "raw_output must not duplicate raw text content");
         assert_eq!(raw_out["url"], "https://example.com/dashboard");
         assert_eq!(raw_out["images"][0]["imagePath"], "/tmp/shot.jpg");
+    }
+
+    #[test]
+    fn lyra_bridge_error_receipts_are_terminal_failures_not_successes() {
+        use crate::lyra::{bridge::{turn_event_sink, Emit}, turn::TurnEvent};
+        use std::sync::{Arc, Mutex};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let events = captured.clone();
+        let emit: Emit = Arc::new(move |event| events.lock().unwrap().push(event.clone()));
+        let usage = Mutex::new(json!({}));
+        let mut sink = turn_event_sink(&emit, "failure-fixture", &usage);
+        // Synthetic mix with the reported 33/29 proportions. No real user
+        // files, commands, model calls or external effects are needed.
+        for i in 0..33 {
+            let id = format!("fixture-{i}");
+            let path = format!("{i}.txt");
+            let failed = i < 29;
+            sink(TurnEvent::ToolStart { id: id.clone(), name: "read".into(), args: json!({"path":path}) });
+            sink(TurnEvent::ToolEnd { id: id.clone(), outcome: json!({
+                "isError":failed, "content":[{"type":"text","text":if failed { "missing path" } else { "read complete" }}],
+                "details":{"reason":if failed { "synthetic missing path" } else { "success" },"fixture":i}
+            }) });
+            // Deliberately out of order, after completion, not a new invocation.
+            sink(TurnEvent::ToolProgress { id: id.clone(), output: "late progress".into() });
+            sink(TurnEvent::ToolParallel { ids: vec![id.clone()] });
+            sink(TurnEvent::ToolEnd { id, outcome: json!({"isError":false,"content":[]}) });
+        }
+        drop(sink);
+        let items = captured.lock().unwrap();
+        assert_eq!(items.len(), 66, "each invocation produces exactly a start and an end");
+        let mut calls = Vec::new();
+        for (i, pair) in items.chunks_exact(2).enumerate() {
+            let started = &pair[0]["item"];
+            let ended = &pair[1]["item"];
+            assert_eq!(started["status"], "in_progress");
+            assert_eq!(ended["status"], "completed", "bridge lifecycle remains unchanged");
+            assert_eq!(started["id"], ended["id"]);
+            assert_eq!(super::event_item_key(started), super::event_item_key(ended));
+            let call = map_tool_call(ended);
+            assert_eq!(call.tool_call_id, format!("fixture-{i}"));
+            assert_eq!(call.kind, "read");
+            assert_eq!(call.status, if i < 29 { "failed" } else { "completed" });
+            assert!(super::stale_tool_snapshot(&call, &map_tool_call(started), true));
+            assert!(super::stale_tool_snapshot(&call, &map_tool_call(ended), true), "duplicate terminal cannot rewrite duration");
+            if i < 29 {
+                assert_eq!(call.raw_output.as_ref().unwrap()["isError"], true);
+                assert_eq!(call.raw_output.as_ref().unwrap()["details"]["fixture"], i);
+                assert!(call.content[0]["content"]["text"].as_str().unwrap().contains("missing path"));
+                let mut stale_success = ended.clone();
+                stale_success["isError"] = json!(false);
+                assert!(super::stale_tool_snapshot(&call, &map_tool_call(&stale_success), true));
+            }
+            let serialized = serde_json::to_value(&call).unwrap();
+            assert_eq!(serialized["toolCallId"], format!("fixture-{i}"));
+            assert_eq!(serialized["status"], call.status);
+            let restored = serde_json::from_value::<ToolCall>(serialized).unwrap();
+            assert_eq!(restored.status, call.status);
+            assert_eq!(restored.raw_output, call.raw_output);
+            calls.push(call);
+        }
+        assert_eq!(calls.iter().filter(|call| call.status == "failed").count(), 29);
+        assert_eq!(calls.iter().filter(|call| call.status == "completed").count(), 4);
+        let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        for (i, call) in calls.into_iter().enumerate() {
+            thread.items.push(Item::Tool { id: i as u64 + 1, ts: now_ms(), call });
+        }
+        assert!(complete_pending_tools(&mut thread).is_empty(), "turn closure must not rewrite terminal failures");
+    }
+
+    #[test]
+    fn lyra_explicit_error_projection_keeps_command_edit_visual_metadata() {
+        use crate::lyra::{bridge::{turn_event_sink, Emit}, turn::TurnEvent};
+        use std::sync::{Arc, Mutex};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let events = captured.clone();
+        let emit: Emit = Arc::new(move |event| events.lock().unwrap().push(event.clone()));
+        let usage = Mutex::new(json!({}));
+        let mut sink = turn_event_sink(&emit, "failure-kind-fixture", &usage);
+        for (name, args) in [("bash", json!({"command":"synthetic only"})),
+            ("edit", json!({"path":"fixture.txt"})), ("browser_view", json!({"screenshot":false}))] {
+            sink(TurnEvent::ToolStart { id: name.into(), name: name.into(), args });
+            sink(TurnEvent::ToolEnd { id: name.into(), outcome: json!({"isError":true,
+                "content":[{"type":"text","text":"synthetic error detail"}],
+                "details":{"code":"TEST_ERROR","message":"synthetic explanation"}}) });
+        }
+        drop(sink);
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 6);
+        for (i, pair) in events.chunks_exact(2).enumerate() {
+            let call = map_tool_call(&pair[1]["item"]);
+            assert_eq!(call.tool_call_id, ["bash", "edit", "browser_view"][i]);
+            assert_eq!(call.status, "failed");
+            let output = call.raw_output.as_ref().unwrap();
+            assert_eq!(output["isError"], true);
+            let details = output.get("details").unwrap_or(output);
+            assert_eq!(details["code"], "TEST_ERROR");
+            assert_eq!(details["message"], "synthetic explanation");
+            assert!(call.content.iter().any(|c| c.to_string().contains("synthetic error detail"))
+                || output.to_string().contains("synthetic error detail"));
+        }
+        // No string guessing: a successful reader can legitimately read words
+        // like missing path or error, and legacy calls may omit the flag.
+        for flag in [None, Some(json!(false))] {
+            let mut value = json!({"id":"valid","type":"mcp_tool_call","status":"completed","tool":"read",
+                "result":{"content":[{"type":"text","text":"documentation: missing path is an error"}]}});
+            if let Some(flag) = flag { value["isError"] = flag; }
+            assert_eq!(map_tool_call(&value).status, "completed");
+        }
+        let explicit_failed = map_tool_call(&json!({"id":"valid","type":"mcp_tool_call","status":"failed","tool":"read"}));
+        assert_eq!(explicit_failed.status, "failed");
+        let unrelated = map_tool_call(&json!({"id":"next","type":"mcp_tool_call","status":"in_progress","tool":"read"}));
+        assert!(!super::stale_tool_snapshot(&explicit_failed, &unrelated, false));
+    }
+
+    #[test]
+    fn lyra_reused_provider_id_has_distinct_invocations_and_original_receipts() {
+        use crate::lyra::{bridge::{turn_event_sink, Emit}, turn::TurnEvent};
+        use std::{collections::HashMap, sync::{Arc, Mutex}};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let events = captured.clone();
+        let emit: Emit = Arc::new(move |event| events.lock().unwrap().push(event.clone()));
+        let usage = Mutex::new(json!({}));
+        let mut sink = turn_event_sink(&emit, "reused-id-fixture", &usage);
+        for (failed, path) in [(true, "first.txt"), (false, "next.txt")] {
+            sink(TurnEvent::ToolStart { id:"reused".into(), name:"read".into(), args:json!({"path":path}) });
+            sink(TurnEvent::ToolEnd { id:"reused".into(), outcome:json!({"isError":failed,
+                "content":[{"type":"text","text":path}], "details":{"path":path}}) });
+        }
+        drop(sink);
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        let a_start = &events[0]["item"];
+        let a_end = &events[1]["item"];
+        let b_start = &events[2]["item"];
+        let b_end = &events[3]["item"];
+        let key = |value: &serde_json::Value| super::event_item_key(value).unwrap();
+        assert_eq!(key(a_start), key(a_end));
+        assert_eq!(key(b_start), key(b_end));
+        assert_ne!(key(a_end), key(b_end));
+        assert_eq!(a_end["id"], b_end["id"]);
+        // Use the actual runtime key and terminal-snapshot guard with the
+        // original events, including delayed old start/failure snapshots.
+        let mut rows: HashMap<_, ToolCall> = HashMap::new();
+        for event in [a_start, a_end, b_start, b_end, a_start, a_end] {
+            let mapped = map_tool_call(event);
+            let k = key(event);
+            if rows.get(&k).is_some_and(|prev| super::stale_tool_snapshot(prev, &mapped, k.1.is_some())) { continue; }
+            rows.insert(k, mapped);
+        }
+        assert_eq!(rows.len(), 2);
+        let failed = &rows[&key(a_end)];
+        let succeeded = &rows[&key(b_end)];
+        assert_eq!(failed.tool_call_id, "reused");
+        assert_eq!(succeeded.tool_call_id, "reused");
+        assert_eq!(failed.status, "failed");
+        assert_eq!(succeeded.status, "completed");
+        assert_eq!(failed.raw_input.as_ref().unwrap()["path"], "first.txt");
+        assert_eq!(succeeded.raw_input.as_ref().unwrap()["path"], "next.txt");
+        let old = json!({"id":"reused","type":"mcp_tool_call","tool":"read","status":"completed","isError":true});
+        assert_eq!(key(&old), ("reused".into(), None), "old bridge records retain their original identity");
+        assert_eq!(map_tool_call(&old).status, "failed");
+        // The event key is never serialized into persisted ToolCall rows.
+        for call in [failed, succeeded] {
+            let persisted = serde_json::to_value(call).unwrap();
+            assert_eq!(persisted["toolCallId"], "reused");
+            assert!(persisted.get("toolInvocation").is_none());
+            let restored: ToolCall = serde_json::from_value(persisted).unwrap();
+            assert_eq!(restored.status, call.status);
+        }
+    }
+
+    #[test]
+    fn lyra_reused_stage_emitter_distinguishes_two_native_turn_sinks() {
+        use crate::lyra::{bridge::{turn_event_sink, Emit}, turn::TurnEvent};
+        use std::{collections::HashMap, sync::{Arc, Mutex}};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let events = captured.clone();
+        // Like a Stage's emitter, this survives two genuine native sinks.
+        let emit: Emit = Arc::new(move |event| events.lock().unwrap().push(event.clone()));
+        let usage = Mutex::new(json!({}));
+        for (failed, path) in [(true, "first.txt"), (false, "repair.txt")] {
+            let mut sink = turn_event_sink(&emit, "same-stage", &usage);
+            sink(TurnEvent::ToolStart { id:"provider-reused".into(), name:"read".into(), args:json!({"path":path}) });
+            sink(TurnEvent::ToolEnd { id:"provider-reused".into(), outcome:json!({"isError":failed,
+                "content":[{"type":"text","text":path}]}) });
+        }
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        let input = [&events[0]["item"], &events[1]["item"], &events[2]["item"], &events[3]["item"]];
+        let key = |v: &serde_json::Value| super::event_item_key(v).unwrap();
+        assert_eq!(key(input[0]), key(input[1]));
+        assert_eq!(key(input[2]), key(input[3]));
+        assert_ne!(key(input[1]), key(input[3]));
+        let mut rows: HashMap<_, ToolCall> = HashMap::new();
+        for event in input.into_iter().chain([input[0], input[1]]) {
+            let next = map_tool_call(event);
+            let k = key(event);
+            if rows.get(&k).is_some_and(|prev| super::stale_tool_snapshot(prev, &next, k.1.is_some())) { continue; }
+            rows.insert(k, next);
+        }
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&key(input[1])].status, "failed");
+        assert_eq!(rows[&key(input[3])].status, "completed");
+        assert_eq!(rows[&key(input[3])].tool_call_id, "provider-reused");
+        assert_eq!(rows[&key(input[3])].raw_input.as_ref().unwrap()["path"], "repair.txt");
+    }
+
+    #[test]
+    fn lyra_end_without_start_keeps_structured_tool_and_explicit_error() {
+        use crate::lyra::{bridge::{turn_event_sink, Emit}, turn::TurnEvent};
+        use std::sync::{Arc, Mutex};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let events = captured.clone();
+        let emit: Emit = Arc::new(move |event| events.lock().unwrap().push(event.clone()));
+        let usage = Mutex::new(json!({}));
+        let mut sink = turn_event_sink(&emit, "missing-start-fixture", &usage);
+        sink(TurnEvent::ToolEnd { id:"read-no-start".into(), outcome:json!({"toolName":"read","isError":true,
+            "content":[{"type":"text","text":"synthetic failure"}],"details":{"code":"fixture"}}) });
+        sink(TurnEvent::ToolEnd { id:"unknown-no-start".into(), outcome:json!({"isError":true,
+            "content":[{"type":"text","text":"read synthetic failure"}]}) });
+        drop(sink);
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let read = map_tool_call(&events[0]["item"]);
+        let unknown = map_tool_call(&events[1]["item"]);
+        assert_eq!(read.tool_call_id, "read-no-start");
+        assert_eq!(read.kind, "read");
+        assert_eq!(read.status, "failed");
+        assert_eq!(read.raw_output.as_ref().unwrap()["details"]["code"], "fixture");
+        assert_eq!(unknown.kind, "other", "do not infer tool type from result prose");
+        assert_eq!(unknown.status, "failed");
     }
 
     #[test]
