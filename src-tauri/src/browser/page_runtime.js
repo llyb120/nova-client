@@ -4693,9 +4693,11 @@
       return [];
     };
 
+    let renderedRowCount = 0;
     const harvest = () => {
       let added = 0;
       const list = resolveRows();
+      renderedRowCount = list.length;
       for (const el of list) {
         if (seen.size >= maxItems) break;
         if (isIgnored(el)) continue;
@@ -4747,7 +4749,37 @@
     harvest();
     let scrollsDone = 0;
     let emptyStreak = 0;
-    let latePaintChecksLeft = 4;
+    // Spend the existing 1s collection-wide grace on the actual missing
+    // viewport, not on extra scrolls which may cancel its pending render.
+    let latePaintMsLeft = 1000;
+    // A short DOM alone does not establish virtual scrolling (static lists may
+    // have gaps or footers). Require a successful scroll to add keys while
+    // previously collected keys are no longer among the current DOM rows.
+    let replacedWindow = false;
+    const rowsEndAboveViewport = () => {
+      if (!replacedWindow) return false;
+      let edge = isDoc ? innerHeight
+        : container.getBoundingClientRect?.().top + (container.clientTop || 0) + container.clientHeight;
+      if (!Number.isFinite(edge)) return false;
+      let bottom = -Infinity;
+      let parent;
+      let sameParent = true;
+      for (const el of resolveRows()) {
+        const rect = el.getBoundingClientRect?.();
+        if (!rect || !rect.height) continue;
+        if (parent === undefined) parent = el.parentElement || null;
+        else if (parent !== el.parentElement) sameParent = false;
+        bottom = Math.max(bottom, rect.bottom);
+        if (bottom >= edge - 2) return false;
+      }
+      // In a spacer-backed list, trailing content outside the row band is
+      // not a missing virtual row. The band's physical end is authoritative.
+      const band = sameParent && parent?.getBoundingClientRect?.();
+      if (band && band.height > 0 && Number.isFinite(band.bottom)) {
+        edge = Math.min(edge, band.bottom);
+      }
+      return Number.isFinite(bottom) && bottom < edge - 2;
+    };
     let lastHarvestTop = isDoc ? scrollY : container.scrollTop;
     let reachedEnd = false;
     for (; scrollsDone < maxScrolls && seen.size < maxItems; scrollsDone++) {
@@ -4772,12 +4804,17 @@
       const moved = Math.abs(after - before) >= 2;
       if (added === 0 && moved) {
         added = await waitForRows();
-        // A second scroll may cancel the first pending paint. Before giving up,
-        // hold this same viewport for the replacement paint (at most 1 s extra
-        // across this collection). Do not advance or claim more rows on timeout.
-        if (!added && emptyStreak && latePaintChecksLeft > 0) {
-          latePaintChecksLeft--;
-          added = await waitForRows(250);
+        if (!added) {
+          const behind = rowsEndAboveViewport();
+          if (latePaintMsLeft > 0 && (behind || emptyStreak)) {
+            const grace = Math.min(latePaintMsLeft, behind ? 1000 : 250);
+            const start = Date.now();
+            added = await waitForRows(grace);
+            latePaintMsLeft -= added && behind ? Math.min(grace, Math.max(1, Date.now() - start)) : grace;
+          }
+          // The physical bottom isn't a completed read if the virtualizer has
+          // not filled this visible window. Return partial, never false success.
+          if (!added && after >= maxY - 2 && rowsEndAboveViewport()) break;
         }
       }
       if (added === 0) {
@@ -4785,6 +4822,7 @@
         if (!moved) { reachedEnd = true; break; }
         if (emptyStreak >= 2) break;
       } else {
+        if (moved && seen.size > renderedRowCount) replacedWindow = true;
         emptyStreak = 0;
         lastHarvestTop = after;
       }
