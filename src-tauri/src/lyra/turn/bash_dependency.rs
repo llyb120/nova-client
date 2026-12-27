@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
 };
 
 type Steer = Arc<Mutex<VecDeque<Value>>>;
@@ -60,10 +60,16 @@ struct JobLedger {
 // batch. It is never part of a canonical receipt, model prompt or job ledger.
 type TerminalProof = Arc<Mutex<Option<crate::lyra::tools::ToolOutcome>>>;
 
+struct TerminalContract {
+    index: usize,
+    active: AtomicBool,
+    proof: TerminalProof,
+}
+
 pub(super) struct Plan {
     nodes: Vec<Node>,
     ledger: Mutex<JobLedger>,
-    terminal_proof: Option<TerminalProof>,
+    terminal_proof: Option<TerminalContract>,
 }
 
 fn handle_source(value: &Value) -> Option<usize> {
@@ -171,15 +177,45 @@ impl Plan {
 
     pub(super) fn hold_terminal_contract(&mut self) {
         debug_assert_eq!(self.nodes.len(), 1);
-        self.nodes[0].hold = true;
-        self.nodes[0].follows = true;
-        self.terminal_proof = Some(Arc::new(Mutex::new(None)));
+        self.prepare_terminal_contract(0);
+        self.activate_terminal_contract(0);
     }
 
-    // None: legacy scheduling; Some(None): held, but no authentic terminal
-    // proof (interrupted, failure, or unavailable archive).
+    // For a closed read batch, the declaration alone is not sufficient:
+    // arm the existing wait/stale policy only once every real read settles.
+    pub(super) fn prepare_terminal_contract(&mut self, index: usize) {
+        debug_assert!(index < self.nodes.len() && self.terminal_proof.is_none());
+        self.terminal_proof = Some(TerminalContract {
+            index, active: AtomicBool::new(false),
+            proof: Arc::new(Mutex::new(None)),
+        });
+    }
+
+    pub(super) fn activate_terminal_contract(&self, index: usize) {
+        if let Some(slot) = self.terminal_proof.as_ref().filter(|s| s.index == index) {
+            slot.active.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn active_terminal(&self, index: usize) -> Option<&TerminalContract> {
+        self.terminal_proof.as_ref().filter(|slot|
+            slot.index == index && slot.active.load(Ordering::SeqCst))
+    }
+
+    fn node(&self, index: usize) -> Node {
+        let mut node = self.nodes[index];
+        if self.active_terminal(index).is_some() {
+            node.hold = true;
+            node.follows = true;
+        }
+        node
+    }
+
+    // None: legacy scheduling (including prepared but not activated);
+    // Some(None): held, but no authentic terminal proof.
     pub(super) fn take_terminal_proof(&self) -> Option<Option<crate::lyra::tools::ToolOutcome>> {
-        self.terminal_proof.as_ref().map(|slot| slot.lock().unwrap().take())
+        self.terminal_proof.as_ref().filter(|slot| slot.active.load(Ordering::SeqCst))
+            .map(|slot| slot.proof.lock().unwrap().take())
     }
 
     // Record the already-drained, authoritative native receipt; no extra
@@ -260,13 +296,16 @@ impl Plan {
     }
 
     pub(super) fn stale(&self, i: usize, steer: &Steer) -> Option<&'static str> {
-        (self.nodes[i].follows && !steer.lock().unwrap().is_empty()).then_some(STALE)
+        (self.node(i).follows && !steer.lock().unwrap().is_empty()).then_some(STALE)
     }
 
     pub(super) async fn scope<F: Future>(&self, i: usize, steer: &Steer, terminal: Option<CompletedJob>, run: F) -> F::Output {
-        let node = self.nodes[i];
+        let node = self.node(i);
         if node.hold || node.follows || terminal.is_some() {
-            CURRENT.scope((node, steer.clone(), terminal, self.terminal_proof.clone()), run).await
+            // Only the activated terminal at this exact call index receives
+            // the private proof slot; not any predecessor or sibling.
+            let proof = self.active_terminal(i).map(|slot| slot.proof.clone());
+            CURRENT.scope((node, steer.clone(), terminal, proof), run).await
         } else {
             run.await
         }

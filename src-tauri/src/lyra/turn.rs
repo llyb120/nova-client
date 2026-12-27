@@ -2520,18 +2520,22 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             {
                 match terminal_proof {
                     None => try_resolve_final_commit(s, &calls, &results),
-                    Some(Some(proof)) if !stream_failed && results.len() == 1
-                        && results[0]["toolName"] == "bash"
-                        && results[0]["details"]["exitCode"].as_i64() == Some(0)
-                        && results[0]["isError"] == false => {
-                        // The identical final predicate reads the authentic,
-                        // bounded native result, while the canonical history
-                        // below keeps normal governed output and archive info.
-                        let mut raw = results[0].clone();
-                        raw["content"] = json!(proof.content);
-                        raw["details"] = json!(proof.details);
-                        raw["isError"] = json!(proof.is_error);
-                        try_resolve_final_commit(s, &calls, &[raw])
+                    Some(Some(proof)) if !stream_failed && results.len() == calls.len()
+                        && calls.last().zip(results.last()).is_some_and(|((id, name, _), res)|
+                            name == "bash" && res["toolName"] == "bash"
+                                && res["toolCallId"].as_str() == Some(id.as_str())
+                                && res["details"]["exitCode"].as_i64() == Some(0)
+                                && res["isError"] == false) => {
+                        // Only the final, activated terminal receives the
+                        // authentic bounded raw proof. Keep all real earlier
+                        // read receipts in the unchanged predicate and all
+                        // canonical history on its normal governed path.
+                        let mut raw = results.clone();
+                        let terminal = raw.last_mut().unwrap();
+                        terminal["content"] = json!(proof.content);
+                        terminal["details"] = json!(proof.details);
+                        terminal["isError"] = json!(proof.is_error);
+                        try_resolve_final_commit(s, &calls, &raw)
                     }
                     // A held command without a true, preserved terminal (for
                     // example after steering or archive failure) cannot be
@@ -3348,30 +3352,27 @@ async fn call_with_progress(
 }
 
 // This is intentionally not a second scheduler or a new final predicate.
-// Only a single isolated declared native Bash with an explicit positive
-// terminal contract can use the existing dependency wait instead of yielding.
-fn hold_native_terminal_contract(
-    s: &Session, calls: &[(String, String, Value)], deps: &[Result<Vec<usize>, String>],
-    speculative: &SpeculativePool, experiment: Option<(&background::Jobs, &overlap::Meter)>,
+// Only an isolated, authorized native terminal contract can use the existing
+// dependency wait instead of yielding.
+fn terminal_session_idle(
+    s: &Session, experiment: Option<(&background::Jobs, &overlap::Meter)>,
 ) -> bool {
-    // Do not opt an otherwise eligible call out just because steering
-    // arrived between model output and scheduling: the held plan must invoke
-    // its existing stale gate and prevent that obsolete command from starting.
-    if !s.ctf_enabled || s.read_only || s.shell.is_none()
-        || s.cancelled.load(Ordering::SeqCst)
-        || crate::lyra::tools::pending_bash(&s.session_id).is_some()
-        || s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
-        || crate::lyra::scene::has_pending_resume(s)
-        || experiment.is_some_and(|(jobs, _)| jobs.pending())
-        || !speculative.runs.is_empty()
-    {
-        return false;
-    }
-    let [(_, name, args)] = calls else { return false; };
+    // Steering is checked by the *activated* plan, not exclusion here.
+    s.ctf_enabled && !s.read_only && s.shell.is_some()
+        && !s.cancelled.load(Ordering::SeqCst)
+        && crate::lyra::tools::pending_bash(&s.session_id).is_none()
+        && !s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
+        && !crate::lyra::scene::has_pending_resume(s)
+        && !experiment.is_some_and(|(jobs, _)| jobs.pending())
+}
+
+fn positive_native_terminal_contract(
+    s: &Session, name: &str, args: &Value, with_after: bool,
+) -> bool {
     if name != "bash" || !s.tools.iter().any(|t| t.name == "bash")
-        || !deps.first().is_some_and(|d| d.as_ref().is_ok_and(|d| d.is_empty()))
         || !args.as_object().is_some_and(|obj|
-            obj.keys().all(|k| matches!(k.as_str(), "command" | "timeout" | "detach" | "_final_if")))
+            obj.keys().all(|k| matches!(k.as_str(), "command" | "timeout" | "detach" | "_final_if")
+                || with_after && k == "_after"))
         || args.get("timeout").is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=600).contains(&n)))
         || args.get("detach").is_some_and(|v| v.as_bool() != Some(false))
         || !args["command"].as_str().is_some_and(|v| !v.trim().is_empty())
@@ -3387,6 +3388,107 @@ fn hold_native_terminal_contract(
         && when.get("stdoutContains").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty())
         && spec.get("reply").and_then(Value::as_str).is_some_and(|v|
             !v.trim().is_empty() && !v.contains("${") && parse_step_ref_expr(v.trim()).is_none())
+}
+
+fn hold_native_terminal_contract(
+    s: &Session, calls: &[(String, String, Value)], deps: &[Result<Vec<usize>, String>],
+    speculative: &SpeculativePool, experiment: Option<(&background::Jobs, &overlap::Meter)>,
+) -> bool {
+    if !terminal_session_idle(s, experiment) || !speculative.runs.is_empty() { return false; }
+    let [(_, name, args)] = calls else { return false; };
+    deps.first().is_some_and(|d| d.as_ref().is_ok_and(|d| d.is_empty()))
+        && positive_native_terminal_contract(s, name, args, false)
+}
+
+// The only new admissible shape: independent ordinary native file reads,
+// then ONE final native Bash with an explicit, complete dependency on them.
+// Neither vague ordering nor a speculative claim of success establishes a
+// terminal contract. All other multi-call batches stay on the old path.
+fn closed_read_terminal(
+    s: &Session, calls: &[(String, String, Value)], deps: &[Result<Vec<usize>, String>],
+    speculative: &SpeculativePool, experiment: Option<(&background::Jobs, &overlap::Meter)>,
+) -> Option<usize> {
+    if !terminal_session_idle(s, experiment) || !s.tools.iter().any(|t| t.name == "read") {
+        return None;
+    }
+    let last = calls.len().checked_sub(1).filter(|&n| n > 0)?;
+    let (_, name, args) = &calls[last];
+    if !positive_native_terminal_contract(s, name, args, true)
+        || value_contains_step_ref(args)
+    { return None; }
+    let declared = args["_after"].as_array()?;
+    let actual = deps.get(last)?.as_ref().ok()?;
+    if declared.len() != last || actual.len() != last
+        || actual.iter().copied().collect::<HashSet<_>>() != (0..last).collect::<HashSet<_>>()
+    { return None; }
+
+    let mut call_ids = HashSet::new();
+    if calls.iter().any(|(id, _, _)| id.is_empty() || !call_ids.insert(id.as_str())) {
+        return None;
+    }
+    let mut paths = HashSet::new();
+    for (i, (_, name, args)) in calls[..last].iter().enumerate() {
+        // Today's actual native plain read shape. Ranges, offsets and other
+        // argument shapes (including bindings and step references) stay out.
+        // Exact repeated path strings conservatively stay on the old path.
+        // Distinct spellings may refer to the same physical file: independence
+        // here means independent read-only calls, not different inodes. Both
+        // must return their own actual complete receipts before the final Bash.
+        // Never acquire new file identities or infer evidence from path aliases.
+        if name != "read" || !args.as_object().is_some_and(|o|
+            o.len() == 1 && o.get("path").and_then(Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty() && paths.insert(p.to_owned())))
+            || value_contains_step_ref(args)
+            || !deps[i].as_ref().is_ok_and(|d| d.is_empty())
+        { return None; }
+    }
+    // Reuse ONLY the ordinary native read predictions that the existing
+    // scheduler has reconciled with these very same calls. Never promote a
+    // scoped frame, foreign call or earlier result through this optimization.
+    if speculative.runs.iter().any(|(id, run)|
+        run.scoped || !speculative.identities.get(id).is_some_and(|(name, args)|
+            calls[..last].iter().any(|(cid, n, a)| cid == id && n == name && a == args)))
+    { return None; }
+    Some(last)
+}
+
+fn closed_read_receipts_ready(
+    calls: &[(String, String, Value)], results: &[Option<Value>], index: usize,
+) -> bool {
+    if results[..index].iter().any(Option::is_none) { return false; }
+    calls[..index].iter().zip(&results[..index]).all(|((id, name, _), r)| {
+        let Some(r) = r.as_ref() else { return false; };
+        if name != "read" || r["toolName"] != "read"
+            || r["toolCallId"].as_str() != Some(id.as_str())
+            || r["isError"] != false || !r["details"].is_null()
+            || payload_is_soft_failure(&extract_tool_payload(r))
+        { return false; }
+        let Some(content) = r["content"].as_array() else { return false; };
+        let [part] = content.as_slice() else { return false; };
+        if part["type"] != "text" { return false; }
+        let Some(text) = part["text"].as_str() else { return false; };
+        // Native plain read emits every actual line numbered from one. Any
+        // host pagination/first-line limit/elision notice is unnumbered; an
+        // image, archived output or lossy text also cannot arm this shortcut.
+        // This is a conservative check of authentic receipt format, not a
+        // semantic claim about what file text proves.
+        !text.is_empty() && !text.contains('\u{fffd}') &&
+            text.split('\n').enumerate().all(|(n, line)|
+                line.split_once('|').is_some_and(|(prefix, _)|
+                    prefix.parse::<usize>().ok() == Some(n + 1)))
+    })
+}
+
+fn arm_closed_read_terminal(
+    s: &Session, candidate: Option<usize>, index: usize, calls: &[(String, String, Value)],
+    results: &[Option<Value>], plan: &bash_dependency::Plan,
+    experiment: Option<(&background::Jobs, &overlap::Meter)>,
+) {
+    if candidate == Some(index) && closed_read_receipts_ready(calls, results, index)
+        && terminal_session_idle(s, experiment)
+    {
+        plan.activate_terminal_contract(index);
+    }
 }
 
 #[cfg(test)]
@@ -3422,15 +3524,23 @@ async fn run_tools_with_speculative(
     let mut bash_plan = bash_dependency::Plan::new(calls, &deps, &s.tools);
     // Truncated/failed model output may still contain legacy executable
     // calls, but cannot opt into the new terminal-contract waiting path.
-    if allow_terminal_hold && hold_native_terminal_contract(s, calls, &deps, speculative, experiment) {
+    let closed_terminal = if allow_terminal_hold
+        && hold_native_terminal_contract(s, calls, &deps, speculative, experiment)
+    {
         bash_plan.hold_terminal_contract();
-    }
+        None
+    } else if allow_terminal_hold {
+        let candidate = closed_read_terminal(s, calls, &deps, speculative, experiment);
+        if let Some(index) = candidate { bash_plan.prepare_terminal_contract(index); }
+        candidate
+    } else { None };
     let mut results: Vec<Option<Value>> = vec![None; calls.len()];
     let mut launched = vec![false; calls.len()];
     let mut paused_confirmation: Option<crate::lyra::tools::HighRiskAction> = None;
     let mut start = 0;
     while start < calls.len() {
         if is_call_barrier(&calls[start], &s.confirm_policy) {
+            arm_closed_read_terminal(s, closed_terminal, start, calls, &results, &bash_plan, experiment);
             let (id, name, raw_args) = &calls[start];
             on_event(TurnEvent::ToolStart {
                 id: id.clone(),
@@ -3519,6 +3629,7 @@ async fn run_tools_with_speculative(
                 if launched[i] || results[i].is_some() {
                     continue;
                 }
+                arm_closed_read_terminal(shared, closed_terminal, i, calls, &results, &bash_plan, experiment);
                 let immediate_err = if shared.cancelled.load(Ordering::SeqCst) {
                     Some(CANCELLED_TEXT.to_string())
                 } else if let Some(why) = bash_plan.stale(i, &shared.steer) {
@@ -7089,6 +7200,365 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ctf_native_closed_read_batch_incomplete_dependencies_keep_legacy_yield() {
         ctf_native_closed_read_batch_final_case(false, false).await;
+    }
+
+
+    // Additional safety controls for the closed-read extension. Existing
+    // #132 safety fixtures and the three #136 baseline fixtures are unchanged.
+    const CLOSED_GUARD_A: &str = "closed_guard_read_a";
+    const CLOSED_GUARD_B: &str = "closed_guard_read_b";
+    const CLOSED_GUARD_TERMINAL: &str = "closed_guard_terminal";
+
+    fn closed_guard_files(dir: &Path) {
+        std::fs::write(dir.join("a.txt"), "actual native input A").unwrap();
+        std::fs::write(dir.join("b.txt"), "actual native input B").unwrap();
+    }
+
+    fn closed_guard_calls(command: String) -> Vec<(String, String, Value)> {
+        let mut terminal = terminal_contract_args(command);
+        terminal["_after"] = json!([1, 2]);
+        vec![
+            (CLOSED_GUARD_A.into(), "read".into(), json!({"path":"a.txt"})),
+            (CLOSED_GUARD_B.into(), "read".into(), json!({"path":"b.txt"})),
+            (CLOSED_GUARD_TERMINAL.into(), "bash".into(), terminal),
+        ]
+    }
+
+    #[test]
+    fn ctf_closed_read_terminal_shape_requires_exact_every_independent_native_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = terminal_test_session(String::new(), dir.path());
+        let calls = closed_guard_calls(terminal_contract_command(false));
+        let accepts = |s: &Session, calls: &[(String, String, Value)]| {
+            let deps: Vec<_> = calls.iter().enumerate().map(|(i, c)| tool_dependencies(&c.2, i)).collect();
+            closed_read_terminal(s, calls, &deps, &SpeculativePool::default(), None)
+        };
+        assert_eq!(accepts(&s, &calls), Some(2));
+        // Dependency ordering is immaterial; coverage must be exact.
+        let mut reverse = calls.clone();
+        reverse[2].2["_after"] = json!([2,1]);
+        assert_eq!(accepts(&s, &reverse), Some(2));
+        for malformed in [json!([1]), json!([2]), json!([1,1]), json!([1,2,2]), json!("[1,2]"), Value::Null] {
+            let mut bad = calls.clone();
+            bad[2].2["_after"] = malformed;
+            assert_eq!(accepts(&s, &bad), None);
+        }
+        for (key, value) in [("offset",json!(1)), ("ranges",json!([[1,2]])), ("_after",json!([]))] {
+            let mut bad = calls.clone();
+            bad[0].2[key] = value;
+            assert_eq!(accepts(&s, &bad), None);
+        }
+        let mut bad = calls.clone();
+        bad[2].2["_bind"] = json!({"command":"$1.text"});
+        assert_eq!(accepts(&s, &bad), None);
+        let mut bad = calls.clone();
+        bad[0].0 = bad[1].0.clone();
+        assert_eq!(accepts(&s, &bad), None);
+        let mut bad = calls.clone();
+        bad[0].1 = "write".into();
+        assert_eq!(accepts(&s, &bad), None);
+        let mut bad = calls.clone();
+        bad.push(("extra".into(),"read".into(),json!({"path":"extra.txt"})));
+        assert_eq!(accepts(&s, &bad), None);
+        s.tools.retain(|t| t.name != "read");
+        assert_eq!(accepts(&s, &calls), None);
+    }
+
+    // These probes actually execute native reads and Bash. Successful but
+    // unproven input remains on the legacy yielding path, not a fabricated
+    // "complete" receipt. Concurrent independent fixtures keep CI bounded.
+    async fn ctf_closed_read_incomplete_receipt_legacy_case(mode: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        closed_guard_files(dir.path());
+        let mut s = terminal_test_session(String::new(), dir.path());
+        let mut calls = closed_guard_calls(terminal_contract_command(true));
+        match mode {
+            "partial" => std::fs::write(dir.path().join("a.txt"), "line\n".repeat(2100)).unwrap(),
+            "first-line" => std::fs::write(dir.path().join("a.txt"), "x".repeat(1024*1024)).unwrap(),
+            "image" => {
+                image::RgbImage::new(2,2).save(dir.path().join("a.png")).unwrap();
+                calls[0].2["path"] = json!("a.png");
+            }
+            "archived" => {
+                std::fs::write(dir.path().join("a.txt"), "01234567890123456789012345678901234567890123\n".repeat(800)).unwrap();
+                s.archive_dir = Some(dir.path().join("archive"));
+            }
+            "failed-stream" => {}
+            _ => unreachable!(),
+        }
+        let mut spec = SpeculativePool::default();
+        let (receipts, pause, proof) = tokio::time::timeout(Duration::from_secs(30),
+            run_tools_with_terminal_evidence(&mut s, &calls, &mut spec, &mut |_| {}, None, mode != "failed-stream")
+        ).await.unwrap();
+        crate::lyra::tools::cancel_bash(&s.session_id);
+        assert!(pause.is_none() && proof.is_none(), "{mode} must not activate the new proof slot");
+        assert_eq!(receipts[0]["isError"], false);
+        assert_eq!(receipts[1]["isError"], false);
+        let text = crate::lyra::history::text_content(&receipts[0]["content"]);
+        match mode {
+            "partial" => assert!(text.contains("Use offset="), "actual pagination receipt expected"),
+            "first-line" => assert!(text.contains("exceeds") && text.contains("Use bash"), "actual over-limit line expected"),
+            "image" => assert!(receipts[0]["content"].as_array().unwrap().iter().any(|p| p["type"] == "image")),
+            "archived" => assert!(receipts[0]["details"]["archivedToolOutput"].as_str().is_some()),
+            "failed-stream" => assert!(text.contains("actual native input A")),
+            _ => unreachable!(),
+        }
+        assert!(receipts[2]["details"]["jobId"].as_u64().is_some(), "{mode} must retain legacy native yield");
+        assert!(receipts[2]["details"]["exitCode"].is_null());
+    }
+
+    #[tokio::test]
+    async fn ctf_closed_read_terminal_partial_image_archive_and_failed_stream_keep_legacy_yield() {
+        futures_util::future::join_all(["partial","first-line","image","archived","failed-stream"]
+            .into_iter().map(ctf_closed_read_incomplete_receipt_legacy_case)).await;
+    }
+
+    #[tokio::test]
+    async fn ctf_closed_read_terminal_new_steer_or_cancel_after_actual_reads_never_launches() {
+        for cancel_instead in [false,true] {
+            let dir = tempfile::tempdir().unwrap();
+            closed_guard_files(dir.path());
+            let mut s = terminal_test_session(String::new(), dir.path());
+            let calls = closed_guard_calls(terminal_contract_command(true));
+            let steer = s.steer.clone();
+            let cancelled = s.cancelled.clone();
+            let mut completed = 0;
+            let (receipts, pause, proof) = run_tools_with_terminal_evidence(
+                &mut s, &calls, &mut SpeculativePool::default(),
+                &mut |event| {
+                    if let TurnEvent::ToolEnd { id, outcome } = event {
+                        if id == CLOSED_GUARD_A || id == CLOSED_GUARD_B {
+                            assert_eq!(outcome["isError"], false);
+                            completed += 1;
+                            if completed == 2 {
+                                if cancel_instead {
+                                    cancelled.store(true,Ordering::SeqCst);
+                                } else {
+                                    steer.lock().unwrap().push_back(user_message("新用户要求，不执行旧验证", &[]));
+                                }
+                            }
+                        }
+                    }
+                }, None, true
+            ).await;
+            assert!(pause.is_none());
+            assert!(!matches!(proof, Some(Some(_))));
+            assert_eq!(completed, 2);
+            assert_eq!(receipts[0]["isError"], false);
+            assert_eq!(receipts[1]["isError"], false);
+            assert_eq!(receipts[2]["isError"], true);
+            assert_eq!(terminal_launch_count(dir.path()), 0);
+            assert!(!dir.path().join("contract-done.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn ctf_closed_read_terminal_unauthorized_read_prevents_terminal_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        closed_guard_files(dir.path());
+        let mut s = terminal_test_session(String::new(), dir.path());
+        s.tools.retain(|t| t.name != "read");
+        let calls = closed_guard_calls(terminal_contract_command(true));
+        let (receipts, pause, proof) = run_tools_with_terminal_evidence(
+            &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, None, true
+        ).await;
+        assert!(pause.is_none() && proof.is_none());
+        assert!(receipts.iter().all(|r| r["isError"] == true));
+        assert_eq!(terminal_launch_count(dir.path()), 0);
+    }
+
+    async fn closed_guard_provider(calls: &[(String,String,Value)], dir: &Path,
+                                   observe_steer: Option<Arc<AtomicBool>>) -> (Session, Arc<Mutex<Vec<String>>>) {
+        let calls: Vec<_> = calls.iter().enumerate().map(|(i,(id,name,args))|
+            json!({"index":i,"id":id,"function":{"name":name,"arguments":args.to_string()}})).collect();
+        let mut first = Some(vec![json!({
+            "choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}
+        })]);
+        let done = dir.join("contract-done.txt");
+        let (url,bodies) = responding_server(8, move |body| {
+            if let Some(reply)=first.take() { return Some(reply); }
+            if let Some(flag) = &observe_steer {
+                let req: Value=serde_json::from_str(body).unwrap();
+                if !done.exists() && req["messages"].as_array().unwrap().iter().any(|m|
+                    m["role"] == "user" && crate::lyra::history::text_content(&m["content"]).contains("新的闭环要求"))
+                { flag.store(true,Ordering::SeqCst); }
+            }
+            text_reply(LONG_NATIVE_FALLBACK)
+        }).await;
+        (terminal_test_session(url,dir),bodies)
+    }
+
+    #[tokio::test]
+    async fn ctf_closed_read_terminal_same_file_alias_has_two_real_receipts_and_one_post() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = "NOVA_CLOSED_READ_ALIAS_VALUE_427";
+        std::fs::write(dir.path().join("a.txt"), input).unwrap();
+        // Both ordinary, independent calls point to the same physical file.
+        // The final native command reads that real input, and genuinely takes
+        // longer than the normal background handoff threshold.
+        let command = match crate::lyra::prompt::detect_shell().kind {
+            crate::lyra::prompt::ShellKind::Bash => format!(
+                "set -e; printf '%s\\n' launch >> contract-start.txt; test \"$(cat a.txt)\" = '{input}'; test \"$(cat ./a.txt)\" = '{input}'; sleep 11; printf '%s\\n' done > contract-done.txt; printf '%s\\n' '{}'; exit 0",
+                LONG_NATIVE_MARKER),
+            crate::lyra::prompt::ShellKind::PowerShell => format!(
+                "& {{ $ErrorActionPreference = 'Stop'; Add-Content -LiteralPath 'contract-start.txt' -Encoding ascii -Value 'launch'; if ((Get-Content -Raw -LiteralPath 'a.txt') -ne '{input}' -or (Get-Content -Raw -LiteralPath './a.txt') -ne '{input}') {{ exit 7 }}; Start-Sleep -Seconds 11; Set-Content -LiteralPath 'contract-done.txt' -Encoding ascii -Value 'done'; Write-Output '{}'; exit 0 }}",
+                LONG_NATIVE_MARKER),
+        };
+        let mut calls = closed_guard_calls(command);
+        calls[1].2["path"] = json!("./a.txt");
+        let (mut s, posts) = closed_guard_provider(&calls, dir.path(), None).await;
+        let start = std::time::Instant::now();
+        let mut events = Vec::<(String, String)>::new();
+        let mut groups = Vec::<Vec<String>>::new();
+        let out = tokio::time::timeout(Duration::from_secs(45), run_turn(
+            &mut s, Some(user_message("独立读取同一文件的两种路径，再执行明确依赖二者的真实验证", &[])),
+            &mut |e| match e {
+                TurnEvent::ToolStart { id, .. } => events.push(("start".into(), id)),
+                TurnEvent::ToolEnd { id, .. } => events.push(("end".into(), id)),
+                TurnEvent::ToolParallel { ids } => groups.push(ids),
+                _ => {}
+            },
+        )).await.unwrap();
+        assert!(out.error.is_none() && !out.cancelled && out.pending_confirmation.is_none(), "{out:?}");
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        let receipts: Vec<_> = s.history.items().iter().filter(|m| m["role"] == "toolResult"
+            && m["toolCallId"].as_str().is_some_and(|id| matches!(id, CLOSED_GUARD_A|CLOSED_GUARD_B|CLOSED_GUARD_TERMINAL))).collect();
+        assert_eq!(receipts.iter().map(|r| r["toolCallId"].as_str().unwrap()).collect::<Vec<_>>(),
+            [CLOSED_GUARD_A, CLOSED_GUARD_B, CLOSED_GUARD_TERMINAL]);
+        for receipt in &receipts[..2] {
+            assert_eq!(receipt["toolName"], "read");
+            assert_eq!(receipt["isError"], false);
+            assert!(receipt["details"].is_null());
+            assert_eq!(crate::lyra::history::text_content(&receipt["content"]), format!("1|{input}"));
+        }
+        assert!(groups.iter().any(|g| g.iter().any(|id| id == CLOSED_GUARD_A)
+            && g.iter().any(|id| id == CLOSED_GUARD_B)));
+        let pos = |kind: &str, id: &str| events.iter().position(|(k,v)| k == kind && v == id).unwrap();
+        assert!(pos("end", CLOSED_GUARD_A) < pos("start", CLOSED_GUARD_TERMINAL));
+        assert!(pos("end", CLOSED_GUARD_B) < pos("start", CLOSED_GUARD_TERMINAL));
+        let terminal = receipts[2];
+        assert_eq!(terminal["toolName"], "bash");
+        assert_eq!(terminal["isError"], false);
+        assert_eq!(terminal["details"]["exitCode"], 0);
+        assert!(terminal["details"]["jobId"].is_null());
+        assert!(crate::lyra::history::text_content(&terminal["content"]).lines()
+            .any(|line| line.trim() == LONG_NATIVE_MARKER));
+        assert_eq!(terminal_launch_count(dir.path()), 1);
+        assert!(dir.path().join("contract-done.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), input);
+        assert!(!dir.path().join("b.txt").exists());
+        assert!(crate::lyra::tools::pending_bash_all(&s.session_id).is_empty());
+        assert_eq!(terminal_commit_count(&s), 1);
+        assert_eq!(posts.lock().unwrap().len(), 1);
+        let last = s.history.items().last().unwrap();
+        assert_eq!(last["role"], "assistant");
+        assert_eq!(last["usage"]["finalCommit"], true);
+        assert_eq!(crate::lyra::history::text_content(&last["content"]), LONG_NATIVE_REPLY);
+    }
+
+    #[tokio::test]
+    async fn ctf_closed_read_terminal_running_steer_returns_existing_real_job_and_no_final() {
+        let dir=tempfile::tempdir().unwrap();
+        closed_guard_files(dir.path());
+        let calls=closed_guard_calls(terminal_contract_command(true));
+        let saw_steer_before_done=Arc::new(AtomicBool::new(false));
+        let (mut s,posts)=closed_guard_provider(&calls,dir.path(),Some(saw_steer_before_done.clone())).await;
+        let steer=s.steer.clone();
+        let mut events=|_| {};
+        let (out,())=tokio::time::timeout(Duration::from_secs(45),async {
+            tokio::join!(
+                run_turn(&mut s,Some(user_message("独立读取后验证",&[])),&mut events),
+                async {
+                    await_terminal_launch(dir.path()).await;
+                    steer.lock().unwrap().push_back(user_message("新的闭环要求，不用旧的快捷结论",&[]));
+                }
+            )
+        }).await.unwrap();
+        assert!(out.error.is_none() && !out.cancelled && out.pending_confirmation.is_none(),"{out:?}");
+        let terminal=s.history.items().iter().find(|m|m["role"]=="toolResult"&&m["toolCallId"]==CLOSED_GUARD_TERMINAL).unwrap();
+        assert!(terminal["details"]["jobId"].as_u64().is_some(),"real held command must yield into existing job after steering");
+        assert_eq!(terminal_commit_count(&s),0);
+        assert_eq!(terminal_launch_count(dir.path()),1);
+        assert!(saw_steer_before_done.load(Ordering::SeqCst),"new real user input must reach provider before native command exits");
+        assert!(posts.lock().unwrap().len()>=2);
+        assert!(crate::lyra::tools::pending_bash_all(&s.session_id).is_empty());
+        assert!(dir.path().join("contract-done.txt").exists());
+    }
+
+    async fn ctf_closed_read_terminal_archive_case(archive_ok: bool, wanted: &str, expect_commit: bool) {
+        let dir=tempfile::tempdir().unwrap();
+        closed_guard_files(dir.path());
+        let command=match crate::lyra::prompt::detect_shell().kind {
+            crate::lyra::prompt::ShellKind::Bash => format!(
+                "set -e; for ((i=0; i<2600; i++)); do printf 'AAAAAAAAAA'; done; printf '\\n%s\\n' '{}'; for ((i=0; i<2600; i++)); do printf 'BBBBBBBBBB'; done; printf '\\nARCHIVE_TAIL\\n'; exit 0",
+                LONG_NATIVE_MARKER),
+            crate::lyra::prompt::ShellKind::PowerShell => format!(
+                "& {{ $ErrorActionPreference = 'Stop'; Write-Output ('A' * 26000); Write-Output '{}'; Write-Output ('B' * 26000); Write-Output 'ARCHIVE_TAIL'; exit 0 }}",
+                LONG_NATIVE_MARKER),
+        };
+        let mut calls=closed_guard_calls(command);
+        calls[2].2["_final_if"]["when"]["stdoutContains"]=json!(wanted);
+        let (mut s,posts)=closed_guard_provider(&calls,dir.path(),None).await;
+        let archive=dir.path().join("archive");
+        if !archive_ok { std::fs::write(&archive,"not a directory").unwrap(); }
+        s.archive_dir=Some(archive);
+        let out=run_turn(&mut s,Some(user_message("完整读取并验证",&[])),&mut |_|{}).await;
+        assert!(out.error.is_none() && !out.cancelled && out.pending_confirmation.is_none(),"{out:?}");
+        let receipts:Vec<_>=s.history.items().iter().filter(|m|m["role"]=="toolResult"
+            && m["toolCallId"].as_str().is_some_and(|id|matches!(id,CLOSED_GUARD_A|CLOSED_GUARD_B|CLOSED_GUARD_TERMINAL))).collect();
+        assert_eq!(receipts.len(),3);
+        assert!(crate::lyra::history::text_content(&receipts[0]["content"]).contains("actual native input A"));
+        assert!(crate::lyra::history::text_content(&receipts[1]["content"]).contains("actual native input B"));
+        assert!(receipts[0]["details"].is_null()&&receipts[1]["details"].is_null());
+        let terminal=receipts[2];
+        assert_eq!(terminal["details"]["exitCode"],0);
+        assert_eq!(terminal["isError"],false);
+        let text=terminal["content"][0]["text"].as_str().unwrap();
+        if archive_ok {
+            assert!(!text.contains(LONG_NATIVE_MARKER));
+            let raw=std::fs::read_to_string(terminal["details"]["archivedToolOutput"].as_str().unwrap()).unwrap();
+            assert!(raw.contains(LONG_NATIVE_MARKER)&&raw.contains("ARCHIVE_TAIL"));
+            assert!(!raw.contains("elided tool result"));
+        } else {
+            assert!(text.contains(LONG_NATIVE_MARKER)&&text.contains("ARCHIVE_TAIL"));
+            assert_eq!(terminal["details"]["terminalContractUnavailable"],"archive_failed");
+        }
+        assert_eq!(terminal_commit_count(&s),if expect_commit {1}else{0});
+        assert_eq!(posts.lock().unwrap().len(),if expect_commit {1}else{2});
+    }
+
+    #[tokio::test]
+    async fn ctf_closed_read_terminal_proof_uses_real_archive_not_preview_and_never_loses_failed_archive() {
+        tokio::join!(
+            ctf_closed_read_terminal_archive_case(true,LONG_NATIVE_MARKER,true),
+            ctf_closed_read_terminal_archive_case(true,"elided tool result",false),
+            ctf_closed_read_terminal_archive_case(false,LONG_NATIVE_MARKER,false)
+        );
+    }
+
+
+    #[tokio::test]
+    async fn ctf_closed_read_terminal_nonzero_or_missing_marker_returns_to_provider() {
+        for exit in [0,7] {
+            let dir= tempfile::tempdir().unwrap();
+            closed_guard_files(dir.path());
+            let emitted = if exit == 0 { LONG_NATIVE_OTHER } else { LONG_NATIVE_MARKER };
+            let command=match crate::lyra::prompt::detect_shell().kind {
+                crate::lyra::prompt::ShellKind::Bash => format!("printf '%s\\n' '{emitted}'; exit {exit}"),
+                crate::lyra::prompt::ShellKind::PowerShell => format!("& {{ Write-Output '{emitted}'; exit {exit} }}"),
+            };
+            let calls=closed_guard_calls(command);
+            let (mut s,posts)=closed_guard_provider(&calls,dir.path(),None).await;
+            let out=run_turn(&mut s,Some(user_message("验证失败或无真实marker时交回模型",&[])),&mut |_|{}).await;
+            assert!(out.error.is_none() && !out.cancelled && out.pending_confirmation.is_none(),"{out:?}");
+            let terminal=s.history.items().iter().find(|m|m["role"]=="toolResult"&&m["toolCallId"]==CLOSED_GUARD_TERMINAL).unwrap();
+            assert_eq!(terminal["details"]["exitCode"].as_i64(),Some(exit));
+            assert_eq!(terminal["isError"].as_bool(),Some(exit!=0));
+            assert!(crate::lyra::history::text_content(&terminal["content"]).contains(emitted));
+            assert_eq!(terminal_commit_count(&s),0);
+            assert_eq!(posts.lock().unwrap().len(),2);
+        }
     }
 
     #[tokio::test]
