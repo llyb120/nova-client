@@ -1511,3 +1511,491 @@ async fn native_read_only_scope_rejects_even_a_synthetic_scratch_write() {
     assert_eq!(errors,1);
     assert!(!dir.path().join("scratch.txt").exists());
 }
+
+
+// Additional production-boundary controls. All original official #137
+// test-only fixtures above remain byte-identical. Only model HTTP/SSE is
+// scripted; the native reads, shell and denied/skipped dispatch are real.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrintedRecoveryControl {
+    Bash,
+    DeniedWrite,
+    Skipped,
+    NoFormalCall,
+    Length,
+    Cancel,
+    Steer,
+    NoPriorRead,
+    PriorRealRead,
+}
+
+async fn printed_recovery_control(case: PrintedRecoveryControl) {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture-A=11").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "fixture-B=23").unwrap();
+    let shell = crate::lyra::prompt::detect_shell();
+    // Real short, read-only command, not a fabricated Bash result.
+    let command = match &shell.kind {
+        crate::lyra::prompt::ShellKind::Bash => "set -e; cat b.txt".to_string(),
+        crate::lyra::prompt::ShellKind::PowerShell => "& { $ErrorActionPreference = 'Stop'; Get-Content -Raw -LiteralPath 'b.txt'; exit 0 }".to_string(),
+    };
+    let bash_args = json!({"command":command,"timeout":12});
+    let printed = if case == PrintedRecoveryControl::Bash {
+        format!("A 的实际值已核实为 11。\n接下来还需要通过终端读取 B 的实际值：\n[Called tool bash with {bash_args}]")
+    } else { PRINTED_WORK_PENDING.to_owned() };
+    let (listener, url) = fixture().await;
+    let mut s = test_session(url, dir.path().to_owned());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.bot_work = case == PrintedRecoveryControl::Bash;
+    s.read_only = case != PrintedRecoveryControl::Bash;
+    if !s.read_only { s.shell = Some(shell); }
+    s.tools.extend(crate::lyra::tools::tool_set(s.read_only, false, false));
+    let cancel = s.cancelled.clone();
+    let steer = s.steer.clone();
+    let mut model_ends = 0usize;
+    let mut requests = Vec::<Value>::new();
+    let mut receipts = Vec::<Value>::new();
+    let mut latest_boundary_count = 0usize;
+    let newer = "取消旧的读取要求，只回答已经停止。";
+    let mut sink = |e| match e {
+        TurnEvent::MessageEnd { .. } => {
+            model_ends += 1;
+            if model_ends == 2 {
+                if case == PrintedRecoveryControl::Cancel {
+                    cancel.store(true, Ordering::SeqCst);
+                } else if case == PrintedRecoveryControl::Steer {
+                    steer.lock().unwrap().push_back(user_message(newer, &[]));
+                }
+            }
+        }
+        TurnEvent::ToolEnd { outcome, .. } => receipts.push(outcome),
+        TurnEvent::AnswerBoundary => latest_boundary_count += 1,
+        TurnEvent::PermissionRequest { .. } => panic!("textual pseudo-call must not initiate permission"),
+        _ => {}
+    };
+
+    let prior = case == PrintedRecoveryControl::PriorRealRead;
+    let no_prior = case == PrintedRecoveryControl::NoPriorRead;
+    let goal = "实际核实 A、B 两个文件的值，只读，不修改任何文件。";
+    let out = timeout(DEADLINE, async {
+        let server = async {
+            loop {
+                let (mut socket, body) = request(&listener).await;
+                requests.push(body);
+                let n = requests.len();
+                if prior && n <= 2 {
+                    if n == 1 {
+                        stream(&mut socket, &[printed_work_read("old-real-b", "b.txt")], true).await;
+                    } else {
+                        assert!(tool_messages(&requests[1]).iter().any(|m| m["tool_call_id"] == "old-real-b"
+                            && m["content"].to_string().contains("fixture-B=23")));
+                        stream(&mut socket, &[final_reply("上一轮真实读取了 B=23。")], true).await;
+                    }
+                    continue;
+                }
+                let i = if prior { n - 2 } else { n };
+                if no_prior {
+                    assert_eq!(i, 1);
+                    stream(&mut socket, &[final_reply(&printed)], true).await;
+                    continue;
+                }
+                match i {
+                    1 => stream(&mut socket, &[printed_work_read("boundary-real-a", "a.txt")], true).await,
+                    2 => {
+                        let actual = tool_messages(&requests[n - 1]);
+                        assert!(actual.iter().any(|m| m["tool_call_id"] == "boundary-real-a"
+                            && m["content"].to_string().contains("fixture-A=11")));
+                        let mut event = final_reply(&printed);
+                        if case == PrintedRecoveryControl::Length {
+                            event["choices"][0]["finish_reason"] = json!("length");
+                        }
+                        stream(&mut socket, &[event], true).await;
+                    }
+                    3 if case == PrintedRecoveryControl::Steer => {
+                        let messages = requests[n - 1]["messages"].as_array().unwrap();
+                        assert_eq!(crate::lyra::history::text_content(&messages.last().unwrap()["content"]), newer);
+                        assert!(!messages.iter().any(|m| crate::lyra::history::text_content(&m["content"]) == super::printed_work::HINT));
+                        stream(&mut socket, &[final_reply("已经停止。")], true).await;
+                    }
+                    3 if matches!(case, PrintedRecoveryControl::Bash | PrintedRecoveryControl::DeniedWrite
+                        | PrintedRecoveryControl::Skipped | PrintedRecoveryControl::NoFormalCall) => {
+                        let current = &requests[n - 1];
+                        assert_eq!(current["tools"], requests[0]["tools"]);
+                        let messages = current["messages"].as_array().unwrap();
+                        assert_eq!(crate::lyra::history::text_content(&messages.last().unwrap()["content"]), super::printed_work::HINT);
+                        assert_eq!(tool_messages(current).len(), 1,
+                            "no fictitious B tool receipt may appear before correct formal invocation");
+                        match case {
+                            PrintedRecoveryControl::Bash =>
+                                stream(&mut socket, &[native_call("bash", bash_args.clone())], true).await,
+                            PrintedRecoveryControl::DeniedWrite => {
+                                assert!(current["tools"].as_array().unwrap().iter().all(|t| t["function"]["name"] != "write"));
+                                stream(&mut socket, &[native_call("write", json!({"path":"not-authorized.txt","content":"must not be written"}))], true).await;
+                            }
+                            PrintedRecoveryControl::Skipped =>
+                                stream(&mut socket, &[native_call("read", json!({"path":"b.txt","_when":{"ok":true}}))], true).await,
+                            PrintedRecoveryControl::NoFormalCall =>
+                                stream(&mut socket, &[final_reply("已经完成。")], true).await,
+                            _ => unreachable!(),
+                        }
+                    }
+                    4 if matches!(case, PrintedRecoveryControl::Bash | PrintedRecoveryControl::DeniedWrite | PrintedRecoveryControl::Skipped) => {
+                        let real = tool_messages(&requests[n - 1]);
+                        assert_eq!(real.len(),2);
+                        let second = real.iter().find(|m| m["tool_call_id"] == "native-1").unwrap();
+                        let result = second["content"].to_string();
+                        match case {
+                            PrintedRecoveryControl::Bash => assert!(result.contains("fixture-B=23")),
+                            PrintedRecoveryControl::DeniedWrite => assert!(result.contains("未授权工具")),
+                            PrintedRecoveryControl::Skipped => assert!(result.contains("skipped: precondition_unmet")),
+                            _ => unreachable!(),
+                        }
+                        let reply = if case == PrintedRecoveryControl::Bash { PRINTED_WORK_DONE } else { "尚未完成，工具操作没有实际成功。" };
+                        stream(&mut socket, &[final_reply(reply)], true).await;
+                    }
+                    _ => panic!("Unexpected native request {n} in {case:?}"),
+                }
+            }
+        };
+        let client = async {
+            if prior {
+                let old = run_turn(&mut s, Some(user_message("先实际读取 B 文件。", &[])), &mut sink).await;
+                assert!(old.error.is_none() && !old.cancelled, "{old:?}");
+            }
+            run_turn(&mut s, Some(user_message(goal, &[])), &mut sink).await
+        };
+        tokio::pin!(server, client);
+        tokio::select! {
+            outcome = &mut client => outcome,
+            _ = &mut server => unreachable!(),
+        }
+    }).await.expect("bounded native recovery control must terminate");
+    drop(sink);
+    let posts = requests.len();
+    let corrections = s.history.items().iter().filter(|m| m["role"] == "user"
+        && crate::lyra::history::text_content(&m["content"]) == super::printed_work::HINT).count();
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "fixture-A=11");
+    assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "fixture-B=23");
+    assert!(!dir.path().join("not-authorized.txt").exists());
+    let genuine_a = receipts.iter().filter(|r| r["toolCallId"] == "boundary-real-a"
+        && r["isError"] == false).count();
+    assert_eq!(genuine_a, if no_prior { 0 } else { 1 });
+    assert!(s.history.items().iter().any(|m| m["role"] == "assistant"
+        && crate::lyra::history::text_content(&m["content"]) == printed),
+        "original printed content stays inspectable");
+    eprintln!("PRINTED_RECOVERY_BOUNDARY case={case:?} posts={posts} receipts={} corrections={corrections} boundaries={latest_boundary_count} error={:?} cancelled={}", receipts.len(), out.error, out.cancelled);
+    match case {
+        PrintedRecoveryControl::Bash => {
+            assert_eq!(posts, 4);
+            assert_eq!(corrections, 1);
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(latest_boundary_count, 1);
+            let real = &receipts[1];
+            assert_eq!(real["toolName"], "bash");
+            assert_eq!(real["isError"], false);
+            assert_eq!(real["details"]["exitCode"], 0);
+            assert!(real["details"]["jobId"].is_null());
+            assert!(crate::lyra::history::text_content(&real["content"]).lines().any(|l| l.trim() == "fixture-B=23"));
+            assert!(out.error.is_none() && !out.cancelled && out.pending_confirmation.is_none(), "{out:?}");
+        }
+        PrintedRecoveryControl::DeniedWrite | PrintedRecoveryControl::Skipped => {
+            assert_eq!(posts, 4);
+            assert_eq!(corrections, 1);
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(latest_boundary_count, 0);
+            let real = &receipts[1];
+            if case == PrintedRecoveryControl::DeniedWrite {
+                assert_eq!(real["toolName"], "write");
+                assert_eq!(real["isError"], true);
+            } else {
+                assert_eq!(real["toolName"], "read");
+                assert_eq!(real["details"]["skipped"], true);
+            }
+            assert_eq!(out.error.as_deref(), Some(super::printed_work::INCOMPLETE));
+        }
+        PrintedRecoveryControl::NoFormalCall => {
+            assert_eq!(posts, 3);
+            assert_eq!(corrections, 1);
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(latest_boundary_count, 0);
+            assert_eq!(out.error.as_deref(), Some(super::printed_work::INCOMPLETE));
+        }
+        PrintedRecoveryControl::Length => {
+            assert_eq!(posts, 2);
+            assert_eq!(corrections, 0);
+            assert_eq!(receipts.len(), 1);
+        }
+        PrintedRecoveryControl::Cancel => {
+            assert_eq!(posts, 2);
+            assert_eq!(corrections, 0);
+            assert_eq!(receipts.len(), 1);
+            assert!(out.cancelled);
+        }
+        PrintedRecoveryControl::Steer => {
+            assert_eq!(posts, 3);
+            assert_eq!(corrections, 0);
+            assert_eq!(receipts.len(), 1);
+            assert!(out.error.is_none() && !out.cancelled);
+        }
+        PrintedRecoveryControl::NoPriorRead => {
+            assert_eq!(posts, 1);
+            assert_eq!(corrections, 0);
+            assert_eq!(receipts.len(), 0);
+            assert!(out.error.is_none() && !out.cancelled);
+        }
+        PrintedRecoveryControl::PriorRealRead => {
+            assert_eq!(posts, 4);
+            assert_eq!(corrections, 0);
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(receipts[0]["toolCallId"], "old-real-b");
+            assert!(out.error.is_none() && !out.cancelled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn printed_native_work_real_bash_recovers_with_actual_output_and_exit() {
+    printed_recovery_control(PrintedRecoveryControl::Bash).await;
+}
+
+#[tokio::test]
+async fn printed_native_work_recovery_does_not_authorize_denied_or_skipped_work_or_claim_completion() {
+    for case in [PrintedRecoveryControl::DeniedWrite, PrintedRecoveryControl::Skipped,
+        PrintedRecoveryControl::NoFormalCall] {
+        printed_recovery_control(case).await;
+    }
+}
+
+#[tokio::test]
+async fn printed_native_work_recovery_does_not_override_cancel_steer_truncation_or_prior_receipt() {
+    for case in [PrintedRecoveryControl::Length, PrintedRecoveryControl::Cancel,
+        PrintedRecoveryControl::Steer, PrintedRecoveryControl::NoPriorRead,
+        PrintedRecoveryControl::PriorRealRead] {
+        printed_recovery_control(case).await;
+    }
+    let quoted = format!("以下是日志原文的引用：\n{PRINTED_WORK_PENDING}");
+    printed_work_fixture(PrintedWorkCase::PlainAnswer, false, "读取 A，随后引用日志。", &quoted).await;
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrintedPriorCase { FullBash, PartialRead, DetachedBash, DetachedWithRead, WaitedBash, Polaris, CorrectedBackground }
+
+async fn printed_prior_native_gate(case: PrintedPriorCase) {
+    let dir = tempfile::tempdir().unwrap();
+    let a = if case == PrintedPriorCase::PartialRead { "fixture-A=11\n".repeat(2101) } else { "fixture-A=11".into() };
+    std::fs::write(dir.path().join("a.txt"), a).unwrap();
+    std::fs::write(dir.path().join("b.txt"), "fixture-B=23").unwrap();
+    std::fs::write(dir.path().join("entry.rs"), "pub fn polaris_same_entry() -> i32 { 42 }\n").unwrap();
+    let shell = crate::lyra::prompt::detect_shell();
+    let full = case == PrintedPriorCase::FullBash;
+    let correction_background = case == PrintedPriorCase::CorrectedBackground;
+    let can_bash = matches!(case, PrintedPriorCase::FullBash | PrintedPriorCase::DetachedBash | PrintedPriorCase::DetachedWithRead
+        | PrintedPriorCase::WaitedBash | PrintedPriorCase::CorrectedBackground);
+    let file = if correction_background { "b.txt" } else { "a.txt" };
+    let command = match &shell.kind {
+        crate::lyra::prompt::ShellKind::Bash => format!("set -e; {}cat {file}",
+            if full { "" } else { "sleep 11; " }),
+        crate::lyra::prompt::ShellKind::PowerShell => format!("& {{ $ErrorActionPreference = 'Stop'; {}Get-Content -Raw -LiteralPath '{file}'; exit 0 }}",
+            if full { "" } else { "Start-Sleep -Seconds 11; " }),
+    };
+    let detached = matches!(case, PrintedPriorCase::DetachedBash | PrintedPriorCase::DetachedWithRead);
+    let bash = json!({"command":command,"timeout":20,"detach":detached});
+    let printed = if correction_background {
+        format!("A 的实际值已核实为 11。\n接下来还需要在真实终端读取 B 的值：\n[Called tool bash with {bash}]")
+    } else { PRINTED_WORK_PENDING.to_owned() };
+    let (listener, url) = fixture().await;
+    let mut s = test_session(url, dir.path().to_owned());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.read_only = !can_bash;
+    if can_bash { s.shell = Some(shell); }
+    s.tools.extend(crate::lyra::tools::tool_set(s.read_only, case == PrintedPriorCase::Polaris, false));
+    let mut main_posts = 0usize;
+    let mut polaris_posts = 0usize;
+    let mut printed_sent = false;
+    let mut terminal_seen = false;
+    let mut receipts = Vec::<Value>::new();
+    let mut sink = |e| if let TurnEvent::ToolEnd { outcome, .. } = e { receipts.push(outcome); };
+
+    let out = timeout(Duration::from_secs(60), async {
+        let server = async {
+            loop {
+                let (mut socket, body) = request(&listener).await;
+                if body["messages"][0]["content"].as_str().is_some_and(|text| text.starts_with("你是 Polaris")) {
+                    assert_eq!(case, PrintedPriorCase::Polaris);
+                    polaris_posts += 1;
+                    assert_eq!(polaris_posts, 1);
+                    stream(&mut socket, &[final_reply(r#"{"select":[{"file":"entry.rs","symbols":["polaris_same_entry"]}],"done":true}"#)], true).await;
+                    continue;
+                }
+                main_posts += 1;
+                let n = main_posts;
+                let messages = body["messages"].as_array().unwrap();
+                if n == 1 {
+                    let call = match case {
+                        PrintedPriorCase::FullBash | PrintedPriorCase::DetachedBash | PrintedPriorCase::WaitedBash =>
+                            native_call("bash", bash.clone()),
+                        PrintedPriorCase::DetachedWithRead => json!({"choices":[{"index":0,
+                            "delta":{"tool_calls":[
+                                {"index":0,"id":"prior-real-read","type":"function","function":{"name":"read","arguments":json!({"path":"a.txt"}).to_string()}},
+                                {"index":1,"id":"native-1","type":"function","function":{"name":"bash","arguments":bash.to_string()}}
+                            ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}),
+                        PrintedPriorCase::PartialRead | PrintedPriorCase::CorrectedBackground =>
+                            printed_work_read("prior-real-read", "a.txt"),
+                        PrintedPriorCase::Polaris => native_call("polaris", json!({
+                            "task":"分析同模型 polaris_same_entry 实现与调用",
+                            "keywords":["polaris_same_entry"],"files":["entry.rs"]
+                        })),
+                    };
+                    stream(&mut socket, &[call], true).await;
+                    continue;
+                }
+                let terminal = messages.iter().any(|m| {
+                    let text = crate::lyra::history::text_content(&m["content"]);
+                    m["role"] == "user" && text.contains("[后台命令交付]")
+                        && text.lines().any(|line| line.contains("已完成] exit=0"))
+                        && text.lines().any(|line| line.trim() == if correction_background { "fixture-B=23" } else { "fixture-A=11" })
+                });
+                terminal_seen |= terminal;
+
+                if case == PrintedPriorCase::WaitedBash && !terminal {
+                    assert!(n <= 2, "ordinary host wait must not ask the model repeatedly");
+                    stream(&mut socket, &[final_reply("等待真实后台命令结束。")], true).await;
+                    continue;
+                }
+                if !printed_sent {
+                    printed_sent = true;
+                    stream(&mut socket, &[final_reply(&printed)], true).await;
+                    continue;
+                }
+                if full || correction_background {
+                    if n == 3 {
+                        assert_eq!(crate::lyra::history::text_content(&messages.last().unwrap()["content"]), super::printed_work::HINT);
+                        assert_eq!(tool_messages(&body).len(), 1, "no executed tool record can come from text");
+                        let call = if full {
+                            printed_work_read("prior-real-b", "b.txt")
+                        } else { native_call("bash", bash.clone()) };
+                        stream(&mut socket, &[call], true).await;
+                    } else if correction_background && !terminal {
+                        assert_eq!(n, 4);
+                        stream(&mut socket, &[final_reply("真实命令仍在运行，等待结果。")], true).await;
+                    } else {
+                        assert!((4..=5).contains(&n));
+                        stream(&mut socket, &[final_reply(PRINTED_WORK_DONE)], true).await;
+                    }
+                } else {
+                    panic!("ineligible prior result caused an extra model request in {case:?}");
+                }
+            }
+        };
+        tokio::pin!(server);
+        tokio::select! {
+            result = run_turn(&mut s, Some(user_message("实际核实文件 A、B 的值，完成必要的实际工具操作。", &[])), &mut sink) => result,
+            _ = &mut server => unreachable!(),
+        }
+    }).await.expect("native first-evidence gate control must settle");
+    drop(sink);
+    if detached {
+        assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none(),
+            "detached job is not in the ordinary waitable queue");
+        crate::lyra::tools::cancel_bash(&s.session_id);
+    }
+    assert!(out.error.is_none() && !out.cancelled && out.pending_confirmation.is_none(), "{out:?}");
+    assert!(printed_sent);
+    let hints = s.history.items().iter().filter(|m| m["role"] == "user"
+        && crate::lyra::history::text_content(&m["content"]) == super::printed_work::HINT).count();
+    assert_eq!(hints, if full || correction_background {1} else {0});
+    assert_eq!(receipts.len(), if full || correction_background || case == PrintedPriorCase::DetachedWithRead {2} else {1});
+    match case {
+        PrintedPriorCase::FullBash => {
+            assert_eq!(main_posts, 4);
+            assert_eq!(receipts[0]["toolName"], "bash");
+            assert_eq!(receipts[0]["details"]["exitCode"], 0);
+            assert!(receipts[0]["details"]["jobId"].is_null());
+            assert_eq!(receipts[1]["toolCallId"], "prior-real-b");
+        }
+        PrintedPriorCase::PartialRead => {
+            assert_eq!(main_posts, 2);
+            assert_eq!(receipts[0]["toolName"], "read");
+            assert_eq!(receipts[0]["isError"], false);
+            assert!(crate::lyra::history::text_content(&receipts[0]["content"]).contains("Use offset="));
+        }
+        PrintedPriorCase::DetachedBash | PrintedPriorCase::DetachedWithRead | PrintedPriorCase::WaitedBash => {
+            let job = receipts.iter().find(|r| r["toolName"] == "bash").unwrap();
+            assert_eq!(job["isError"], false);
+            assert!(job["details"]["jobId"].as_u64().is_some());
+            assert!(job["details"]["exitCode"].is_null());
+            if case == PrintedPriorCase::DetachedWithRead {
+                assert!(receipts.iter().any(|r| r["toolName"] == "read" && r["isError"] == false &&
+                    crate::lyra::history::text_content(&r["content"]) == "1|fixture-A=11"));
+            }
+            if detached {
+                assert_eq!(main_posts, 2);
+                assert!(!terminal_seen);
+            } else {
+                assert!((2..=3).contains(&main_posts));
+                assert!(terminal_seen, "real background terminal must be normally delivered");
+                assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
+            }
+        }
+        PrintedPriorCase::Polaris => {
+            assert_eq!(polaris_posts, 1);
+            assert_eq!(main_posts, 2);
+            assert_eq!(receipts[0]["toolName"], "polaris");
+            assert_eq!(receipts[0]["isError"], false);
+            assert!(crate::lyra::history::text_content(&receipts[0]["content"]).contains("polaris_same_entry() -> i32 { 42 }"));
+        }
+        PrintedPriorCase::CorrectedBackground => {
+            assert!((4..=5).contains(&main_posts));
+            assert_eq!(receipts[0]["toolName"], "read");
+            assert_eq!(receipts[1]["toolName"], "bash");
+            assert!(receipts[1]["details"]["jobId"].as_u64().is_some());
+            assert!(receipts[1]["details"]["exitCode"].is_null());
+            assert!(terminal_seen, "a real corrected launch must wait for and deliver its normal actual result");
+            assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
+        }
+    }
+    eprintln!("PRINTED_PRIOR_GATE case={case:?} main_posts={main_posts} selector_posts={polaris_posts} authentic_receipts={} hints={hints} background_terminal={terminal_seen}", receipts.len());
+}
+
+#[tokio::test]
+async fn printed_native_work_prior_gate_accepts_actual_terminal_bash_but_not_partial_read_or_polaris() {
+    tokio::join!(
+        printed_prior_native_gate(PrintedPriorCase::FullBash),
+        printed_prior_native_gate(PrintedPriorCase::PartialRead),
+        printed_prior_native_gate(PrintedPriorCase::Polaris),
+    );
+}
+
+#[tokio::test]
+async fn printed_native_work_prior_gate_rejects_actual_job_handles_and_preserves_corrected_background_delivery() {
+    tokio::join!(
+        printed_prior_native_gate(PrintedPriorCase::DetachedBash),
+        printed_prior_native_gate(PrintedPriorCase::DetachedWithRead),
+        printed_prior_native_gate(PrintedPriorCase::WaitedBash),
+        printed_prior_native_gate(PrintedPriorCase::CorrectedBackground),
+    );
+}
+
+#[tokio::test]
+async fn printed_native_work_explicit_denial_and_literal_reference_are_not_corrected() {
+    for goal in [
+        "实际读取 A；不需要读取 B。",
+        "实际读取 A，然后抄录工具协议，不执行所引用的操作。",
+        "实际读取 A，随后引用工具协议的原文。",
+        "Read A, do not read B.",
+    ] {
+        printed_work_fixture(PrintedWorkCase::PlainAnswer, false, goal, PRINTED_WORK_PENDING).await;
+    }
+    // Work request itself is positive, so the following controls exercise
+    // the assistant quote/code guard independently of user-denial protection.
+    for text in [
+        format!("以下是引用日志原文：\n{PRINTED_WORK_PENDING}"),
+        format!("<PRE>\n{PRINTED_WORK_PENDING}"),
+        format!("<CODE>\n{PRINTED_WORK_PENDING}"),
+        format!("```text\n{PRINTED_WORK_PENDING}"),
+    ] {
+        printed_work_fixture(PrintedWorkCase::PlainAnswer, false, "实际核实 A 与 B 的值。", &text).await;
+    }
+}
