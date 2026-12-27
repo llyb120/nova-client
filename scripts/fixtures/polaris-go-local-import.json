@@ -1,0 +1,7 @@
+{
+  "go.mod": "module example.invalid/polaris-import\n\ngo 1.23\n",
+  "svc/entry.go": "package svc\n\nimport records \"example.invalid/polaris-import/dao\"\n\nfunc CheckoutTotal() int {\n    return records.LoadTotal()\n}\n",
+  "dao/fetch.go": "package dao\n\nfunc LoadTotal() int {\n    return 1729\n}\n",
+  "other/fetch.go": "package other\n\nfunc LoadTotal() int {\n    return 9999\n}\n",
+  "dao/fetch_test.go": "package dao_test\n\nfunc LoadTotal() int {\n    return 7777\n}\n"
+}

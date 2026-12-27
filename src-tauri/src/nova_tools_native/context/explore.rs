@@ -34,6 +34,9 @@ const OVERSIZED_FULL_PREVIEW_LINES: usize = 250;
 const MAX_AUTO_DEP_LINES: usize = 80;
 const MAX_AUTO_DEPS_PER_FILE: usize = 8;
 const MAX_AUTO_DEPS_BYTES: usize = 32 * 1024;
+// Additional local-import discovery shares the original source count cap
+// and must also remain a small, bounded scan. Legacy candidates are unchanged.
+const MAX_LOCAL_GO_IMPORT_READ_BYTES: u64 = 1024 * 1024;
 const MAX_ASSEMBLED_BYTES: usize = 220 * 1024;
 const COMPACT_MAX_INLINE_BLOCK_LINES: usize = 45;
 
@@ -511,6 +514,55 @@ fn parse_line_ranges(spec: &str) -> Vec<(usize, usize)> {
         }
     }
     ranges
+}
+
+
+struct LocalGoImportPlan {
+    seed: usize,
+    qualifier: String,
+    names: Vec<String>,
+    directory: PathBuf,
+    files: Vec<String>,
+    directory_modified: std::time::SystemTime,
+    default_name: bool,
+}
+
+struct LocalGoPackage {
+    files: Vec<String>,
+    sizes: Vec<u64>,
+    directory_modified: std::time::SystemTime,
+}
+
+fn safe_local_go_path(path: &str) -> bool {
+    !path.is_empty() && path.split('/').all(|part| {
+        !part.is_empty() && !part.starts_with(['.', '_']) && !part.eq_ignore_ascii_case("vendor")
+            && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    })
+}
+
+fn local_go_source(file: &str) -> bool {
+    Path::new(file).file_name().and_then(|s| s.to_str()).is_some_and(|name|
+        name.ends_with(".go") && !name.ends_with("_test.go") && !name.starts_with(['.', '_']))
+}
+
+/// Every occurrence of the local import qualifier in this selected function
+/// must be an actual direct qualified call. A parameter, local declaration,
+/// assignment or intermediate selector is not import-binding evidence.
+fn local_go_direct_calls(qualifier: &str, code: &str, ident: &Regex) -> Option<Vec<String>> {
+    if qualifier.is_empty() || !qualifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return None; }
+    let mut names: Vec<String> = Vec::new();
+    for token in ident.find_iter(code).filter(|m| m.as_str() == qualifier) {
+        if code[..token.start()].trim_end().ends_with('.') { return None; }
+        let after = code[token.end()..].trim_start().strip_prefix('.')?.trim_start();
+        let name = ident.find(after)?;
+        if name.start() != 0 || !after[name.end()..].trim_start().starts_with('(') ||
+            !name.as_str().as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) { return None; }
+        if name.as_str().len() >= 3 && !stop_word(&name.as_str().to_ascii_lowercase()) &&
+            !names.iter().any(|n| n.as_str() == name.as_str()) {
+            names.push(name.as_str().to_string());
+        }
+    }
+    (!names.is_empty()).then_some(names)
 }
 
 impl Workspace {
@@ -2800,6 +2852,94 @@ impl Workspace {
         })
     }
 
+
+    // Narrow root-module import path. Do not interpret go.work, replacements,
+    // vendored modules or a nearer/malformed/unreadable module declaration.
+    fn local_go_module(&self) -> Option<String> {
+        if !self.allowed.contains("go.mod") || self.files.len() >= MAX_PROJECT_FILES { return None; }
+        match fs::symlink_metadata(self.root.join("go.work")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            _ => return None,
+        }
+        let path = self.root.join("go.mod");
+        if !fs::symlink_metadata(&path).ok()?.is_file() || dunce::canonicalize(&path).ok()? != path { return None; }
+        let lines = self.cached_lines("go.mod").ok()?;
+        let mut module = None;
+        for row in lines.iter() {
+            let line = row.split_once("//").map_or(row.as_str(), |(head, _)| head).trim();
+            if line.split(|c: char| c.is_whitespace() || c == '(').next() == Some("replace") { return None; }
+            if let Some(rest) = line.strip_prefix("module").filter(|r| r.starts_with(char::is_whitespace)) {
+                let raw = rest.trim();
+                let name = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(raw);
+                if module.is_some() || !safe_local_go_path(name) { return None; }
+                module = Some(name.to_string());
+            }
+        }
+        module
+    }
+
+    fn local_go_same_root(&self, dir: &Path) -> bool {
+        let relative = normalize_rel(&dir.to_string_lossy());
+        if !relative.is_empty() && !safe_local_go_path(&relative) { return false; }
+        let path = self.root.join(dir);
+        let Ok(real) = dunce::canonicalize(&path) else { return false; };
+        if real != path || !real.starts_with(&self.root) || !real.is_dir() { return false; }
+        for parent in dir.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+            for marker in ["go.mod", "go.work"] {
+                match fs::symlink_metadata(self.root.join(parent).join(marker)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                    _ => return false, // even an unreadable or malformed nested module/workspace
+                }
+            }
+        }
+        true
+    }
+
+    fn local_go_admitted_package(&self, dir: &Path) -> Option<LocalGoPackage> {
+        if self.files.len() >= MAX_PROJECT_FILES { return None; }
+        let prefix = if dir.as_os_str().is_empty() { String::new() }
+            else { format!("{}/", normalize_rel(&dir.to_string_lossy())) };
+        let first = self.files.partition_point(|f| f.as_str() < prefix.as_str());
+        let mut files = self.files[first..].iter().take_while(|f| f.starts_with(&prefix))
+            .chain(self.explicit.iter().filter(|f| f.starts_with(&prefix)))
+            .filter(|f| Path::new(f.as_str()).parent() == Some(dir) && local_go_source(f.as_str()))
+            .cloned().collect::<Vec<_>>();
+        files.sort(); files.dedup();
+        if files.is_empty() || files.len() > 16 { return None; }
+        // First reject an incomplete/oversized directory using only its
+        // admitted names and at most 32 real directory entries. Do not read
+        // any of its new source bodies before the package is proved small.
+        let path = self.root.join(dir);
+        if !self.local_go_same_root(dir) { return None; }
+        let directory_modified = fs::metadata(&path).ok()?.modified().ok()?;
+        let mut sizes = vec![0u64; files.len()];
+        let mut found = 0usize;
+        for (i, entry) in fs::read_dir(&path).ok()?.enumerate() {
+            if i >= 32 { return None; }
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !local_go_source(name) { continue; }
+            let file = normalize_rel(&dir.join(name).to_string_lossy());
+            let index = files.binary_search(&file).ok()?;
+            if !self.allowed.contains(&file) || !entry.file_type().ok()?.is_file() { return None; }
+            let size = entry.metadata().ok()?.len();
+            if size > MAX_FILE_BYTES { return None; }
+            sizes[index] = size;
+            found += 1;
+        }
+        if found != files.len() || fs::metadata(&path).ok()?.modified().ok()? != directory_modified { return None; }
+        Some(LocalGoPackage { files, sizes, directory_modified })
+    }
+
+    // Check the same directory identity/snapshot again after reads. Do not
+    // enumerate another 32 names; a changed directory loses the new binding.
+    fn local_go_package_unchanged(&self, dir: &Path, stamp: std::time::SystemTime) -> bool {
+        self.local_go_same_root(dir) &&
+            fs::metadata(self.root.join(dir)).ok().and_then(|m| m.modified().ok()) == Some(stamp)
+    }
+
+
     fn collect_compact_deps(
         &self,
         seeds: &[(String, Symbol)],
@@ -2878,6 +3018,71 @@ impl Workspace {
         }
         dep_candidate_files.truncate(16);
 
+        // Keep the preexisting generic/same-stem candidate order and its
+        // total 16-source budget. A new package is all-or-nothing in the
+        // remaining slots; its bodies must never enter the old resolver.
+        let mut local_only = HashSet::<String>::new();
+        let mut local_import_plans = Vec::<LocalGoImportPlan>::new();
+        let mut module = None;
+        let mut module_checked = false;
+        let mut local_scopes = HashMap::<PathBuf, bool>::new();
+        let mut package_files = HashMap::<PathBuf, Option<LocalGoPackage>>::new();
+        let mut local_read_bytes = 0u64;
+        for (seed, (rel, sym, code)) in seed_codes.iter().enumerate() {
+            if !rel.ends_with(".go") { continue; }
+            let (Some(entry), Some(lines), Some(caller)) =
+                (file_entries.get(rel), file_lines.get(rel), Path::new(rel).parent()) else { continue; };
+            let imports = entry.imports.iter()
+                .filter(|imp| entry.imports.iter().filter(|i| i.name == imp.name).count() == 1)
+                .filter_map(|imp| local_go_direct_calls(&imp.name, code, ident_re).map(|names| (imp, names)))
+                .collect::<Vec<_>>();
+            if imports.is_empty() || go::ordinary_package(rel, lines, entry).is_none() { continue; }
+            // A range seed may have clipped away a parameter or local
+            // declaration. Verify binding in the unique real containing
+            // function/method; discover dependency names only in the selected
+            // range, never in a different branch or outside the selection.
+            let mut containing = entry.syms.iter().filter(|original|
+                matches!(original.kind.as_str(), "fn" | "method") && original.name == sym.name
+                && original.sig == sym.sig && original.ln <= sym.ln && original.end >= sym.end);
+            let Some(original) = containing.next() else { continue; };
+            if containing.next().is_some() || original.ln == 0 { continue; }
+            let full = if original.ln == sym.ln && original.end == sym.end {
+                std::borrow::Cow::Borrowed(code.as_str())
+            } else {
+                let source = self.source(rel, lines);
+                let Some(body) = source.code.get(original.ln - 1..original.end) else { continue; };
+                std::borrow::Cow::Owned(body.join("\n"))
+            };
+            for (imp, names) in imports {
+                if local_go_direct_calls(&imp.name, full.as_ref(), ident_re).is_none() { continue; }
+                if !module_checked { module = self.local_go_module(); module_checked = true; }
+                let Some(module) = module.as_deref() else { continue; };
+                let Some(dir) = go::package_dir(module, &imp.from) else { continue; };
+                if !dir.is_empty() && !safe_local_go_path(dir) { continue; }
+                let directory = PathBuf::from(dir);
+                if directory.as_path() == caller || !*local_scopes.entry(caller.to_path_buf()).or_insert_with(|| self.local_go_same_root(caller))
+                    || !*local_scopes.entry(directory.clone()).or_insert_with(|| self.local_go_same_root(&directory)) { continue; }
+                let Some(package) = package_files.entry(directory.clone()).or_insert_with(|| self.local_go_admitted_package(&directory)).as_ref() else { continue; };
+                let missing = package.files.iter().zip(&package.sizes)
+                    .filter(|(f, _)| !file_entries.contains_key(*f) && !dep_candidate_files.contains(*f))
+                    .map(|(f, size)| (f.clone(), *size)).collect::<Vec<_>>();
+                let bytes = missing.iter().map(|(_, size)| *size).sum::<u64>();
+                if missing.len() > 16 - dep_candidate_files.len() ||
+                    bytes > MAX_LOCAL_GO_IMPORT_READ_BYTES - local_read_bytes { continue; }
+                local_read_bytes += bytes;
+                for (file, _) in missing {
+                    local_only.insert(file.clone()); dep_candidate_files.push(file);
+                }
+                // If the local name equals the path's basename, require the
+                // real package declaration to match it. Distinct aliases
+                // are explicit; never infer a mismatching default name.
+                let default_name = imp.from.rsplit('/').next() == Some(imp.name.as_str());
+                local_import_plans.push(LocalGoImportPlan {seed, qualifier:imp.name.clone(), names,
+                    directory, files:package.files.clone(), directory_modified:package.directory_modified.clone(), default_name});
+            }
+        }
+
+
         if !dep_candidate_files.is_empty() {
             let scanned: Vec<(String, Arc<Vec<String>>, Arc<FileEntry>)> = std::thread::scope(|s| {
                 let handles: Vec<_> = dep_candidate_files
@@ -2901,8 +3106,54 @@ impl Workspace {
             }
         }
 
+
+        // The plan already proved the bounded current directory names,
+        // now verify its snapshot and all loaded package declarations. Keep
+        // added definitions scoped to the originating selected call.
+        let mut local_defs = HashMap::<(usize, String, String), Definition>::new();
+        let mut complete_packages = HashMap::<PathBuf, Option<String>>::new();
+        let mut verified_callers = HashMap::<PathBuf, bool>::new();
+        for plan in &local_import_plans {
+            let (caller, _, _) = &seed_codes[plan.seed];
+            if !Path::new(caller).parent().is_some_and(|p| *verified_callers.entry(p.to_path_buf()).or_insert_with(|| self.local_go_same_root(p))) { continue; }
+            let package = complete_packages.entry(plan.directory.clone()).or_insert_with(|| {
+                if !self.local_go_package_unchanged(&plan.directory, plan.directory_modified.clone()) { return None; }
+                let mut package = None;
+                for file in &plan.files {
+                    let entry = file_entries.get(file)?;
+                    let lines = file_lines.get(file)?;
+                    let name = go::ordinary_package(file, lines, entry)?;
+                    if name == "main" || package.as_ref().is_some_and(|p: &String| p.as_str() != name) { return None; }
+                    if package.is_none() { package = Some(name.to_string()); }
+                }
+                package
+            });
+            let Some(package) = package.as_deref() else { continue; };
+            if plan.default_name && package != plan.qualifier.as_str() { continue; }
+            for name in &plan.names {
+                let mut definition = None;
+                let mut ambiguous = false;
+                for file in &plan.files {
+                    for sym in &file_entries[file].syms {
+                        if sym.name != *name || sym.depth != 0 || sym.kind == "method" { continue; }
+                        if definition.is_some() || sym.kind != "fn" || !sym.exp {
+                            ambiguous = true; break;
+                        }
+                        definition = Some(Definition {file:file.clone(), symbol:sym.clone()});
+                    }
+                    if ambiguous { break; }
+                }
+                if !ambiguous {
+                    if let Some(def) = definition {
+                        local_defs.insert((plan.seed, plan.qualifier.clone(), name.clone()), def);
+                    }
+                }
+            }
+        }
+
         let mut index = IndexView::default();
         for (f, entry) in file_entries.iter() {
+            if local_only.contains(f) { continue; }
             index.files.insert(f.clone(), entry.clone());
             for sym in &entry.syms {
                 if sym.kind != "prop" {
@@ -2939,7 +3190,7 @@ impl Workspace {
             for f in &self.allowed {
                 if f.ends_with(".go") && !f.ends_with("_test.go") {
                     if let Some(complete) = Path::new(f).parent().and_then(|dir| go_complete.get_mut(dir)) {
-                        *complete &= file_entries.contains_key(f) && file_lines.contains_key(f);
+                        *complete &= !local_only.contains(f) && file_entries.contains_key(f) && file_lines.contains_key(f);
                     }
                 }
             }
@@ -2952,7 +3203,7 @@ impl Workspace {
         // the existing 16-source body budget. Uncertainty keeps ambiguity.
         let mut go_dir_complete: HashMap<PathBuf, bool> = HashMap::new();
         let mut go_mod_cache: HashMap<String, String> = HashMap::new();
-        for (rel, sym, code) in &seed_codes {
+        for (seed, (rel, sym, code)) in seed_codes.iter().enumerate() {
             let go_module = if rel.ends_with(".go") {
                 let dir = Path::new(rel)
                     .parent()
@@ -2989,7 +3240,7 @@ impl Workspace {
                     if trimmed.ends_with('.') && qualifier.is_none() {
                         None
                     } else {
-                        if let Some(target) = &go_target {
+                        let existing = if let Some(target) = &go_target {
                             let own = Path::new(rel).parent();
                             let complete = own.and_then(|dir| go_complete.get(dir)).copied().unwrap_or(false);
                             let complete = if complete && qualifier.map_or(true, |q|
@@ -3012,7 +3263,7 @@ impl Workspace {
                                                 return true;
                                             }
                                             let file = normalize_rel(&dir.join(name).to_string_lossy());
-                                            self.allowed.contains(&file) && file_entries.contains_key(&file) && file_lines.contains_key(&file)
+                                            self.allowed.contains(&file) && !local_only.contains(&file) && file_entries.contains_key(&file) && file_lines.contains_key(&file)
                                         })
                                     })
                                 } else { true }
@@ -3020,7 +3271,12 @@ impl Workspace {
                             go::resolve_known_target(&index, name, rel, qualifier, &go_module, sym, target, file_lines, complete)
                         } else {
                             go::resolve(&index, name, rel, qualifier, &go_module, sym)
-                        }
+                        };
+                        existing.or_else(|| {
+                            if !call { return None; }
+                            let qualifier = qualifier?;
+                            local_defs.get(&(seed, qualifier.to_string(), name.to_string()))
+                        })
                     }
                 } else if before.trim_end().ends_with('.') || before.trim_end().ends_with("::") {
                     None
