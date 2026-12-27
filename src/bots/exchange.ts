@@ -134,7 +134,7 @@ export function memoryPage(b: Bot, search: string, offset: number) {
 }
 
 function taskView(task: Task): Task {
-  const { dispatchedText, sourceNotes, priorRequests, dependencyResult, chain, queuedSpec, projectReview, ...visible } = task;
+  const { dispatchedText, sourceNotes, priorRequests, compoundSources, dependencyResult, chain, queuedSpec, projectReview, ...visible } = task;
   return chain ? { ...visible, chain: { ...chain, next: [] } } : visible;
 }
 
@@ -145,13 +145,18 @@ export function page<T>(items: T[], before: number) {
 
 export const botIndex = (bots: Bot[]): Entry[] => bots.map(({id, name}) => ({id, name}));
 
+function linkedTasks(lines: Bot["lines"]) {
+  // The root human line remains one bubble. All actual targets in its
+  // recorded scope are needed for paired pagination, not merely line.task.
+  return new Set(lines.flatMap(l => [l.task,l.topicTask,...(Array.isArray(l.topicTasks) ? l.topicTasks : [])]));
+}
 export function snapshot(bots: Bot[], id: string, revision?: number) {
   const index = botIndex(bots);
   const b = bots.find(b => b.id === id) ?? bots[0];
   if (!b || (b.id === id && b.revision === revision)) return { index };
   const { name, profile, brain, brainThreadId, matterNotes, worker, cwd, remember, allowSubagents, pending, selected, lines, tasks } = b;
   const recent = page(lines, lines.length);
-  const links = new Set(recent.map(l => l.task));
+  const links = linkedTasks(recent);
   const visible = tasks.filter((t, i) => i >= tasks.length - 32 || t.id === selected || links.has(t.id) ||
     ["queued","running","waiting","starting","cancelling","syncing"].includes(t.phase));
   const cleanFollowUps = normalizeFollowUps(b.followUps, tasks);
@@ -165,7 +170,7 @@ export function snapshot(bots: Bot[], id: string, revision?: number) {
 
 export function earlier(b: Bot, kind: "tasks" | "history", before: number) {
   const lines = kind === "history" ? page(b.lines, before) : [];
-  const links = new Set(lines.map(l => l.task));
+  const links = linkedTasks(lines);
   const tasks: Task[] = kind === "tasks" ? page(b.tasks, before) : b.tasks.filter(t => links.has(t.id));
   return { lines, tasks: tasks.map(taskView) };
 }

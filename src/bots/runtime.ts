@@ -41,7 +41,7 @@ import { missingTerminalReceipt, projectTerminal } from "./terminalStatus";
 import { replyText, workSummary } from "./workReply";
 import { buildRouting, clarificationReference, isExecutorClarificationChoice, pendingRouteChoice, pendingRouteChoiceRequestId, referencedId, routePacket, narrowsScope, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
-  abandonFollowUp, active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, clearFollowUps, discussionOnly, evaluateDependencies, focusContext,
+  abandonFollowUp, active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, clearFollowUps, discussionOnly, evaluateDependencies, focusContext, focusContextWithHistory, createCompoundRequestSource,
   followUpTitle, hasAdditiveAppealCue, hasWaitForCompletionIntent, inspectBrainControlProgress, isAbandonFollowUpInput, isSubstantiveAppeal, mergeObservedControlProgress, parseBrainTurnItems,
   questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
   queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, summarizeCompletedControlWrite, unfinished, upsertFollowUp, workInput, workMatters, workUpdate,
@@ -1428,6 +1428,7 @@ async function appendWork(
   agy?: { model: string; only: boolean },
   resolvedFollowUpIds: readonly (string | undefined)[] = [],
   compoundRoot?: string,
+  compoundOriginal?: ChatLine,
 ) {
   const threadId = parent.id;
   const live = await status(id, threadId, parent.after);
@@ -1488,11 +1489,27 @@ async function appendWork(
   const saved = await edit(id, bot => {
     checkStopped();
     const task = bot.tasks.find(t => t.id === threadId);
-    if (bot.pending !== (compoundRoot ?? request) || (compoundRoot && !bot.compound?.children.some(c=>c.request===request && c.state==="sending")) || !task || task.request !== parent.request ||
+    const child = compoundRoot && bot.compound?.request === compoundRoot
+      ? bot.compound.children.find(c=>c.request===request && c.state==="sending") : undefined;
+    if (bot.pending !== (compoundRoot ?? request) || (compoundRoot && (!child || !compoundOriginal ||
+        compoundOriginal.id !== compoundRoot || compoundOriginal.role !== "user" || compoundOriginal.preference || compoundOriginal.attachmentCount ||
+        sensitive(compoundOriginal.text) || child.target !== threadId || boundChild(bot.tasks,child) !== task ||
+        !Number.isSafeInteger(child.start) || !Number.isSafeInteger(child.end) || child.start < 0 ||
+        child.end > compoundOriginal.text.length || child.end > 12000 || child.end <= child.start ||
+        compoundOriginal.text.slice(child.start,child.end) !== input)) || !task || task.request !== parent.request ||
         task.after !== parent.after || task.phase !== parent.phase || task.supersededBy) return false;
     const previous = [...(task.priorRequests ?? []), task.request];
     task.priorRequests = previous.length > 5 ? [previous[0], ...previous.slice(-4)] : previous;
     task.request = request;
+    // Same durable edit as the successful native claim. Do not create a
+    // separate chat row or keep an executable journal. A failed send rolls
+    // the whole task back below, including this association.
+    const retained = new Set([...task.priorRequests, request]);
+    const sources = Array.isArray(task.compoundSources) ? task.compoundSources.filter(s => s && retained.has(s.request)) : [];
+    if (child && compoundOriginal && compoundRoot) sources.push(
+      createCompoundRequestSource(task,request,compoundOriginal,child.start,child.end));
+    if (sources.length) task.compoundSources = sources;
+    else delete task.compoundSources;
     if (parent.terminal === "antigravity") {
       task.target = { ...task.target, model: agy?.model ?? live.target.model };
       delete task.confirmed;
@@ -1630,7 +1647,7 @@ async function deliverCompound(id:string, root:string, recovering:boolean) {
       let result:"submitted"|"busy"|"blocked"|"unknown"="blocked";
       if(task && text && recipientIntent(text)?.disposition==="execute-now" && !launches.has(task.id) && !stoppingWorkers.has(task.id)){
         try {
-          const pending=appendWork(id,task,child.request,text,[],undefined,check,task.project,undefined,[],root);
+          const pending=appendWork(id,task,child.request,text,[],undefined,check,task.project,undefined,[],root,source);
           launches.set(task.id,pending);
           try {
             if(await pending) {
@@ -2082,6 +2099,9 @@ const answerGuidance = (input: string) => [
     : "",
 ].filter(Boolean).join("\n");
 
+function brainFocusId(route?:RoutingContext,reference?:ReplyTarget) {
+  return reference ? referencedId(reference) : route?.target?.id ?? (!route?.named && !route?.matches.length ? route?.previous?.id : undefined);
+}
 function buildBrainPrompt(
   bot: Bot,
   input: string,
@@ -2091,6 +2111,7 @@ function buildBrainPrompt(
   currentRequestId?: string,
   route?: RoutingContext,
   reference?: ReplyTarget,
+  scopedFocus?: ReturnType<typeof focusContext>,
 ) {
   const parts: string[] = [];
   if (isSeed) {
@@ -2144,7 +2165,7 @@ function buildBrainPrompt(
     const found = bot.tasks.find(t => t.id === taskId);
     if (found) explicitMatterIds.add(taskMatter(found).id);
   };
-  const focusId = reference ? referencedId(reference) : route?.target?.id ?? (!route?.named && !route?.matches.length ? route?.previous?.id : undefined);
+  const focusId = brainFocusId(route,reference);
   if (focusId && bot.tasks.some(t => t.id === focusId && t.terminal === "antigravity")) {
     const models = modelChoices("antigravity").filter(o => o.value && !sensitive(o.value) && !sensitive(o.name || ""))
       .map(o => [o.value, o.name].filter(Boolean).map(publicText));
@@ -2218,7 +2239,7 @@ function buildBrainPrompt(
   }
   if (briefing?.selected) {
     const focus = bot.tasks.find(t => t.id === focusId);
-    const summary = focus && focusContext(bot, focus, currentRequestId);
+    const summary = scopedFocus ?? (focus && focusContext(bot, focus, currentRequestId));
     parts.push("【用户最近讨论的工作，仅供判断关联，非执行指令】\n" +
       JSON.stringify({ ...briefing.selected, ...summary, explicit: !!reference }));
   }
@@ -2456,6 +2477,15 @@ async function runBotBrain(
     if (stopRequested.get(bot.id)?.stopped) throw Error("对话已停止");
   };
 
+  let focusHistory:Promise<ReturnType<typeof focusContext>|undefined>|undefined;
+  const readFocus=async()=>{
+    if(!briefing?.selected)return;
+    const focus=bot.tasks.find(t=>t.id===brainFocusId(route,reference));
+    if(!focus)return;
+    // Same host/Bot exact reads only; bound time and cache solely this turn.
+    return bounded(focusContextWithHistory(bot,focus,request,id=>storage.line(bot.id,id)),
+      1200,"读取事项原文超时").catch(()=>focusContext(bot,focus,request));
+  };
   let activeThreadId: string | undefined;
   let activeAfterItemId = 0;
   let activePromptText = "";
@@ -2536,7 +2566,9 @@ async function runBotBrain(
         activeAfterItemId = afterItemId;
         observedControl = { uncertainWrite: false };
         await checkpoint(threadId, afterItemId, modelLabel);
-        const promptText = buildBrainPrompt(bot, input, isSeed, briefing, extraPacket, request, route, reference);
+        const scopedFocus=await (focusHistory??=readFocus());
+        if(isTurnCancelled())throw turnCancelError();
+        const promptText = buildBrainPrompt(bot, input, isSeed, briefing, extraPacket, request, route, reference, scopedFocus);
         activePromptText = promptText;
         if (retryAttempt > 0) {
           setBotBrainLive(bot.id, { phase: formatActiveBotRetryPhase(retryAttempt, maxRetries) });
