@@ -980,17 +980,27 @@ fn emit_bot_routine_report(app: &AppHandle, rt: &ScheduleRuntime, record: &Sched
     });
     let _ = app.emit(
         super::EV_BOT_ROUTINE_REPORT,
-        json!({
-            "botId": bot_id,
-            "taskId": record.task_id,
-            "taskName": record.task_name,
-            "status": record.status,
-            "threadId": record.thread_id,
-            "error": record.error,
-            "summary": summary,
-            "draftOnly": draft_only,
-        }),
+        bot_routine_report_payload(record, &bot_id, draft_only, summary),
     );
+}
+
+fn bot_routine_report_payload(
+    record: &ScheduleRunRecord,
+    bot_id: &str,
+    draft_only: bool,
+    summary: Option<String>,
+) -> serde_json::Value {
+    json!({
+        "botId": bot_id,
+        "taskId": record.task_id,
+        "taskName": record.task_name,
+        "runId": record.id,
+        "status": record.status,
+        "threadId": record.thread_id,
+        "error": record.error,
+        "summary": summary,
+        "draftOnly": draft_only,
+    })
 }
 
 fn notify_run_outcome(app: &AppHandle, record: &ScheduleRunRecord) {
@@ -1218,6 +1228,46 @@ mod tests {
             last_thread_id: None,
             dir_valid: true,
         }
+    }
+
+    #[test]
+    fn routine_report_uses_the_persisted_run_identity_and_preserves_outcome() {
+        let mut record = ScheduleRunRecord {
+            id: "run-one".into(),
+            task_id: "routine".into(),
+            task_name: "Routine".into(),
+            scheduled_for: 1,
+            started_at: 1,
+            finished_at: Some(2),
+            trigger: ScheduleRunTrigger::Scheduled,
+            status: ScheduleRunStatus::Succeeded,
+            thread_id: Some("thread".into()),
+            error: None,
+            skip_reason: None,
+        };
+        let first = bot_routine_report_payload(&record, "bot-a", true, Some("same".into()));
+        assert_eq!(first, json!({
+            "botId": "bot-a", "taskId": "routine", "taskName": "Routine",
+            "runId": "run-one", "status": "succeeded", "threadId": "thread",
+            "error": null, "summary": "same", "draftOnly": true,
+        }));
+        assert_eq!(
+            first,
+            bot_routine_report_payload(&record, "bot-a", true, Some("same".into()))
+        );
+        record.id = "run-two".into();
+        let next = bot_routine_report_payload(&record, "bot-a", true, Some("same".into()));
+        assert_eq!(next["runId"], "run-two");
+        assert_ne!(first["runId"], next["runId"]);
+        record.status = ScheduleRunStatus::Failed;
+        record.error = Some("failed".into());
+        let failed = bot_routine_report_payload(&record, "bot-b", false, None);
+        assert_eq!(failed["botId"], "bot-b");
+        assert_eq!(failed["runId"], "run-two");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["error"], "failed");
+        assert!(failed["summary"].is_null());
+        assert_eq!(failed["draftOnly"], false);
     }
 
     #[test]

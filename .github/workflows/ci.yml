@@ -97,6 +97,9 @@ jobs:
       - name: Compact import lexical binding controls (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib nova_tools_native::context::explore::shadow::tests
 
+      - name: Native scheduled Bot report identity (cross-platform)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib schedule::runner::tests::routine_report_uses_the_persisted_run_identity_and_preserves_outcome -- --exact
+
       - name: Native compact imported binding regression (macOS)
         if: runner.os == 'macOS'
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib polaris_compact_

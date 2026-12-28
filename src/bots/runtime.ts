@@ -350,14 +350,14 @@ const storage = hostStore(async <T,>(op:Record<string,unknown>) => {
   setHostIndex(prev=>prev.filter(b=>b.id!==id)); setBots(prev=>prev.filter(b=>b.id!==id));
   setCounts(prev=>{const next={...prev}; delete next[id]; return next;});
 });
-function edit(id:string,change:(b:Bot)=>void|false,create?:Bot,remove=false) {
+function edit(id:string,change:(b:Bot)=>void|false,create?:Bot,remove=false,once?:string) {
   return storage.edit(id, b => {
     prepareBook(b);
     const changed = change(b);
     if (b.pendingTurn && b.pendingTurn.request !== b.pending) delete b.pendingTurn;
     if (b.compound && b.pending !== b.compound.request) delete b.compound;
     return changed;
-  }, create, remove);
+  }, create, remove, once);
 }
 export const storedUserLine = async (id:string,key:string) => (await storage.line(id,key))?.role==="user";
 export async function loadLocalHistory(id:string) {
@@ -4206,18 +4206,26 @@ export function watchBots() {
         window.setTimeout(() => reconcileThreadNow(threadId), 350);
       });
       offRoutine = await listen<{
-        botId: string; taskId: string; taskName: string; runId: string;
+        botId: string; taskId: string; taskName: string; runId?: string;
         status: string; summary: string; threadId?: string; draftOnly?: boolean;
       }>("bot:routine-report", async ({ payload }) => {
         if (disposed || !localBots() || !payload?.botId) return;
         const badge = payload.status === "failed" ? "异常" : payload.draftOnly ? "草稿待确认" : "已完成";
         const summary = payload.threadId && payload.summary ? workSummary(publicText(payload.summary)) : payload.summary;
         const body = `[定时巡检 · ${payload.taskName}] ${badge}\n${summary || "无摘要"}`;
+        // The native scheduler supplies its immutable run ID. Use a
+        // namespaced line key, not summary/thread/task equality: distinct
+        // runs may produce identical text. An old host without a run ID
+        // retains ordinary delivery rather than guessing a duplicate.
+        const runId = payload.runId;
+        const receipt = typeof runId === "string" && runId.length <= 256 &&
+          !!runId.trim() && runId.trim() === runId
+          ? "routine-" + sourceDigest(JSON.stringify([payload.botId, runId])) : undefined;
         await edit(payload.botId, b => {
-          line(b, "assistant", body, payload.threadId || undefined);
+          line(b, "assistant", body, payload.threadId || undefined, receipt);
           const last = b.lines[b.lines.length - 1];
           last.workUpdate = payload.status === "failed" ? "failed" : "done";
-        }).catch(() => {});
+        }, undefined, false, receipt).catch(() => {});
       }).catch(() => undefined);
       if (disposed) { off?.(); offRoutine?.(); offAgyState?.(); offTurn?.(); offTermCancel?.(); return; }
       void poll();
