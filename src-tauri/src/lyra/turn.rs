@@ -37,6 +37,12 @@ pub enum TurnEvent {
     /// Presentation-only annotation of a verified printed protocol record.
     /// Never recorded as a canonical tool invocation or model message.
     PrintedToolText { source: String, recovery_requested: bool },
+    /// Atomic host-attested projection of original upstream protocol text.
+    /// This is not a native tool event and never authorizes execution.
+    ProtocolText { source:String, start:usize, end:usize, records:usize, thinking:bool, recovery_requested:bool, replace_visible:bool },
+    /// A released provisional answer could not be attested; restore the
+    /// original withheld prefix before that same visible streamed text.
+    ProtocolRestore { prefix:String },
     ThinkingDelta(String),
     ToolStart { id: String, name: String, args: Value },
     /// 本轮同时调度的工具，仅供展示。
@@ -1936,6 +1942,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             on_event(TurnEvent::MessageStart { model, effort_only });
             let request_started = std::time::Instant::now();
             let mut speculative = SpeculativePool::default();
+            let mut protocol_gate=crate::lyra::protocol_text::Gate::new(
+                !brain && output_recovery.is_none() && printed_work.allows_provider_envelope(s));
             let (result, recovery_timed_out) = {
                 let http = s.http();
                 let model = output_recovery.as_ref().unwrap_or(&s.model);
@@ -1955,8 +1963,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     &s.cancelled,
                     &mut |event| match event {
                         StreamEvent::TextDelta(delta) => {
-                            if !delta.trim().is_empty() { actionable_flag.store(true, Ordering::SeqCst); }
-                            on_event(TurnEvent::TextDelta(delta));
+                            let visible=protocol_gate.push(delta);
+                            if !visible.trim().is_empty(){actionable_flag.store(true, Ordering::SeqCst);}
+                            if !visible.is_empty(){on_event(TurnEvent::TextDelta(visible));}
                         }
                         StreamEvent::ThinkingDelta(delta) => on_event(TurnEvent::ThinkingDelta(delta)),
                         StreamEvent::ToolCallStart => {
@@ -1975,6 +1984,21 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     (request.await, false)
                 }
             };
+            let final_only=protocol_gate.final_only();
+            let held=protocol_gate.take();
+            let released=protocol_gate.take_released_thought();
+            let protocol_observation=result.as_ref().ok()
+                .filter(|r|matches!(r.stop_reason.as_str(),"stop"|"toolUse") && r.error_message.is_none()
+                    && !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty())
+                .and_then(|r|if let Some(prefix)=released.as_deref(){
+                    crate::lyra::protocol_text::final_released_thought(prefix,&r.content,&s.tools)
+                }else if final_only{crate::lyra::protocol_text::final_unstreamed(&r.content,&s.tools)}
+                else{crate::lyra::protocol_text::final_observation(&held,&r.content,&s.tools)});
+            if let Some(o)=&protocol_observation{
+                on_event(TurnEvent::ProtocolText{source:o.source.clone(),start:o.start,end:o.end,
+                    records:o.records.len(),thinking:o.thinking,recovery_requested:false,replace_visible:released.is_some()});
+            }else if let Some(prefix)=released{on_event(TurnEvent::ProtocolRestore{prefix});}
+            else if !held.is_empty(){on_event(TurnEvent::TextDelta(held));}
             if let Ok(result) = &result {
                 if !result.usage.is_null() {
                     let mut usage = result.usage.clone();
@@ -2151,28 +2175,37 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 // correction. No printed arguments become actual tool calls.
                 // Keep the original assistant already recorded above. Do not
                 // emit a completed-answer boundary for a recovery request.
-                if printed_work.may_need_attention(s.history.items().last(), tool_rounds > 0)
+                let strong=protocol_observation.as_ref().filter(|o|o.needs_correction);
+                if (strong.is_some()||printed_work.may_need_attention(s.history.items().last(), tool_rounds > 0))
                     && !brain && s.scenes.is_none()
                     && crate::lyra::tools::pending_bash(&s.session_id).is_none()
                     && !s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
                     && !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty()
                 {
-                    let decision = printed_work.decide(s, !stream_failed
-                        && normal_stop && !was_output_recovery
-                        && !had_native_predictions && tool_rounds > 0);
+                    let allow=!stream_failed && normal_stop && !was_output_recovery && !had_native_predictions;
+                    let decision=if let Some(o)=strong{printed_work.decide_envelope(s,o,allow)}
+                        else if let Some(decision)=printed_work.settle_repaired_answer(s,allow,
+                            protocol_observation.as_ref().map(|o|&o.source[o.end..])){decision}
+                        else{printed_work.decide(s,allow&&tool_rounds>0)};
                     if !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty() {
                         match decision {
                             printed_work::Decision::Correct => {
-                                if let Some(source) = printed_work.presentation_text(s, true) {
-                                    on_event(TurnEvent::PrintedToolText { source, recovery_requested: true });
+                                if let Some(o)=strong{
+                                    on_event(TurnEvent::ProtocolText{source:o.source.clone(),start:o.start,end:o.end,
+                                        records:o.records.len(),thinking:o.thinking,recovery_requested:true,replace_visible:false});
+                                }else if let Some(source)=printed_work.presentation_text(s,true){
+                                    on_event(TurnEvent::PrintedToolText{source,recovery_requested:true});
                                 }
-                                printed_work.start_correction();
-                                s.history.record(user_message(printed_work::HINT, &[]));
+                                let hint=if let Some(o)=strong{printed_work.start_envelope_correction(o)}
+                                    else{printed_work.start_correction();printed_work::HINT};
+                                s.history.record(user_message(hint, &[]));
                                 continue;
                             }
                             printed_work::Decision::Incomplete => {
-                                if let Some(source) = printed_work.presentation_text(s, false) {
-                                    on_event(TurnEvent::PrintedToolText { source, recovery_requested: false });
+                                if strong.is_none(){
+                                    if let Some(source)=printed_work.presentation_text(s,false){
+                                        on_event(TurnEvent::PrintedToolText{source,recovery_requested:false});
+                                    }
                                 }
                                 crate::lyra::provider::reset_response_state(&s.session_id);
                                 return TurnOutcome { error: Some(printed_work::INCOMPLETE.into()), ..Default::default() };
@@ -2189,6 +2222,15 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     if let Some(g) = guide.take() { g.commit(s).await; }
                 }
                 return TurnOutcome::default();
+            }
+            if printed_work.repeated_effect_during_correction(s,&calls){
+                // A real previously attempted operation is not made fresh by
+                // the corrective request. Close the new pending call batch
+                // without executing it or fabricating a successful receipt.
+                speculative.abort_all();
+                s.history.close_pending_calls("Protocol correction: previously attempted operation was not repeated");
+                crate::lyra::provider::reset_response_state(&s.session_id);
+                return TurnOutcome{error:Some(printed_work::INCOMPLETE.into()),..Default::default()};
             }
             if brain {
                 // Bot brain ONLY allows explicit Nova self-control (`nova_control`),

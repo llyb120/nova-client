@@ -899,6 +899,252 @@ async fn printed_tool_split_sse_native_bridge_orders_marker_before_recovery() {
     assert_eq!(texts.last().map(String::as_str), Some(PRINTED_WORK_DONE));
 }
 
+const PROVIDER_ENVELOPE:&str=concat!(
+    "[Called tool read with {\"path\":\"a.txt\"}]\n",
+    "[Called tool read with {\"path\":\"b.txt\"}]\n",
+    "[Called tool read with {\"path\":\"c.txt\"}]\n",
+    "[Called tool mcp with {\"op\":\"describe\",\"server\":\"fixture\",\"tool\":\"lookup\"}]\n",
+    "[Called tool mcp with {\"op\":\"call\",\"server\":\"fixture\",\"tool\":\"lookup\",\"arguments\":{}}]\n",
+    "[Called tool bash with {\"command\":\"echo NEVER_EXECUTE_PRINTED\",\"timeout\":60}]"
+);
+fn envelope_events(source:&str,formal:Option<Value>)->Vec<Value>{
+    // Arbitrarily fragmented prefix and JSON on actual provider SSE.
+    let mut events=Vec::new();
+    let mut chunks=source.as_bytes().chunks(7).peekable();
+    while let Some(chunk)=chunks.next(){
+        let text=std::str::from_utf8(chunk).unwrap();
+        if chunks.peek().is_none()&&formal.is_none(){events.push(final_reply(text));}
+        else{events.push(json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}));}
+    }
+    if let Some(formal)=formal{events.push(formal);}
+    events
+}
+fn envelope_mcp_call(id:&str)->Value{
+    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,"type":"function",
+        "function":{"name":"mcp","arguments":json!({"op":"call","server":"fixture","tool":"lookup","arguments":{}}).to_string()}}]},"finish_reason":"tool_calls"}]})
+}
+fn configure_envelope_mcp(s:&mut super::Session,dir:&Path)->std::path::PathBuf{
+    use crate::lyra::mcp::{McpConfig,McpSession,ServerConfig,Transport};
+    let script=dir.join("mock.mjs");let trace=dir.join("trace.jsonl");
+    std::fs::write(&script,include_str!("../mcp/mock.mjs")).unwrap();
+    s.tools.push(crate::lyra::mcp::smart_tool());
+    let mut config=McpConfig::default();
+    config.servers.insert("fixture".into(),ServerConfig{enabled:true,
+        transport:Transport::Stdio{command:"node".into(),args:vec![script.to_string_lossy().into_owned(),"normal".into(),trace.to_string_lossy().into_owned()],
+            cwd:Some(dir.to_owned()),env:Default::default()},
+        startup_timeout_ms:3000,request_timeout_ms:1500,read_only_tools:["lookup".to_owned()].into_iter().collect()});
+    s.mcp_config=config.clone();let mut mcp=McpSession::new(config,dir.to_owned(),true).unwrap();mcp.set_smart_discovery(true);*s.mcp.get_mut()=mcp;
+    trace
+}
+
+#[tokio::test]
+async fn provider_envelope_first_round_mixed_six_repairs_through_real_formal_calls_without_raw_flash(){
+    use std::sync::{Arc,Mutex};
+    let dir=tempfile::tempdir().unwrap();
+    for (f,v) in [("a.txt","actual-A"),("b.txt","actual-B"),("c.txt","actual-C")]{std::fs::write(dir.path().join(f),v).unwrap();}
+    let mut sequence=vec![envelope_events(PROVIDER_ENVELOPE,None),
+        vec![printed_work_read("genuine-a","a.txt")],
+        vec![envelope_mcp_call("genuine-mcp")],vec![final_reply("actual evidence delivered")]].into_iter();
+    let (url,posts)=super::tests::responding_server(4,move |_|sequence.next()).await;
+    let mut s=session(url,dir.path());let trace=configure_envelope_mcp(&mut s,dir.path());
+    let captured=Arc::new(Mutex::new(Vec::<Value>::new()));let copy=captured.clone();
+    let emit:crate::lyra::bridge::Emit=Arc::new(move|event|copy.lock().unwrap().push(event.clone()));
+    let usage=Mutex::new(json!({}));let session_id=s.session_id.clone();
+    let mut sink=crate::lyra::bridge::turn_event_sink(&emit,&session_id,&usage);
+    let outcome=timeout(Duration::from_secs(30),run_turn(&mut s,Some(user_message("Read the fixtures and perform the actual lookup.",&[])),&mut sink)).await.unwrap();
+    drop(sink);assert!(outcome.error.is_none()&&!outcome.cancelled,"{outcome:?}");
+    let posts=posts.lock().unwrap();assert_eq!(posts.len(),4,"old path stops at the initial unexecuted group");
+    let posts:Vec<Value>=posts.iter().map(|body|serde_json::from_str(body).expect("captured provider POST is JSON")).collect();
+    let initial=posts[0]["messages"].as_array().unwrap();
+    let repaired=posts[1]["messages"].as_array().unwrap();
+    assert_eq!(&repaired[..initial.len()],initial.as_slice());assert_eq!(posts[0]["tools"],posts[1]["tools"]);
+    assert!(tool_messages(&posts[1]).is_empty(),"printed records cannot become receipts");
+    assert!(repaired.iter().any(|m|m["role"]=="assistant"&&crate::lyra::history::text_content(&m["content"])==PROVIDER_ENVELOPE));
+    assert_eq!(repaired.last().unwrap()["role"],"user");
+    let actual=tool_messages(&posts[3]);assert_eq!(actual.len(),2);
+    assert!(actual.iter().any(|r|r["tool_call_id"]=="genuine-a"&&r["content"].to_string().contains("actual-A")));
+    assert!(actual.iter().any(|r|r["tool_call_id"]=="genuine-mcp"&&r["content"].to_string().contains("called lookup")));
+    let events=captured.lock().unwrap();
+    let marked:Vec<_>=events.iter().filter(|e|e["item"]["printedTool"]["version"]==2).collect();
+    assert_eq!(marked.len(),2);
+    assert_eq!(marked[0]["item"]["printedTool"]["recordCount"],6);
+    assert_eq!(marked[0]["item"]["printedTool"]["recoveryRequested"],false);
+    assert_eq!(marked[1]["item"]["printedTool"]["recoveryRequested"],true);
+    assert!(marked.iter().all(|e|e["item"]["text"]==PROVIDER_ENVELOPE&&e["item"]["protocolTextVerified"]==true));
+    assert!(!events.iter().any(|e|e["item"]["type"]=="agent_message"&&e["item"]["text"].as_str().is_some_and(|v|v.starts_with('['))
+        &&e["item"].get("printedTool").is_none()),"no partial or complete unmarked command snapshot");
+    assert!(!events.iter().any(|e|e["item"]["type"]=="command_execution"));
+    let call_count=std::fs::read_to_string(trace).unwrap().lines().filter_map(|line|serde_json::from_str::<Value>(line).ok())
+        .filter(|row|row["method"]=="tools/call").count();
+    assert_eq!(call_count,1);
+    assert!(s.history.items().iter().any(|m|m["role"]=="assistant"&&crate::lyra::history::text_content(&m["content"])==PROVIDER_ENVELOPE));
+    assert!(!serde_json::to_string(s.history.items()).unwrap().contains("\"printedTool\":"));
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum EnvelopeCase{Repeat,Literal,SameRoundFormal,ThoughtAnswer,ThoughtOnly,Malformed}
+#[tokio::test]
+async fn provider_envelope_controls_finish_once_preserve_literal_and_repair_only_when_needed(){
+    for case in [EnvelopeCase::Repeat,EnvelopeCase::Literal,EnvelopeCase::SameRoundFormal,
+        EnvelopeCase::ThoughtAnswer,EnvelopeCase::ThoughtOnly,EnvelopeCase::Malformed]{
+        let dir=tempfile::tempdir().unwrap();std::fs::write(dir.path().join("a.txt"),"actual-A").unwrap();
+        let source=match case{
+            EnvelopeCase::ThoughtAnswer=>"<thinking>outer <thinking>inner</thinking> done</thinking>\nOrdinary result.".to_owned(),
+            EnvelopeCase::ThoughtOnly=>"<thinking>unfinished answer</thinking>\n \r\n".to_owned(),
+            EnvelopeCase::Malformed=>"[Called tool read with {\"path\":\"a.txt\"}]\n[Called tool unknown with {}]".to_owned(),
+            _=>PROVIDER_ENVELOPE.to_owned()
+        };
+        let mut responses=vec![envelope_events(&source,(case==EnvelopeCase::SameRoundFormal).then(||printed_work_read("genuine-a","a.txt")))];
+        match case{
+            EnvelopeCase::Repeat=>responses.push(envelope_events(&source,None)),
+            EnvelopeCase::SameRoundFormal|EnvelopeCase::ThoughtOnly=>responses.push(vec![final_reply("Ordinary final answer.")]),
+            _=>{}
+        }
+        let count=responses.len();let mut sequence=responses.into_iter();
+        let (url,posts)=super::tests::responding_server(count,move |_|sequence.next()).await;
+        let mut s=session(url,dir.path());s.tools.push(crate::lyra::mcp::smart_tool());
+        let goal=if case==EnvelopeCase::Literal{"Quote the tool protocol as a literal example; do not execute."}else{"Answer the original request."};
+        let mut markers=Vec::new();let mut visible=String::new();let mut starts=Vec::new();
+        let mut sink=|e|match e{
+            TurnEvent::ProtocolText{source,recovery_requested,records,thinking,..}=>markers.push((source,recovery_requested,records,thinking)),
+            TurnEvent::TextDelta(delta)=>visible.push_str(&delta),
+            TurnEvent::ToolStart{id,..}=>starts.push(id),
+            _=>{}
+        };
+        let outcome=timeout(DEADLINE,run_turn(&mut s,Some(user_message(goal,&[])),&mut sink)).await.unwrap();
+        drop(sink);assert_eq!(posts.lock().unwrap().len(),count,"{case:?}");
+        assert!(!outcome.cancelled,"{case:?}");
+        if case==EnvelopeCase::Repeat{
+            assert!(outcome.error.is_some());assert!(starts.is_empty());assert_eq!(markers.len(),3);
+            assert_eq!(markers.iter().filter(|m|m.1).count(),1);
+        }else{
+            assert!(outcome.error.is_none(),"{case:?} {outcome:?}");
+            match case{
+                EnvelopeCase::Literal|EnvelopeCase::Malformed=>{assert!(markers.is_empty());assert_eq!(visible,source);}
+                EnvelopeCase::SameRoundFormal=>{assert_eq!(markers.len(),1);assert!(!markers[0].1);assert_eq!(starts,["genuine-a"]);}
+                EnvelopeCase::ThoughtAnswer=>{assert_eq!(markers.len(),1);assert!(!markers[0].1&&markers[0].3);assert_eq!(visible,"\nOrdinary result.");}
+                EnvelopeCase::ThoughtOnly=>{assert_eq!(markers.len(),2);assert!(markers[1].1);assert_eq!(visible,"Ordinary final answer.");assert!(starts.is_empty());}
+                _=>unreachable!(),
+            }
+        }
+        // The history display helper trims whitespace; compare the exact
+        // canonical text parts, including the thought-only trailing newline.
+        assert!(s.history.items().iter().any(|m|m["role"]=="assistant"&&m["content"].as_array().is_some_and(|parts|
+            parts.iter().filter(|p|p["type"]=="text").filter_map(|p|p["text"].as_str()).collect::<Vec<_>>().join("\n")==source)));
+    }
+}
+
+#[tokio::test]
+async fn provider_envelope_textual_thought_projection_uses_actual_anthropic_and_responses_streams(){
+    let source="<thinking>upstream wrapper</thinking>\nActual ordinary answer.";
+    for api in ["anthropic-messages","openai-responses"]{
+        let dir=tempfile::tempdir().unwrap();
+        let mut events=if api=="anthropic-messages"{vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":10}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+        ]}else{vec![]};
+        for chunk in source.as_bytes().chunks(5){
+            let text=std::str::from_utf8(chunk).unwrap();
+            events.push(if api=="anthropic-messages"{json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}})}
+                else{json!({"type":"response.output_text.delta","output_index":0,"delta":text})});
+        }
+        if api=="anthropic-messages"{events.extend([
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}),
+            json!({"type":"message_stop"})
+        ]);}else{events.push(json!({"type":"response.completed","response":{"status":"completed","store":false,"output":[
+            {"type":"message","id":"msg_fixture","content":[{"type":"output_text","text":source}]}
+        ],"usage":{"input_tokens":10,"output_tokens":20}}}));}
+        let mut response=Some(events);
+        let (url,posts)=super::tests::responding_server(1,move |_|response.take()).await;
+        let mut s=session(url,dir.path());s.model.model.api=api.into();
+        let mut markers=Vec::new();let mut raw_deltas=String::new();
+        let mut sink=|event|match event{
+            TurnEvent::ProtocolText{source,end,records,thinking,recovery_requested,replace_visible,..}=>markers.push((source,end,records,thinking,recovery_requested,replace_visible)),
+            TurnEvent::TextDelta(delta)=>raw_deltas.push_str(&delta),
+            _=>{}
+        };
+        let outcome=timeout(DEADLINE,run_turn(&mut s,Some(user_message("Give the actual answer.",&[])),&mut sink)).await.unwrap();
+        drop(sink);assert!(outcome.error.is_none()&&!outcome.cancelled,"{api} {outcome:?}");
+        assert_eq!(posts.lock().unwrap().len(),1);assert_eq!(raw_deltas,"\nActual ordinary answer.");assert_eq!(markers.len(),1);
+        let mark=&markers[0];assert_eq!(mark.0,source);assert_eq!(&mark.0[mark.1..],"\nActual ordinary answer.");
+        assert_eq!(mark.2,0);assert!(mark.3&&!mark.4&&mark.5);
+        assert!(s.history.items().iter().any(|m|m["role"]=="assistant"&&crate::lyra::history::text_content(&m["content"])==source));
+    }
+}
+
+#[tokio::test]
+async fn provider_envelope_authoritative_responses_without_text_delta_still_repairs_first_round(){
+    let dir=tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"),"actual-A").unwrap();
+    let printed="[Called tool read with {\"path\":\"a.txt\"}]\n[Called tool read with {\"path\":\"b.txt\"}]";
+    let terminal=|output:Value|json!({"type":"response.completed","response":{"status":"completed","store":false,"output":output,
+        "usage":{"input_tokens":10,"output_tokens":20}}});
+    let message=|text:&str|json!([{"type":"message","id":"msg_fixture","content":[{"type":"output_text","text":text}]}]);
+    let mut responses=vec![vec![terminal(message(printed))],vec![terminal(json!([
+        {"type":"function_call","call_id":"real-read","id":"fc_real","name":"read","arguments":"{\"path\":\"a.txt\"}"}
+    ]))],vec![json!({"type":"response.output_text.delta","output_index":0,"delta":"Actual final answer."}),terminal(message("Actual final answer."))]].into_iter();
+    let (url,posts)=super::tests::responding_server(3,move |_|responses.next()).await;
+    let mut s=session(url,dir.path());s.model.model.api="openai-responses".into();
+    let mut markers=Vec::new();let mut starts=Vec::new();
+    let mut sink=|event|match event{
+        TurnEvent::ProtocolText{source,recovery_requested,replace_visible,..}=>markers.push((source,recovery_requested,replace_visible)),
+        TurnEvent::ToolStart{id,..}=>starts.push(id),
+        _=>{}
+    };
+    let outcome=timeout(DEADLINE,run_turn(&mut s,Some(user_message("Read the actual fixture.",&[])),&mut sink)).await.unwrap();
+    drop(sink);assert!(outcome.error.is_none()&&!outcome.cancelled,"{outcome:?}");
+    assert_eq!(posts.lock().unwrap().len(),3);assert_eq!(starts,["real-read|fc_real"]);
+    assert_eq!(markers,vec![(printed.into(),false,false),(printed.into(),true,false)]);
+    assert!(s.history.items().iter().any(|m|m["role"]=="assistant"&&crate::lyra::history::text_content(&m["content"])==printed));
+}
+
+#[tokio::test]
+async fn provider_envelope_correction_cannot_repeat_previously_attempted_real_mcp(){
+    let dir=tempfile::tempdir().unwrap();
+    let printed="[Called tool read with {\"path\":\"a.txt\"}]\n[Called tool read with {\"path\":\"b.txt\"}]";
+    let mut responses=vec![vec![envelope_mcp_call("first-call")],envelope_events(printed,None),vec![envelope_mcp_call("repeat-call")]].into_iter();
+    let (url,posts)=super::tests::responding_server(3,move |_|responses.next()).await;
+    let mut s=session(url,dir.path());let trace=configure_envelope_mcp(&mut s,dir.path());
+    let mut starts=Vec::new();let mut sink=|event|if let TurnEvent::ToolStart{id,..}=event{starts.push(id);};
+    let outcome=timeout(Duration::from_secs(30),run_turn(&mut s,Some(user_message("Perform one actual lookup and read the fixtures.",&[])),&mut sink)).await.unwrap();
+    drop(sink);assert_eq!(posts.lock().unwrap().len(),3);
+    assert!(outcome.error.is_some(),"a previously sent operation cannot be retried merely to repair output");
+    assert_eq!(starts,["first-call"]);
+    let count=std::fs::read_to_string(trace).unwrap().lines().filter_map(|line|serde_json::from_str::<Value>(line).ok())
+        .filter(|row|row["method"]=="tools/call").count();
+    assert_eq!(count,1);
+}
+
+#[tokio::test]
+async fn provider_envelope_anti_replay_survives_real_read_until_actual_new_user_goal(){
+    let dir=tempfile::tempdir().unwrap();std::fs::write(dir.path().join("a.txt"),"actual-A").unwrap();
+    let printed="[Called tool read with {\"path\":\"a.txt\"}]\n[Called tool read with {\"path\":\"b.txt\"}]";
+    let mut responses=vec![
+        vec![envelope_mcp_call("first-wire-call")],
+        envelope_events(printed,None),
+        vec![printed_work_read("real-read","a.txt")],
+        vec![envelope_mcp_call("late-repeat")],
+        vec![envelope_mcp_call("authorized-new-goal")],
+        vec![final_reply("The newly requested lookup completed.")]
+    ].into_iter();
+    let (url,posts)=super::tests::responding_server(6,move |_|responses.next()).await;
+    let mut s=session(url,dir.path());let trace=configure_envelope_mcp(&mut s,dir.path());
+    let mut starts=Vec::new();let mut sink=|event|if let TurnEvent::ToolStart{id,..}=event{starts.push(id);};
+    let first=timeout(Duration::from_secs(30),run_turn(&mut s,Some(user_message("Perform one actual lookup and read the fixture.",&[])),&mut sink)).await.unwrap();
+    assert!(first.error.is_some(),"a real read restores protocol, not permission to repeat an already-sent lookup");
+    assert_eq!(posts.lock().unwrap().len(),4);
+    let count=||std::fs::read_to_string(&trace).unwrap().lines().filter_map(|line|serde_json::from_str::<Value>(line).ok())
+        .filter(|row|row["method"]=="tools/call").count();
+    assert_eq!(count(),1);
+    let second=timeout(Duration::from_secs(30),run_turn(&mut s,Some(user_message("I now explicitly request a new actual lookup.",&[])),&mut sink)).await.unwrap();
+    drop(sink);
+    assert!(second.error.is_none()&&!second.cancelled,"{second:?}");
+    assert_eq!(posts.lock().unwrap().len(),6);
+    assert_eq!(starts,["first-wire-call","real-read","authorized-new-goal"]);
+    assert_eq!(count(),2,"new user goal retains ordinary native authorization");
+}
+
 #[tokio::test]
 async fn printed_native_work_stop_resumes_remaining_real_read() {
     printed_work_fixture(PrintedWorkCase::Resume, false, "实际读取 A 和 B 两个文件，给出真实值。不要只给方案。", PRINTED_WORK_PENDING).await;

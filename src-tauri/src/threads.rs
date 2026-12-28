@@ -480,6 +480,14 @@ pub struct PrintedToolPresentation {
     pub source_utf16_len: usize,
     pub source_sha256: String,
     pub recovery_requested: bool,
+    // v2 attests a bounded leading envelope rather than a single final row.
+    // Legacy v1 serialization is unchanged and remains readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_utf16:Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_count:Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking:Option<bool>,
 }
 
 impl PrintedToolPresentation {
@@ -498,12 +506,41 @@ impl PrintedToolPresentation {
             suffix_start_utf16: text[..start].encode_utf16().count(),
             source_utf16_len: text.encode_utf16().count(),
             source_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
-            recovery_requested,
+            recovery_requested,end_utf16:None,record_count:None,thinking:None,
         })
     }
 
+    pub(crate) fn verified_envelope(text:&str,start:usize,end:usize,records:usize,thinking:bool,recovery_requested:bool)->Option<Self>{
+        use sha2::{Digest,Sha256};
+        if start!=0||end==0||end>text.len()||end>64*1024||records>16||(!thinking&&records<2){return None;}
+        let envelope=text.get(start..end)?;
+        if thinking {
+            if !envelope.starts_with("<thinking>")||!envelope.contains("</thinking>"){return None;}
+        }else if !envelope.starts_with("[Called tool "){return None;}
+        if records>0&&(end!=text.len()||!envelope.trim_end().ends_with(']')){return None;}
+        if recovery_requested&&end!=text.len(){return None;}
+        Some(Self{version:2,suffix_start_utf16:0,source_utf16_len:text.encode_utf16().count(),
+            source_sha256:format!("{:x}",Sha256::digest(text.as_bytes())),recovery_requested,
+            end_utf16:Some(envelope.encode_utf16().count()),record_count:Some(records),thinking:Some(thinking)})
+    }
+
     pub(crate) fn matches_source(&self, text: &str) -> bool {
-        Self::verified_suffix(text, self.recovery_requested).as_ref() == Some(self)
+        if self.version==1{return Self::verified_suffix(text,self.recovery_requested).as_ref()==Some(self);}
+        if self.version!=2{return false;}
+        let (Some(end),Some(records),Some(thinking))=(self.end_utf16,self.record_count,self.thinking)else{return false;};
+        Self::utf16_boundary(text,end).and_then(|p|Self::verified_envelope(text,self.suffix_start_utf16,p,records,thinking,self.recovery_requested)).as_ref()==Some(self)
+    }
+    fn utf16_boundary(text:&str,end:usize)->Option<usize>{
+        let mut units=0usize;
+        for (i,c) in text.char_indices(){
+            if units==end{return Some(i);}
+            units+=c.len_utf16();
+        }
+        (units==end).then_some(text.len())
+    }
+    pub(crate) fn visible_suffix<'a>(&self,text:&'a str)->Option<&'a str>{
+        if self.version!=2||self.record_count!=Some(0)||self.thinking!=Some(true)||self.recovery_requested{return None;}
+        text.get(Self::utf16_boundary(text,self.end_utf16?)?..)
     }
 }
 
@@ -511,7 +548,7 @@ fn deserialize_printed_tool<'de, D: serde::Deserializer<'de>>(d: D)
     -> Result<Option<PrintedToolPresentation>, D::Error>
 {
     Ok(Option::<Value>::deserialize(d)?.and_then(|value| {
-        serde_json::from_value::<PrintedToolPresentation>(value).ok().filter(|m| m.version == 1)
+        serde_json::from_value::<PrintedToolPresentation>(value).ok().filter(|m| matches!(m.version,1|2))
     }))
 }
 
@@ -3742,6 +3779,34 @@ fn native_100k_append_captures_only_the_new_item(){
 
 
 #[cfg(test)]
+#[test]
+fn printed_tool_protocol_envelope_survives_sqlite_history_without_making_a_new_message(){
+    let root=tempfile::tempdir().unwrap();
+    let source="<thinking>fixture hidden raw</thinking>\nNatural answer.";
+    let end=source.find("</thinking>").unwrap()+"</thinking>".len();
+    let marker=PrintedToolPresentation::verified_envelope(source,0,end,0,true,false).unwrap();
+    let mut store=ThreadStore::load_runtime(root.path().to_path_buf()).unwrap();
+    let mut thread=Thread::new(root.path().to_string_lossy().into_owned(),AgentKind::Lyra,None,None,None,false);
+    let id=thread.id.clone();thread.push_user("fixture".into(),vec![]);
+    let item_id=thread.next_item_id();
+    let plain=Item::Assistant{id:item_id,ts:1,text:source.into(),printed_tool:None};
+    thread.items.push(plain);
+    let before=crate::relay::build_transcript(&thread.items);
+    let handoff=render_handoff_context(&thread.items,None,"Lyra","Other");
+    let annotated=Item::Assistant{id:item_id,ts:1,text:source.into(),printed_tool:Some(marker)};
+    thread.items[1]=annotated.clone();
+    assert_eq!(crate::relay::build_transcript(&thread.items),before);
+    assert_eq!(render_handoff_context(&thread.items,None,"Lyra","Other"),handoff);
+    store.threads.push(thread);store.save_thread(&id);
+    ThreadStore::write_persist_snapshot(&mut store.take_persist_snapshot().unwrap()).unwrap();
+    drop(store);
+    let reloaded=ThreadStore::load_runtime(root.path().to_path_buf()).unwrap();
+    let raw=reloaded.history_items(&id,&[item_id]).unwrap();assert_eq!(raw.len(),1);
+    assert_eq!(serde_json::to_value(&raw[0]).unwrap(),serde_json::to_value(&annotated).unwrap());
+    let Item::Assistant{text,printed_tool:Some(restored),..}=&raw[0]else{panic!("v2 marker missing after real SQLite reload")};
+    assert_eq!(text,source);assert!(restored.matches_source(source));
+}
+
 #[test]
 fn printed_tool_assistant_display_metadata_survives_sqlite_page_and_legacy_decode_without_context_change() {
     let root = tempfile::tempdir().unwrap();

@@ -108,6 +108,13 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::raw_provider::tests
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::provider::tests::raw_
           cargo test --manifest-path src-tauri/Cargo.toml --lib session_diagnostics::tests::raw_provider_private_directory_is_not_in_ordinary_session_zip
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::protocol_text::tests
+          cargo test --manifest-path src-tauri/Cargo.toml --lib protocol_receipt_tests
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::bridge::tests::protocol_envelope
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::runtime::tests::protocol_envelope
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::bridge::tests::protocol_wrapper
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::runtime::tests::protocol_wrapper
+          cargo test --manifest-path src-tauri/Cargo.toml --lib printed_tool_protocol_envelope
           cargo test --manifest-path src-tauri/Cargo.toml --lib retired_host_hint_is_not_replayed
           cargo test --manifest-path src-tauri/Cargo.toml --lib retired_experiment_usage_is_ignored
           cargo test --manifest-path src-tauri/Cargo.toml --lib retired_experiment_history_survives_full_legacy_and_sqlite_saves
