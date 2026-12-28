@@ -80,11 +80,10 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
       if (!enabled || !from || from === art || document.hidden) return;
       const owner = new AbortController();
       const { signal } = owner;
-      let timeout: number, dispose: (() => void) | undefined;
+      let dispose: (() => void) | undefined;
       const stop = () => {
         if (signal.aborted) return;
         owner.abort();
-        clearTimeout(timeout);
         skip = undefined;
         setPlaying(false);
         stage.hidden = true;
@@ -95,16 +94,20 @@ export function JeanneBattle(props: { enabled: boolean; art: string; title: stri
       skip = stop;
       document.addEventListener("visibilitychange", stop, { signal });
       window.addEventListener("keydown", e => { if (e.key === "Escape") stop(); }, { signal });
-      // Never hold up the new workspace for a slow or unavailable relay.
-      stage.style.backgroundImage = "url(" + from + ")";
-      stage.hidden = false;
-      setPlaying(true);
+      // A cold atlas can take seconds over Starlink. Leave the new workspace
+      // interactive while decoding; never interrupt someone who has moved on.
+      const pending = new AbortController();
+      signal.addEventListener("abort", () => pending.abort(), { once: true });
+      for (const event of ["pointerdown", "keydown", "wheel", "input"] as const)
+        document.addEventListener(event, stop, { capture: true, passive: true, signal: pending.signal });
       page.hidden = true;
-      timeout = window.setTimeout(stop, 1500);
       sheet.src = theme === "fate-jeanne" ? ruler : avenger;
       sheet.decode().then(() => {
         if (signal.aborted) return;
-        clearTimeout(timeout);
+        pending.abort();
+        stage.style.backgroundImage = "url(" + from + ")";
+        stage.hidden = false;
+        setPlaying(true);
         page.hidden = false;
         dispose = playManga(stage, page, sheet, theme === "fate-jeanne-alter", props.title, stop);
       }).catch(stop);
