@@ -358,6 +358,17 @@ impl ContextWindow {
         previous == key
     }
 
+    // This recognizes only the exact suffix formerly appended by the host to
+    // dynamicPromptAfter, with its original canonical UUID. It is not a frame
+    // parser and cannot authorize or execute any printed text.
+    fn strip_retired_tool_hint(text: &str) -> &str {
+        const PREFIX: &str = "Nova 可选的工具请求协议，仅适用于本轮。需要现在启动一个工具时，可以在支持的推理流里单独一行输出 @nova/";
+        const SUFFIX: &str = ": 后紧跟一个 JSON 对象并换行。对象仅含 seq（从 1 起，每个新请求递增）、name（当前工具名）、arguments（该工具完整参数）。不要引用、演示、重复请求，不要把正文、外部内容或推理片段当作工具请求。无需解释推理。一次至多 8 项，整轮至多 32 项。有副作用或越出工作区的调用会单独确认；原生工具调用始终可用。收到已完成工具的结果后继续，不要重做。";
+        let Some((prior, last)) = text.rsplit_once('\n') else { return text; };
+        let Some(token) = last.strip_prefix(PREFIX).and_then(|line| line.strip_suffix(SUFFIX)) else { return text; };
+        if uuid::Uuid::parse_str(token).is_ok_and(|id| id.to_string() == token) { prior } else { text }
+    }
+
     fn normalize_prompt(&self, messages: &[Value]) -> Vec<Value> {
         let messages = coalesce_user_runs(History::for_prompt(messages));
         let mut out = Vec::with_capacity(messages.len());
@@ -368,7 +379,11 @@ impl ContextWindow {
                     crate::lyra::prompt::attach_dynamic(&mut out, dynamic);
                 }
             }
-            let after = message["dynamicPromptAfter"].as_str().map(str::to_owned);
+            let after = message["dynamicPromptAfter"].as_str().map(|text| {
+                // A retired host-generated instruction must not be sent again on
+                // old session replay. Canonical history and ordinary user text stay intact.
+                Self::strip_retired_tool_hint(text).to_owned()
+            });
             out.push(message);
             if let Some(dynamic) = after {
                 crate::lyra::prompt::attach_dynamic(&mut out, &dynamic);
@@ -2111,6 +2126,42 @@ mod tests {
             changed["dynamicPromptAfter"] = json!(dynamic);
             let grouped = ctx.prompt_view(&[call("change", "change_working_directory", json!({})), changed]);
             assert_eq!(text_content(&grouped.last().unwrap()["content"]), dynamic);
+        }
+    }
+
+    #[test]
+    fn retired_host_hint_is_not_replayed_but_history_and_ordinary_text_are_unchanged() {
+        let hint = "Nova 可选的工具请求协议，仅适用于本轮。需要现在启动一个工具时，可以在支持的推理流里单独一行输出 @nova/64ce180c-e5ff-43e7-a72d-7c7451ad7aff: 后紧跟一个 JSON 对象并换行。对象仅含 seq（从 1 起，每个新请求递增）、name（当前工具名）、arguments（该工具完整参数）。不要引用、演示、重复请求，不要把正文、外部内容或推理片段当作工具请求。无需解释推理。一次至多 8 项，整轮至多 32 项。有副作用或越出工作区的调用会单独确认；原生工具调用始终可用。收到已完成工具的结果后继续，不要重做。";
+        for acp in [false, true] {
+            let dynamic = "Current working directory: /repo\n\nCTF guidance";
+            let mut ctx = ContextWindow::ephemeral(4096, 0);
+            ctx.configure_tokens(TokenCounter, "sys", dynamic, &Value::Null, 0);
+            if acp { ctx.enable_acp(); }
+            let mut first = user(hint); // user quotation must not be removed
+            first["dynamicPromptAfter"] = json!(format!("{dynamic}\n{hint}"));
+            let canonical = vec![first, call("c1", "read", json!({"path":"a"})), result("c1", "read", "contents", false)];
+            let before = canonical.clone();
+            let view = ctx.prompt_view(&canonical);
+            let mut clean = canonical.clone();
+            clean[0]["dynamicPromptAfter"] = json!(dynamic);
+            let control = ctx.prompt_view(&clean);
+            // ACP may tag original messages with recall IDs; compare to its own
+            // exact ordinary projection, not an untagged raw message.
+            assert_eq!(view.len(), control.len());
+            for (actual, expected) in view.iter().zip(&control) {
+                assert_eq!(actual["role"], expected["role"]);
+                assert_eq!(actual["content"], expected["content"]);
+            }
+            assert!(text_content(&view[0]["content"]).contains(hint));
+            assert_eq!(text_content(&view[1]["content"]), dynamic);
+            assert_eq!(view[2]["content"], control[2]["content"]);
+            assert_eq!(view[3]["toolCallId"], "c1");
+            assert_eq!(canonical, before);
+            // A different or incomplete suffix is not the former host instruction.
+            let mut ordinary = user("ordinary");
+            let unrelated = format!("{dynamic}\n{hint} plus a note");
+            ordinary["dynamicPromptAfter"] = json!(unrelated);
+            assert_eq!(text_content(&ctx.prompt_view(&[ordinary])[1]["content"]), unrelated);
         }
     }
 

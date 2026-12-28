@@ -1324,13 +1324,8 @@ impl Drop for LyraRuntime {
 
 fn normalize_usage(usage: Option<&Value>) -> Option<Value> {
     let usage = usage?;
-    let stats = usage.get("interleaved").filter(|v| v.is_object());
-    let count = |key: &str| match usage.get(key) {
-        Some(value) => value.as_u64(),
-        None => stats.map(|_| 0),
-    };
-    let input = count("input")?;
-    let output = count("output")?;
+    let input = usage.get("input")?.as_u64()?;
+    let output = usage.get("output")?.as_u64()?;
     let cache_read = usage.get("cacheRead").and_then(Value::as_u64);
     let cache_write = usage.get("cacheWrite").and_then(Value::as_u64);
     let input = input.saturating_add(cache_read.unwrap_or(0).saturating_add(cache_write.unwrap_or(0)));
@@ -1339,7 +1334,6 @@ fn normalize_usage(usage: Option<&Value>) -> Option<Value> {
         "outputTokens": output,
         "totalTokens": input.saturating_add(output),
     });
-    if let Some(value) = stats { normalized["interleaved"] = value.clone(); }
     if let Some(value) = cache_read { normalized["cacheReadTokens"] = value.into(); }
     if let Some(value) = cache_write { normalized["cacheWriteTokens"] = value.into(); }
     if let Some(value) = usage.get("contextTokens").and_then(Value::as_u64) {
@@ -2272,24 +2266,25 @@ mod tests {
     }
 
     #[test]
-    fn interleaving_is_visible_before_usage_and_survives_turn_storage() {
+    fn retired_experiment_usage_is_ignored_without_losing_real_token_history() {
         let stats = json!({"resumes": 1, "hits": 2, "predictions": 3});
-        let start = normalize_usage(Some(&json!({"interleaved": stats}))).unwrap();
-        assert_eq!(start["totalTokens"], 0);
-        assert_eq!(start["interleaved"], stats);
-        assert!(start.get("cacheReadTokens").is_none());
+        assert!(normalize_usage(Some(&json!({"interleaved": stats}))).is_none());
         let end = normalize_usage(Some(&json!({
             "input": 15, "cacheRead": 5, "output": 3, "interleaved": stats
         }))).unwrap();
+        assert_eq!(end["inputTokens"], 20);
+        assert_eq!(end["outputTokens"], 3);
+        assert_eq!(end["totalTokens"], 23);
+        assert!(end.get("interleaved").is_none());
         let mut thread = Thread::new("project".into(), AgentKind::Lyra, None, None, None, false);
         let item = thread.push_turn(1500, Some(&end), "end_turn", true);
         let saved = serde_json::to_value(&item).unwrap();
         assert_eq!(saved["inputTokens"], 20);
-        assert_eq!(saved["interleaved"], stats);
-        let mut legacy = saved;
-        legacy.as_object_mut().unwrap().remove("interleaved");
-        let old: Item = serde_json::from_value(legacy).unwrap();
-        assert!(matches!(old, Item::Turn { interleaved: None, .. }));
+        assert!(saved.get("interleaved").is_none());
+        let mut old = saved.clone();
+        old["interleaved"] = stats;
+        let historical: Item = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(historical).unwrap(), old);
     }
 
     #[test]

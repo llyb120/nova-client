@@ -474,10 +474,10 @@ mod tests {
             memory_cache_read: None,
             memory_prefix_tokens: None,
             memory_prefix_cache_read: None,
+            retired_interleaved: None,
             cost_usd: None,
             unpriced_tokens: None,
             unknown_requests: None,
-            interleaved: None,
             request_accounted: false,
             stop_reason: "end_turn".into(),
         }
@@ -539,10 +539,10 @@ mod tests {
             memory_cache_read: Some(620),
             memory_prefix_tokens: Some(980),
             memory_prefix_cache_read: Some(700),
+            retired_interleaved: None,
             cost_usd: None,
             unpriced_tokens: None,
             unknown_requests: None,
-            interleaved: None,
             request_accounted: false,
             stop_reason: "end_turn".into(),
         };

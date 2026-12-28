@@ -471,11 +471,6 @@ fn turn_event_sink_with_permissions<'a>(
                 "id": format!("background-{id}"), "type": "system", "level": "background", "message": message
             } }));
         }
-        TurnEvent::Interleaved(stats) => {
-            let mut total = total_usage.lock().unwrap();
-            total["interleaved"] = stats;
-            emit(&json!({ "type":"usage", "usage":*total, "estimated":false }));
-        }
         TurnEvent::MessageEnd { usage } => {
             let context_tokens: u64 = ["input", "cacheRead", "cacheWrite"]
                 .iter()
@@ -933,7 +928,6 @@ async fn handle_prompt(
         stuck_loop_guard: desktop,
         confirm_policy,
         ctf_enabled: ctf,
-        interleaved_tools_enabled: settings.interleaved_tools_enabled && !bot_brain && !bot_work,
     };
     if let Some(routing) = routing { routing.install(&mut session); }
     session.cache_key = session.context.memory_prompt_cache_key(&session.system_prompt, &tool_definitions);
@@ -1549,7 +1543,6 @@ mod tests {
         settled(UsageBucket { input: 10, output: 2, cost_usd: 0.25, ..UsageBucket::default() });
         assert_eq!(events.lock().unwrap()[0]["usage"]["costUsd"], 0.25);
         sink(TurnEvent::MessageEnd { usage: json!({"input":10,"output":2,"memoryTokens":3}) });
-        sink(TurnEvent::Interleaved(json!({"resumes": 1})));
         // Interrupted request had partial usage, with no MessageEnd to add it.
         settled(UsageBucket { input: 20, cache_read: 5, cost_usd: 0.5, unknown_requests: 1, ..UsageBucket::default() });
         let usage = usage.lock().unwrap();
@@ -1558,7 +1551,6 @@ mod tests {
         assert_eq!(usage["cacheRead"], 5);
         assert_eq!(usage["costUsd"], 0.75);
         assert_eq!(usage["unknownRequests"], 1);
-        assert_eq!(usage["interleaved"]["resumes"], 1);
         assert_eq!(usage["memoryTokens"], 3);
         assert_eq!(events.lock().unwrap().last().unwrap()["usage"], *usage);
     }

@@ -5,7 +5,7 @@ import argparse, hashlib, json, os, selectors, subprocess, tempfile, threading, 
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-def run(exe, outcome, seconds, strict=False, steer=None, mode="dependency", timeout=35, interleaved=False, ctf=False, hops=2):
+def run(exe, outcome, seconds, strict=False, steer=None, mode="dependency", timeout=35, ctf=False, hops=2):
     with tempfile.TemporaryDirectory(prefix="nova-dep-oracle-") as tmp:
         base = Path(tmp)
         project, data, home = (base / x for x in ("project","data","home"))
@@ -190,13 +190,12 @@ def run(exe, outcome, seconds, strict=False, steer=None, mode="dependency", time
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         th = threading.Thread(target=server.serve_forever,daemon=True); th.start()
         cfg={}
-        if interleaved: cfg["interleavedToolsEnabled"]=True
         if ctf: cfg["lyraScheduler"]="ctf"
         if cfg: (data/"settings.json").write_text(json.dumps(cfg))
         (data/"alkaid/config.jsonc").write_text(json.dumps({"model":"local/fixture","provider":{"local":{
             "name":"Controlled Loopback", "api":"openai-completions","options":{
                 "baseURL":f"http://127.0.0.1:{server.server_port}/v1", "apiKey":"fixture-not-a-credential"},
-            "models":{"fixture":{"name":"fixture","reasoning":interleaved}}}}}))
+            "models":{"fixture":{"name":"fixture","reasoning":False}}}}}))
         env = {k:os.environ[k] for k in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","TZ"] if k in os.environ}
         env.update({"HOME":str(home),"XDG_CONFIG_HOME":str(home / ".config"),"NOVA_DATA_DIR":str(data),
             "NO_PROXY":"127.0.0.1,localhost","no_proxy":"127.0.0.1,localhost"})
@@ -370,7 +369,7 @@ def run(exe, outcome, seconds, strict=False, steer=None, mode="dependency", time
                 early_time=next(e[0] for e in events if e[1:3]==(ep,"completed"))
                 terminal_time=next(e[0] for e in events if e[1:3]==(tp,"completed"))
                 correct &= bool(ui.get(ep,{}).get("isError")) and early_time<terminal_time and not (project/"publish4-effect").exists()
-        summary={"case":{"exit":outcome,"seconds":seconds,"control":steer,"mode":mode,"timeout":timeout,"interleaved":interleaved,"ctf":ctf,"hops":hops},
+        summary={"case":{"exit":outcome,"seconds":seconds,"control":steer,"mode":mode,"timeout":timeout,"ctf":ctf,"hops":hops},
             "wall_ms":done_ms,"oracle_observed_through_ms":ms(),"permission_requests":permissions,"partial_ui_visible":partial_ui,"requests":posts,"events":events,
             "real_fixture_order":[x.split()[0] for x in audit],
             "real_check_runtime_ms":(stamp["check-end"]-stamp["check-start"])//1000000 if {"check-start","check-end"}<=stamp.keys() else None,
@@ -412,5 +411,5 @@ if __name__=="__main__":
     a=argparse.ArgumentParser();a.add_argument("exe",type=lambda p:str(Path(p).resolve()));a.add_argument("--exit",type=int,default=7)
     a.add_argument("--seconds",type=float,default=11.4);a.add_argument("--control",choices=("steer","cancel","restart"));a.add_argument("--assert-correct",action="store_true")
     a.add_argument("--mode",choices=("dependency","independent","detach","handle","poll-chain","poll-history","poll-alias","poll-two-parents","mixed","mixed-multi","mixed-replay","mixed-forged","dag","dag-mixed","dag-status","dag-detach","dag-history","dag-history-running","dag-history-numeric-terminal","dag-history-numeric-terminal-early","dag-forged-unlinked","dag-alias-fanout","permission","single"),default="dependency")
-    a.add_argument("--hops",type=int,default=2); a.add_argument("--timeout",type=int,default=35); a.add_argument("--interleaved",action="store_true"); a.add_argument("--ctf",action="store_true")
-    n=a.parse_args();run(n.exe,n.exit,n.seconds,n.assert_correct,n.control,n.mode,n.timeout,n.interleaved,n.ctf,n.hops)
+    a.add_argument("--hops",type=int,default=2); a.add_argument("--timeout",type=int,default=35); a.add_argument("--ctf",action="store_true")
+    n=a.parse_args();run(n.exe,n.exit,n.seconds,n.assert_correct,n.control,n.mode,n.timeout,n.ctf,n.hops)
