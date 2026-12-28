@@ -4,6 +4,11 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [develop, master]
+    # Never-merge isolated diagnostic only: avoid redundant platform builds.
+    paths-ignore:
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/polaris-architecture-current-swap-diagnostic.yml'
+      - 'scripts/diagnostics/polaris-architecture-current-swap/**'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

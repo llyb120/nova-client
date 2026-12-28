@@ -1,0 +1,53 @@
+# Never merge: isolate exact current architecture allocation trace.
+name: Polaris current architecture swap trace (never merge)
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/polaris-architecture-current-swap-diagnostic.yml'
+      - 'scripts/diagnostics/polaris-architecture-current-swap/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: polaris-architecture-current-swap-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trace-current-native-architecture:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dot/polaris-architecture-current-swap-diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Checkout diagnostic fixtures only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup standard Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate pinned real regression source declaration
+        run: python3 scripts/diagnostics/polaris-architecture-current-swap/run-diagnostic.py --validate-only
+
+      - name: Execute current actual native engine both real corpus pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/diagnostics/polaris-architecture-current-swap/run-diagnostic.py \
+            --work-root "$RUNNER_TEMP/polaris-architecture-current-swap-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+      - name: Retain raw native packets and actual decisions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-architecture-current-swap-trace
+          path: ${{ runner.temp }}/polaris-architecture-current-swap-${{ github.run_id }}-${{ github.run_attempt }}/output/
+          if-no-files-found: warn
+          retention-days: 7
