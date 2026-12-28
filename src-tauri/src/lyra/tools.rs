@@ -3989,20 +3989,51 @@ async fn execute_inner(
             } else {
                 None
             };
+            // A private target capability can only arise from the exact native
+            // same-batch JSON dependency dispatcher. No model argument enables it.
+            let ctf=native_read::ctf_json_capture_active() && ctf_reflexive_enabled();
+            let target=if ctf_reflexive_enabled(){native_read::ctf_json_target()}else{None};
+            let complete_args=args.as_object().is_some_and(|fields|fields.keys().all(|key|
+                matches!(key.as_str(),"path"|"_hostApprovedConfirmed")));
+            if let Some(proof)=target {
+                if !complete_args || offset.is_some() || limit.is_some() || ctf_ranges.is_some() {
+                    return ToolOutcome::error("CTF JSON 依赖只允许完整受限读取");
+                }
+                let root=root.to_path_buf();let path=path.to_owned();
+                let stop=cancelled.cloned();
+                return match tokio::task::spawn_blocking(move || {
+                    if stop.as_ref().is_some_and(|flag|flag.load(Ordering::SeqCst)) {
+                        return Err("CTF JSON 依赖读取已取消".to_string());
+                    }
+                    let result=proof.read_target(&root,&path);
+                    if stop.as_ref().is_some_and(|flag|flag.load(Ordering::SeqCst)) {
+                        return Err("CTF JSON 依赖读取已取消".to_string());
+                    }
+                    result
+                }).await {
+                    Ok(Ok(content))=>ToolOutcome{content,details:None,is_error:false},
+                    Ok(Err(error))=>ToolOutcome::error(error),
+                    Err(_)=>ToolOutcome::error("CTF JSON 依赖读取未完成"),
+                };
+            }
+            let capture=ctf && complete_args && offset.is_none() && limit.is_none() && ctf_ranges.is_none()
+                && native_read::ctf_json_source_candidate(&json!({"path":path}));
             let root = root.to_path_buf();
             let path = path.to_string();
             let numbered = true;
-            match tokio::task::spawn_blocking(move || match ctf_ranges {
-                Some(ranges) => native_read::read_ranges(&root, &path, &ranges, numbered),
-                None => native_read::read(&root, &path, offset, limit, numbered),
+            match tokio::task::spawn_blocking(move || {
+                if capture { return native_read::read_ctf_json_source(&root,&path); }
+                match ctf_ranges {
+                    Some(ranges) => native_read::read_ranges(&root, &path, &ranges, numbered),
+                    None => native_read::read(&root, &path, offset, limit, numbered),
+                }.map(|content|(content,None))
             })
             .await
             {
-                Ok(Ok(content)) => ToolOutcome {
-                    content,
-                    details: None,
-                    is_error: false,
-                },
+                Ok(Ok((content,proof))) => {
+                    if let Some(proof)=proof { native_read::record_ctf_json(proof); }
+                    ToolOutcome {content,details:None,is_error:false}
+                }
                 Ok(Err(error)) => ToolOutcome::error(error),
                 Err(e) => ToolOutcome::error(format!("read 执行失败：{e}")),
             }

@@ -109,7 +109,7 @@ pub(super) fn starter(
                 }
                 obj.remove("_hostApprovedConfirmed");
             }
-            let outcome = if spec_ctf && name == "polaris" {
+            let (outcome,read_proof) = if spec_ctf && name == "polaris" {
                 let raw = match crate::lyra::polaris_agent::run(
                     &cwd,
                     &clean_args,
@@ -122,7 +122,7 @@ pub(super) fn starter(
                     Ok(text) => text_outcome(text, false),
                     Err(error) => text_outcome(error, true),
                 };
-                crate::lyra::tools::govern(raw, &name, &id_clone, archive_dir.as_deref())
+                (crate::lyra::tools::govern(raw, &name, &id_clone, archive_dir.as_deref()),None)
             } else {
                 let exec_fut = execute(
                     &cwd,
@@ -136,14 +136,13 @@ pub(super) fn starter(
                     None,
                 );
                 if spec_ctf {
-                    crate::lyra::tools::CTF_REFLEXIVE_SLICE
-                        .scope((), exec_fut)
-                        .await
+                    crate::lyra::read::capture_ctf_json(name=="read" && crate::lyra::read::ctf_json_source_candidate(&clean_args),
+                        crate::lyra::tools::CTF_REFLEXIVE_SLICE.scope((),exec_fut)).await
                 } else {
-                    exec_fut.await
+                    (exec_fut.await,None)
                 }
             };
-            (outcome, started.elapsed().as_millis() as u64)
+            (outcome, started.elapsed().as_millis() as u64, read_proof)
         };
         let handle = tokio::spawn(work);
         speculative.runs.insert(

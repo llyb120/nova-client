@@ -15,6 +15,9 @@ tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 tempfile = "3"
+# Typed CTF read feedback uses a held workspace directory capability.
+cap-std = "4"
+cap-fs-ext = "4"
 nova-history-store = { path = "../crates/nova-history-store" }
 nova-bot-store = { path = "../crates/nova-bot-store" }
 tauri = { version = "2.12", features = ["unstable", "protocol-asset"] }
@@ -130,9 +133,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-# Bounded read fixtures for native AGY receipt and path isolation tests.
-cap-std = "4"
-cap-fs-ext = "4"
 tokio = { version = "1", features = ["test-util"] }
 # 监控代理 h2 路径的端到端用例需要本地 h2 服务端。
 h2 = "0.4"
