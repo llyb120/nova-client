@@ -4318,7 +4318,7 @@ async fn nova_recent_provider_responses(
 #[tauri::command]
 fn nova_agy_provider_accounts(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
     ensure_agy_provider_settings(&state)?;
-    Ok(lyra::agy_acp_provider::accounts(&lyra::config::nova_root()))
+    lyra::agy_acp_provider::settings_accounts(&lyra::config::nova_root())
 }
 
 #[tauri::command]

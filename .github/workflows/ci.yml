@@ -113,6 +113,7 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --lib retired_experiment_history_survives_full_legacy_and_sqlite_saves
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::read::tests::bounded_workspace_read
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::agy_acp_provider::tests::native_stdio_mock_and_real_nova_read_suspend_and_resume_same_prompt
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::presets::native_agy_catalog_tests
 
       - name: Rust automation unit tests
         if: runner.os == 'Windows' || runner.os == 'Linux'

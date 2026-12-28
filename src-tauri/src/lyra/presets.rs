@@ -820,7 +820,9 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
                     }).collect()
                 });
                 let account_id = options["agyAccount"].as_str().unwrap_or("default");
-                let name = labels.get(account_id).map(String::as_str).unwrap_or("未找到账号");
+                let name = labels.get(account_id).map(String::as_str).unwrap_or_else(|| {
+                    if account_id.starts_with("cli_") {"反重力 CLI 账号"} else {"未找到账号"}
+                });
                 object.insert("name".into(), json!(format!("AGY · {name} ({id})")));
             }
             for key in ["npm", "localAuth", "relayServer", "relayModel", "relayPath", "relayPreset", "relayApi"] { object.remove(key); }
@@ -4695,6 +4697,100 @@ mod directory_scope_regressions {
 #[cfg(test)]
 mod native_agy_catalog_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn parent_native_cache_with_five_field_identity_survives_without_refetch(){
+        use sha2::{Digest,Sha256};
+        let r=tempfile::tempdir().unwrap();
+        let root=r.path();
+        let named=super::super::agy_acp_provider::create_account(root,"Existing").unwrap();
+        let id=named["id"].as_str().unwrap();
+        let dir=root.join("agy-provider").join("accounts").join(id);
+        // If the provider were launched, prepare_files would recreate the
+        // default home and overwrite this synthetic named clean configuration.
+        let sentinel=dir.join("gemini/config/config.json");
+        std::fs::write(&sentinel,"not a live AGY configuration").unwrap();
+        std::fs::write(dir.join("catalog-revision"),"fixture-revision").unwrap();
+        let binary=root.join("nonexistent-fixture-cli").to_str().unwrap().to_owned();
+        let mut providers=Map::new();
+        let mut cache=Map::new();
+        let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        for (provider,account,revision,proxy) in [
+            ("default","default","unconfirmed",None),
+            ("named",id,"fixture-revision",Some("http://127.0.0.1:8088")),
+        ] {
+            let mut options=json!({"agyAccount":account,"agyBinary":binary});
+            if let Some(proxy)=proxy{options["agyProxy"]=json!(proxy);}
+            let p=json!({"api":"agy-acp","preset":"agy-acp","options":options});
+            // Parent #150 (c83973c2) hashes exactly this five-element JSON,
+            // followed by the existing connection key and native TTL fingerprint.
+            // Do not use the candidate's identity when constructing the fixture.
+            let identity=format!("{:x}",Sha256::digest(serde_json::to_vec(
+                &json!([root,account,binary,proxy,revision])
+            ).unwrap()));
+            let connection=fingerprint(&[&connection_key(&p),&identity]);
+            cache.insert(provider.to_owned(),json!({
+                "connection":connection,"fingerprint":fingerprint(&["agy-native-v1",&connection]),
+                "fetchedAt":now,"models":{"native-model":{"name":"Already cached","providerOutputCap":8192}},
+                "noCatalog":false,"providersMissing":false
+            }));
+            providers.insert(provider.to_owned(),p);
+        }
+        let cfg=json!({"provider":providers});
+        let cache=Value::Object(cache);
+        std::fs::create_dir_all(root.join("alkaid")).unwrap();
+        std::fs::write(root.join("alkaid/config.jsonc"),cfg.to_string()).unwrap();
+        std::fs::write(cache_path(root),cache.to_string()).unwrap();
+        assert_eq!(scoped_cache(read_cache(root),&cfg,root),cache);
+        let catalogs=saved_catalogs(root,&cfg["provider"]).unwrap();
+        assert_eq!(catalogs["default"],cache["default"]["models"]);
+        assert_eq!(catalogs["named"],cache["named"]["models"]);
+        let http=reqwest::Client::new();
+        let (changed,retained)=refresh_inner(&http,root,&cfg,false,true,Some(json!({}))).await.unwrap();
+        assert!(!changed);
+        assert_eq!(retained,cache);
+        assert_eq!(read_cache(root),cache);
+        assert!(!root.join("agy-provider/accounts/default").exists());
+        assert!(!root.join("agy-provider/workspaces").exists());
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(),"not a live AGY configuration");
+    }
+
+    #[test]
+    fn linked_cli_catalog_scope_changes_with_identity_not_terminal_active_account(){
+        let r=tempfile::tempdir().unwrap();let root=r.path();
+        // The current test executable is only used as a syntactically valid
+        // local path; cache_scope neither launches it nor inspects credentials.
+        let binary=std::env::current_exe().unwrap();
+        std::fs::write(root.join("settings.json"),json!({"antigravityPath":binary}).to_string()).unwrap();
+        let a="00000000-0000-4000-8000-00000000000a";
+        let b="00000000-0000-4000-8000-00000000000b";
+        let mut registry=json!({"activeAccountId":a,"accounts":[{"id":a,"label":"same alias","email":"a@example.invalid"},{"id":b,"label":"same alias","email":"b@example.invalid"}]});
+        let path=root.join("antigravity-accounts.json");
+        std::fs::write(&path,registry.to_string()).unwrap();
+        let provider=|id:&str|json!({"api":"agy-acp","options":{"agyAccount":format!("cli_{id}")}});
+        let pa=provider(a);let pb=provider(b);
+        let old_a=cache_scope(root,&pa).unwrap();let old_b=cache_scope(root,&pb).unwrap();
+        assert_ne!(old_a,old_b);
+        let cfg=json!({"provider":{"p":pa}});
+        let cached=json!({"p":{"connection":old_a,"models":{"a-only":{}}}});
+        assert_eq!(scoped_cache(cached.clone(),&cfg,root),cached);
+        // Selecting B must never display A's models under the same provider name.
+        assert_eq!(scoped_cache(cached.clone(),&json!({"provider":{"p":pb}}),root),json!({}));
+        registry["activeAccountId"]=json!(b);
+        registry["accounts"][0]["label"]=json!("renamed");
+        std::fs::write(&path,registry.to_string()).unwrap();
+        assert_eq!(cache_scope(root,&pa).unwrap(),old_a);
+        // Same UUID with updated recorded identity must not retain old model metadata.
+        registry["accounts"][0]["email"]=json!("changed@example.invalid");
+        std::fs::write(&path,registry.to_string()).unwrap();
+        assert_ne!(cache_scope(root,&pa).unwrap(),old_a);
+        assert_eq!(cache_scope(root,&pb).unwrap(),old_b);
+        assert_eq!(scoped_cache(cached.clone(),&cfg,root),json!({}));
+        registry["accounts"]=json!([{"id":b,"email":"b@example.invalid"}]);
+        std::fs::write(&path,registry.to_string()).unwrap();
+        assert!(cache_scope(root,&pa).is_none());
+        assert!(!root.join("agy-provider").exists());
+    }
     #[test]
     fn exact_native_account_directory_expands_without_stale_caps_or_fake_ids() {
         let r=tempfile::tempdir().unwrap();

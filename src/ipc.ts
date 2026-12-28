@@ -425,8 +425,8 @@ export const api = {
   lyraLoginStart: (preset: string, site: string) => invoke<{ state: string; url: string }>("lyra_login_start", { preset, site }),
   lyraLoginPoll: (preset: string, site: string, loginState: string, pasted?: string) =>
     invoke<boolean>("lyra_login_poll", { preset, site, loginState, pasted: pasted || null }),
-  /** 本机 AGY ACP Provider 独立账号，不读取旧终端登录。 */
-  agyProviderAccounts: () => invoke<{ id: string; name: string }[]>("nova_agy_provider_accounts"),
+  /** 本机 AGY ACP 账号选择；CLI 账号只列身份元数据，不传凭据。 */
+  agyProviderAccounts: () => invoke<{ id: string; name: string; source?: "cli"; cliWarning?: string }[]>("nova_agy_provider_accounts"),
   agyProviderCreateAccount: (name: string) => invoke<{ id: string; name: string }>("nova_agy_provider_create_account", { name }),
   agyProviderLogin: (options: AgyProviderOptions) => invoke<void>("nova_agy_provider_login", { options }),
   agyProviderAuthStatus: (options: AgyProviderOptions) => invoke<boolean>("nova_agy_provider_auth_status", { options }),

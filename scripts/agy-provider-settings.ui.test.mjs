@@ -22,7 +22,7 @@ test("native AGY provider settings: exact account, login, catalog and save; no i
       import "@fontsource-variable/inter";
       const config={model:"local/a-model",provider:{local:{preset:"agy-acp",api:"agy-acp",options:{agyAccount:"account-a"}},other:{preset:"agy-acp",api:"agy-acp",options:{agyAccount:"account-a"}},http:{preset:"openai-compatible",options:{baseURL:"https://example.invalid",apiKey:"fixture-key"},models:{m:{name:"HTTP"}}}}};
       const calls={accounts:0,create:[],check:[],login:[],fetch:[],save:[]};
-      let accounts=[{id:"account-a",name:"账号 A"},{id:"account-b",name:"账号 B"}];
+      let accounts=[{id:"account-a",name:"账号 A"},{id:"account-b",name:"账号 B"},{id:"cli_00000000-0000-4000-8000-00000000000b",name:"旧 CLI 账户 B",source:"cli"}];
       let release;
       window.testRelease=()=>release?.();
       window.testCalls=()=>structuredClone(calls);
@@ -31,7 +31,7 @@ test("native AGY provider settings: exact account, login, catalog and save; no i
       api.getLyraPresets=async()=>[{id:"agy-acp",name:"AGY · 本地 ACP",baseURL:"",local:true},{id:"openai-compatible",name:"HTTP provider",baseURL:""}];
       api.agyProviderAccounts=async()=>{calls.accounts++;return structuredClone(accounts)};
       api.agyProviderCreateAccount=async name=>{calls.create.push(name);const a={id:"account-c",name};accounts.push(a);return a};
-      api.agyProviderAuthStatus=async options=>{calls.check.push(structuredClone(options));return options.agyAccount!=="account-b"};
+      api.agyProviderAuthStatus=async options=>{calls.check.push(structuredClone(options));if(options.agyAccount.startsWith("cli_")&&window.testUnreported)throw new Error("此账号目录的 CLI 报告已登录，但没有返回可核对的邮箱；未调用模型。");return options.agyAccount!=="account-b"};
       api.agyProviderLogin=async options=>{calls.login.push(structuredClone(options))};
       api.fetchLyraModels=async(id,provider)=>{
         calls.fetch.push({id,provider:structuredClone(provider)});
@@ -126,6 +126,30 @@ test("native AGY provider settings: exact account, login, catalog and save; no i
     assert.ok(bounds.right<=391);
     assert.ok(await account.isVisible());
     await page.screenshot({path:"tmp/agy-provider-settings/account-390.png",fullPage:true});
+    const linked="cli_00000000-0000-4000-8000-00000000000b";
+    await account.selectOption(linked);
+    assert.equal(await account.locator('option:checked').textContent(),"反重力 CLI · 旧 CLI 账户 B");
+    assert.ok(await card.getByLabel("AGY CLI 路径",{exact:true}).isDisabled());
+    await card.getByText("Windows / Linux 可尝试复用，macOS 暂不支持。",{exact:false}).waitFor();
+    assert.equal(await card.getByRole("button",{name:"在本机浏览器登录",exact:true}).count(),0);
+    assert.equal((await calls()).login.length,1);
+    assert.equal((await calls()).check.length,1);
+    await card.getByRole("button",{name:"核对 CLI 账号",exact:true}).click();
+    await card.getByText("官方 CLI 回报的邮箱与所选账号匹配，可获取模型。",{exact:true}).waitFor();
+    assert.deepEqual((await calls()).check.at(-1),{agyAccount:linked,agyProxy:"socks5://127.0.0.1:1080"});
+    await card.getByRole("button",{name:"获取模型",exact:true}).click();
+    await page.waitForFunction(()=>window.testCalls().fetch.at(-1)?.provider.options.agyAccount.startsWith("cli_"));
+    await page.getByRole("button",{name:"保存",exact:true}).click();
+    await page.waitForFunction(()=>window.testCalls().save.length===2);
+    const chosen=(await calls()).save.at(-1);
+    assert.equal(chosen.provider.local.options.agyAccount,linked);
+    assert.equal(chosen.provider.other.options.agyAccount,"account-a");
+    assert.equal((await calls()).login.length,1);
+    const before=(await calls()).fetch.length;
+    await page.evaluate(()=>window.testUnreported=true);
+    await card.getByRole("button",{name:"核对 CLI 账号",exact:true}).click();
+    await card.getByRole("alert").filter({hasText:"没有返回可核对的邮箱"}).waitFor();
+    assert.equal((await calls()).fetch.length,before);
     assert.deepEqual(errors,[]);
   } finally {
     await browser?.close();
