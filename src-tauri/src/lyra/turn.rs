@@ -2998,7 +2998,7 @@ fn record_tool_metric(
         .and_then(|d| d.get("originalBytes"))
         .and_then(Value::as_u64);
     let soft_error = outcome_is_soft_error(outcome);
-    crate::session_diagnostics::record_metric("tool_call", json!({
+    let mut metric=json!({
         "tool": name,
         "durationMs": duration_ms,
         "lockWaitMs": lock_wait_ms,
@@ -3007,7 +3007,11 @@ fn record_tool_metric(
         "unchanged": unchanged,
         "compactedBytes": compacted_bytes,
         "speculative": speculative,
-    }));
+    });
+    if name==crate::lyra::mcp::TOOL_NAME {
+        if let Some(trace)=outcome.details.as_ref().and_then(|d|d.get("mcpTrace")){metric["mcpTrace"]=trace.clone();}
+    }
+    crate::session_diagnostics::record_metric("tool_call",metric);
 }
 
 fn is_call_barrier(call: &(String, String, Value), policy: &ConfirmPolicy) -> bool {
@@ -3368,6 +3372,7 @@ async fn execute_checked(
             match crate::lyra::mcp::McpSession::new(s.mcp_config.clone(), s.cwd.clone(), s.read_only) {
                 Ok(mut next) => {
                     next.set_ctf_enabled(s.ctf_enabled);
+                    next.set_smart_discovery(s.tools.iter().any(|t|t.name==crate::lyra::mcp::TOOL_NAME&&t.parameters["properties"].get("schema_revision").is_some()));
                     *s.mcp.get_mut() = next;
                 }
                 // 工具集必须保持不变：删掉 mcp 会让同一模型的前缀在切目录后整体失效。
@@ -4063,18 +4068,18 @@ async fn call_tool(
         return crate::lyra::tools::govern(outcome, name, id, s.archive_dir.as_deref());
     }
     if name == crate::lyra::mcp::TOOL_NAME {
-        return s
-            .mcp
-            .lock()
-            .await
-            .execute_with_archive(
-                args.clone(),
-                &s.cancelled,
-                id,
-                s.archive_dir.as_deref(),
-                |outcome| crate::lyra::tools::govern(outcome, name, id, s.archive_dir.as_deref()),
-            )
-            .await;
+        let lock_start=std::time::Instant::now();
+        let mut mcp=tokio::select!{
+            guard=s.mcp.lock()=>guard,
+            _=crate::lyra::provider::wait_cancelled(&s.cancelled)=>return text_outcome(CANCELLED_TEXT,true),
+        };
+        let lock_wait=lock_start.elapsed().as_millis() as u64;
+        let exec=std::time::Instant::now();
+        let outcome=mcp.execute_with_archive(args.clone(),&s.cancelled,id,s.archive_dir.as_deref(),
+            |outcome|crate::lyra::tools::govern(outcome,name,id,s.archive_dir.as_deref())).await;
+        drop(mcp);
+        record_tool_metric(name,exec.elapsed().as_millis() as u64,lock_wait,&outcome,false);
+        return outcome;
     }
     let owner = s
         .archive_dir

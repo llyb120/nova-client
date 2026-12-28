@@ -126,6 +126,7 @@ impl Driver {
             },
             env: Ok(env),
             connection: None,
+            schema_history: Default::default(),
         };
         let spawn = || Connection::spawn_inner(&server, exe.parent().unwrap(), &[], true);
         let mut conn = match spawn() {

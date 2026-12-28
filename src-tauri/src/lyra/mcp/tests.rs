@@ -1523,3 +1523,218 @@ async fn auto_describe_is_isolated_to_ctf_and_validates_schema_in_one_call() {
     assert_error(&denied, "read_only_denied");
     assert_eq!(ro_fix.count("tools/call"), 0);
 }
+
+#[tokio::test]
+async fn actual_ctf_mcp_exact_calls_default_to_preflight_and_rebind_identical_notification(){
+    let fixture=Fixture::new("notification", &["lookup"]);
+    let mut session=fixture.session(false);
+    session.set_ctf_enabled(true);
+    // Same serial server/connection is shared by the scheduler's batch.
+    // No describe and no optional flag in each exact model tool call.
+    for i in 0..4 {
+        let query=format!("independent-{i}");
+        let out=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":query}})).await;
+        assert!(!out.is_error,"host preflight failed: {}",value(&out));
+        assert_eq!(out.details.as_ref().unwrap()["mcpTrace"]["callSent"],true);
+        assert_eq!(fixture.count("tools/call"),i+1);
+    }
+    assert_eq!(fixture.count("initialize"),1);assert_eq!(fixture.count("tools/list"),4);
+    let actual:Vec<_>=fixture.events().into_iter().filter(|v|v["method"]=="tools/call").map(|v|v["arguments"]["query"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(actual,(0..4).map(|i|format!("independent-{i}")).collect::<Vec<_>>());
+    let legacy=Fixture::new("normal",&[]);
+    let mut old=legacy.session(false);old.set_ctf_enabled(true);
+    assert_error(&run(&mut old,json!({"op":"call","server":"test","tool":"lookup","auto_describe":false})).await,"not_described");
+    assert_eq!(legacy.count("tools/call"),0);
+}
+
+#[tokio::test]
+async fn actual_smart_mcp_changed_definition_blocks_all_stale_siblings_until_revision_and_valid_args(){
+    let fixture=Fixture::new("shape_changed",&[]);
+    let mut session=fixture.session(false);
+    session.set_smart_discovery(true); // new non-CTF wrapper
+    assert!(!run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"old"}})).await.is_error);
+    assert_eq!(fixture.count("tools/call"),1);
+    let mut revision=String::new();
+    for _ in 0..3 {
+        let out=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"stale"}})).await;
+        assert_error(&out,"tool_changed");
+        let error=value(&out);
+        let details=&error["error"]["details"];
+        assert_eq!(details["callSent"],false);assert_eq!(details["sideEffectsPossible"],false);
+        assert_eq!(details["inputSchema"]["properties"]["query"]["type"],"integer");
+        let actual=details["schemaRevision"].as_str().unwrap();
+        if revision.is_empty(){revision=actual.to_owned();}else{assert_eq!(revision,actual);}
+        assert_eq!(fixture.count("tools/call"),1);
+    }
+    assert_eq!(fixture.count("tools/list"),2,"stale siblings reuse the rejected disclosure, not a new scan");
+    // Describe cannot accidentally authorize a stale sibling in this new
+    // revision-capable session; the model must acknowledge the actual token.
+    let preview=describe(&mut session,"lookup").await;
+    assert!(!preview.is_error);assert_eq!(value(&preview)["schemaRevision"],revision);
+    assert_error(&run(&mut session,json!({"op":"call","server":"test","tool":"lookup","schema_revision":"stale","arguments":{"query":42}})).await,"tool_changed");
+    let invalid=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","schema_revision":revision,"arguments":{"query":"still-invalid"}})).await;
+    assert_error(&invalid,"invalid_tool_arguments");assert_eq!(value(&invalid)["error"]["details"]["callSent"],false);
+    assert_eq!(fixture.count("tools/call"),1);
+    let correct=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","schema_revision":revision,"arguments":{"query":42}})).await;
+    assert!(!correct.is_error,"{}",value(&correct));assert_eq!(fixture.count("tools/call"),2);
+    let events:Vec<_>=fixture.events().into_iter().filter(|v|v["method"]=="tools/call").collect();
+    assert_eq!(events[1]["arguments"]["query"],42);
+}
+
+#[tokio::test]
+async fn mcp_all_call_paths_validate_current_schema_and_keep_local_authorization(){
+    let fixture=Fixture::new("bounded_args",&["lookup"]);
+    let mut session=fixture.session(true);
+    session.set_smart_discovery(true);
+    for malformed in [
+        json!({"op":"call","server":"test","tool":"lookup","auto_describe":null}),
+        json!({"op":"call","server":"test","tool":"lookup","auto_describe":"false"}),
+        json!({"op":"call","server":"test","tool":"lookup","schema_revision":null}),
+    ]{
+        let out=run(&mut session,malformed).await;
+        assert_error(&out,"invalid_arguments");
+        assert_eq!(value(&out)["error"]["details"]["callSent"],false);
+    }
+    assert!(fixture.events().is_empty());
+    assert!(!describe(&mut session,"lookup").await.is_error);
+    for arguments in [
+        json!({"query":777}),json!({"top_k":0}),json!({"top_k":6}),
+        json!({"label":"ABCDE"}),json!({"label":"中文测试超"}),
+    ]{
+        let bad=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":arguments})).await;
+        assert_error(&bad,"invalid_tool_arguments");assert_eq!(value(&bad)["error"]["details"]["callSent"],false);
+    }
+    assert_eq!(fixture.count("tools/call"),0);
+    let denied=run(&mut session,json!({"op":"call","server":"test","tool":"mutate"})).await;
+    assert_error(&denied,"read_only_denied");assert_eq!(value(&denied)["error"]["details"]["callSent"],false);
+    let good=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":{"top_k":5,"label":"中文测试"}})).await;
+    assert!(!good.is_error);assert_eq!(fixture.count("tools/call"),1);
+    // Old strict clients also locally preflight parameters after explicit describe.
+    let legacy=Fixture::new("normal",&[]);
+    let mut old=legacy.session(false);
+    assert!(!describe(&mut old,"lookup").await.is_error);
+    assert_error(&run(&mut old,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":9}})).await,"invalid_tool_arguments");
+    assert_eq!(legacy.count("tools/call"),0);
+}
+
+#[tokio::test]
+async fn actual_auto_mcp_mixed_numeric_bounds_keep_large_integer_order_without_rounded_send(){
+    let fixture=Fixture::new("schema_mixed_numeric",&[]);
+    let mut session=fixture.session(false);session.set_smart_discovery(true);
+    // The real Node MCP peer sends lexical .0 versus integer bounds, not
+    // already rounded JS numbers. Prove the actual schema preserved that distinction.
+    let described=describe(&mut session,"lookup").await;
+    assert!(!described.is_error,"{}",value(&described));
+    let schema=value(&described);
+    let input=&schema["inputSchema"];
+    assert!(input["properties"]["upper"]["maximum"].is_f64(),"{schema}");
+    assert_eq!(input["properties"]["minimumInt"]["minimum"].as_u64(),Some(9007199254740993));
+    for (arguments,field) in [
+        (json!({"upper":9007199254740993_u64}),"upper"),
+        (json!({"lower":-9007199254740993_i64}),"lower"),
+        (json!({"exclusive":9007199254740992_u64}),"exclusive"),
+        (json!({"minimumInt":9007199254740992.0_f64}),"minimumInt"),
+        (json!({"maximumInt":-9007199254740992.0_f64}),"maximumInt"),
+        (json!({"fractionMax":2}),"fractionMax"),
+        (json!({"fractionMin":-2}),"fractionMin"),
+        (json!({"nested":{"k":[9007199254740993_u64]}}),"nested.k[0]"),
+    ]{
+        let out=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":arguments})).await;
+        assert_error(&out,"invalid_tool_arguments");
+        let v=value(&out);assert_eq!(v["error"]["details"]["callSent"],false);
+        assert!(v["error"]["details"]["validationError"].as_str().unwrap().contains(field),"{v}");
+        assert_eq!(fixture.count("tools/call"),0,"invalid mixed bound sent a real wire call");
+    }
+    let valid=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":{
+        "upper":9007199254740992_u64,"lower":-9007199254740992_i64,"exclusive":9007199254740991_u64,
+        "minimumInt":9007199254740994.0_f64,"maximumInt":-9007199254740994.0_f64,
+        "fractionMax":1,"fractionMin":-1,"nested":{"k":[9007199254740992_u64]}
+    }})).await;
+    assert!(!valid.is_error,"{}",value(&valid));
+    assert_eq!(fixture.count("tools/call"),1);
+    assert_eq!(valid.details.as_ref().unwrap()["mcpTrace"]["callSent"],true);
+}
+
+#[tokio::test]
+async fn actual_smart_mcp_timeout_after_wire_send_is_never_replayed(){
+    let mut fixture=Fixture::new("hang",&[]);
+    fixture.config.servers.get_mut("test").unwrap().request_timeout_ms=250;
+    let mut session=fixture.session(false);session.set_ctf_enabled(true);
+    let out=run(&mut session,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"once"}})).await;
+    assert_error(&out,"timeout");
+    let parsed=value(&out); let details=&parsed["error"]["details"];
+    assert_eq!(details["callSent"],true);assert_eq!(details["automaticRetryAllowed"],false);
+    assert_eq!(fixture.count("tools/call"),1);assert_eq!(fixture.count("initialize"),1);
+    assert!(out.details.as_ref().unwrap()["mcpTrace"]["wireCallMs"].is_u64());
+}
+
+#[tokio::test]
+async fn schema_revision_is_single_scope_pending_and_never_an_ignored_hint(){
+    let fixture=Fixture::new("shape_changed",&[]);
+    let mut config=fixture.config.clone();
+    let other=config.servers["test"].clone();config.servers.insert("other".into(),other);
+    let mut a=McpSession::new(config,fixture.dir.path().to_owned(),false).unwrap();
+    a.set_smart_discovery(true);
+    assert!(!run(&mut a,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"old"}})).await.is_error);
+    let reject=run(&mut a,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"stale"}})).await;
+    assert_error(&reject,"tool_changed");
+    let parsed=value(&reject);let revision=parsed["error"]["details"]["schemaRevision"].as_str().unwrap();
+    let mut b=fixture.session(false);b.set_smart_discovery(true);
+    for (server,tool) in [("other","lookup"),("test","mutate")]{
+        let out=run(&mut a,json!({"op":"call","server":server,"tool":tool,"schema_revision":revision,"arguments":{}})).await;
+        assert_error(&out,"invalid_schema_revision");assert_eq!(value(&out)["error"]["details"]["callSent"],false);
+    }
+    let foreign=run(&mut b,json!({"op":"call","server":"test","tool":"lookup","schema_revision":revision,"arguments":{"query":11}})).await;
+    assert_error(&foreign,"invalid_schema_revision");assert_eq!(value(&foreign)["error"]["details"]["callSent"],false);
+    assert_eq!(fixture.count("tools/call"),1);
+    let accepted=run(&mut a,json!({"op":"call","server":"test","tool":"lookup","schema_revision":revision,"arguments":{"query":11}})).await;
+    assert!(!accepted.is_error,"{}",value(&accepted));assert_eq!(fixture.count("tools/call"),2);
+    for token in [revision,"unknown-token"]{
+        let consumed=run(&mut a,json!({"op":"call","server":"test","tool":"lookup","schema_revision":token,"arguments":{"query":22}})).await;
+        assert_error(&consumed,"invalid_schema_revision");assert_eq!(value(&consumed)["error"]["details"]["callSent"],false);
+    }
+    assert_eq!(fixture.count("tools/call"),2);
+    assert!(!run(&mut a,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":33}})).await.is_error);
+    assert_eq!(fixture.count("tools/call"),3);
+}
+
+#[tokio::test]
+async fn actual_auto_mcp_refuses_unverified_constraints_but_allows_supported_schema_and_annotations(){
+    for (mode,keyword) in [
+        ("schema_pattern","pattern"),("schema_oneof","oneOf"),("schema_allof","allOf"),
+        ("schema_anyof","anyOf"),("schema_not","not"),("schema_bool","boolean"),
+        ("schema_ref","$ref"),("schema_patterns","patternProperties"),("schema_tuple","items"),
+        ("schema_unknown_type","type"),
+    ]{
+        let fixture=Fixture::new(mode,&[]);
+        let mut s=fixture.session(false);s.set_smart_discovery(true);
+        let out=run(&mut s,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"unsafe"}})).await;
+        assert_error(&out,"unsupported_schema_constraints");
+        let v=value(&out);assert_eq!(v["error"]["details"]["callSent"],false);
+        assert!(v["error"]["details"]["unsupportedConstraint"].as_str().unwrap().contains(keyword),"{mode}: {v}");
+        assert_eq!(fixture.count("tools/list"),1);assert_eq!(fixture.count("tools/call"),0);
+    }
+    let disallowed=Fixture::new("schema_extra_denied",&[]);
+    let mut s=disallowed.session(false);s.set_smart_discovery(true);
+    assert_error(&run(&mut s,json!({"op":"call","server":"test","tool":"lookup","arguments":{"unexpected":1}})).await,"invalid_tool_arguments");
+    assert_eq!(disallowed.count("tools/call"),0);
+    assert!(!run(&mut s,json!({"op":"call","server":"test","tool":"lookup","arguments":{}})).await.is_error);
+    assert_eq!(disallowed.count("tools/call"),1);
+    let typed=Fixture::new("schema_extra_typed",&[]);
+    let mut s=typed.session(false);s.set_smart_discovery(true);
+    assert_error(&run(&mut s,json!({"op":"call","server":"test","tool":"lookup","arguments":{"extra":7}})).await,"invalid_tool_arguments");
+    assert_eq!(typed.count("tools/call"),0);
+    assert!(!run(&mut s,json!({"op":"call","server":"test","tool":"lookup","arguments":{"extra":"text"}})).await.is_error);
+    let annotated=Fixture::new("schema_annotations",&[]);
+    let mut s=annotated.session(false);s.set_smart_discovery(true);
+    assert!(!run(&mut s,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"valid"}})).await.is_error);
+    assert_eq!(annotated.count("tools/call"),1);
+    // Old explicit manual contract remains available; its local check is
+    // transparently partial and must never be labeled a complete proof.
+    let manual=Fixture::new("schema_pattern",&[]);
+    let mut s=manual.session(false);
+    assert!(!describe(&mut s,"lookup").await.is_error);
+    let out=run(&mut s,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"safe"}})).await;
+    assert!(!out.is_error);assert_eq!(out.details.as_ref().unwrap()["mcpTrace"]["validationMode"],"limited_manual");
+    assert_eq!(manual.count("tools/call"),1);
+}

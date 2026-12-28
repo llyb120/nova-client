@@ -179,6 +179,8 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
             let mut page = json!({"tools":names.iter().map(|name| json!({"name":name,"inputSchema":{"type":"object"}})).collect::<Vec<_>>()});
             if !second && mode != "handoff_unrelated" { page["nextCursor"] = json!("second"); }
             page
+        } else if mode=="smart_http_changed" {
+            json!({"tools":[{"name":"lookup","description":"HTTP lookup","inputSchema":{"type":"object","properties":{"query":{"type":if attempt>1{"integer"}else{"string"}}}}}]})
         } else if m["params"]["cursor"] == "second" {
             json!({"tools":[{"name":"next","inputSchema":{"type":"object"}}]})
         } else {
@@ -220,6 +222,9 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
         && mode != "tool_error"
     {
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n").await.unwrap();
+        if mode=="smart_http_notification"&&m["method"]=="tools/list"&&attempt>1 {
+            stream.write_all(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n").await.unwrap();
+        }
         if mode == "server_request" && m["method"] == "tools/list" {
             let request = b"data: {\"jsonrpc\":\"2.0\",\"id\":\"from-server\",\"method\":\"sampling/createMessage\"}\n\n";
             stream.write_all(request).await.unwrap();
@@ -851,4 +856,33 @@ fn map_probe_error_surfaces_safe_http_error_details() {
     assert!(msg.contains("os=10054"), "{msg}");
     assert!(!msg.contains("secret.example"), "{msg}");
     assert!(!msg.contains("abc"), "{msg}");
+}
+
+#[tokio::test]
+async fn smart_http_preflight_notification_change_and_flaky_call_never_replay(){
+    let mock=HttpFixture::new("smart_http_notification").await;
+    let mut session=mock.session(1500);session.set_ctf_enabled(true);
+    for _ in 0..3 {
+        let out=run(&mut session,json!({"op":"call","server":"test","tool":"lookup"})).await;
+        assert!(!out.is_error,"{}",value(&out));
+    }
+    assert_eq!(mock.count("initialize"),1);assert_eq!(mock.count("tools/list"),3);assert_eq!(mock.count("tools/call"),3);
+    let changed=HttpFixture::new("smart_http_changed").await;
+    let mut smart=changed.session(1500);smart.set_smart_discovery(true);
+    assert!(!run(&mut smart,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"old"}})).await.is_error);
+    let out=run(&mut smart,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":"old"}})).await;
+    assert_error(&out,"tool_changed");let v=value(&out);let revision=v["error"]["details"]["schemaRevision"].as_str().unwrap();
+    assert_eq!(v["error"]["details"]["callSent"],false);assert_eq!(changed.count("tools/call"),1);
+    let corrected=run(&mut smart,json!({"op":"call","server":"test","tool":"lookup","arguments":{"query":42},"schema_revision":revision})).await;
+    assert!(!corrected.is_error,"{}",value(&corrected));assert_eq!(changed.count("tools/call"),2);
+    let flaky=HttpFixture::new("list_flaky").await;
+    let mut s=flaky.session(1000);s.set_ctf_enabled(true);
+    let preflight=run(&mut s,json!({"op":"call","server":"test","tool":"lookup"})).await;
+    assert!(preflight.is_error);assert_eq!(value(&preflight)["error"]["details"]["callSent"],false);
+    assert_eq!(flaky.count("tools/call"),0);
+    let disconnected=HttpFixture::new("call_disconnect").await;
+    let mut s=disconnected.session(1000);s.set_ctf_enabled(true);
+    let uncertain=run(&mut s,json!({"op":"call","server":"test","tool":"lookup"})).await;
+    assert!(uncertain.is_error);assert_eq!(value(&uncertain)["error"]["details"]["callSent"],true);
+    assert_eq!(disconnected.count("tools/call"),1);
 }
