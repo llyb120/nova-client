@@ -13,6 +13,8 @@ on:
       - 'src/components/LyraConfigPanel.tsx'
       - 'src/lyraConfig.ts'
       - 'scripts/agy-provider-settings.ui.test.mjs'
+      - 'scripts/agy-legacy-retirement.ui.test.mjs'
+      - 'src/components/Composer.tsx'
       - 'src-tauri/src/starlink/bots.rs'
       - 'scripts/starlink-*.mjs'
       - 'scripts/responsive-mobile.test.mjs'
@@ -75,6 +77,7 @@ jobs:
       - run: node scripts/terminal-home-theme.test.mjs
       - run: node scripts/vega-handoff-ui.test.mjs
       - run: node --test scripts/agy-provider-settings.ui.test.mjs
+      - run: node --test scripts/agy-legacy-retirement.ui.test.mjs
       - run: npm run test:terminal
       - run: npm run build
       - run: npm run test:starlink-web

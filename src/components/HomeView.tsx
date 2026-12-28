@@ -41,7 +41,6 @@ import { HomeThemePicker } from "./ThemePicker";
 import { StarAtlasIntro, StarAtlasView } from "./StarAtlas";
 import { getThemeMeta, isFateTheme, isSteinsTheme, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
-import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { CodexQuotaBadge } from "./CodexQuotaBadge";
 import { isTouchDevice } from "../responsive";
@@ -287,11 +286,6 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
   // ===== 漫游：用对端（host）的模型列表，而不是本机的（本机模型对方可能没有）=====
   const roaming = () => !!roam();
   const usesPeerModels = () => roaming();
-  createEffect(() => !roaming() && terminalTargetId() === undefined && !showWorktreeDialog() && state.settings?.antigravityEnabled && agentKind() === "antigravity" ? cwd() : "", dir => {
-    if (!dir) return;
-    const timer = window.setTimeout(() => void api.warmAntigravityDraft(dir).catch(() => {}), 250);
-    return () => window.clearTimeout(timer);
-  });
   const roamPeerToken = () => roam()?.peer.token ?? null;
   const peerModels = () => {
     const t = roamPeerToken();
@@ -1144,10 +1138,6 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
                 disabled={busy()}
                 favorites
               />
-              <Show when={terminalTargetId() === undefined && !usesPeerModels() && agentKind() === "antigravity" && state.settings?.antigravityEnabled}>
-                <AntigravityAccountPicker />
-                <AntigravityQuotaBadge model={model()} />
-              </Show>
               <Show when={!usesPeerModels() && terminalPreset()?.mode === "antigravity"}>
                 <AntigravityQuotaBadge
                   model={terminalPreset()?.model?.trim() || ""}

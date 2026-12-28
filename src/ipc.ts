@@ -263,7 +263,6 @@ export const api = {
   /** Starlink：从 JSON 文本导入 Codex 账号。 */
   importCodexAccountsContent: (content: string) =>
     invoke<CodexAccountsImportResult>("import_codex_accounts_content", { content }),
-  warmAntigravityDraft: (cwd: string) => invoke<void>("warm_antigravity_draft", { cwd }),
   createThread: (
     cwd: string,
     agentKind: AgentKind,

@@ -1,5 +1,5 @@
 //! Antigravity MCP 工具桥主进程胶水层：
-//! - 早期拦截 CLI 标志 `--antigravity-mcp-bridge` 进入纯 Rust stdio sidecar 模式（绝不启动 Tauri）；
+//! 旧 AGY 聊天 ACP 的侧车入口已退休，不再从新会话启动。通用自动化 MCP 单独保留。
 //! - 主进程为每个活跃 Antigravity 会话启动独占回环 IPC（`SessionIpcServer`），
 //!   并把 `tools/call` 派发到 Nova 现有的 `polaris`、`code_map` 实现。
 
@@ -7,7 +7,7 @@
 mod polaris_delivery;
 
 use super::sidecar::{
-    build_mcp_server_spec, parse_sidecar_cli_args, run_sidecar_blocking, McpIpcRequest,
+    build_mcp_server_spec, McpIpcRequest,
     McpIpcResponse, SessionIpcServer,
 };
 use serde_json::{json, Value};
@@ -19,23 +19,6 @@ use std::sync::Arc;
 
 /// 仅用于独立的 code_map；共享工具使用 Lyra 自己的结果预算和归档。
 const MCP_TEXT_MAX_BYTES: usize = 96 * 1024;
-
-/// 若 argv 命中 `--antigravity-mcp-bridge` 则直接运行轻量 stdio MCP sidecar 并退出进程，
-/// 绝不启动 Tauri/WebView 或抢占 GUI 单实例锁。
-pub fn maybe_run_antigravity_mcp_bridge() -> bool {
-    let args: Vec<String> = std::env::args().collect();
-    let Some(parsed) = parse_sidecar_cli_args(&args) else {
-        return false;
-    };
-    let code = match parsed {
-        Ok(cfg) => run_sidecar_blocking(cfg),
-        Err(err) => {
-            eprintln!("[nova-mcp-bridge] 参数错误：{err}");
-            2
-        }
-    };
-    std::process::exit(code);
-}
 
 /// 为指定 Antigravity 会话启动每会话独占的回环 IPC 服务端，并生成对应的 ACP `mcpServers` 配置项。
 /// 返回的 `SessionIpcServer` 应保存在 `SessionBinding` 中随会话生死。

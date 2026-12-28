@@ -3,7 +3,7 @@
 
 use super::types::{
     DelegatePreset, DelegatePresetInput, DelegateStage, DelegateStageOwner, DelegateTarget,
-    DelegateTargetMode, DelegationActivity, DelegationStatus, SessionDelegateConfig,
+    DelegateRunnerKind, DelegateTargetMode, DelegationActivity, DelegationStatus, SessionDelegateConfig,
     SessionDelegateConfigInput, SessionDelegatesFile,
 };
 use std::collections::{HashMap, HashSet};
@@ -114,6 +114,9 @@ pub fn validate_and_normalize_targets(
 ) -> Result<HashMap<String, String>, String> {
     if targets.len() > MAX_TARGETS {
         return Err(format!("最多配置 {MAX_TARGETS} 个被指挥目标"));
+    }
+    if require_existing_thread_id && targets.iter().any(|t| t.runner == DelegateRunnerKind::AntigravityAcp) {
+        return Err("旧 Antigravity ACP 委派配置已停用，请重新选择新 AGY provider 或终端 CLI".into());
     }
 
     super::advisors::normalize_targets(targets)?;

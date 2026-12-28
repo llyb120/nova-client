@@ -1263,7 +1263,7 @@ impl Settings {
         settings.migrate_legacy_vega();
         // 连按两次 Alt 不是合法的全局组合键，旧配置里残留的流星快捷键直接清空。
         if settings.meteor_shortcut.trim().eq_ignore_ascii_case("Alt+Alt") { settings.meteor_shortcut.clear(); }
-        // 暂时隐藏 Antigravity ACP 对话后端，默认关闭；保留 CLI 路径、账号切换、模型探测与用量查询能力。
+        // 旧 Antigravity ACP 对话已退休；兼容旧设置始终关闭。保留终端 CLI 路径、账号切换、模型探测与配额。
         settings.antigravity_enabled = false;
         settings
     }

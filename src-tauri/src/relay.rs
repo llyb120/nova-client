@@ -119,6 +119,7 @@ fn accepted_share_mode(recall: bool, default_mode: &str) -> Option<String> {
 
 fn requested_agent_kind(agent: &str) -> Result<AgentKind, String> {
     AgentKind::from_str(agent.trim())
+        .filter(AgentKind::is_supported)
         .ok_or_else(|| "该后端不可用，请选择受支持的后端".to_string())
 }
 
@@ -573,7 +574,7 @@ impl RelayManager {
             "roaming.prompt" => self.on_roaming_prompt(&env),
             "roaming.truncate" => self.on_roaming_truncate(&env),
             "roaming.cancel" => self.on_roaming_cancel(&env),
-            "roaming.permission_response" => self.on_roaming_permission_response(&env),
+            "roaming.permission_response" => {}, // 旧 AGY ACP 回调已退休
             "roaming.config" => self.on_roaming_config(&env),
             "roaming.resync" => self.on_roaming_resync(&env),
             "roaming.recall" => self.on_roaming_recall(&env),
@@ -2082,6 +2083,7 @@ impl RelayManager {
             let Some(thread) = store.get_mut(&host_thread_id) else {
                 return;
             };
+            if thread.agent_kind.is_retired_agy_chat() { return; }
             // 当前路径仍包含目标消息时精确记录共同历史与原旁支；从 guest 的旧旁支
             // 跳回时目标可能已不在 host 当前路径，此时至少先保存当前路径再切换镜像。
             let recorded = thread
@@ -2131,6 +2133,12 @@ impl RelayManager {
         let Some(guest) = guest.filter(|guest| guest.token == env.from) else {
             return;
         };
+        let retired = self.app.state::<AppState>().store.lock().unwrap().get(&host_thread_id)
+            .is_some_and(|thread| thread.agent_kind.is_retired_agy_chat());
+        if retired {
+            self.send_roaming_error(&host_thread_id, "旧 Antigravity ACP 会话仅供查阅");
+            return;
+        }
         if guest.approved_until <= Instant::now() {
             let req_id = uuid::Uuid::new_v4().to_string();
             let (folder, agent_kind, model, mode) = {
@@ -2316,17 +2324,6 @@ impl RelayManager {
         }
     }
 
-    fn on_roaming_permission_response(&self, env: &InEnvelope) {
-        let request_key = env.data["requestKey"].as_str().unwrap_or_default().to_string();
-        let option_id = env.data["optionId"].as_str().unwrap_or_default().to_string();
-        if request_key.starts_with("agy-elicit-") {
-            let antigravity = self.app.state::<AppState>().antigravity.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = antigravity.respond_permission(&request_key, &option_id).await;
-            });
-        }
-    }
-
     fn on_roaming_config(&self, env: &InEnvelope) {
         let host_thread_id = env.data["hostThreadId"]
             .as_str()
@@ -2342,6 +2339,7 @@ impl RelayManager {
         let Some(t) = store.get_mut(&host_thread_id) else {
             return;
         };
+        if t.agent_kind.is_retired_agy_chat() { return; }
         if t.model != model {
         }
         t.model = model;
@@ -3674,8 +3672,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relay_requests_reject_unavailable_backends_without_fallback() {
-        for agent in ["claude", "codex", "codexplus", "devin", "codebuddy", "codebuddyplus", "workbuddy", "kimi", "cursor", "unsupported", "unknown-backend", "", "   "] {
+    fn agy_legacy_retirement_relay_requests_reject_unavailable_backends_without_fallback() {
+        for agent in ["antigravity", "ANTIGRAVITY", "claude", "codex", "codexplus", "devin", "codebuddy", "codebuddyplus", "workbuddy", "kimi", "cursor", "unsupported", "unknown-backend", "", "   "] {
             assert!(requested_agent_kind(agent).is_err(), "accepted {agent:?}");
         }
         assert_eq!(requested_agent_kind(" lyra ").unwrap(), AgentKind::Lyra);
