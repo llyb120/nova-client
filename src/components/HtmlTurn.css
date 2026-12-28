@@ -564,3 +564,26 @@
 
 :root[data-mobile] .html-turn :is(.ht-turn-fold, .ht-process-fold) { min-height: 40px; justify-content: center; }
 .ht-progress-label { align-self: flex-start; font-weight: 600; color: var(--canvas-text, var(--text)); }
+
+/* This is a model-authored text record, not an executed tool card. */
+.ht-printed-tool {
+  margin: 6px 0;
+  padding: 2px 6px;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-panel) 70%, transparent);
+}
+.html-turn .ht-printed-tool-toggle {
+  width: 100%;
+  min-height: 32px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 4px 2px;
+  font-size: 12px;
+}
+.ht-printed-tool-toggle small { color: var(--canvas-text-faint, var(--text-faint)); font-size: 11px; }
+.ht-printed-tool-action { margin-left: auto; color: var(--canvas-text-faint, var(--text-faint)); white-space: nowrap; }
+.ht-printed-tool-raw { max-width: 100%; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--canvas-text-dim, var(--text-dim)); font: 12px/1.55 var(--mono); margin: 2px 0 6px; padding: 6px; }

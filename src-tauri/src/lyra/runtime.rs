@@ -4,7 +4,7 @@ use crate::acp::{
 use crate::model_cache;
 use crate::threads::{
     file_uri_to_local_path, now_ms, save_attachment_to_temp, AgentKind, Item,
-    PromptImage, ToolCall,
+    PrintedToolPresentation, PromptImage, ToolCall,
 };
 use crate::{nova_data_dir, AppState};
 use serde_json::{json, Value};
@@ -998,16 +998,19 @@ impl LyraRuntime {
         };
         let existing = ids.get(&item_key).copied();
         let id = existing.unwrap_or_else(|| thread.next_item_id());
+        // Share the existing item lookup between snapshot validation and
+        // replacement, rather than rescanning the transcript on each delta.
+        let existing_index = existing.and_then(|old_id| {
+            if thread.items.last().is_some_and(|row| row.id() == old_id) {
+                thread.items.len().checked_sub(1)
+            } else { thread.items.iter().position(|row| row.id() == old_id) }
+        });
         let item = match value.get("type").and_then(Value::as_str) {
             Some("agent_message") => {
-                value
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(|text| Item::Assistant {
-                        id,
-                        text: text.into(),
-                        ts: now_ms(),
-                    })
+                value.get("text").and_then(Value::as_str).and_then(|text| {
+                    let previous = existing_index.and_then(|i| thread.items.get(i));
+                    assistant_snapshot(id, text, value, previous)
+                })
             }
             Some("reasoning") => {
                 value
@@ -1049,10 +1052,7 @@ impl LyraRuntime {
         let mut update = Some(json!({ "t": "upsert", "item": item }));
         let mut first=thread.items.len();
         if existing.is_some() {
-            let index=if thread.items.last().is_some_and(|row|row.id()==id) {
-                thread.items.len().checked_sub(1)
-            }else{thread.items.iter().position(|row|row.id()==id)};
-            if let Some(index)=index{
+            if let Some(index)=existing_index{
                 first=index;
                 let slot=&mut thread.items[index];
                 let mut item = item;
@@ -1862,7 +1862,38 @@ enum TextSnapshotChange<'a> {
 
 /// Lyra 事件流输出累计文本快照。把纯追加部分转换成前端 delta，
 /// 同文快照不重复刷新；若服务端改写了既有文本，则回退到整条 upsert。
+// A typed presentation event is NOT a new text snapshot. It must never
+// create a row, replace an expanding stream, or rewrite an existing timestamp.
+pub(crate) fn assistant_snapshot(id: u64, text: &str, value: &Value, previous: Option<&Item>) -> Option<Item> {
+    if let Some(meta) = value.get("printedTool") {
+        let Item::Assistant { id: old_id, text: old_text, ts, printed_tool } = previous? else {
+            return None;
+        };
+        if *old_id != id || old_text.as_str() != text { return None; }
+        let marker = serde_json::from_value::<PrintedToolPresentation>(meta.clone()).ok()?;
+        if !marker.matches_source(old_text) { return None; }
+        // This is an add-only presentation event. A repeat is idempotent,
+        // while a contradictory late annotation cannot replace the first one.
+        if let Some(first) = printed_tool {
+            return if first == &marker { previous.cloned() } else { None };
+        }
+        return Some(Item::Assistant { id, text: old_text.clone(), ts: *ts, printed_tool: Some(marker) });
+    }
+    if let Some(Item::Assistant { id: old_id, text: old_text, printed_tool: Some(marker), .. }) = previous {
+        if *old_id == id && old_text.as_str() == text && marker.matches_source(text) {
+            // Identical ordinary snapshots must not erase a verified marker
+            // or rewrite its original message timestamp. Real text changes
+            // below remain ordinary stream updates without a stale marker.
+            return previous.cloned();
+        }
+    }
+    Some(Item::Assistant { id, text: text.into(), ts: now_ms(), printed_tool: None })
+}
+
 fn text_snapshot_change<'a>(previous: &Item, next: &'a Item) -> TextSnapshotChange<'a> {
+    if let (Item::Assistant { printed_tool: before, .. }, Item::Assistant { printed_tool: after, .. }) = (previous, next) {
+        if before != after { return TextSnapshotChange::Replace; }
+    }
     let texts = match (previous, next) {
         (Item::Assistant { text: previous, .. }, Item::Assistant { text: next, .. })
         | (Item::Thought { text: previous, .. }, Item::Thought { text: next, .. }) => {
@@ -2323,17 +2354,20 @@ mod tests {
     #[test]
     fn lyra_text_snapshots_become_deltas_when_they_only_append() {
         let previous = Item::Assistant {
+            printed_tool: None,
             id: 1,
             text: "你好".into(),
             ts: 1,
         };
         let appended = Item::Assistant {
+            printed_tool: None,
             id: 1,
             text: "你好，世界".into(),
             ts: 2,
         };
         let unchanged = appended.clone();
         let rewritten = Item::Assistant {
+            printed_tool: None,
             id: 1,
             text: "您好，世界".into(),
             ts: 3,
@@ -2351,6 +2385,59 @@ mod tests {
             text_snapshot_change(&appended, &rewritten),
             TextSnapshotChange::Replace
         );
+    }
+
+    #[test]
+    fn host_printed_tool_metadata_upserts_only_the_exact_existing_assistant() {
+        let text = "真实 A 已核实。😀\n接下来读取 B：\n[Called tool read with {\"path\":\"b.txt\"}]\n";
+        let display = crate::threads::PrintedToolPresentation::verified_suffix(text, true).unwrap();
+        let before = Item::Assistant { id:17, ts:123456, text:text.into(), printed_tool:None };
+        let update = json!({"id":"agent_message-2","type":"agent_message","text":text,"printedTool":display});
+        let after = super::assistant_snapshot(17, text, &update, Some(&before)).unwrap();
+        let serialized = serde_json::to_value(&after).unwrap();
+        assert_eq!(serialized["id"], 17);
+        assert_eq!(serialized["text"], text);
+        assert_eq!(serialized["ts"], 123456, "display metadata is never a new timestamp");
+        assert_eq!(serialized["printedTool"], update["printedTool"]);
+        assert_eq!(text_snapshot_change(&before, &after), TextSnapshotChange::Replace);
+        let duplicate = super::assistant_snapshot(17, text, &update, Some(&after)).unwrap();
+        let identical = super::assistant_snapshot(17, text, &json!({}), Some(&after)).unwrap();
+        assert_eq!(text_snapshot_change(&after, &identical), TextSnapshotChange::Unchanged);
+        assert_eq!(serde_json::to_value(duplicate).unwrap(), serialized);
+        assert_eq!(serde_json::to_value(identical).unwrap(), serialized);
+        // New actual text evolves through the ordinary stream. It invalidates
+        // this annotation, and a late annotation for the old source is ignored.
+        let late = format!("{text}later text");
+        let changed = super::assistant_snapshot(17, &late, &json!({}), Some(&after)).unwrap();
+        assert_eq!(text_snapshot_change(&after, &changed), TextSnapshotChange::Replace);
+        let new_source = serde_json::to_value(&changed).unwrap();
+        assert_eq!(new_source["text"], late);
+        assert!(new_source.get("printedTool").is_none());
+        assert!(super::assistant_snapshot(17, text, &update, Some(&changed)).is_none());
+        assert!(super::assistant_snapshot(17, &late, &update, Some(&after)).is_none());
+        // A marker before the row exists (or carrying false identity/hash /
+        // UTF-16 range) cannot create or overwrite any canonical content.
+        let mut invalid_hash = update.clone();
+        invalid_hash["printedTool"]["sourceSha256"] = json!("0".repeat(64));
+        let mut invalid_range = update.clone();
+        invalid_range["printedTool"]["suffixStartUtf16"] = json!(1);
+        let mut invalid_length = update.clone();
+        invalid_length["printedTool"]["sourceUtf16Len"] = json!(1);
+        let mut contradictory = update.clone();
+        contradictory["printedTool"]["recoveryRequested"] = json!(false);
+        for refused in [
+            super::assistant_snapshot(17, text, &invalid_hash, Some(&before)),
+            super::assistant_snapshot(17, text, &invalid_range, Some(&before)),
+            super::assistant_snapshot(17, text, &invalid_length, Some(&before)),
+            super::assistant_snapshot(17, text, &contradictory, Some(&after)),
+            super::assistant_snapshot(18, text, &update, Some(&before)),
+            super::assistant_snapshot(17, text, &update, None),
+            super::assistant_snapshot(17, text, &json!({"printedTool":null}), Some(&before)),
+        ] {
+            assert!(refused.is_none());
+        }
+        let first_plain = super::assistant_snapshot(19, text, &json!({}), None).unwrap();
+        assert_eq!(serde_json::to_value(first_plain).unwrap()["text"], text);
     }
 
     #[test]

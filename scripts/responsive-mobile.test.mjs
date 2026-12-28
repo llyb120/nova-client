@@ -2539,7 +2539,63 @@ try {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
-  if (process.argv.includes("--resume-only")) {
+  if (process.argv.includes("--printed-tool-only")) {
+    const prefix = "实际结果 A 已核实。😀\n接下来通过终端核实 B：\n";
+    const raw = '[Called tool bash with {"command":"cat STARLINK_RAW_FIXTURE","timeout":12}]\n';
+    const text = prefix + raw;
+    const mark = {version:1,suffixStartUtf16:prefix.length,sourceUtf16Len:text.length,
+      sourceSha256:crypto.createHash("sha256").update(text).digest("hex"),recoveryRequested:true};
+    // Real Starlink transport sends the same persisted assistant item
+    // returned by the simulated host; no extra fake tool or status row.
+    demoThreadFull.items[1] = {id:2,type:"assistant",ts:0,text,printedTool:mark};
+    demoThreadFull.items[2] = {...demoThreadFull.items[2],id:4};
+    demoThreadFull.items.splice(2,0,{id:3,type:"assistant",ts:0,
+      text:'用户要求的原文示例：[Called tool read with {"path":"STARLINK_LEGACY_EXAMPLE"}]'});
+    windowTabs = hostLayout("printed-tool-display",1,[demoThreadMeta],demoThreadMeta);
+    const openWork = async () => {
+      await page.locator(".mobile-bar").waitFor({state:"attached"});
+      await page.locator(".home-composer:visible, .chat-foot .composer:visible").first().waitFor();
+      if (!await page.locator(".chat-foot .composer").isVisible()) {
+        await page.getByRole("button",{name:"搜索会话",exact:true}).click();
+        await page.locator(".session-manager-row .session-search-recent-main").first().click();
+      }
+      await page.locator(".chat-foot .composer").waitFor();
+    };
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode,{waitUntil:"commit"});
+    await openWork();
+    const checkFolded = async (width) => {
+      const row=page.locator('[data-item-id="2"]').first();
+      const card=row.locator(".ht-printed-tool");
+      await card.waitFor();
+      assert.equal(await page.locator('[data-item-id="2"]').count(),1);
+      assert.equal((await row.innerText()).includes("STARLINK_RAW_FIXTURE"),false);
+      assert.ok((await page.locator('[data-item-id="3"]').innerText()).includes("STARLINK_LEGACY_EXAMPLE"));
+      const toggle=card.getByRole("button");
+      if(process.env.TEST_OUTPUT_DIR) {
+        fs.mkdirSync(process.env.TEST_OUTPUT_DIR,{recursive:true});
+        await page.screenshot({path:path.join(process.env.TEST_OUTPUT_DIR,"starlink-printed-"+width+"-folded.png")});
+      }
+      await toggle.click();
+      assert.equal(await card.locator("pre").textContent(),raw);
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+      if(process.env.TEST_OUTPUT_DIR) {
+        fs.mkdirSync(process.env.TEST_OUTPUT_DIR,{recursive:true});
+        await page.screenshot({path:path.join(process.env.TEST_OUTPUT_DIR,"starlink-printed-"+width+".png")});
+      }
+      await toggle.click();
+      assert.equal((await row.innerText()).includes("STARLINK_RAW_FIXTURE"),false);
+    };
+    for(const width of [320,390,1280]) {
+      await page.setViewportSize({width,height:844});
+      await checkFolded(width);
+    }
+    await page.setViewportSize({width:390,height:844});
+    await page.reload({waitUntil:"commit"});
+    await openWork();
+    await checkFolded("reload");
+    assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
+    console.log("PASS actual Starlink relay mobile/desktop, optional same-row source metadata, reload and raw legacy example");
+  } else if (process.argv.includes("--resume-only")) {
     page.setDefaultTimeout(12000);
     await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
     await page.locator(".mobile-bar").waitFor();

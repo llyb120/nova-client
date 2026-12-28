@@ -1237,7 +1237,7 @@ async fn delegated_delivery_fixture(final_text: String, delegated: bool, expecte
             raw_input:Some(args.clone()),raw_output:Some(result),
         }});
     }
-    worker.items.push(Item::Assistant{id:worker.next_item_id(),ts:0,text:answer.clone()});
+    worker.items.push(Item::Assistant{ printed_tool: None,id:worker.next_item_id(),ts:0,text:answer.clone()});
     worker.push_turn(1,None,"end_turn",false);
     let report=crate::personal_bot::fixture_native_delivery_report(&worker.items,goal,delegated);
     assert_eq!(report["reason"],expected_reason,"work completion is not the same as native turn termination");
@@ -1310,10 +1310,12 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
     let mut starts = Vec::new();
     let mut ends = Vec::new();
     let mut boundaries = 0usize;
+    let mut presentation_events = Vec::new();
     let mut sink = |event| match event {
         TurnEvent::ToolStart { id, name, args } => starts.push((id, name, args)),
         TurnEvent::ToolEnd { id, outcome } => ends.push((id, outcome)),
         TurnEvent::AnswerBoundary => boundaries += 1,
+        TurnEvent::PrintedToolText { source, recovery_requested } => presentation_events.push((source, recovery_requested)),
         TurnEvent::PermissionRequest { .. } => panic!("printed text cannot request tool permission"),
         _ => {}
     };
@@ -1322,6 +1324,7 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
         let server = async {
             loop {
                 let (mut socket, body) = request(&listener).await;
+                assert!(!body.to_string().contains("\"printedTool\":"), "presentation metadata is never in model wire messages");
                 requests.push(body);
                 let n = requests.len();
                 // Every later request must retain the actual original wire
@@ -1392,6 +1395,14 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
     }).await.expect("actual native turn must settle; no waiting for absent red request");
     drop(sink);
     let count = requests.len();
+    assert!(!serde_json::to_string(s.history.items()).unwrap().contains("\"printedTool\":"));
+    let expected: Vec<_> = match case {
+        PrintedWorkCase::Resume => vec![(printed.to_owned(),true)],
+        PrintedWorkCase::Repeat => vec![(printed.to_owned(),true),(printed.to_owned(),false)],
+        _ => vec![],
+    };
+    // Check the protocol behaviour first in the match below. A genuine
+    // recovered turn must also produce only these typed display events.
     assert!(!out.cancelled && out.pending_confirmation.is_none(), "{out:?}");
     let ids: Vec<_> = starts.iter().map(|(id, _, _)| id.as_str()).collect();
     let genuine: Vec<_> = ends.iter().map(|(id, outcome)| {
@@ -1439,6 +1450,8 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
             assert_eq!(assistants.last().unwrap(), PRINTED_WORK_DONE);
         }
     }
+    assert_eq!(presentation_events, expected);
+
 }
 
 #[tokio::test]

@@ -2368,6 +2368,7 @@ impl AntigravityRuntime {
                 }
                 let id = thread.next_item_id();
                 let item = Item::Assistant {
+                    printed_tool: None,
                     id,
                     text: delta,
                     ts: now_ms(),
@@ -3256,7 +3257,7 @@ fn account_handoff_preserves_progress_without_repeating_the_live_prompt() {
     let mut thread = crate::threads::Thread::new(".".into(), AgentKind::Antigravity, None, None, None, false);
     thread.push_user("整理文档".into(), vec![]);
     assert!(history_before_prompt(&thread).is_none());
-    thread.items.push(Item::Assistant { id: 2, ts: 0, text: "已完成第一章".into() });
+    thread.items.push(Item::Assistant { printed_tool: None, id: 2, ts: 0, text: "已完成第一章".into() });
     thread.push_user("现在检查第二章".into(), vec![]);
     thread.push_system("重建连接".into(), "info");
     let history = history_before_prompt(&thread).unwrap();

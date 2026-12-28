@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -146,6 +147,18 @@ function loadItems(ids){
   }});return promise;
 }
 window.test={
+  // Presentation fixture mirrors the actual same-ID assistant upsert and
+  // serialized thread reload. It never connects to real IPC or a provider.
+  printedTool(items, running=false) {
+    const g={user:{type:'user',id:910,ts:0,text:'继续核实尚未完成的本地任务。'},body:items,
+      ...(running?{}:{turn:{type:'turn',id:919,ts:0,durationMs:1100,stopReason:'end_turn'}})};
+    replace([g],'printed-tool');
+    if(running)setSession(s=>({...s,running:true}));
+  },
+  printedUpsert(item) {
+    setSession(s=>({...s,groups:s.groups.map(g=>({...g,
+      body:g.body.map(old=>old.id===item.id?item:old)}))}));
+  },
   load(count){replace(Array.from({length:count},(_,i)=>group(i)));},
   position(){return {top:handle.scrollTop(),max:handle.maxScrollTop()};},
   scrollTop(){return handle.scrollTop();},
@@ -578,6 +591,119 @@ async function run(browser, port, report, browserPath) {
     if (selectedChecks.some(prefix => prefix.startsWith('scroll-hotpath'))) {
       await check('scroll-hotpath', () => scrollHotpath({ page, context, output, report, check, settle }));
     }
+    await check('printed-tool-presentation', async () => {
+      const prefix = '实际 A 已核实为 11。😀\n接下来还需要通过终端读取 B：\n';
+      const raw = '[Called tool bash with {"command":"cat b.txt && printf SAFE_FIXTURE_ONLY","timeout":12}]\n';
+      const text = prefix + raw;
+      const mark = {
+        version: 1, suffixStartUtf16: prefix.length, sourceUtf16Len: text.length,
+        sourceSha256: createHash('sha256').update(text).digest('hex'), recoveryRequested: true,
+      };
+      const base = {type:'assistant',id:911,ts:0,text};
+      const marked = {...base,printedTool:mark};
+      const original = JSON.stringify(marked);
+      for (const width of [390,1280]) {
+        await page.setViewportSize({width,height:800});
+        // Active streaming text is not guessed from a prefix. A completed
+        // authoritative marker arrives as an ordinary same-ID upsert.
+        const partial = {...base,text:text.slice(0,-3)};
+        await page.evaluate(item => window.test.printedTool([item],true), partial);
+        await waitText('SAFE_FIXTURE_ONLY');
+        assert.equal(await page.locator('.ht-printed-tool').count(),0,'unconfirmed stream must preserve its text');
+        await page.evaluate(item => window.test.printedUpsert(item), base);
+        await waitText('SAFE_FIXTURE_ONLY');
+        assert.equal(await page.locator('.ht-printed-tool').count(),0,'old text with no marker must stay raw');
+        await page.evaluate(item => window.test.printedUpsert(item), marked);
+        await waitText('实际 A 已核实为 11');
+        await settle();
+        const row=page.locator('[data-item-id="911"]');
+        const card=row.locator('.ht-printed-tool');
+        assert.equal(await card.count(),1,'only a host-authenticated completed record folds');
+        assert.equal(await row.count(),1,'same assistant row, no extra message');
+        assert.equal((await row.innerText()).includes('SAFE_FIXTURE_ONLY'),false,'raw protocol stays folded by default');
+        assert.match(await card.innerText(), /未执行/);
+        const toggle=card.getByRole('button');
+        assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+        await screenshot('printed-tool-'+width+'-folded');
+        await toggle.click();
+        assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+        assert.equal(await card.locator('pre').textContent(),raw,'expand retains exact original suffix including whitespace');
+        await screenshot('printed-tool-'+width+'-expanded');
+        assert.ok(await row.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'mobile/desktop record must not overflow');
+        await toggle.click();
+        assert.equal((await row.innerText()).includes('SAFE_FIXTURE_ONLY'),false);
+
+        // Persisted metadata roundtrips as part of the same assistant row.
+        await page.evaluate(item => window.test.printedTool([JSON.parse(item)]),original);
+        await waitText('实际 A 已核实为 11');
+        await settle();
+        assert.equal(await page.locator('.ht-printed-tool').count(),1,'reload retains typed metadata');
+        assert.equal((await page.locator('[data-item-id="911"]').innerText()).includes('SAFE_FIXTURE_ONLY'),false);
+        await page.evaluate(() => window.test.search(911,'SAFE_FIXTURE_ONLY'));
+        await waitText('SAFE_FIXTURE_ONLY');
+        assert.equal(await page.locator('[data-item-id="911"] .ht-printed-tool-toggle').getAttribute('aria-expanded'),'true');
+
+        // A genuine tool card remains an independent actual tool display.
+        const tool = {type:'tool',id:912,ts:0,kind:'execute',title:'Lyra / bash',toolCallId:'real-fixture-tool',
+          status:'completed',locations:[],content:[{type:'content',content:{type:'text',text:'ACTUAL_TOOL_RESULT_FIXTURE'}}]};
+        await page.evaluate(({item,tool})=>{window.test.printedTool([item,tool],true);}, {item:marked,tool});
+        await waitText('实际 A 已核实为 11');
+        const actual = page.locator('[data-item-id="912"]');
+        await page.locator('.ht-process-fold').click();
+        await actual.waitFor();
+        assert.equal(await actual.getAttribute('data-status'),'completed');
+        await actual.locator('.ht-tool-line').click();
+        await waitText('ACTUAL_TOOL_RESULT_FIXTURE');
+        assert.equal(await page.locator('.ht-printed-tool').count(),1);
+
+        // Deferred history does not fold an empty or incomplete view. The
+        // real full item arriving for the same ID restores its annotation.
+        await page.evaluate(item=>window.test.printedTool([item]), {...marked,text:'',deferred:true});
+        await page.locator('[data-history-loading]').waitFor();
+        assert.equal(await page.locator('.ht-printed-tool').count(),0);
+        await page.evaluate(item=>{window.test.printedUpsert(item);window.test.noopLoads();}, marked);
+        await waitText('实际 A 已核实为 11');
+        assert.equal(await page.locator('.ht-printed-tool').count(),1);
+
+        // No raw suppression or fabricated tool card on absent/stale/unknown
+        // metadata. Real examples, quotes and later text remain untouched.
+        for (const invalid of [
+          base,
+          {...marked,printedTool:{...mark,sourceSha256:'0'.repeat(64)}},
+          {...marked,text:text+'后续真实文字'},
+          {...marked,printedTool:{...mark,version:99}},
+          {...base,text:'~~~text\n'+raw+'~~~'},
+          {...base,text:'> '+raw},
+        ]) {
+          await page.evaluate(item=>window.test.printedTool([item]),invalid);
+          await waitText('SAFE_FIXTURE_ONLY');
+          assert.equal(await page.locator('.ht-printed-tool').count(),0);
+          assert.equal(await page.locator('[data-item-id="911"]').count(),1);
+        }
+      }
+      await page.setViewportSize({width:1280,height:800});
+    });
+    await check('printed-tool-legacy-compat', async () => {
+      // Run this explicit compatibility check with --revision pointing at
+      // the previous UI. The old renderer ignores the unknown field, keeps
+      // its original single assistant and displays the complete raw source.
+      const prefix='旧客户端原文\n接下来读取 B：\n';
+      const raw='[Called tool read with {"path":"LEGACY_COMPAT_RAW"}]\n';
+      const text=prefix+raw;
+      const item={type:'assistant',id:911,ts:0,text,printedTool:{version:1,suffixStartUtf16:prefix.length,
+        sourceUtf16Len:text.length,sourceSha256:createHash('sha256').update(text).digest('hex'),recoveryRequested:true}};
+      if (!revision) return; // This scenario tests the explicit old archive only.
+      for (const width of [390,1280]) {
+        await page.setViewportSize({width,height:800});
+        await page.evaluate(item=>window.test.printedTool([item]),item);
+        await waitText('LEGACY_COMPAT_RAW');
+        assert.equal(await page.locator('[data-item-id="911"]').count(),1);
+        assert.equal(await page.locator('.ht-printed-tool').count(),0);
+        assert.ok((await page.locator('[data-item-id="911"]').innerText()).includes('LEGACY_COMPAT_RAW'));
+        await screenshot('printed-tool-legacy-'+width);
+      }
+      await page.setViewportSize({width:1280,height:800});
+    });
     await check('streaming-tool-preview', async () => {
       // The first trim starts between the two halves of this emoji.
       const text = 'a'.repeat(511) + '😀' + 'b'.repeat(1023);

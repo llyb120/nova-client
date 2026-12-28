@@ -6,6 +6,7 @@ import { backgroundDeliveryNotice, processLiveLines, processSegments, processSum
 import type { ProcessSegment } from "../processDisplay";
 import { isMobileViewport } from "../responsive";
 import { promptDisplayOf } from "../promptDisplay";
+import { printedToolProjection } from "../printedToolPresentation";
 import { editUserMessage, isExpanded, state, toggleExpanded } from "../store";
 import type { Item, ToolContent, ToolItem, UserItem } from "../types";
 import { displayToolTitle, stripAnsi, toolDisplayText } from "../utils";
@@ -388,11 +389,30 @@ function systemNoticeKind(item: Item, text: string): "quota" | "notice" | undefi
 function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenThought?: boolean }) {
   const text = () => "text" in props.item ? props.item.text : "";
   const noticeKind = () => systemNoticeKind(props.item, text());
+  const printed = createMemo(() => printedToolProjection(props.item));
+  const printedKey = () => `printed-tool-${props.item.id}`;
+  const printedOpen = () => isExpanded(printedKey(), false, props.threadId);
   const thoughtKey = () => `thought-${props.item.id}`;
   const thoughtOpen = () => isExpanded(thoughtKey(), !!props.autoOpenThought && props.active, props.threadId);
   return <Switch>
     <Match when={props.item.type === "assistant" && !!text().trim() && text().trim() !== "None"}>
-      <div class={["ht-assistant", { "ht-large-markdown": text().length > 32_768 }]} data-item-id={props.item.id}><Markdown text={text()} markFiles live={props.active} virtual /></div>
+      <div class={["ht-assistant", { "ht-large-markdown": text().length > 32_768 }]} data-item-id={props.item.id}>
+        <Show when={printed()} fallback={<Markdown text={text()} markFiles live={props.active} virtual />}>
+          {projection => <>
+            <Markdown text={projection().prefix} markFiles live={false} virtual />
+            <div class="ht-printed-tool">
+              <button type="button" class="ht-fold ht-printed-tool-toggle" aria-expanded={printedOpen() ? "true" : "false"}
+                onClick={() => { props.onBrowseDetail?.(); toggleExpanded(printedKey(), !printedOpen(), props.threadId); }}>
+                <IconChevron size={12} open={printedOpen()} />
+                <span>模型生成的调用文字 · 未执行</span>
+                <Show when={projection().recoveryRequested}><small>已请求恢复</small></Show>
+                <span class="ht-printed-tool-action">{printedOpen() ? "收起原文" : "查看原文"}</span>
+              </button>
+              <Show when={printedOpen()}><pre class="ht-printed-tool-raw">{projection().raw}</pre></Show>
+            </div>
+          </>}
+        </Show>
+      </div>
     </Match>
     <Match when={props.item.type === "thought" && !!text().trim() && text().trim() !== "None"}>
       <div class="ht-thought" data-item-id={props.item.id}>

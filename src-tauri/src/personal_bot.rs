@@ -89,7 +89,8 @@ fn brain_turn(items: &[Item], after: u64, expected: &str, running: bool) -> Valu
                 rows.push(json!(item));
                 break;
             }
-            Item::Assistant { .. } | Item::System { .. } => rows.push(json!(item)),
+            Item::Assistant { id, text, ts, .. } => rows.push(json!({"type":"assistant","id":id,"text":text,"ts":ts})),
+            Item::System { .. } => rows.push(json!(item)),
             Item::Tool { id, call, .. } => {
                 let mut row = json!({
                     "type": "tool", "id": id, "kind": call.kind, "title": call.title,
@@ -1444,7 +1445,7 @@ mod tests {
             let t=store.get_mut(&id).unwrap();
             let add = |t: &mut Thread, prompt: &str, answer: &str| {
                 let user=t.push_user(prompt.into(), vec![]);
-                t.items.push(Item::Assistant { id:user.id()+1, ts:0, text:answer.into() });
+                t.items.push(Item::Assistant { printed_tool: None, id:user.id()+1, ts:0, text:answer.into() });
                 t.push_turn(1, None, "end_turn", false).id()
             };
             after=add(t,"unrelated manual input","unrelated manual answer");
@@ -1548,6 +1549,7 @@ mod tests {
             text: "private reasoning".into(),
         });
         thread.items.push(Item::Assistant {
+            printed_tool: None,
             id: 3,
             ts: 0,
             text: "result".into(),
@@ -1596,6 +1598,7 @@ mod tests {
         // Prior completed turn (ids 1..=3)
         thread.push_user("你是助手...\n【用户消息】\n第一轮问好".into(), vec![]);
         thread.items.push(Item::Assistant {
+            printed_tool: None,
             id: thread.next_item_id(),
             ts: 0,
             text: "你好！".into(),

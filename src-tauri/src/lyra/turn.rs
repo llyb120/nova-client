@@ -38,6 +38,9 @@ pub enum TurnEvent {
     MessageStart { model: String, effort_only: bool },
     ExecutorModel(String),
     TextDelta(String),
+    /// Presentation-only annotation of a verified printed protocol record.
+    /// Never recorded as a canonical tool invocation or model message.
+    PrintedToolText { source: String, recovery_requested: bool },
     ThinkingDelta(String),
     ToolStart { id: String, name: String, args: Value },
     /// 本轮同时调度的工具，仅供展示。
@@ -2242,11 +2245,17 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     if !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty() {
                         match decision {
                             printed_work::Decision::Correct => {
+                                if let Some(source) = printed_work.presentation_text(s, true) {
+                                    on_event(TurnEvent::PrintedToolText { source, recovery_requested: true });
+                                }
                                 printed_work.start_correction();
                                 s.history.record(user_message(printed_work::HINT, &[]));
                                 continue;
                             }
                             printed_work::Decision::Incomplete => {
+                                if let Some(source) = printed_work.presentation_text(s, false) {
+                                    on_event(TurnEvent::PrintedToolText { source, recovery_requested: false });
+                                }
                                 crate::lyra::provider::reset_response_state(&s.session_id);
                                 return TurnOutcome { error: Some(printed_work::INCOMPLETE.into()), ..Default::default() };
                             }

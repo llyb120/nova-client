@@ -934,8 +934,8 @@ pub fn restore_checkpoint(
         if let Some(current_id) = current_head {
             let current_checkpoint = timeline.checkpoints.iter().find(|cp| cp.id == current_id);
             current_checkpoint.map_or(true, |cp| {
-                serde_json::to_value(&cp.thread_snapshot.items).ok()
-                    != serde_json::to_value(&current_thread.items).ok()
+                checkpoint_comparison_items(&cp.thread_snapshot.items)
+                    != checkpoint_comparison_items(&current_thread.items)
                     || cp.thread_snapshot.plan != current_thread.plan
                     || (restore_files
                         && cp.workspace_captured
@@ -1797,6 +1797,7 @@ mod tests {
         );
         thread.push_user("实现登录功能".into(), Vec::new());
         thread.items.push(Item::Assistant {
+            printed_tool: None,
             id: thread.next_item_id(),
             text: "已实现登录".into(),
             ts: now_ms(),
@@ -1831,4 +1832,33 @@ mod tests {
         assert_eq!(again.digest_path, digest.digest_path);
         let _ = fs::remove_dir_all(root);
     }
+}
+
+/// A presentation annotation is not new conversation work. Preserve the old
+/// time-machine comparison semantics for all actual message/tool fields.
+fn checkpoint_comparison_items(items: &[Item]) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(items).ok()?;
+    for row in value.as_array_mut()? {
+        if row["type"] == "assistant" {
+            row.as_object_mut()?.remove("printedTool");
+        }
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+#[test]
+fn printed_tool_view_annotation_is_not_a_new_time_machine_change() {
+    let text = "真实结果。\n还需要读取：\n[Called tool read with {\"path\":\"b.txt\"}]\n";
+    let plain = Item::Assistant { id:1, ts:123456, text:text.into(), printed_tool:None };
+    let marker = crate::threads::PrintedToolPresentation::verified_suffix(text,true).unwrap();
+    let update = serde_json::json!({"printedTool":marker});
+    // Exercise the actual runtime annotation path; manually manufacturing a
+    // matching timestamp would hide an accidental metadata-triggered checkpoint.
+    let view = crate::lyra::runtime::assistant_snapshot(1,text,&update,Some(&plain)).unwrap();
+    assert_eq!(serde_json::to_value(&view).unwrap()["ts"],123456);
+    assert_eq!(checkpoint_comparison_items(&[plain.clone()]),checkpoint_comparison_items(&[view.clone()]));
+    let changed = crate::lyra::runtime::assistant_snapshot(1,"真实正文变化",&serde_json::json!({}),Some(&view)).unwrap();
+    assert_ne!(checkpoint_comparison_items(&[plain]),checkpoint_comparison_items(&[changed.clone()]));
+    assert!(crate::lyra::runtime::assistant_snapshot(1,text,&update,Some(&changed)).is_none());
 }
