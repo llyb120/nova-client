@@ -31,6 +31,7 @@ pub(crate) mod polaris_agent;
 pub(crate) mod presets;
 pub(crate) mod prompt;
 pub(crate) mod provider;
+pub(crate) mod raw_provider;
 mod read;
 pub(crate) mod rollout;
 pub(crate) mod route;

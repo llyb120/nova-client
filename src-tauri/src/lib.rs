@@ -4295,6 +4295,26 @@ fn ensure_agy_provider_settings(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Local, explicit diagnostic lookup. It is not part of ordinary chat/export
+/// and accepts a thread identity instead of an arbitrary filesystem path.
+#[tauri::command]
+async fn nova_recent_provider_responses(
+    webview: tauri::Webview, state: State<'_, AppState>, thread_id:String, request_id:Option<String>,
+) -> Result<Value,String>{
+    workspace_terminal::require_main(&webview)?;
+    let session=state.store.lock().map_err(|_|"Session unavailable")?.get(&thread_id)
+        .and_then(|t|t.acp_session_id.clone()).filter(|id|crate::valid_lyra_session_id(id))
+        .ok_or("Session unavailable")?;
+    let root=state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        match request_id {
+            Some(request)=>lyra::raw_provider::read_exact(&root,&session,&request),
+            None=>lyra::raw_provider::list_exact(&root,&session),
+        }
+    }).await.map_err(|_|"Recent provider responses unavailable")?
+}
+
 #[tauri::command]
 fn nova_agy_provider_accounts(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
     ensure_agy_provider_settings(&state)?;
@@ -5873,6 +5893,7 @@ pub fn run() {
             // Lyra 进程内运行时：会话/技能/配置目录锚定到当前 profile 的数据根
             // （debug 构建不回退到 release 的 ~/.nova）。
             lyra::set_nova_root(dir.clone());
+            lyra::raw_provider::start(&dir);
             let automation_mcp = automation_mcp::AutomationMcpManager::new(app.handle().clone(), dir.clone());
             if settings.automation_mcp_enabled && settings.automation_mcp_token.trim().is_empty() {
                 settings.automation_mcp_token = uuid::Uuid::new_v4().to_string();
@@ -6194,6 +6215,7 @@ pub fn run() {
             load_threads,
             get_thread,
             session_diagnostics::export_thread_diagnostics,
+            nova_recent_provider_responses,
             get_thread_view,
             get_thread_history_page,
             get_thread_history_at,
