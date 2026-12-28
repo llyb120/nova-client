@@ -4,6 +4,13 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [develop, master]
+    # Never-merge diagnostic branch only: skip the redundant full platform
+    # matrix when every changed path belongs to this dedicated diagnosis.
+    # Any other changed source path still triggers ordinary CI.
+    paths-ignore:
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/diagnose-advisor-stack-160.yml'
+      - 'diagnostics/advisor-stack-160/**'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

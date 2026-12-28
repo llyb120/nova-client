@@ -1,0 +1,119 @@
+name: Nova advisor stack diagnostic (never merge)
+
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - '.github/workflows/diagnose-advisor-stack-160.yml'
+      - 'diagnostics/advisor-stack-160/**'
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-lock:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/nova-advisor-stack-diagnostic-20261228'
+    name: Windows shared locked dependency resolution (no build)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout diagnostic source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - name: Checkout exact base for manifest comparison
+        uses: actions/checkout@v4
+        with:
+          ref: f674925841d2c947dbe8794389715a6a1ed806dc
+          path: resolver-base
+          persist-credentials: false
+      - name: Checkout exact planner head for one dependency resolution
+        uses: actions/checkout@v4
+        with:
+          ref: 278695371f14ae06a00dc79bb03209733ebe2cc8
+          path: resolver-current
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pin the reported compiler, without launching a build
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=1.101.0" >> $env:GITHUB_ENV
+      - name: Compare actual manifests and resolve shared Cargo.lock once
+        shell: pwsh
+        run: |
+          python diagnostic/diagnostics/advisor-stack-160/run.py --resolve-lock --source resolver-current --base-source resolver-base --out lock-evidence
+      - name: Retain dependency resolution evidence and exact shared lock
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: advisor-stack-resolved-lock
+          path: lock-evidence
+          if-no-files-found: error
+
+  windows-stack:
+    needs: resolve-lock
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/nova-advisor-stack-diagnostic-20261228'
+    name: Windows stack / ${{ matrix.arm }}
+    runs-on: windows-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: base
+            source: f674925841d2c947dbe8794389715a6a1ed806dc
+          - arm: current
+            source: 278695371f14ae06a00dc79bb03209733ebe2cc8
+          - arm: boxed
+            source: 278695371f14ae06a00dc79bb03209733ebe2cc8
+    steps:
+      - name: Checkout diagnostic source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - name: Checkout exact public test source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.source }}
+          path: tested
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pin the compiler used by both reported Windows failures
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=1.101.0" >> $env:GITHUB_ENV
+      - name: Install locked frontend dependencies in the disposable checkout
+        working-directory: tested
+        shell: pwsh
+        run: npm ci --no-audit --no-fund
+      - name: Download the one actual resolved dependency set
+        uses: actions/download-artifact@v4
+        with:
+          name: advisor-stack-resolved-lock
+          path: resolved-lock
+      - name: Real isolated fixture, original full lyra gate, and separate size probes
+        shell: pwsh
+        run: |
+          python diagnostic/diagnostics/advisor-stack-160/run.py --arm "${{ matrix.arm }}" --source tested --lock-dir resolved-lock --out stack-evidence
+      - name: Retain exact probe and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: advisor-stack-${{ matrix.arm }}
+          path: stack-evidence
+          if-no-files-found: error
