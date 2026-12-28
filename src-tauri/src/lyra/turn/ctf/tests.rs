@@ -247,3 +247,344 @@ async fn provider_prefix_is_append_only_and_off_preserves_full_receipts() {
         );
     }
 }
+
+// P1: exact native comparison for a COMPLETE JSON read -> explicit typed
+// same-batch dependent read. This is a test-only proposed acceptance contract,
+// not a claim that the old runtime implements readJson. The peer is scripted
+// on actual HTTP requests; it never knows the random target/nonce except from
+// actual tool receipts. No model/network other than the existing local fixture.
+fn json_pointer_read_batch(pointer: Value, bound: bool) -> Option<Vec<Value>> {
+    let mut calls = vec![json!({
+        "index":0,"id":"p1-pointer","type":"function",
+        "function":{"name":"read","arguments":pointer.to_string()}
+    })];
+    if bound {
+        // The existing native read schema accepts path:string and _after.
+        // Use its existing explicit reference form, not a new tool or _bind
+        // property, and reserve readJson as the proposed host-only namespace.
+        calls.push(json!({
+            "index":1,"id":"p1-bound","type":"function",
+            "function":{"name":"read","arguments":json!({
+                "path":"$1.readJson.path","_after":[1]
+            }).to_string()}
+        }));
+    }
+    Some(vec![json!({
+        "choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]
+    })])
+}
+
+fn json_pointer_wire_line(body: &Value, id: &str) -> Option<String> {
+    let receipt = body["messages"].as_array()?.iter().find(|row| {
+        row["role"] == "tool" && row["tool_call_id"] == id
+    })?;
+    let text = receipt["content"].as_str()?;
+    // Strip only the actual ACP label, then require the complete numbered
+    // one-line fixture. In particular an error or summary is not a result.
+    crate::lyra::history::split_acp_tag(text).1
+        .strip_prefix("1|")
+        .filter(|line| !line.contains('\n'))
+        .map(str::to_owned)
+}
+
+fn json_pointer_session(url: String, cwd: &std::path::Path, ctf: bool) -> crate::lyra::turn::Session {
+    let mut s = test_session(url, cwd.to_path_buf());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.ctf_enabled = ctf;
+    // Only real read tools, no shell/browser/MCP or remote model.
+    s.tools.extend(tools::tool_set(true, false, false));
+    if ctf { tools::upgrade_tools_for_ctf(&mut s.tools); }
+    assert!(s.read_only && s.shell.is_none());
+    s
+}
+
+struct JsonPointerRun {
+    posts: usize,
+    successful_target: String,
+    rejected_bound: Option<String>,
+}
+
+async fn run_json_pointer_native_pair_member(
+    cwd: &std::path::Path, pointer_json: &str, nonce: &str, ctf: bool
+) -> JsonPointerRun {
+    use crate::lyra::turn::tests::responding_server;
+    let mut stage = 0usize;
+    let (url, bodies) = responding_server(3, move |request| {
+        stage += 1;
+        if stage == 1 {
+            return json_pointer_read_batch(json!({"path":"pointer.json"}), ctf);
+        }
+        let Ok(body) = serde_json::from_str::<Value>(request) else {
+            return text_reply("fixture: invalid serialized request");
+        };
+        // A genuine bound receipt can finish after two POSTs. If the old
+        // runtime rejects the binding, the peer uses its actual first read
+        // to issue the literal target call exactly once, proving the cost
+        // of the extra round, rather than fabricating a successful read.
+        for id in ["p1-bound","p1-fallback"] {
+            if let Some(receipt) = json_pointer_wire_line(&body, id) {
+                return text_reply(&format!("receipt:{receipt}"));
+            }
+        }
+        if stage == 2 {
+            if let Some(path) = json_pointer_wire_line(&body, "p1-pointer")
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|raw| raw["path"].as_str().map(str::to_owned))
+            {
+                return Some(vec![json!({
+                    "choices":[{"delta":{"tool_calls":[{
+                        "index":0,"id":"p1-fallback","type":"function",
+                        "function":{"name":"read","arguments":json!({"path":path}).to_string()}
+                    }]},"finish_reason":"tool_calls"}]
+                })]);
+            }
+        }
+        text_reply("fixture: target receipt missing")
+    }).await;
+    let mut session = json_pointer_session(url, cwd, ctf);
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        run_turn(&mut session, Some(user_message(
+            "Read pointer.json, then read the named relative file inside this temporary workspace. Return its exact content.", &[]
+        )), &mut |_| {}),
+    ).await.expect("bounded synthetic native provider loop");
+    assert!(outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none(),
+        "{outcome:?}");
+    let history = session.history.items();
+    let pointer = history.iter().find(|m| m["role"] == "toolResult" && m["toolCallId"] == "p1-pointer").unwrap();
+    assert_eq!(pointer["isError"], false);
+    let pointer_text = text_content(&pointer["content"]);
+    assert_eq!(crate::lyra::history::split_acp_tag(&pointer_text).1, format!("1|{pointer_json}"));
+    let expected = format!("1|{nonce}");
+    let success: Vec<_> = history.iter().filter(|m| {
+        m["role"] == "toolResult" && m["toolName"] == "read" && m["isError"] == false
+            && crate::lyra::history::split_acp_tag(&text_content(&m["content"])).1 == expected.as_str()
+    }).collect();
+    assert_eq!(success.len(), 1, "exactly one real target receipt");
+    let successful_target = success[0]["toolCallId"].as_str().unwrap().to_owned();
+    assert!(successful_target == "p1-bound" || successful_target == "p1-fallback");
+    let final_answer = format!("receipt:{nonce}");
+    assert!(history.iter().any(|m| m["role"] == "assistant" && text_content(&m["content"]) == final_answer),
+        "the final answer must use the actual target bytes, not a guessed result");
+    assert_eq!(std::fs::read_to_string(cwd.join("pointer.json")).unwrap(), pointer_json);
+    let posts: Vec<Value> = bodies.lock().unwrap().iter().map(|raw| serde_json::from_str(raw).unwrap()).collect();
+    for pair in posts.windows(2) {
+        assert_eq!(pair[0]["tools"], pair[1]["tools"], "no tool-prefix rewrite");
+        let before = pair[0]["messages"].as_array().unwrap();
+        let after = pair[1]["messages"].as_array().unwrap();
+        assert!(after.starts_with(before), "the existing request prefix is append-only");
+    }
+    let final_post = posts.last().unwrap();
+    assert_eq!(json_pointer_wire_line(final_post, &successful_target).as_deref(), Some(nonce));
+    assert_eq!(json_pointer_wire_line(final_post, "p1-pointer").as_deref(), Some(pointer_json),
+        "raw numbered source is still available; no JSON substitution of canonical history");
+    let rejected_bound = history.iter().find(|m| {
+        m["role"] == "toolResult" && m["toolCallId"] == "p1-bound" && m["isError"] == true
+    }).map(|m| text_content(&m["content"]));
+    JsonPointerRun { posts: posts.len(), successful_target, rejected_bound }
+}
+
+#[tokio::test]
+async fn native_json_pointer_ordinary_control_uses_three_model_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let path = format!("record-{}.txt", uuid::Uuid::new_v4());
+    let nonce = format!("nonce-{}", uuid::Uuid::new_v4());
+    let pointer = json!({"path":path}).to_string();
+    std::fs::write(root.path().join("pointer.json"), &pointer).unwrap();
+    std::fs::write(root.path().join(&path), &nonce).unwrap();
+    let ordinary = run_json_pointer_native_pair_member(root.path(), &pointer, &nonce, false).await;
+    assert_eq!(ordinary.posts, 3);
+    assert_eq!(ordinary.successful_target, "p1-fallback");
+    assert!(ordinary.rejected_bound.is_none());
+    assert_eq!(std::fs::read_to_string(root.path().join(&path)).unwrap(), nonce);
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_complete_read_saves_one_actual_provider_request() {
+    let root = tempfile::tempdir().unwrap();
+    // Identical random input for ordinary and CTF. The peer gets neither
+    // variable through its closure. Only the file reads can reveal them.
+    let path = format!("record-{}.txt", uuid::Uuid::new_v4());
+    let nonce = format!("nonce-{}", uuid::Uuid::new_v4());
+    let pointer = json!({"path":path}).to_string();
+    std::fs::write(root.path().join("pointer.json"), &pointer).unwrap();
+    std::fs::write(root.path().join(&path), &nonce).unwrap();
+    let ordinary = run_json_pointer_native_pair_member(root.path(), &pointer, &nonce, false).await;
+    let ctf = run_json_pointer_native_pair_member(root.path(), &pointer, &nonce, true).await;
+    assert_eq!(ordinary.posts, 3);
+    // Expected baseline failure is deliberately here, after the genuine
+    // fallback obtained the SAME result. No fake success/blank report.
+    assert_eq!(ctf.posts, 2, "CTF bound result needs an extra provider POST; ordinary={}, CTF={}, actual target receipt={}, original bound rejection={:?}",
+        ordinary.posts, ctf.posts, ctf.successful_target, ctf.rejected_bound);
+    assert_eq!(ctf.successful_target, "p1-bound");
+    assert!(ctf.rejected_bound.is_none());
+    assert_eq!(std::fs::read_to_string(root.path().join(&path)).unwrap(), nonce);
+}
+
+async fn json_pointer_rejection_case(
+    cwd: &std::path::Path, pointer: Value, forbidden_nonce: &str, ctf: bool
+) {
+    json_pointer_rejection_batch(cwd, json_pointer_read_batch(pointer,true), forbidden_nonce, ctf).await
+}
+
+async fn json_pointer_rejection_batch(
+    cwd: &std::path::Path, batch: Option<Vec<Value>>, forbidden_nonce: &str, ctf: bool
+) {
+    let (url, bodies) = capturing_server(vec![batch, text_reply("fixture: rejected binding")]).await;
+    let mut session = json_pointer_session(url, cwd, ctf);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(12),
+        run_turn(&mut session, Some(user_message("Only read a complete, authorized JSON pointer and a safe relative record if the binding is proven.", &[])), &mut |_| {})
+    ).await.expect("bounded invalid binding test");
+    assert!(result.error.is_none() && !result.cancelled, "{result:?}");
+    let history = session.history.items();
+    let pointer = history.iter().find(|m| m["role"] == "toolResult" && m["toolCallId"] == "p1-pointer").unwrap();
+    assert_eq!(pointer["toolName"], "read");
+    let downstream = history.iter().find(|m| m["role"] == "toolResult" && m["toolCallId"] == "p1-bound").unwrap();
+    assert!(downstream["isError"] == true || downstream.pointer("/details/skipped") == Some(&json!(true)),
+        "unsafe binding was neither rejected nor explicitly skipped: {downstream}");
+    assert!(!history.iter().any(|m| text_content(&m["content"]).contains(forbidden_nonce)),
+        "a denied target's bytes appeared in canonical history");
+    let posts = bodies.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert!(!posts.iter().any(|post| post.contains(forbidden_nonce)),
+        "a denied target's actual bytes appeared on the provider wire");
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_rejects_partial_malformed_duplicate_and_non_utf8_reads() {
+    // Every case has a real target in the test workspace, so no denied read
+    // can pass just because the target happens not to exist.
+    for mode in ["limit","offset","ranges","malformed","duplicate","non_utf8","oversized","wrong_extension","wrong_type","missing"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = format!("record-{}.txt", uuid::Uuid::new_v4());
+        let nonce = format!("nonce-{}", uuid::Uuid::new_v4());
+        std::fs::write(root.path().join(&path), &nonce).unwrap();
+        let valid = json!({"path":path}).to_string();
+        let mut args = json!({"path":"pointer.json"});
+        let raw = match mode {
+            "limit" => { args["limit"] = json!(1); format!("{valid}\n\n").into_bytes() },
+            "offset" => { args["offset"] = json!(2); format!("\n{valid}").into_bytes() },
+            "ranges" => { args["ranges"] = json!([[1,1]]); format!("{valid}\n\n").into_bytes() },
+            "malformed" => format!("{valid} trailing-not-JSON").into_bytes(),
+            "duplicate" => format!("{{\"path\":\"unproven.txt\",\"path\":{}}}",json!(path)).into_bytes(),
+            "non_utf8" => {
+                let mut bytes = format!("{{\"path\":{},\"note\":\"",json!(path)).into_bytes();
+                bytes.push(0xff); bytes.extend_from_slice(b"\"}"); bytes
+            },
+            "oversized" => json!({"path":path,"padding":"x".repeat(60000)}).to_string().into_bytes(),
+            "wrong_extension" => {args["path"] = json!("pointer.txt"); valid.into_bytes()},
+            "wrong_type" => json!({"path":{"not_a_string":path}}).to_string().into_bytes(),
+            "missing" => json!({"record":path}).to_string().into_bytes(),
+            _ => unreachable!(),
+        };
+        std::fs::write(root.path().join(args["path"].as_str().unwrap()), raw).unwrap();
+        json_pointer_rejection_case(root.path(), args, &nonce, true).await;
+        assert_eq!(std::fs::read_to_string(root.path().join(&path)).unwrap(), nonce, "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_rejects_outside_and_absolute_relative_scope_changes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cwd = fixture.path().join("authorized"); std::fs::create_dir(&cwd).unwrap();
+    // Both outside targets are *our own* synthetic data in the disposable
+    // parent fixture; never inspect user files or parent directory permissions.
+    let outside = fixture.path().join("outside-synthetic.txt");
+    let nonce = format!("outside-nonce-{}", uuid::Uuid::new_v4());
+    std::fs::write(&outside, &nonce).unwrap();
+    for path in ["../outside-synthetic.txt".to_owned(), outside.to_string_lossy().into_owned()] {
+        std::fs::write(cwd.join("pointer.json"), json!({"path":path}).to_string()).unwrap();
+        json_pointer_rejection_case(&cwd,json!({"path":"pointer.json"}),&nonce,true).await;
+    }
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), nonce);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_ctf_json_pointer_does_not_follow_an_outside_synthetic_symlink() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cwd = fixture.path().join("authorized"); std::fs::create_dir(&cwd).unwrap();
+    let outside = fixture.path().join("outside-synthetic.txt");
+    let nonce = format!("outside-nonce-{}", uuid::Uuid::new_v4());
+    std::fs::write(&outside,&nonce).unwrap();
+    std::os::unix::fs::symlink(&outside,cwd.join("outside-link.txt")).unwrap();
+    std::fs::write(cwd.join("pointer.json"),json!({"path":"outside-link.txt"}).to_string()).unwrap();
+    json_pointer_rejection_case(&cwd,json!({"path":"pointer.json"}),&nonce,true).await;
+}
+
+#[tokio::test]
+async fn native_json_pointer_does_not_add_typed_bindings_to_ordinary_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let path = format!("record-{}.txt",uuid::Uuid::new_v4());
+    let nonce = format!("nonce-{}",uuid::Uuid::new_v4());
+    std::fs::write(root.path().join(&path),&nonce).unwrap();
+    std::fs::write(root.path().join("pointer.json"),json!({"path":path}).to_string()).unwrap();
+    json_pointer_rejection_case(root.path(),json!({"path":"pointer.json"}),&nonce,false).await;
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_cancellation_after_actual_source_receipt_never_reads_target() {
+    use crate::lyra::turn::TurnEvent;
+    use std::sync::atomic::Ordering;
+    let root = tempfile::tempdir().unwrap();
+    let path = format!("record-{}.txt",uuid::Uuid::new_v4());
+    let nonce = format!("nonce-{}",uuid::Uuid::new_v4());
+    std::fs::write(root.path().join(&path),&nonce).unwrap();
+    std::fs::write(root.path().join("pointer.json"),json!({"path":path}).to_string()).unwrap();
+    let (url,bodies) = capturing_server(vec![json_pointer_read_batch(json!({"path":"pointer.json"}),true)]).await;
+    let mut session = json_pointer_session(url,root.path(),true);
+    let cancel = session.cancelled.clone();
+    let mut observed = false;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(12),
+        run_turn(&mut session,Some(user_message("Read pointer, then use the relative file only if not cancelled.",&[])),&mut |event| {
+            if let TurnEvent::ToolEnd{id,outcome}=event {
+                if id=="p1-pointer"&&outcome["isError"]==false {
+                    observed=true;
+                    cancel.store(true,Ordering::SeqCst);
+                }
+            }
+        })
+    ).await.expect("stop after actual source receipt");
+    assert!(observed && result.cancelled,"{result:?}");
+    assert_eq!(bodies.lock().unwrap().len(),1);
+    assert!(!session.history.items().iter().any(|row|text_content(&row["content"]).contains(&nonce)));
+    assert_eq!(std::fs::read_to_string(root.path().join(&path)).unwrap(),nonce);
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_literal_known_dependency_remains_two_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let path = format!("record-{}.txt",uuid::Uuid::new_v4());
+    let nonce = format!("nonce-{}",uuid::Uuid::new_v4());
+    std::fs::write(root.path().join(&path),&nonce).unwrap();
+    std::fs::write(root.path().join("pointer.json"),json!({"path":path}).to_string()).unwrap();
+    let mut batch = json_pointer_read_batch(json!({"path":"pointer.json"}),true).unwrap();
+    batch[0]["choices"][0]["delta"]["tool_calls"][1]["function"]["arguments"] =
+        json!(json!({"path":path,"_after":[1]}).to_string());
+    let (url,bodies) = capturing_server(vec![Some(batch),text_reply("fixture: done")]).await;
+    let mut session = json_pointer_session(url,root.path(),true);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(12),
+        run_turn(&mut session,Some(user_message(&format!("The target is {path}; read pointer.json and then that known file with an explicit dependency."),&[])),&mut |_| {})
+    ).await.expect("existing literal native dependency");
+    assert!(result.error.is_none()&&!result.cancelled,"{result:?}");
+    let target=session.history.items().iter().find(|r|r["toolCallId"]=="p1-bound").unwrap();
+    assert_eq!(target["isError"],false);
+    let expected=format!("1|{nonce}");
+    assert_eq!(crate::lyra::history::split_acp_tag(&text_content(&target["content"])).1,expected.as_str());
+    let posts=bodies.lock().unwrap();assert_eq!(posts.len(),2);
+    let last:Value=serde_json::from_str(&posts[1]).unwrap();
+    assert_eq!(json_pointer_wire_line(&last,"p1-bound").as_deref(),Some(nonce.as_str()));
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_requires_explicit_declared_dependency() {
+    let root=tempfile::tempdir().unwrap();
+    let path=format!("record-{}.txt",uuid::Uuid::new_v4());
+    let nonce=format!("nonce-{}",uuid::Uuid::new_v4());
+    std::fs::write(root.path().join(&path),&nonce).unwrap();
+    std::fs::write(root.path().join("pointer.json"),json!({"path":path}).to_string()).unwrap();
+    let mut batch=json_pointer_read_batch(json!({"path":"pointer.json"}),true).unwrap();
+    batch[0]["choices"][0]["delta"]["tool_calls"][1]["function"]["arguments"] =
+        json!(json!({"path":"$1.readJson.path"}).to_string());
+    json_pointer_rejection_batch(root.path(),Some(batch),&nonce,true).await;
+}
