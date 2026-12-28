@@ -140,7 +140,9 @@ export function contextPreview(p: ProviderDraft, id: string, name?: string, cata
   if (m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) {
     catalogContext=undefined;cap=undefined;
   }
-  cap=validCap(cap);
+  catalogContext = validCap(catalogContext);
+  cap = validCap(cap);
+  savedCap = validCap(savedCap);
   const capLabel = cap ? "端点上限" : savedCap ? "端点上限（已保存）" : "端点上限";
   cap ??= savedCap;
   const modelName = m?.name.trim() || name || id;
@@ -150,27 +152,31 @@ export function contextPreview(p: ProviderDraft, id: string, name?: string, cata
   });
   const manual = m && parseContextTokens(m.context);
   const native = p.preset === "codebuddy" || p.api === "codebuddy" || nativeSubscription;
-  const tokens = manual || (rule ? parseContextTokens(rule.context) : catalogContext || (native && cap) || 200000);
+  const tokens = manual || (rule ? parseContextTokens(rule.context) : catalogContext ?? cap ?? 200000);
   if (!tokens) return "上下文规则值无效";
+  const usesCap = !manual && !rule && !catalogContext && cap !== undefined;
   const source = manual && m ? originText(m, "context") : rule ? `规则：${rule.keyword.trim()}` :
-    catalogContext ? "目录" : native && cap ? "目录未收录，本地接入端上限" : "目录未收录，默认";
+    catalogContext ? "目录" : usesCap ? `目录无匹配值，${native ? "本地接入端上限" : capLabel}` : "目录无匹配值，默认";
   return cap && cap < tokens ? `${format(cap)} tokens（${capLabel}；${source}：${format(tokens)}）` :
-    `${format(tokens)} tokens（${source}）${cap ? ` · ${capLabel} ${format(cap)}` : ""}`;
+    `${format(tokens)} tokens（${source}）${cap && !usesCap ? ` · ${capLabel} ${format(cap)}` : ""}`;
 }
 
 export function outputPreview(p: ProviderDraft, id: string, catalog?: Record<string, any>, catalogIds?: string[], savedCap?: number): string {
   const m = matchingManual(p, id, catalogIds);
-  const override = m && Number(m.output);
+  const override = m && validCap(Math.floor(Number(m.output)));
   if(m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) catalog=undefined;
+  const directoryOutput = validCap(catalog?.limit?.output);
   const freshCap = validCap(catalog?.providerOutputCap);
+  savedCap = validCap(savedCap);
   const cap = freshCap ?? savedCap;
   const capLabel = freshCap ? "端点上限" : savedCap ? "端点上限（已保存）" : "端点上限";
   const native = p.preset === "codebuddy" || p.api === "codebuddy" || catalog?.nativeSubscription === true;
-  const value = override || catalog?.limit?.output || (native && cap) || 32000;
-  const source = override && m ? originText(m, "output") : catalog?.limit?.output ? "目录" :
-    native && cap ? "目录未收录，本地接入端上限" : "目录未收录，默认";
+  const value = override ?? directoryOutput ?? cap ?? 32000;
+  const usesCap = !override && !directoryOutput && cap !== undefined;
+  const source = override && m ? originText(m, "output") : directoryOutput ? "目录" :
+    usesCap ? `目录无匹配值，${native ? "本地接入端上限" : capLabel}` : "目录无匹配值，默认";
   return cap && cap < value ? `${cap.toLocaleString()} tokens（${capLabel}；${source}：${value.toLocaleString()}）` :
-    `${value.toLocaleString()} tokens（${source}）${cap ? ` · ${capLabel} ${cap.toLocaleString()}` : ""}`;
+    `${value.toLocaleString()} tokens（${source}）${cap && !usesCap ? ` · ${capLabel} ${cap.toLocaleString()}` : ""}`;
 }
 
 // Private, in-memory identity for discarding stale UI results. Never logged or persisted.

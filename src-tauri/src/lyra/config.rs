@@ -499,10 +499,13 @@ fn deduped_model_entries(
 }
 
 /// 模型选择器枚举，与 alkaidModelOptions 输出保持一致。
-fn effective_capacity(model: &Value, field: &str, cap_key: &str, native: bool, fallback: u64) -> u64 {
+fn effective_capacity(model: &Value, field: &str, cap_key: &str, fallback: u64) -> u64 {
+    // The expanded limit is the field's explicit override, rule or directory
+    // value. The same model/connection's observed endpoint cap is the fallback
+    // for a missing field, as well as the upper bound on any known value.
     let cap = super::presets::output_tokens(&model[cap_key]);
     super::presets::output_tokens(&model["limit"][field])
-        .or(if native { cap } else { None }).unwrap_or(fallback).min(cap.unwrap_or(u64::MAX))
+        .or(cap).unwrap_or(fallback).min(cap.unwrap_or(u64::MAX))
 }
 
 pub fn model_options(config: &Value) -> Vec<Value> {
@@ -536,8 +539,7 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 .and_then(Value::as_array)
                 .map(|input| input.iter().any(|v| v.as_str() == Some("image")))
                 .unwrap_or(false);
-            let native = provider["localAuth"].is_string() || model["api"] == "codebuddy" || provider["api"] == "codebuddy";
-            let context_window = effective_capacity(&model, "context", "providerContextCap", native, 200_000);
+            let context_window = effective_capacity(&model, "context", "providerContextCap", 200_000);
             let meta = json!({
                 "codex.ai/supportsImages": supports_images,
                 "contextWindow": context_window,
@@ -915,7 +917,6 @@ pub fn resolve_model(
     // clear_thinking 清除先前轮次，不免除当前工具调用链的 reasoning_content 回传要求。
     let requires_reasoning_content = requires_reasoning_content || clear_thinking == Some(false);
     let relay_preset = model["relayPreset"].as_str().or_else(|| provider["relayPreset"].as_str());
-    let native = provider["localAuth"].is_string() || api == "codebuddy";
     Ok(Resolved {
         model: ResolvedModel {
             provider: provider_id.to_string(),
@@ -934,8 +935,8 @@ pub fn resolve_model(
             base_url,
             headers,
             reasoning,
-            context_window: effective_capacity(model, "context", "providerContextCap", native, 200_000),
-            max_output_tokens: effective_capacity(model, "output", "providerOutputCap", native, 32_000),
+            context_window: effective_capacity(model, "context", "providerContextCap", 200_000),
+            max_output_tokens: effective_capacity(model, "output", "providerOutputCap", 32_000),
             service_tier,
             temperature,
             top_p,
@@ -1152,6 +1153,28 @@ mod tests {
         assert!(model_options(&inherited).iter().all(|option| {
             option["_meta"]["nova.ai/defaultReasoningEffort"] == ""
         }));
+    }
+
+    #[test]
+    fn effective_remote_capacity_is_independent_and_selector_matches_resolution() {
+        for (row, context, output) in [
+            (json!({"providerContextCap":1048000,"providerOutputCap":64000}),1048000,64000),
+            (json!({"limit":{"context":1048576,"output":1048576},"providerContextCap":1048000,"providerOutputCap":32000}),1048000,32000),
+            (json!({"limit":{"context":64000},"providerContextCap":1048000,"providerOutputCap":64000}),64000,64000),
+            (json!({"limit":{"output":16000},"providerContextCap":1048000,"providerOutputCap":64000}),1048000,16000),
+            (json!({"limit":{"context":0,"output":-1},"providerContextCap":"1048000","providerOutputCap":"64000"}),1048000,64000),
+            (json!({"providerContextCap":12000}),12000,32000),
+            (json!({"providerOutputCap":16000}),200000,16000),
+            (json!({"providerContextCap":9007199254740992_u64,"providerOutputCap":1.5}),200000,32000),
+            (json!({}),200000,32000),
+        ] {
+            let cfg = json!({"provider":{"remote":{"api":"openai-completions",
+                "options":{"baseURL":"https://example.invalid/v1"},"models":{"m":row}}}});
+            let resolved = resolve_model(&cfg,Some("remote/m"),&Default::default()).unwrap();
+            assert_eq!(resolved.model.context_window,context);
+            assert_eq!(resolved.model.max_output_tokens,output);
+            assert_eq!(model_options(&cfg)[0]["_meta"]["contextWindow"],context);
+        }
     }
 
     #[test]

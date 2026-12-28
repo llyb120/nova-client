@@ -92,6 +92,8 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     const result = Object.fromEntries(Array.from({ length: 18 }, (_, i) => ['fetched-' + i, { name: '自动获取模型' + i + '-' + 'long-model-name-'.repeat(5) }]));
     result['bound-model'] = { name:'Updated exact model', limit:{context:900000,output:384000}, providerOutputCap:32000 };
     result['gpt-5'] = {name:'GPT-5 fresh',limit:{context:900000,output:384000},providerContextCap:300000,providerOutputCap:48000};
+    result['kimi-k3.2-flash'] = {name:'Kimi K3.2 Flash endpoint only',providerContextCap:1048000,providerOutputCap:32000};
+    result['known-model'] = {name:'Kimi directory fixture',limit:{context:1048576,output:1048576},providerContextCap:1048000,providerOutputCap:32000};
     if (provider.options.apiKey === 'sk-example') localStorage.setItem('fixture-model-cache', JSON.stringify({[id]:result}));
     return result;
   };
@@ -149,10 +151,10 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     await output.fill("16000");
     assert.match(await shown(),/生效：16000 tokens（手动设置）.*端点上限（已保存） 32000/);
     await output.fill("");
-    assert.match(await shown(),/生效：32000 tokens（目录未收录，默认）.*端点上限（已保存） 32000/);
+    assert.match(await shown(),/生效：32000 tokens（目录无匹配值，端点上限（已保存））/);
     await output.fill("384000");
     await context.fill("");
-    assert.match(await shown(),/生效：200k tokens（目录未收录，默认）.*端点上限（已保存） 200k/);
+    assert.match(await shown(),/生效：200k tokens（目录无匹配值，端点上限（已保存））/);
     await context.fill("800000");
     // A displayed cap is not inherited by a model whose name happens to look similar.
     const modelId=coldModel.getByPlaceholder("如 gpt-5");
@@ -196,6 +198,17 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
     await coldModel.locator(":scope > summary").click();
     await primary.locator(".lyra-model-catalog summary").click();
     assert.match(await primary.locator(".lyra-model-catalog").innerText(), /Updated exact model/);
+    // The actual settings DOM represents unknown catalog and known endpoint
+    // distinctly; an endpoint-only Kimi no longer displays the default 200k.
+    const endpointRow = primary.locator(".lyra-model-names > span").filter({hasText:"Kimi K3.2 Flash endpoint only"});
+    const endpointText = (await endpointRow.innerText()).replace(/,/g,"");
+    assert.match(endpointText,/models.dev：上下文 未知 · 输出 未知/);
+    assert.match(endpointText,/生效上下文 1048k tokens（目录无匹配值，端点上限）/);
+    assert.match(endpointText,/生效输出 32000 tokens（目录无匹配值，端点上限）/);
+    const knownText = (await primary.locator(".lyra-model-names > span").filter({hasText:"Kimi directory fixture"}).innerText()).replace(/,/g,"");
+    assert.match(knownText,/models.dev：上下文 1048576 · 输出 1048576/);
+    assert.match(knownText,/生效上下文 1048k tokens（端点上限；目录：1048576/);
+    assert.match(knownText,/生效输出 32000 tokens（端点上限；目录：1048576/);
     assert.match((await primary.locator(".lyra-model-catalog").innerText()).replace(/,/g,""), /384000[\s\S]*32000/);
     assert.equal(await page.evaluate(() => window.testCalls().saved.length), 0);
     await primary.getByLabel("API Key", { exact: true }).fill("sk-edited");

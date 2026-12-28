@@ -562,7 +562,34 @@ assert.equal(pairedModelId("fLaSh",["fLaSh"],["FLASH"]),"FLASH");
 assert.equal(pairedModelId("fLaSh",["fLaSh","flAsh"],["FLASH"]),undefined);
 assert.equal(pairedModelId("fLaSh",["fLaSh"],["FLASH","flash"]),undefined);
 assert.equal(pairedModelId("FLASH",["FLASH","flash"],["FLASH","flash"]),"FLASH");
-assert.match(outputPreview({...od,preset:"codebuddy",models:[]}, "native", {providerOutputCap:128000}), /128.000.*目录未收录，本地接入端上限/);
+assert.match(outputPreview({...od,preset:"codebuddy",models:[]}, "native", {providerOutputCap:128000}), /128.000.*目录无匹配值，本地接入端上限/);
+
+// A remote endpoint's exact hard limit is the fallback only when that field's
+// model directory value is unavailable. The field origin remains explicit.
+const unknownRemote = providerDraft("gateway", {preset:"opendesign", models:{}});
+const highCaps = {providerContextCap:1048000,providerOutputCap:64000};
+assert.match(contextPreview(unknownRemote,"kimi-k3.2-flash",undefined,undefined,highCaps.providerContextCap),/^1048k tokens（目录无匹配值，端点上限）$/);
+assert.match(outputPreview(unknownRemote,"kimi-k3.2-flash",highCaps),/^64.000 tokens（目录无匹配值，端点上限）$/);
+assert.match(contextPreview(unknownRemote,"kimi-k3.2-flash",undefined,1048576,1048000),/^1048k tokens（端点上限；目录：/);
+assert.match(outputPreview(unknownRemote,"kimi-k3.2-flash",{limit:{output:1048576},providerOutputCap:32000}),/^32.000 tokens（端点上限；目录：/);
+assert.match(contextPreview(unknownRemote,"m",undefined,64000,1048000),/^64k tokens（目录）/);
+assert.match(outputPreview(unknownRemote,"m",{limit:{output:16000},providerOutputCap:64000}),/^16.000 tokens（目录）/);
+assert.equal(contextPreview(unknownRemote,"m",undefined,undefined,undefined),"200k tokens（目录无匹配值，默认）");
+assert.match(outputPreview(unknownRemote,"m",{}),/^32.000 tokens（目录无匹配值，默认）$/);
+for (const invalid of [0,-1,1.5,Infinity,9007199254740992] as const) {
+  assert.match(contextPreview(unknownRemote,"m",undefined,invalid,1048000),/^1048k tokens（目录无匹配值，端点上限）$/);
+  assert.match(outputPreview(unknownRemote,"m",{limit:{output:invalid},providerOutputCap:64000}),/^64.000 tokens（目录无匹配值，端点上限）$/);
+  assert.equal(contextPreview(unknownRemote,"m",undefined,undefined,invalid),"200k tokens（目录无匹配值，默认）");
+  assert.match(outputPreview(unknownRemote,"m",{providerOutputCap:invalid}),/^32.000 tokens（目录无匹配值，默认）$/);
+}
+const explicitRemote = providerDraft("gateway",{preset:"opendesign",models:{m:{fieldSources:{context:"manual"},limit:{context:160000}}}});
+assert.match(contextPreview(explicitRemote,"m",undefined,undefined,1048000),/^160k tokens（手动设置）/);
+assert.match(outputPreview(explicitRemote,"m",highCaps),/^64.000 tokens（目录无匹配值，端点上限）$/);
+editModelField(explicitRemote.models[0],"output","18000");
+editModelField(explicitRemote.models[0],"context","");
+assert.deepEqual(serializeProvider(explicitRemote).models.m.limit,{output:18000});
+assert.match(contextPreview(explicitRemote,"m",undefined,undefined,1048000),/^1048k tokens（目录无匹配值，端点上限）$/);
+assert.match(outputPreview(explicitRemote,"m",highCaps),/^18.000 tokens（手动设置）/);
 
 const exactRows = {sku:{limit:{output:384000,context:800000},providerOutputCap:32000,name:"sku"}};
 const cases = {...od,models:[modelDraft("SKU",{name:"手工别名"})]};
@@ -585,7 +612,7 @@ assert.match(outputPreview(cold,"sku",undefined,undefined,caps().output),/^32.00
 editModelField(cold.models[0],"output","16000");
 assert.match(outputPreview(cold,"sku",undefined,undefined,caps().output),/^16.000 tokens（手动设置）.*端点上限（已保存）/);
 editModelField(cold.models[0],"output","");
-assert.match(outputPreview(cold,"sku",undefined,undefined,caps().output),/^32.000 tokens（目录未收录，默认）.*端点上限（已保存）/);
+assert.match(outputPreview(cold,"sku",undefined,undefined,caps().output),/^32.000 tokens（目录无匹配值，端点上限（已保存））$/);
 editModelField(cold.models[0],"output","384000");
 assert.match(outputPreview(cold,"sku",{limit:{output:384000},providerOutputCap:48000},undefined,caps().output),/^48.000 tokens（端点上限；手动设置/);
 assert.match(contextPreview(cold,"sku",undefined,900000,300000,false,undefined,caps().context),/^300k tokens（端点上限；手动设置/);
