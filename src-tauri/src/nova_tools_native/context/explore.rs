@@ -3259,6 +3259,15 @@ impl Workspace {
                 bindings.retain(|b|imports.contains_key(b.name()));
                 Some((prefix,bindings))
             })();
+            // The call-hint graph already resolves literal same-owner
+            // receivers. For native proof assembly, accept only a bounded
+            // ordinary TS class method with complete source scope.
+            let this_targets = if rel.ends_with(".ts") && sym.kind == "method" && code.contains("this") {
+                file_lines.get(rel).map(|lines| {
+                    let source = self.source(rel, lines);
+                    same_class_this_targets(rel, sym, code, lines, &source)
+                }).unwrap_or_default()
+            } else { HashMap::new() };
             let mut added_for_seed = 0usize;
             let mut seen_tokens = HashSet::new();
             for m in ident_re.find_iter(code) {
@@ -3266,15 +3275,15 @@ impl Workspace {
                 let call = code[m.end()..].trim_start().starts_with('(');
                 let before = &code[..m.start()];
                 let qualified = before.trim_end().ends_with('.') || before.trim_end().ends_with("::");
-                // The generic non-Go resolver never resolves qualified
-                // members. For compact TS/JS/Rust, reject these before
-                // deduplication so such a token cannot consume a later
-                // genuine unqualified import observation.
-                if completion_ranges.is_some() && qualified &&
+                let this_target = this_targets.get(&m.start());
+                // Unproved qualified members still cannot consume a later
+                // genuine unqualified import observation (#150). An exact
+                // same-class call uses its own observation identity.
+                if completion_ranges.is_some() && qualified && this_target.is_none() &&
                     (rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".rs")) {
                     continue;
                 }
-                let definite_shadow = shadows.as_ref().is_some_and(|(prefix,bindings)|
+                let definite_shadow = this_target.is_none() && shadows.as_ref().is_some_and(|(prefix,bindings)|
                     index.imports.get(rel).is_some_and(|imports|imports.contains_key(name)) &&
                     index.files.get(rel).is_some_and(|entry|entry.imports.iter().filter(|i|i.name==name).count()==1) &&
                     bindings.iter().any(|b|b.shadows(name,prefix+m.start())));
@@ -3284,12 +3293,14 @@ impl Workspace {
                     // Keep distinct negative and later positive observations.
                     // Neither the declaration token nor an early nested
                     // reference can consume a later genuine import proof.
-                    || !seen_tokens.insert((name, call, definite_shadow))
+                    || !seen_tokens.insert((name, call, definite_shadow, this_target.is_some()))
                 {
                     continue;
                 }
                 let mut completion_allowed = true;
-                let resolved = if rel.ends_with(".go") {
+                let resolved = if let Some(def) = this_target {
+                    Some(def)
+                } else if rel.ends_with(".go") {
                     let trimmed = before.trim_end();
                     let qualifier = trimmed.strip_suffix('.').and_then(|s| {
                         s.trim_end()
@@ -3420,6 +3431,107 @@ impl Workspace {
             }
         }
     }
+}
+
+// Return a local declared method, never a generic name fallback or a runtime
+// dispatch claim. Physical class spans and direct-child depth make owners
+// distinct even when another class has the same method spelling.
+fn same_class_this_targets(
+    rel: &str,
+    seed: &Symbol,
+    selected_code: &str,
+    lines: &[String],
+    source: &calls::Source,
+) -> HashMap<usize, Definition> {
+    let build = || -> Option<HashMap<usize, Definition>> {
+        let mut methods = source.entry.syms.iter().filter(|s|
+            s.kind == "method" && s.name == seed.name && s.sig == seed.sig &&
+            s.ln <= seed.ln && s.end >= seed.end);
+        let caller = methods.next()?;
+        if methods.next().is_some() || caller.ln == 0 || caller.end > lines.len() {
+            return None;
+        }
+        let mut owners = source.entry.syms.iter().filter(|s|
+            s.kind == "class" && s.depth == 0 && s.ln < caller.ln &&
+            s.end >= caller.end && caller.depth == s.depth + 1);
+        let owner = owners.next()?;
+        if owners.next().is_some() || owner.ln == 0 ||
+            source.entry.syms.iter().filter(|s|s.kind=="class" && s.name==owner.name && s.depth==owner.depth).count()!=1 {
+            return None;
+        }
+        // No inherited, decorated, anonymous or computed owner assumption.
+        // Restrict to a literal ordinary class declaration on its own line.
+        let header = source.code.get(owner.ln - 1)?.trim().strip_suffix('{')?.trim_end();
+        let header = header.strip_prefix("export ").unwrap_or(header);
+        let header = header.strip_prefix("default ").unwrap_or(header);
+        if header != format!("class {}", owner.name) ||
+            uncertain_ts_declaration_prefix(&source.code, owner.ln) || uncertain_ts_declaration_prefix(&source.code, caller.ln) {
+            return None;
+        }
+        let raw = lines.get(caller.ln - 1..caller.end)?;
+        if raw.iter().map(|l|l.len()+1).sum::<usize>() > 64 * 1024 {
+            return None;
+        }
+        let full = source.code.get(caller.ln - 1..caller.end)?;
+        let prefix = full.get(..seed.ln - caller.ln)?.iter().map(|l|l.len()+1).sum::<usize>();
+        let code = full.join("\n");
+        let calls = shadow::direct_this_calls(&raw.join("\n"), &code, &caller.name)?;
+        let mut targets = HashMap::new();
+        let mut verified: HashMap<String, Option<Definition>> = HashMap::new();
+        for (offset, name) in calls {
+            let Some(offset) = offset.checked_sub(prefix) else {continue};
+            // Only an occurrence inside the explicitly selected symbol or
+            // line slice is eligible, never another branch of the caller.
+            if selected_code.get(offset..offset+name.len()) != Some(name.as_str()) {
+                continue;
+            }
+            // No need to prove more than the original per-seed helper cap.
+            // Bound failed name attempts too; repeated calls never rescan.
+            if targets.len() >= MAX_AUTO_DEPS_PER_FILE {
+                break;
+            }
+            if targets.values().any(|d: &Definition| d.symbol.name == name) {
+                continue;
+            }
+            if !verified.contains_key(&name) && verified.len() >= MAX_AUTO_DEPS_PER_FILE * 2 {
+                continue;
+            }
+            let def = verified.entry(name.clone()).or_insert_with(|| {
+                let mut same = source.entry.syms.iter().filter(|d|
+                    d.name == name && d.depth == owner.depth + 1 &&
+                    d.ln > owner.ln && d.end <= owner.end);
+                let target = same.next()?;
+                if same.next().is_some() || target.kind != "method" ||
+                    target.ln == caller.ln || uncertain_ts_declaration_prefix(&source.code, target.ln) {
+                    return None;
+                }
+                let raw = lines.get(target.ln - 1..target.end)?;
+                // Keep the ordinary helper budget, even for an owner call.
+                if raw.iter().map(|l|l.len()+1).sum::<usize>() > 16 * 1024 {
+                    return None;
+                }
+                let body = source.code.get(target.ln - 1..target.end)?;
+                if !shadow::ordinary_ts_method(&raw.join("\n"), &body.join("\n"), &target.name) {
+                    return None;
+                }
+                Some(Definition { file: rel.to_owned(), symbol: target.clone() })
+            });
+            if let Some(def) = def { targets.insert(offset, def.clone()); }
+        }
+        Some(targets)
+    };
+    build().unwrap_or_default()
+}
+
+// A decorator or unclear declaration prefix may change the receiver. Inspect
+// the existing comment-scrubbed code (not raw line endings that can hide
+// @replacement /* comment */ or a multiline decorator's ) // comment).
+// Only a clear prior declaration/block boundary permits this new proof;
+// ordinary but unknown prefix shapes retain the legacy assembly.
+fn uncertain_ts_declaration_prefix(code: &[String], ln: usize) -> bool {
+    code.get(..ln.saturating_sub(1)).and_then(|prefix|prefix.iter().rev().map(|l|l.trim())
+        .find(|l| !l.is_empty()))
+        .is_some_and(|l|l.starts_with('@') || !l.ends_with([';', '{', '}']))
 }
 
 fn block_size(file: &str, lines: &[String], start: usize, end: usize) -> usize {

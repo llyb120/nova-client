@@ -1283,3 +1283,263 @@ fn polaris_compact_rust_qualified_occurrence_cannot_consume_unqualified_import()
     compact_import_shadow_fixture_with_other(true, "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    { let load_total = || 3141; load_total(); }\n    crate::other::load_total();\n    load_total()\n}\n", None, true,
         "\npub fn load_total() -> u32 { 4319 }\n");
 }
+
+// The body/line gold below is from the actual public Vega #265 corpus:
+// a8e44d175bd15ebc704705c7f33763840d4d2e9b, engine.ts blob ea0fc6aa7f059e7d0d1fec9ca43a21f6d7f5a627.
+// Preserve physical positions and verbatim method lines; the full repository
+// diagnostic independently tests the actual untrimmed corpus.
+fn polaris_owner_fixture_at(source: &mut String, line: usize, block: &str) {
+    let next = source.lines().count() + 1;
+    assert!(line >= next);
+    source.push_str(&"\n".repeat(line - next));
+    source.push_str(block);
+    source.push('\n');
+}
+fn polaris_owner_wait_idle_source() -> String {
+    let mut src = String::new();
+    polaris_owner_fixture_at(&mut src, 68, r#"import { basename, dirname, extname, resolve } from "node:path";"#);
+    polaris_owner_fixture_at(&mut src, 443, r#"export type AgentEvent = {
+  type: string;
+  targetUser?: string;
+  session?: string;
+  taskId?: string;
+  data?: any;
+};"#);
+    polaris_owner_fixture_at(&mut src, 506, "export class Engine {");
+    polaris_owner_fixture_at(&mut src, 635, r#"  closing = false;
+  private _draining = false;
+  isDraining(): boolean {
+    return this._draining || this.closing;
+  }
+  beginDrain(): void {
+    this._draining = true;
+    this.employee?.beginDrain?.();
+  }
+  private async flushPendingPersistence() {
+    await Promise.allSettled([
+      ...this.backgroundWrites,
+      flushSoulUpdates(this.store).catch(() => {}),
+      this.providers.flushUsage().catch(() => {}),
+    ]);
+  }
+  async waitIdle(timeoutMs: number): Promise<boolean> {
+    const budget = Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : 0);
+    if (this.active.size === 0) {
+      if (budget > 0 && this.isDraining()) await this.flushPendingPersistence();
+      return true;
+    }
+    if (budget === 0) return false;
+    const drained = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let poll: ReturnType<typeof setInterval> | undefined;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(poll);
+        this.events.off("event", onEvent);
+        resolve(ok);
+      };
+      const onEvent = (e: AgentEvent) => {
+        if (e.type === "done" && this.active.size === 0) finish(true);
+      };
+      this.events.on("event", onEvent);
+      poll = setInterval(() => {
+        if (this.active.size === 0) finish(true);
+      }, 25);
+      poll.unref?.();
+      timer = setTimeout(() => finish(this.active.size === 0), budget);
+      timer.unref?.();
+      if (this.active.size === 0) finish(true);
+    });
+    if (drained && this.isDraining()) await this.flushPendingPersistence();
+    return drained;
+  }"#);
+    src.push_str("}\n");
+    src
+}
+fn polaris_owner_packets(src: &str, path: &str, task: &str, selections: &[Selection]) -> Vec<(bool, String)> {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), path, src);
+    let ws = Workspace::open(dir.path(), None, &[]).unwrap();
+    let brief = ws.briefing(task, &[]);
+    [true,false].into_iter().map(|compact| {
+        let result = if compact {
+            ws.assemble_compact(selections, &[], CompactAssembleOptions {
+                task, max_total_bytes: 9 * 1024, want_tests: false,
+            }).unwrap()
+        } else {
+            ws.assemble_focused(selections, &[], &brief.evidence).unwrap()
+        };
+        if compact { assert!(result.text.len() <= 9 * 1024); }
+        (compact,result.text)
+    }).collect()
+}
+fn polaris_owner_range(path: &str, start: usize, end: usize) -> Selection {
+    Selection { file:path.into(), start:Some(start),end:Some(end),..Default::default() }
+}
+fn polaris_owner_symbol(path: &str, name: &str) -> Selection {
+    Selection { file:path.into(),symbols:vec![name.into()],..Default::default() }
+}
+fn polaris_owner_exact(text: &str, compact: bool, source: &str, file: &str, start: usize, end: usize) -> usize {
+    let gold:Vec<_> = source.lines().skip(start-1).take(end-start+1).collect();
+    overlap_line_coverage(text,file,start,&gold,compact)
+}
+
+#[test]
+fn polaris_same_owner_real_vega_wait_idle_one_hop() {
+    let source = polaris_owner_wait_idle_source();
+    let file = "server/core/engine.ts";
+    let task = "分析 server/core/engine.ts 中 Engine.waitIdle 的调用与持久化退出条件";
+    for (compact,text) in polaris_owner_packets(&source,file,task,&[polaris_owner_range(file,651,684)]) {
+        let caller=polaris_owner_exact(&text,compact,&source,file,651,684);
+        let drain=polaris_owner_exact(&text,compact,&source,file,637,639);
+        let flush=polaris_owner_exact(&text,compact,&source,file,644,650);
+        eprintln!("POLARIS_REAL_VEGA_WAIT_IDLE compact={compact} caller={caller}/34 drain={drain}/3 flush={flush}/7 bytes={}",text.len());
+        assert_eq!((caller,drain,flush),(34,3,7),"real owner dependencies not fully emitted: {text}");
+        assert!(text.contains("resolve(ok);") && !text.contains("fn resolve("));
+    }
+    // The full caller proves the owner, but does not authorize dependencies
+    // from real callsites outside a deliberately clipped range.
+    for (compact,text) in polaris_owner_packets(&source,file,task,&[polaris_owner_range(file,651,653)]) {
+        assert_eq!(polaris_owner_exact(&text,compact,&source,file,651,653),3);
+        assert_eq!(polaris_owner_exact(&text,compact,&source,file,637,639),0);
+        assert_eq!(polaris_owner_exact(&text,compact,&source,file,644,650),0);
+    }
+}
+
+#[test]
+fn polaris_same_owner_distinct_classes_and_one_hop() {
+    let src=r#"class Other {
+  loadValue() {
+    return 919191;
+  }
+}
+class Own {
+  loadValue() {
+    return 172901 + this.deepTail();
+  }
+  deepTail() {
+    return 772211;
+  }
+  entryPoint(other: Other) {
+    other.loadValue();
+    return this.loadValue();
+  }
+}
+"#;
+    for (_,text) in polaris_owner_packets(src,"src/entry.ts","分析 entryPoint 入口",&[polaris_owner_symbol("src/entry.ts","entryPoint")]) {
+        assert!(text.contains("return 172901 + this.deepTail();"),"correct owner helper absent: {text}");
+        assert!(!text.contains("919191") && !text.contains("772211"),"wrong owner/transitive tail: {text}");
+    }
+}
+
+#[test]
+fn polaris_same_owner_unproved_receivers_stay_out() {
+    let decorated_caller = "class Own {\n  loadValue() {\n    return 998871;\n  }\n  @replacement /* reason */\n  entryPoint() {\n    return this.loadValue();\n  }\n}\n";
+    // The preexisting expand_leading_comments treats a line ending in
+    // */ that does not begin in /* as an open block-comment continuation.
+    // A symbol selection in this tiny fixture therefore starts at line 1,
+    // including loadValue independently of dependency resolution. Keep the
+    // original close-adjacent source as an exact range control; then leave
+    // over the old 24-line leading-envelope cap between the preceding
+    // definition and the same decorated symbol for the symbol control.
+    let file = "src/entry.ts";
+    for (compact, text) in polaris_owner_packets(decorated_caller, file,
+        "entryPoint implementation", &[polaris_owner_range(file, 5, 8)]) {
+        assert_eq!(polaris_owner_exact(&text, compact, decorated_caller, file, 5, 8), 4,
+            "the selected decorated caller must remain verbatim: {text}");
+        assert_eq!(polaris_owner_exact(&text, compact, decorated_caller, file, 2, 4), 0,
+            "unproved same-owner dependency outside the explicit range: {text}");
+        assert!(!text.contains("998871"), "unproved helper: {text}");
+    }
+    let separated_caller = decorated_caller.replacen("  @replacement",
+        &format!("{}  @replacement", "\n".repeat(30)), 1);
+    let cases=[
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint(other: Own) {\n    return other.loadValue();\n  }\n}\n","different object"),
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    function callback() { return this.loadValue(); }\n    return callback();\n  }\n}\n","nested regular this"),
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    const other = { call() { return this.loadValue(); } };\n    return other.call();\n  }\n}\n","nested object method"),
+        ("class Parent {}\nclass Own extends Parent {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    return this.loadValue();\n  }\n}\n","inherited receiver"),
+        ("class Own {\n  static loadValue() {\n    return 998871;\n  }\n  static entryPoint() {\n    return this.loadValue();\n  }\n}\n","static receiver"),
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint(replacement: any) {\n    this.loadValue = replacement;\n    return this.loadValue();\n  }\n}\n","dynamic rebinding"),
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    return this[\"loadValue\"]();\n  }\n}\n","computed receiver"),
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint(this: Other) {\n    return this.loadValue();\n  }\n}\nclass Other {\n  loadValue() {\n    return 998873;\n  }\n}\n","explicit this receiver"),
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint(this: Own) {\n    return this.loadValue();\n  }\n}\n","explicit self receiver is not inferred"),
+        ("@replacement /* reason */\nclass Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    return this.loadValue();\n  }\n}\n","owner decorator with trailing block comment"),
+        ("@replacement(\n  true\n) // reason\nclass Own {\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    return this.loadValue();\n  }\n}\n","multiline owner decorator with trailing comment"),
+        (separated_caller.as_str(),"caller decorator with trailing block comment"),
+        ("class Own {\n  loadValue() {\n    return 998871;\n  }\n  @replacement(\n    true\n  ) // reason\n  entryPoint() {\n    return this.loadValue();\n  }\n}\n","multiline caller decorator with trailing comment"),
+        ("class Own {\n  @replacement /* reason */\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    return this.loadValue();\n  }\n}\n","target decorator with trailing block comment"),
+        ("class Own {\n  @replacement(\n    true\n  ) // reason\n  loadValue() {\n    return 998871;\n  }\n  entryPoint() {\n    return this.loadValue();\n  }\n}\n","multiline target decorator with trailing comment"),
+    ];
+    for (source,why) in cases {
+        for (compact,text) in polaris_owner_packets(source,"src/entry.ts","分析 entryPoint 入口",&[polaris_owner_symbol("src/entry.ts","entryPoint")]) {
+            assert!(text.contains("entryPoint") && !text.contains("998871") && !text.contains("998873"),"{why} unproved qualified helper: {text}");
+            if why == "caller decorator with trailing block comment" {
+                assert_eq!(polaris_owner_exact(&text, compact, source, file, 35, 38), 4,
+                    "separated decorated caller missing: {text}");
+                assert_eq!(polaris_owner_exact(&text, compact, source, file, 2, 4), 0,
+                    "separated unproved helper emitted: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn polaris_same_owner_keeps_helper_budget() {
+    let source=format!("class Own {{\n  loadValue() {{\n{}    return 998872;\n  }}\n  entryPoint() {{\n    return this.loadValue();\n  }}\n}}\n",
+        (0..400).map(|i|format!("    const filler{i} = \"{}\";\n", "x".repeat(80))).collect::<String>());
+    for (_,text) in polaris_owner_packets(&source,"src/entry.ts","分析 entryPoint 入口",&[polaris_owner_symbol("src/entry.ts","entryPoint")]) {
+        assert!(text.contains("return this.loadValue();") && !text.contains("998872"),"large helper wrongly promoted");
+    }
+}
+
+#[test]
+fn polaris_same_owner_actual_rust_history_control() {
+    // Byte-exact actual Nova history.rs excerpt, blob 4fbbacf4527b405e1ec8931afbab3a7f7936b222.
+    // The new TS-only positive rule must not start expanding qualified Rust self calls.
+    let mut source=String::new();
+    polaris_owner_fixture_at(&mut source,14,r#"impl History {
+    pub fn new(items: Vec<Value>, rollout: Option<Rollout>) -> Self {
+        Self { items, rollout }
+    }
+
+    pub fn items(&self) -> &[Value] {
+        &self.items
+    }
+
+    pub fn record(&mut self, message: Value) {
+        if let Some(rollout) = self.rollout.as_mut() {
+            rollout.append(&message);
+        }
+        self.items.push(message);
+    }
+
+    /// 为没有结果的工具调用补上 aborted 结果并落盘（Codex：中断时合成 aborted 输出）。
+    pub fn close_pending_calls(&mut self, text: &str) {
+        for (id, name) in pending_calls(&self.items) {
+            self.record(json!({
+                "role": "toolResult",
+                "toolCallId": id,
+                "toolName": name,
+                "content": [{ "type": "text", "text": text }],
+                "isError": true,
+                "timestamp": now_ms(),
+            }));
+        }
+    }
+
+    /// 对齐 Codex：保留 reasoning、签名和原生 ID，只修复工具配对并裁剪旧 DOM。
+    pub fn for_prompt(messages: &[Value]) -> Vec<Value> {
+        let mut out = repair_interrupted_tool_pairs(messages);
+        trim_browser_dom(&mut out);
+        out
+    }
+}"#);
+    let file="src/history.rs";
+    for (compact,text) in polaris_owner_packets(&source,file,"分析 close_pending_calls",&[polaris_owner_range(file,31,42)]) {
+        assert_eq!(polaris_owner_exact(&text,compact,&source,file,31,42),12);
+        assert_eq!(polaris_owner_exact(&text,compact,&source,file,23,28),0,"Rust self unexpectedly changed: {text}");
+    }
+}

@@ -104,6 +104,10 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib polaris_compact_
 
+      - name: Native exact same-owner method dependency regression (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib polaris_same_owner_
+
       - name: Native Lyra retirement and ordinary dispatch (macOS)
         if: runner.os == 'macOS'
         run: |
