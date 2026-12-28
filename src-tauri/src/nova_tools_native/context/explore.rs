@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 mod candidates;
 mod calls;
 mod compact;
+mod shadow;
 
 const PROJECT_FILE_CACHE_TTL_MS: u64 = 15_000;
 const MAX_PROJECT_FILES: usize = 30_000;
@@ -3223,19 +3224,70 @@ impl Workspace {
                 String::new()
             };
 
+            // Only compact interval enlargement needs a new negative
+            // binding proof. The existing focused/disjoint dependency
+            // lookup, explicit selection, and bounded source budget stay
+            // unchanged. A narrow selection must not hide a declaration
+            // earlier in its real containing function.
+            let shadows = (|| {
+                if completion_ranges.is_none() ||
+                    !(rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".rs")) {
+                    return None;
+                }
+                let entry = file_entries.get(rel)?;
+                // The source range and identity are already admitted; never
+                // read a new file or infer a missing containing declaration.
+                let mut containing = entry.syms.iter().filter(|original|
+                    matches!(original.kind.as_str(), "fn" | "method") &&
+                    original.name == sym.name && original.sig == sym.sig &&
+                    original.ln <= sym.ln && original.end >= sym.end);
+                let original = containing.next()?;
+                if containing.next().is_some() || original.ln == 0 {return None;}
+                let imports=index.imports.get(rel)?;
+                if !imports.keys().any(|name|wanted_idents.contains(name)) {return None;}
+                let lines=file_lines.get(rel)?;
+                let raw=lines.get(original.ln-1..original.end)?;
+                // Avoid a new pass over very large source bodies just to
+                // refine a best-effort helper interval.
+                if raw.iter().map(|l|l.len()+1).sum::<usize>()>64*1024 {return None;}
+                let raw=raw.join("\n");
+                let source=self.source(rel,lines);
+                let full=source.code.get(original.ln-1..original.end)?;
+                let prefix=full.get(..sym.ln-original.ln)?.iter().map(|l|l.len()+1).sum::<usize>();
+                let full=full.join("\n");
+                let mut bindings=shadow::analyze(&raw,&full,&original.name,rel.ends_with(".rs"));
+                bindings.retain(|b|imports.contains_key(b.name()));
+                Some((prefix,bindings))
+            })();
             let mut added_for_seed = 0usize;
             let mut seen_tokens = HashSet::new();
             for m in ident_re.find_iter(code) {
                 let name = m.as_str();
                 let call = code[m.end()..].trim_start().starts_with('(');
+                let before = &code[..m.start()];
+                let qualified = before.trim_end().ends_with('.') || before.trim_end().ends_with("::");
+                // The generic non-Go resolver never resolves qualified
+                // members. For compact TS/JS/Rust, reject these before
+                // deduplication so such a token cannot consume a later
+                // genuine unqualified import observation.
+                if completion_ranges.is_some() && qualified &&
+                    (rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".rs")) {
+                    continue;
+                }
+                let definite_shadow = shadows.as_ref().is_some_and(|(prefix,bindings)|
+                    index.imports.get(rel).is_some_and(|imports|imports.contains_key(name)) &&
+                    index.files.get(rel).is_some_and(|entry|entry.imports.iter().filter(|i|i.name==name).count()==1) &&
+                    bindings.iter().any(|b|b.shadows(name,prefix+m.start())));
                 if name == sym.name
                     || name.len() < 3
                     || stop_word(&name.to_ascii_lowercase())
-                    || !seen_tokens.insert((name, call))
+                    // Keep distinct negative and later positive observations.
+                    // Neither the declaration token nor an early nested
+                    // reference can consume a later genuine import proof.
+                    || !seen_tokens.insert((name, call, definite_shadow))
                 {
                     continue;
                 }
-                let before = &code[..m.start()];
                 let mut completion_allowed = true;
                 let resolved = if rel.ends_with(".go") {
                     let trimmed = before.trim_end();
@@ -3300,7 +3352,7 @@ impl Workspace {
                         }
                         chosen
                     }
-                } else if before.trim_end().ends_with('.') || before.trim_end().ends_with("::") {
+                } else if qualified {
                     None
                 } else {
                     resolve_ref(&index, name, rel).or_else(|| {
@@ -3312,6 +3364,15 @@ impl Workspace {
                 };
 
                 let Some(def) = resolved else { continue };
+                // A value binding does not prove a TypeScript/Rust type
+                // namespace shadow. Only this exact imported callable's
+                // automatically inferred overlap loses the proof.
+                if definite_shadow && matches!(def.symbol.kind.as_str(),"fn"|"method") &&
+                    index.imports.get(rel).and_then(|im|im.get(name))==Some(&def.file) &&
+                    index.files.get(rel).is_some_and(|entry|entry.imports.iter().any(|im|
+                        im.name==name && im.orig.as_deref().unwrap_or(name)==def.symbol.name)) {
+                    completion_allowed=false;
+                }
                 if def.file == *rel && def.symbol.ln == sym.ln {
                     continue;
                 }
