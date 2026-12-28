@@ -565,6 +565,8 @@
 :root[data-mobile] .html-turn :is(.ht-turn-fold, .ht-process-fold) { min-height: 40px; justify-content: center; }
 .ht-progress-label { align-self: flex-start; font-weight: 600; color: var(--canvas-text, var(--text)); }
 
+/* Pending text has no verified annotation and is not an executed tool. */
+.ht-printed-tool-pending { display: block; font-size: 12px; color: var(--canvas-text-faint, var(--text-faint)); }
 /* This is a model-authored text record, not an executed tool card. */
 .ht-printed-tool {
   margin: 6px 0;

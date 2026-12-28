@@ -2595,6 +2595,147 @@ try {
     await checkFolded("reload");
     assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
     console.log("PASS actual Starlink relay mobile/desktop, optional same-row source metadata, reload and raw legacy example");
+  } else if (process.argv.includes("--printed-tool-stream-only")) {
+    const live={...demoThreadMeta,id:"progress",title:"流式原文回归",running:true};
+    listedThreads=[live];windowTabs=hostLayout("printed-tool-stream",1,[live],live);
+    const items=[{id:1,type:"user",ts:0,text:"继续核实尚未完成的本地任务。"}];
+    progressItems=items;
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode,{waitUntil:"commit"});
+    await page.locator(".chat-foot .composer").waitFor();
+    const row=page.locator('[data-item-id="2"]').first();
+    const prefix="真实结果 A 已核实。😀\n接下来还需要通过终端核实 B：\n";
+    const raw='[Called tool bash with {"command":"cat STARLINK_STREAM_RAW_FIXTURE","timeout":12}]\n';
+    const full=prefix+raw;
+    const waitFrames=()=>page.evaluate(async()=>{for(let i=0;i<8;i++)await new Promise(requestAnimationFrame)});
+    const upsert=item=>{
+      const index=items.findIndex(x=>x.id===item.id);
+      if(index<0)items.push(item);else items[index]=item;
+      emitProgress("acp:update",{threadId:live.id,op:{t:"upsert",item}});
+    };
+    const delta=text=>{
+      items[1].text+=text;
+      emitProgress("acp:update",{threadId:live.id,op:{t:"delta",itemId:2,text}});
+    };
+    // Runs before the UI is initialized on the in-flight reload as well.
+    const installProbe=()=>{
+      window.__printedLeaks=[];
+      const sample=()=>{
+        const text=document.querySelector('[data-item-id="2"]')?.innerText??"";
+        if(text.includes("[Called tool")||text.includes("STARLINK_STREAM_RAW_FIXTURE"))window.__printedLeaks.push(text);
+      };
+      window.__printedObserver=new MutationObserver(sample);
+      window.__printedObserver.observe(document,{childList:true,characterData:true,subtree:true});
+      window.__printedSampling=setInterval(sample,16);
+    };
+    await page.evaluate(installProbe);
+    await page.addInitScript(installProbe);
+    const collectLeaks=()=>page.evaluate(()=>{
+      window.__printedObserver.disconnect();clearInterval(window.__printedSampling);
+      return window.__printedLeaks;
+    });
+    upsert({type:"assistant",id:2,ts:0,text:prefix});
+    await row.getByText(/真实结果 A 已核实/).waitFor();
+    for(const width of [320,390,1280]) {
+      await page.setViewportSize({width,height:844});
+      // First width carries the actual split provider/relay updates. Later
+      // resizes exercise the same still-unconfirmed full snapshot.
+      if(width===320) {
+        let at=0;
+        for(const end of [1,7,12,18,raw.indexOf("FIXTURE")+3,raw.length]) {
+          delta(raw.slice(at,end));at=end;
+          await waitFrames();await page.waitForTimeout(250);
+        }
+      }
+      await waitFrames();
+      await page.waitForTimeout(750);
+      assert.ok(!(await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),"the full unconfirmed raw snapshot must not flash");
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+    }
+    assert.equal(items[1].text,full);
+    assert.deepEqual(await collectLeaks(),[],"no emitted DOM frame may expose the protocol before confirmation");
+    // While still running, reopen the actual view against the unannotated
+    // persisted source. The first frame must not flash the raw text either.
+    await page.reload({waitUntil:"commit"});
+    await row.getByText(/真实结果 A 已核实/).waitFor();
+    await waitFrames();await page.waitForTimeout(750);
+    assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+    const mark={version:1,suffixStartUtf16:prefix.length,sourceUtf16Len:full.length,
+      sourceSha256:crypto.createHash("sha256").update(full).digest("hex"),recoveryRequested:true};
+    upsert({...items[1],printedTool:mark});
+    await row.locator(".ht-printed-tool-toggle").waitFor();
+    await waitFrames();
+    assert.deepEqual(await collectLeaks(),[],"no frame on live reload through authoritative marker may expose the protocol");
+    await row.locator(".ht-printed-tool-toggle").click();
+    assert.equal(await row.locator("pre").textContent(),raw);
+    await row.locator(".ht-printed-tool-toggle").click();
+    assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+    // The exact previously received full raw source is persisted in the
+    // simulated host. A real Starlink reload must retrieve it with its marker.
+    const realTool={type:"tool",id:3,ts:0,kind:"read",title:"Lyra / read",toolCallId:"actual-read-b",
+      status:"completed",locations:[],content:[{type:"content",content:{type:"text",text:"STARLINK_REAL_RECEIPT"}}]};
+    upsert(realTool);
+    await page.locator(".ht-process-fold").click();
+    await page.locator('[data-item-id="3"]').waitFor();
+    assert.equal(await page.locator('[data-item-id="3"]').getAttribute("data-status"),"completed");
+    upsert({type:"assistant",id:4,ts:0,text:"实际读取完成。"});
+    upsert({type:"system",id:5,ts:0,level:"answer-boundary",text:""});
+    live.running=false;
+    upsert({type:"turn",id:6,ts:0,durationMs:2300,stopReason:"end_turn"});
+    emitProgress("acp:turn",{threadId:live.id,running:false});
+    await page.reload({waitUntil:"commit"});
+    await page.locator(".ht-turn-fold").first().waitFor();
+    if(!await row.isVisible())await page.locator(".ht-turn-fold").first().click();
+    await row.locator(".ht-printed-tool-toggle").waitFor();
+    assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+    await row.locator(".ht-printed-tool-toggle").click();
+    assert.equal(await row.locator("pre").textContent(),raw);
+    // In a new unverified/aborted turn the host never supplies the marker.
+    // On its actual turnaround, the original text is restored rather than
+    // staying hidden (including interrupted snapshots restored by reload).
+    for(const reason of ["cancelled","end_turn"]) {
+      live.running=true;
+      items.splice(1,items.length-1,{type:"assistant",id:2,ts:0,text:full});
+      await page.reload({waitUntil:"commit"});
+      await row.getByText(/真实结果 A 已核实/).waitFor();
+      await waitFrames();
+      assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+      if(reason==="end_turn") upsert({type:"system",id:3,ts:0,level:"answer-boundary",text:""});
+      live.running=false;
+      upsert({type:"turn",id:4,ts:0,durationMs:2300,stopReason:reason});
+      emitProgress("acp:turn",{threadId:live.id,running:false,stopReason:reason});
+      await row.getByText(/STARLINK_STREAM_RAW_FIXTURE/).first().waitFor();
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+      await page.reload({waitUntil:"commit"});
+      await row.getByText(/STARLINK_STREAM_RAW_FIXTURE/).first().waitFor();
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+    }
+    // An overlong possible protocol and a closed root object followed by
+    // normal same-line text are not awaited until the entire turn stops.
+    // Keep the exact raw snapshot in the simulated host while applying real
+    // incremental relay events. This test uses multibyte text at the byte
+    // boundary, so counting UTF-16 code units would fail.
+    const startPayload='bash with {"command":"STARLINK_CAP_FIXTURE';
+    const available=8189-Buffer.byteLength("[Called tool "+startPayload);
+    const capPartial='[Called tool '+startPayload+'界'.repeat(Math.floor(available/3))+'x'.repeat(available%3);
+    const closed='[Called tool bash with '+JSON.stringify({command:'STARLINK_SUFFIX_FIXTURE } ] " \\ end'})+']';
+    for(const [initial,suffix,visible] of [
+      [capPartial,'xxxx','STARLINK_CAP_FIXTURE'],
+      [closed,' 普通后续结论','普通后续结论'],
+    ]) {
+      live.running=true;
+      items.splice(1,items.length-1,{type:"assistant",id:2,ts:0,text:prefix+initial});
+      await page.reload({waitUntil:"commit"});
+      await row.getByText(/真实结果 A 已核实/).waitFor();
+      await waitFrames();
+      assert.equal((await row.innerText()).includes(initial.includes('STARLINK_CAP_FIXTURE')?'STARLINK_CAP_FIXTURE':'STARLINK_SUFFIX_FIXTURE'),false);
+      assert.deepEqual(await collectLeaks(),[],"valid bounded in-flight source is hidden");
+      delta(suffix);
+      await row.getByText(new RegExp(visible)).first().waitFor({timeout:4000});
+      assert.equal(await row.locator(".ht-printed-tool-pending").count(),0);
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+    }
+    assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
+    console.log("PASS real Starlink relay split stream + running reload with no exposed frame, exact raw retained, marked reload folds and unverified/cancelled history restores");
   } else if (process.argv.includes("--resume-only")) {
     page.setDefaultTimeout(12000);
     await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });

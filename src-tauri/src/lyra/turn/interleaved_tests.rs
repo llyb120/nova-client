@@ -1454,6 +1454,69 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
 
 }
 
+// Drive the actual provider SSE parser, native executor and protocol bridge.
+// UI tests consume the same ordered cumulative-text/delta → same-ID marker
+// shape, including an unmarked raw snapshot before the marker. No execution
+// or history change is delegated to the frontend's transient presentation.
+#[tokio::test]
+async fn printed_tool_split_sse_native_bridge_orders_marker_before_recovery() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture-A=11").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "fixture-B=23").unwrap();
+    let start = PRINTED_WORK_PENDING.find("[Called tool ").unwrap();
+    let mut sequence = vec![
+        vec![printed_work_read("printed-read-a", "a.txt")],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":&PRINTED_WORK_PENDING[..start+1]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":&PRINTED_WORK_PENDING[start+1..start+9]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":&PRINTED_WORK_PENDING[start+9..start+18]},"finish_reason":null}]}),
+            final_reply(&PRINTED_WORK_PENDING[start+18..]),
+        ],
+        vec![printed_work_read("printed-read-b", "b.txt")],
+        vec![final_reply(PRINTED_WORK_DONE)],
+    ].into_iter();
+    let (url, posts) = super::tests::responding_server(4, move |_| sequence.next()).await;
+    let mut session = test_session(url, dir.path().to_owned());
+    session.session_id = uuid::Uuid::new_v4().to_string();
+    session.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_events = captured.clone();
+    let emit: crate::lyra::bridge::Emit = Arc::new(move |event| sink_events.lock().unwrap().push(event.clone()));
+    let usage = Mutex::new(json!({}));
+    let session_id = session.session_id.clone();
+    let mut sink = crate::lyra::bridge::turn_event_sink(&emit, &session_id, &usage);
+    let goal = "实际读取 A 和 B 两个文件，给出真实值。";
+    let outcome = timeout(DEADLINE, run_turn(&mut session, Some(user_message(goal, &[])), &mut sink)).await.unwrap();
+    drop(sink);
+    assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
+    assert_eq!(posts.lock().unwrap().len(), 4);
+    let events = captured.lock().unwrap();
+    let (marked_at, marked) = events.iter().enumerate()
+        .find(|(_, e)| e["item"].get("printedTool").is_some()).expect("verified marker");
+    assert_eq!(events.iter().filter(|e| e["item"].get("printedTool").is_some()).count(), 1);
+    let marker: crate::threads::PrintedToolPresentation =
+        serde_json::from_value(marked["item"]["printedTool"].clone()).unwrap();
+    assert!(marker.matches_source(PRINTED_WORK_PENDING));
+    let same_row: Vec<_> = events[..marked_at].iter()
+        .filter(|e| e["item"]["id"] == marked["item"]["id"]).collect();
+    assert!(same_row.len() >= 4, "each scripted split emitted a cumulative snapshot");
+    let prefix = &PRINTED_WORK_PENDING[..start+1];
+    assert_eq!(same_row[0]["item"]["text"].as_str(), Some(prefix));
+    assert_eq!(same_row.last().unwrap()["item"]["text"].as_str(), Some(PRINTED_WORK_PENDING));
+    assert!(same_row.iter().all(|e| e["item"].get("printedTool").is_none()));
+    assert_eq!(marked["item"]["text"].as_str(), Some(PRINTED_WORK_PENDING));
+    // In this real backend ordering the old printed row must be annotated
+    // before its next provider request or any terminal answer boundary.
+    assert!(!events[..marked_at].iter().any(|e| e["item"]["level"] == "answer-boundary"));
+    assert!(events[marked_at+1..].iter().any(|e| e["phase"] == "provider_turn"));
+    assert_eq!(events.iter().filter(|e| e["item"]["level"] == "answer-boundary").count(), 1);
+    let texts: Vec<_> = session.history.items().iter().filter(|m| m["role"]=="assistant")
+        .map(|m| crate::lyra::history::text_content(&m["content"])).collect();
+    assert!(texts.iter().any(|t| t==PRINTED_WORK_PENDING));
+    assert_eq!(texts.last().map(String::as_str), Some(PRINTED_WORK_DONE));
+}
+
 #[tokio::test]
 async fn printed_native_work_stop_resumes_remaining_real_read() {
     printed_work_fixture(PrintedWorkCase::Resume, false, "实际读取 A 和 B 两个文件，给出真实值。不要只给方案。", PRINTED_WORK_PENDING).await;

@@ -22,3 +22,111 @@ export function printedToolProjection(item: Item): { prefix: string; raw: string
   if (bytesToHex(sha256(new TextEncoder().encode(text))) !== meta.sourceSha256) return;
   return { prefix: text.slice(0, start), raw, recoveryRequested: meta.recoveryRequested };
 }
+
+
+// Match the actual PrintedToolPresentation::verified_suffix guard: the
+// entire record, including the sentinel and outer bracket, must fit in 8 KiB
+// of UTF-8. This is stricter than the separate recovery payload limit.
+const PRINTED_RECORD_MAX_BYTES = 8192;
+const PRINTED_SENTINEL = "[Called tool ";
+type PrintedLineShape = "partial" | "complete";
+
+/**
+ * Determine only whether a bounded tail is still a possible printed record.
+ * Quotes/escapes and nested containers can contain literal closing braces.
+ * Once the root JSON object closes, ordinary trailing text (before or after
+ * the outer bracket) cannot be a valid host marker and must not be held.
+ */
+function printedObjectShape(args: string): PrintedLineShape | undefined {
+  if (!args || !args.startsWith("{")) return args ? undefined : "partial";
+  const stack: string[] = [];
+  let quoted = false;
+  let escaped = false;
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') quoted = false;
+      else if (c.charCodeAt(0) < 32) return;
+      continue;
+    }
+    if (c === '"') quoted = true;
+    else if (c === "{" || c === "[") stack.push(c);
+    else if (c === "}" || c === "]") {
+      if (stack.pop() !== (c === "}" ? "{" : "[")) return;
+      if (!stack.length) {
+        // Only check syntax of a complete, byte-bounded object. No parsed
+        // value is retained, trusted, or passed to any execution pathway.
+        try { JSON.parse(args.slice(0, i + 1)); } catch { return; }
+        const suffix = args.slice(i + 1).replace(/^[ \t]*/, "");
+        return suffix === "]" ? "complete" : !suffix ? "partial" : undefined;
+      }
+    }
+  }
+  return "partial";
+}
+
+function printedLineShape(tail: string): PrintedLineShape | undefined {
+  if (PRINTED_SENTINEL.startsWith(tail)) return "partial";
+  if (!tail.startsWith(PRINTED_SENTINEL)) return;
+  const remainder = tail.slice(PRINTED_SENTINEL.length);
+  for (const name of ["read", "bash"]) {
+    if (name.startsWith(remainder)) return "partial";
+    if (!remainder.startsWith(name + " ")) continue;
+    let args = remainder.slice(name.length + 1).trimStart();
+    if ("with ".startsWith(args)) return "partial";
+    if (args.startsWith("with ")) args = args.slice(5).trimStart();
+    return printedObjectShape(args);
+  }
+}
+
+/**
+ * Display-only lookahead for the *currently streaming* assistant. The bridge
+ * emits cumulative raw text before it can decide whether the reply really
+ * ended in a printed tool record. Keep that possible final line out of the
+ * live Markdown until the authoritative annotation or response boundary.
+ * This is not an event, a verification, or tool authorization.
+ *
+ * Start at a partial sentinel (even a lone "["), so split provider chunks
+ * cannot briefly reveal the command. Ordinary inline prose, quoted/fenced
+ * text, non-native names, and new nonblank text after a record are not held.
+ * Callers must release at the actual answer/tool/turn boundary; saved items,
+ * provider history, copy/export, and all original text are unchanged.
+ */
+export function streamingPrintedToolPrefix(item: Item): string | undefined {
+  if (item.type !== "assistant" || item.deferred || item.printedTool) return;
+  const text = item.text;
+  const trimmed = text.trimEnd();
+  const start = trimmed.lastIndexOf("\n") + 1;
+  if (!start) return; // no preceding work sentence
+  // UTF-16 code units are a cheap lower bound for UTF-8 bytes. Short
+  // circuit oversized lines before slicing, encoding, or checking JSON.
+  if (trimmed.length - start > PRINTED_RECORD_MAX_BYTES) return;
+  const tail = trimmed.slice(start);
+  if (!tail || !(PRINTED_SENTINEL.startsWith(tail) || tail.startsWith(PRINTED_SENTINEL))
+    || /[\r\n]/.test(tail)) return;
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(tail).byteLength;
+  if (bytes > PRINTED_RECORD_MAX_BYTES) return;
+  const shape = printedLineShape(tail);
+  if (!shape) return;
+  if (shape === "partial") {
+    // An unfinished record needs at least the outer ']'. Real line breaks
+    // cannot be part of the marker, and spaces on an unfinished line count
+    // toward its byte cap until the closing bracket actually arrives.
+    if (bytes >= PRINTED_RECORD_MAX_BYTES || text.indexOf("\n", start) !== -1
+      || text.length - start >= PRINTED_RECORD_MAX_BYTES
+      || text.length - start !== tail.length
+        && encoder.encode(text.slice(start)).byteLength >= PRINTED_RECORD_MAX_BYTES) return;
+  }
+  const prefix = text.slice(0, start);
+  const before = prefix.trimEnd();
+  const lead = before.slice(before.lastIndexOf("\n") + 1);
+  // A real host marker requires a short, standalone prospective lead. Don't
+  // delay the common code/quote/example cases even when streamed.
+  if (!/[:：]$/.test(lead) || lead.length > 480 || /^\s/.test(lead)
+    || /(?:^|\n)[ \t]*(?:```|~~~|>|<pre|<code|<blockquote|<!--)/i.test(prefix)
+    || /示例|样例|举例|演示|引用原文|日志原文|以下是原文|下面是原文|逐字|原样|example|verbatim|quote|literal/i.test(prefix)) return;
+  return prefix;
+}

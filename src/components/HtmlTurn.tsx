@@ -6,7 +6,7 @@ import { backgroundDeliveryNotice, processLiveLines, processSegments, processSum
 import type { ProcessSegment } from "../processDisplay";
 import { isMobileViewport } from "../responsive";
 import { promptDisplayOf } from "../promptDisplay";
-import { printedToolProjection } from "../printedToolPresentation";
+import { printedToolProjection, streamingPrintedToolPrefix } from "../printedToolPresentation";
 import { editUserMessage, isExpanded, state, toggleExpanded } from "../store";
 import type { Item, ToolContent, ToolItem, UserItem } from "../types";
 import { displayToolTitle, stripAnsi, toolDisplayText } from "../utils";
@@ -56,6 +56,19 @@ export function HtmlTurn(props: HtmlTurnProps) {
       : body(),
   );
   const active = () => props.running && !props.group.turn;
+  // Use the original ordered body, not its filtered display segments. A
+  // same-response thinking/usage update must not expose the suspect tail;
+  // the host's explicit answer boundary, genuine tool or next assistant
+  // closes that response. Finished/cancelled/reloaded history is never held.
+  const pendingAssistantId = createMemo(() => {
+    if (!active() || !props.latest) return;
+    for (let i = props.group.body.length - 1; i >= 0; i--) {
+      const item = props.group.body[i];
+      if (item.type === "assistant") return item.id;
+      if (item.type === "tool" || item.type === "system" && item.level === "answer-boundary") return;
+    }
+  });
+
   const turnKey = () => `turn-${props.group.turn?.id ?? props.group.user?.id ?? body().process[0]?.id ?? 0}`;
   const turnOpen = () => isExpanded(turnKey(), body().process.some(item =>
     isExpanded(item.type === "tool" ? `tool-${item.id}` : item.type === "thought" ? `thought-${item.id}` : String(item.id), false, props.threadId)), props.threadId);
@@ -136,7 +149,7 @@ export function HtmlTurn(props: HtmlTurnProps) {
           <Show when={isMobileViewport() && props.latest && active() && props.group.user && !body().process.length}>
             <div class="ht-thinking" role="status">处理中…</div>
           </Show>
-          <HtmlProcess items={body().process} live={active()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+          <HtmlProcess items={body().process} live={active()} pendingAssistantId={pendingAssistantId()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
         </div>
       </Show>
       <Show when={hasAskSplit() && (!foldedTurn() || turnOpen()) && preSplit().process.length > 0}>
@@ -159,7 +172,7 @@ export function HtmlTurn(props: HtmlTurnProps) {
           <Show when={isMobileViewport() && props.latest && active() && props.group.user && !postSplit().process.length}>
             <div class="ht-thinking" role="status">处理中…</div>
           </Show>
-          <HtmlProcess items={postSplit().process} live={active()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+          <HtmlProcess items={postSplit().process} live={active()} pendingAssistantId={pendingAssistantId()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
         </div>
       </Show>
       <HtmlItems items={postSplit().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
@@ -309,7 +322,7 @@ function previewTail(line: string): string {
   return line.slice(start);
 }
 
-function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
+function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean; pendingAssistantId?: number }) {
   // Key by primitive IDs, not processSegments' freshly allocated objects. New deltas retain DOM/focus/scroll.
   const segments = createMemo(() => new Map(processSegments(props.items).map(segment => [segment.id, segment])));
   const ids = createMemo(() => [...segments().keys()]);
@@ -333,7 +346,7 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
     return <Show when={segment()?.type === "process"} fallback={
       <Show when={segment()?.type === "item"}>
         <HtmlItem item={(segment() as Extract<ProcessSegment, { type: "item" }>).item} active={props.live && id === props.items.at(-1)?.id}
-          threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
+          holdPrintedTail={id === props.pendingAssistantId} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
       </Show>
     }>
       <div class="ht-process-segment">
@@ -386,10 +399,14 @@ function systemNoticeKind(item: Item, text: string): "quota" | "notice" | undefi
   return undefined;
 }
 
-function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenThought?: boolean }) {
+function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenThought?: boolean; holdPrintedTail?: boolean }) {
   const text = () => "text" in props.item ? props.item.text : "";
   const noticeKind = () => systemNoticeKind(props.item, text());
   const printed = createMemo(() => printedToolProjection(props.item));
+  const pendingPrinted = createMemo(() => props.holdPrintedTail
+    ? streamingPrintedToolPrefix(props.item) : undefined);
+  const assistantText = () => printed()?.prefix ?? pendingPrinted() ?? text();
+
   const printedKey = () => `printed-tool-${props.item.id}`;
   const printedOpen = () => isExpanded(printedKey(), false, props.threadId);
   const thoughtKey = () => `thought-${props.item.id}`;
@@ -397,9 +414,12 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenTh
   return <Switch>
     <Match when={props.item.type === "assistant" && !!text().trim() && text().trim() !== "None"}>
       <div class={["ht-assistant", { "ht-large-markdown": text().length > 32_768 }]} data-item-id={props.item.id}>
-        <Show when={printed()} fallback={<Markdown text={text()} markFiles live={props.active} virtual />}>
+        <Markdown text={assistantText()} markFiles live={props.active && !printed()} virtual />
+        <Show when={pendingPrinted() !== undefined && !printed()}>
+          <span class="ht-printed-tool-pending" role="status">整理回复中…</span>
+        </Show>
+        <Show when={printed()}>
           {projection => <>
-            <Markdown text={projection().prefix} markFiles live={false} virtual />
             <div class="ht-printed-tool">
               <button type="button" class="ht-fold ht-printed-tool-toggle" aria-expanded={printedOpen() ? "true" : "false"}
                 onClick={() => { props.onBrowseDetail?.(); toggleExpanded(printedKey(), !printedOpen(), props.threadId); }}>
