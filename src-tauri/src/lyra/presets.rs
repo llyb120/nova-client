@@ -947,7 +947,7 @@ async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value,
             }
             let api_str = provider["api"].as_str().unwrap_or(DEFAULT_API);
             let models_sig = leaf_ids.join(",");
-            let print = fingerprint(&["20", "manual", api_str, &models_sig]);
+            let print = fingerprint(&["21", "manual", api_str, &models_sig]);
             if !force && cache_fresh(&cache[id.as_str()], &print, now) {
                 continue;
             }
@@ -1042,7 +1042,7 @@ async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value,
         } else { String::new() };
         // 刷新旧的输出上限（包含 server-support 中转的 OpenDesign）。
         let explicit_models_sig = if local_source(preset.id).is_none() { provider["models"].to_string() } else { String::new() };
-        let print = fingerprint(&["20", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
+        let print = fingerprint(&["21", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
             provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
         if !force && cache_fresh(&cache[id.as_str()], &print, now) {
             continue;
@@ -1241,7 +1241,28 @@ fn incomplete_directory(c: Option<&Value>) -> bool { c.is_none_or(|v| v[PARTIAL]
 fn lab_limit<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
     let idx=&catalog?[LAB_INDEX];
     if let Some(m)=idx["exact"].get(id) { return Some(m); }
-    if id.contains('/') { return None; }
+    if let Some((owner, slug)) = id.split_once('/') {
+        if owner.is_empty() || slug.is_empty() || slug.contains('/') { return None; }
+        // Some live lists qualify an exact model slug with the lab's alias or
+        // display name (e.g. Moonshot). Resolve only recognized lab aliases,
+        // never the slug of an unrelated owner or a different model variant.
+        let owner = owner.to_ascii_lowercase();
+        let author = if owner == "moonshot ai" { "moonshotai" } else { owner.as_str() };
+        let aliases = author_provider_aliases(author);
+        let mut matched = None;
+        for lab in std::iter::once(owner.as_str())
+            .chain(aliases.iter().copied().filter(|alias| *alias != owner.as_str())) {
+            let key = format!("{lab}/{slug}").to_ascii_lowercase();
+            let Some(row) = idx["lookup"].get(key) else { continue; };
+            // A case-fold collision in the qualified lab index is ambiguous,
+            // even when only one of the alternatives reports capacities.
+            let candidate = row.as_str()?;
+            if candidate.split_once('/').is_none_or(|(_, model_slug)| model_slug != slug) { continue; }
+            let limit = idx["exact"].get(candidate)?;
+            if matched.replace(limit).is_some() { return None; }
+        }
+        return matched;
+    }
     let key=idx["lookup"].get(id.to_ascii_lowercase())?.as_str()?;
     if key.split_once('/').is_none_or(|(_,slug)| slug != id) { return None; }
     idx["exact"].get(key)
@@ -4442,6 +4463,108 @@ mod directory_scope_regressions {
         release_b.send(()).unwrap(); let(_,b)=b.await.unwrap();assert_eq!(b["sku"]["providerOutputCap"],32000);
         assert_eq!(actual_output(r.path(),"sku"),32000);server.await.unwrap();
     }
+    #[test]
+    fn exact_lab_slug_only_through_unique_known_owner_alias() {
+        let slug = "kimi-k3.2-flash";
+        let canonical = "moonshotai/kimi-k3.2-flash";
+        let providers = json!({"other":{"models":{slug:{"canonical_model_id":canonical,
+            "limit":{"context":800000,"output":12000}}}}});
+        let labs = json!({canonical:{"id":canonical,"limit":{"context":1048576,"output":1048576}}});
+        let catalog = directory_entries(Some(providers.clone()),Some(labs.clone())).unwrap();
+        for (id,owner) in [(slug,"Moonshot"),(slug,"Moonshot AI"),(slug,"kimi"),(slug,"MOONSHOTAI"),(slug,""),
+            ("kimi/kimi-k3.2-flash",""),(canonical,"")] {
+            let list = json!({"data":[{"id":id,"owned_by":owner,"context_length":1048000,"max_output_tokens":32000}]});
+            let rows = convert(&list,None,Some(&catalog),"opendesign");
+            assert_eq!(rows[id]["limit"],json!({"context":1048576,"output":1048576}),"{id} / {owner}");
+            assert_eq!(rows[id]["providerContextCap"],1048000);
+            assert_eq!(rows[id]["providerOutputCap"],32000);
+        }
+        // Another provider's channel numbers are never the original lab spec;
+        // neither an unrelated qualifier nor a different/case-changed SKU is a binding.
+        for (id,owner) in [(slug,"anthropic"),(slug,"unknown-gateway"),("wrong/kimi-k3.2-flash",""),
+            ("kimi-k3.2-flash-eco","Moonshot"),("kimi-k3.2-flash-1222","Moonshot"),
+            ("KIMI-K3.2-FLASH","Moonshot")] {
+            let rows = convert(&json!({"data":[{"id":id,"owned_by":owner}]}),None,Some(&catalog),"opendesign");
+            assert!(rows[id].get("limit").is_none(),"{id} / {owner}: {}",rows[id]);
+        }
+        let mut duplicate = labs.clone();
+        duplicate["moonshotai-cn/kimi-k3.2-flash"] = json!({"id":"moonshotai-cn/kimi-k3.2-flash"});
+        let ambiguous = directory_entries(Some(providers.clone()),Some(duplicate)).unwrap();
+        for id in [slug,"kimi/kimi-k3.2-flash"] {
+            let rows = convert(&json!({"data":[{"id":id,"owned_by":"Moonshot"}]}),None,Some(&ambiguous),"opendesign");
+            assert!(rows[id].get("limit").is_none(),"ambiguous alias: {id}");
+        }
+        // The truly exact canonical ID still has its own unambiguous row.
+        assert_eq!(lab_limit(Some(&ambiguous),canonical).unwrap()["context"],1048576);
+        let mut case_collision = labs.clone();
+        case_collision["MoonshotAI/kimi-k3.2-flash"] = json!({"id":"MoonshotAI/kimi-k3.2-flash"});
+        let ambiguous = directory_entries(Some(providers),Some(case_collision)).unwrap();
+        assert!(lab_limit(Some(&ambiguous),"kimi/kimi-k3.2-flash").is_none());
+    }
+
+    #[tokio::test]
+    async fn exact_remote_endpoint_caps_fallback_and_refresh_per_field() {
+        let model = "kimi-k3.2-flash";
+        let canonical = "moonshotai/kimi-k3.2-flash";
+        let first = json!({"data":[{"id":model,"owned_by":"Moonshot",
+            "context_length":1048576,"metadata":{"context_limit":1048000,"output_budget":96000},
+            "max_output_tokens":32000}]});
+        let second = json!({"data":[{"id":model,"owned_by":"Moonshot",
+            "context_length":1048000,"max_output_tokens":64000}]});
+        // A suggestion is not a hard limit; omission retains the same account/SKU observation.
+        let third = json!({"data":[{"id":model,"owned_by":"Moonshot","metadata":{"output_budget":777777}}]});
+        let fourth = third.clone();
+        let (url,t) = endpoint(vec![first,second,third,fourth]).await;
+        let r = tempfile::tempdir().unwrap();
+        let provider = json!({"preset":"opendesign","options":{"baseURL":url,"apiKey":"fixture-A"},
+            "models":{model:{"name":"explicit name","fieldSources":{"name":"manual"}}}});
+        config(r.path(),&provider);
+        let providers = json!({"unrelated":{"models":{model:{"limit":{"context":250000,"output":12000}}}}});
+        let complete = directory_entries(Some(providers.clone()),Some(json!({canonical:{
+            "id":canonical,"limit":{"context":1048576,"output":1048576}}}))).unwrap();
+        let missing = directory_entries(Some(providers),Some(json!({"unrelated/other":{
+            "id":"unrelated/other","limit":{"context":100,"output":100}}}))).unwrap();
+        let actual = |context:u64, output:u64| {
+            let mut cfg = saved_config(r.path()).unwrap();
+            expand(&mut cfg,r.path());
+            let selected = super::super::config::resolve_model(&cfg,Some(&format!("gw/{model}")),&Default::default()).unwrap();
+            assert_eq!(selected.model.context_window,context);
+            assert_eq!(selected.model.max_output_tokens,output);
+            let choices = super::super::config::model_options(&cfg);
+            assert!(!choices.is_empty());
+            assert!(choices.iter().all(|c| c["_meta"]["contextWindow"]==context));
+            assert_eq!(cfg["provider"]["gw"]["models"][model]["name"],"explicit name");
+        };
+        let (_,rows) = fetch_for_settings_with_catalog(&http(),r.path(),"gw",&provider,Some(complete)).await.unwrap();
+        assert_eq!(rows[model]["limit"],json!({"context":1048576,"output":1048576}));
+        assert_eq!(rows[model]["providerContextCap"],1048000);
+        assert_eq!(rows[model]["providerOutputCap"],32000);
+        actual(1048000,32000);
+        // Both directory feeds now successfully lack this model: do not
+        // pretend the endpoint cap is a models.dev row, and do not use 200k/32k.
+        let (_,rows) = fetch_for_settings_with_catalog(&http(),r.path(),"gw",&provider,Some(missing.clone())).await.unwrap();
+        assert!(rows[model].get("limit").is_none());
+        actual(1048000,64000);
+        // A manual output-only edit doesn't freeze context; sparse endpoint
+        // refresh retains only actual hard caps, never metadata.output_budget.
+        let mut edited = provider.clone();
+        edited["models"][model]["fieldSources"]["output"] = json!("manual");
+        edited["models"][model]["limit"]["output"] = json!(18000);
+        config(r.path(),&edited);
+        let (_,rows) = fetch_for_settings_with_catalog(&http(),r.path(),"gw",&edited,Some(missing.clone())).await.unwrap();
+        assert_eq!(rows[model]["providerContextCap"],1048000);
+        assert_eq!(rows[model]["providerOutputCap"],64000);
+        actual(1048000,18000);
+        let mut changed = edited.clone();
+        changed["options"]["apiKey"] = json!("fixture-B");
+        config(r.path(),&changed);
+        let (_,rows) = fetch_for_settings_with_catalog(&http(),r.path(),"gw",&changed,Some(missing)).await.unwrap();
+        assert!(rows[model].get("providerContextCap").is_none());
+        assert!(rows[model].get("providerOutputCap").is_none());
+        actual(200000,18000);
+        t.await.unwrap();
+    }
+
     #[test]
     fn similar_ids_are_not_capacity_aliases_and_saved_scope_stays_exact() {
         let mut rows=json!({"sku":{"limit":{"context":888000,"output":384000},"providerOutputCap":12345,"reasoning":true,"variants":{"high":{"reasoningEffort":"high"}}}}).as_object().unwrap().clone();
