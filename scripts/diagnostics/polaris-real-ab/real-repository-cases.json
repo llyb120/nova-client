@@ -1,0 +1,1123 @@
+{
+  "corpora": [
+    {
+      "tree": "6d7ccb3fa81accbd052419e00a788ef6ef5edf4a",
+      "language": "Rust",
+      "commit": "c83973c22ef08881cd01ed736426e21f7ed32801",
+      "cases": [
+        {
+          "task": "查找 rejects_low_effort 的定义",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 560,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/polaris_agent.rs",
+              "blob": "c1d55060eba8812eb7a6df89cee9f0c3389ad446",
+              "sha256": "eb229c0820a4035799d743a09f18d6ec40883550dc3243468f7e7850a1ecb4ea",
+              "symbol": "rejects_low_effort",
+              "lines": [
+                "fn rejects_low_effort(error: &str) -> bool {",
+                "    let msg = error.to_lowercase();",
+                "    if let Some(status) = msg.strip_prefix(\"http \") {",
+                "        if !matches!(status.split_whitespace().next(), Some(\"400\" | \"422\")) {",
+                "            return false;",
+                "        }",
+                "    }",
+                "    let has = |terms: &[&str]| terms.iter().any(|term| msg.contains(term));",
+                "    has(&[\"reasoning_effort\", \"reasoning.effort\", \"output_config.effort\", \"thinking_budget\",",
+                "        \"budget_tokens\", \"reasoning.max_tokens\", \"reasoning effort\", \"thinking effort\", \"思考档位\"])",
+                "        && has(&[\"unsupported\", \"not support\", \"invalid\", \"must be\", \"only support\", \"unknown parameter\",",
+                "            \"unrecognized request argument\", \"input should be\", \"not allowed\", \"不支持\"])",
+                "}"
+              ],
+              "start": 548
+            }
+          ],
+          "goal": "body",
+          "variants": [
+            {
+              "name": "fixed-symbol-control",
+              "select": [
+                {
+                  "symbols": [
+                    "rejects_low_effort"
+                  ],
+                  "file": "src-tauri/src/lyra/polaris_agent.rs"
+                }
+              ]
+            }
+          ],
+          "id": "rust-exact"
+        },
+        {
+          "task": "查找 parse_file_range_shorthand、parse_step_ref_expr、normalized_call_signature 的定义",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 269,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/polaris_agent.rs",
+              "blob": "c1d55060eba8812eb7a6df89cee9f0c3389ad446",
+              "sha256": "62b3efd30e5937078060fb48a9b462acdf8f02d47090bbfd1ce76784688ea484",
+              "symbol": "parse_file_range_shorthand",
+              "lines": [
+                "fn parse_file_range_shorthand(s: &str) -> (String, Option<usize>, Option<usize>) {",
+                "    let trimmed = s.trim();",
+                "    if let Some((path, rest)) = trimmed.rsplit_once(':') {",
+                "        let r = rest.trim().trim_start_matches(['L', 'l']);",
+                "        if let Some((a, b)) = r.split_once('-') {",
+                "            if let (Ok(st), Ok(en)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {",
+                "                if !path.is_empty() && st > 0 && en >= st {",
+                "                    return (path.trim().to_string(), Some(st), Some(en));",
+                "                }",
+                "            }",
+                "        } else if let Ok(ln) = r.parse::<usize>() {",
+                "            if !path.is_empty() && ln > 0 {",
+                "                return (path.trim().to_string(), Some(ln), Some(ln));",
+                "            }",
+                "        }",
+                "    }",
+                "    (trimmed.to_string(), None, None)",
+                "}"
+              ],
+              "start": 252
+            },
+            {
+              "end": 845,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/turn.rs",
+              "blob": "3b9dd16ea42bccd92053380fc33775ca73df32ea",
+              "sha256": "56b438f680372ef3aa1e45dbc2c28068be556af6af2d8d1affbc7a68d56e43ba",
+              "symbol": "parse_step_ref_expr",
+              "lines": [
+                "fn parse_step_ref_expr(expr: &str) -> Option<(usize, &str)> {",
+                "    let trimmed = expr.trim();",
+                "    let inner = if let Some(rest) = trimmed.strip_prefix(\"${\").and_then(|s| s.strip_suffix('}')) {",
+                "        rest.trim()",
+                "    } else {",
+                "        trimmed.strip_prefix('$')?",
+                "    };",
+                "    let split_at = inner.find(['.', '/'])?;",
+                "    let step_num: usize = inner[..split_at].parse().ok()?;",
+                "    if step_num == 0 {",
+                "        return None;",
+                "    }",
+                "    let path = &inner[split_at + 1..];",
+                "    if path.is_empty() {",
+                "        return None;",
+                "    }",
+                "    Some((step_num - 1, path))",
+                "}"
+              ],
+              "start": 828
+            },
+            {
+              "end": 1263,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/turn.rs",
+              "blob": "3b9dd16ea42bccd92053380fc33775ca73df32ea",
+              "sha256": "eee1de6ae90be9fb8f85a1bc284361f5bbd1cd92614d57218574d4d0a4b50851",
+              "symbol": "normalized_call_signature",
+              "lines": [
+                "fn normalized_call_signature(name: &str, args: &Value) -> String {",
+                "    let mut cleaned = args.clone();",
+                "    if let Some(map) = cleaned.as_object_mut() {",
+                "        map.remove(\"notes\");",
+                "        map.remove(\"_after\");",
+                "        map.remove(\"_when\");",
+                "        map.remove(\"_bind\");",
+                "        map.remove(\"_hostApprovedConfirmed\");",
+                "    }",
+                "    format!(\"{name}:{cleaned}\")",
+                "}"
+              ],
+              "start": 1253
+            }
+          ],
+          "goal": "body",
+          "variants": [
+            {
+              "name": "fixed-symbols",
+              "select": [
+                {
+                  "symbols": [
+                    "parse_file_range_shorthand"
+                  ],
+                  "file": "src-tauri/src/lyra/polaris_agent.rs"
+                },
+                {
+                  "symbols": [
+                    "parse_step_ref_expr"
+                  ],
+                  "file": "src-tauri/src/lyra/turn.rs"
+                },
+                {
+                  "symbols": [
+                    "normalized_call_signature"
+                  ],
+                  "file": "src-tauri/src/lyra/turn.rs"
+                }
+              ]
+            }
+          ],
+          "id": "rust-multi"
+        },
+        {
+          "task": "追踪 tool_result_text 如何提取工具结果并限制输出长度，覆盖它使用的实现",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 140,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "e3321f7d529a2c661c825af428c10d2e12d3d9dfe1b42d7b8944d86939cde82d",
+              "symbol": "tool_result_text",
+              "lines": [
+                "fn tool_result_text(message: &Value) -> String {",
+                "    let text = message",
+                "        .get(\"content\")",
+                "        .and_then(Value::as_array)",
+                "        .map(|parts| content_text_parts(parts))",
+                "        .unwrap_or_default();",
+                "    clamp_tool_output_text(&text)",
+                "}"
+              ],
+              "start": 133
+            },
+            {
+              "end": 131,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "3ffc090f13aaa04263a10efcd058d3b82b26d397a8794ae837070adebcaf99c3",
+              "symbol": "content_text_parts",
+              "lines": [
+                "fn content_text_parts(content: &[Value]) -> String {",
+                "    content",
+                "        .iter()",
+                "        .filter(|part| part.get(\"type\").and_then(Value::as_str) == Some(\"text\"))",
+                "        .filter_map(|part| part.get(\"text\").and_then(Value::as_str))",
+                "        .collect::<Vec<_>>()",
+                "        .join(\"\\n\")",
+                "}"
+              ],
+              "start": 124
+            },
+            {
+              "end": 126,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/prompt.rs",
+              "blob": "d5f976fc6dd48fa59c62a3803693394f9e8287da",
+              "sha256": "04bd895efeebb726b5b7604cc61f37df88e414acfb660aff6bfa9bf29fb3f21a",
+              "symbol": "clamp_tool_output_text",
+              "lines": [
+                "pub fn clamp_tool_output_text(text: &str) -> String {",
+                "    if text.chars().count() <= OPENAI_TOOL_OUTPUT_SAFE_MAX_CHARS {",
+                "        return text.to_string();",
+                "    }",
+                "    let notice = format!(",
+                "        \"\\n\\n…[truncated: tool output exceeded {OPENAI_TOOL_OUTPUT_SAFE_MAX_CHARS} chars; original length {}]\",",
+                "        text.chars().count()",
+                "    );",
+                "    let keep = OPENAI_TOOL_OUTPUT_SAFE_MAX_CHARS.saturating_sub(notice.chars().count());",
+                "    let head: String = text.chars().take(keep).collect();",
+                "    format!(\"{head}{notice}\")",
+                "}"
+              ],
+              "start": 115
+            }
+          ],
+          "goal": "caller-and-deps",
+          "variants": [
+            {
+              "name": "primary-only",
+              "select": [
+                {
+                  "end": 140,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 133
+                }
+              ]
+            },
+            {
+              "name": "primary-plus-real-import-header",
+              "select": [
+                {
+                  "end": 140,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 133
+                },
+                {
+                  "end": 115,
+                  "file": "src-tauri/src/lyra/prompt.rs",
+                  "start": 115
+                }
+              ]
+            },
+            {
+              "name": "explicit-all-control",
+              "select": [
+                {
+                  "end": 140,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 133
+                },
+                {
+                  "end": 131,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 124
+                },
+                {
+                  "end": 126,
+                  "file": "src-tauri/src/lyra/prompt.rs",
+                  "start": 115
+                }
+              ]
+            }
+          ],
+          "id": "rust-import"
+        },
+        {
+          "task": "定位 run_turn、run_tools_with_speculative、run_with_delivery、stream_chat、bounded_workspace_path_allowed、parse_step_ref_expr 的定义位置",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 1618,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/turn.rs",
+              "blob": "3b9dd16ea42bccd92053380fc33775ca73df32ea",
+              "sha256": "4323dce2bffb6fd0b0053934db677197a058b5d4b8d9547ab92c43fe917ba7f1",
+              "symbol": "run_turn",
+              "lines": [
+                "pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {"
+              ],
+              "start": 1618
+            },
+            {
+              "end": 3466,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/turn.rs",
+              "blob": "3b9dd16ea42bccd92053380fc33775ca73df32ea",
+              "sha256": "f8d7db7c8194a0c747d254761900ca430fcf032b0aab43dbd56d2d396be82beb",
+              "symbol": "run_tools_with_speculative",
+              "lines": [
+                "async fn run_tools_with_speculative(",
+                "    s: &mut Session,",
+                "    calls: &[(String, String, Value)],",
+                "    speculative: &mut SpeculativePool,",
+                "    on_event: Sink<'_>,",
+                "    allow_terminal_hold: bool,",
+                ") -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>) {"
+              ],
+              "start": 3460
+            },
+            {
+              "end": 624,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/polaris_agent.rs",
+              "blob": "c1d55060eba8812eb7a6df89cee9f0c3389ad446",
+              "sha256": "6f565ff21612b1f982906b06bddfea9ed6d5bcab78777c678a81c4edbf321da7",
+              "symbol": "run_with_delivery",
+              "lines": [
+                "pub(crate) async fn run_with_delivery(",
+                "    cwd: &Path,",
+                "    args: &Value,",
+                "    model: &Resolved,",
+                "    http: &reqwest::Client,",
+                "    cancelled: &Arc<AtomicBool>,",
+                "    compact: bool,",
+                ") -> Result<String, String> {"
+              ],
+              "start": 617
+            },
+            {
+              "end": 3559,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "8607130b9211f56d50c6c88567d58d1be8147d777f44577814d0c17698b7b83e",
+              "symbol": "stream_chat",
+              "lines": [
+                "pub async fn stream_chat(",
+                "    http: &reqwest::Client,",
+                "    model: &ResolvedModel,",
+                "    api_key: &str,",
+                "    thinking_level: Option<&str>,",
+                "    system_prompt: &str,",
+                "    messages: &[Value],",
+                "    tools: &[Tool],",
+                "    session_id: Option<&str>,"
+              ],
+              "start": 3551
+            },
+            {
+              "end": 15,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/read.rs",
+              "blob": "5b511e9a704ef0b13c53c5c904db9a5fdb7ac99b",
+              "sha256": "01387f4913aadf1ee00b811b3247dd7c53713290acf538d2f0a290589446709d",
+              "symbol": "bounded_workspace_path_allowed",
+              "lines": [
+                "pub(crate) fn bounded_workspace_path_allowed(input: &str) -> bool {"
+              ],
+              "start": 15
+            },
+            {
+              "end": 828,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/turn.rs",
+              "blob": "3b9dd16ea42bccd92053380fc33775ca73df32ea",
+              "sha256": "6aa052b6ba5db04fe0088406a26ac05846e9af17cec7728fc464b3fe746bfe31",
+              "symbol": "parse_step_ref_expr",
+              "lines": [
+                "fn parse_step_ref_expr(expr: &str) -> Option<(usize, &str)> {"
+              ],
+              "start": 828
+            }
+          ],
+          "goal": "location",
+          "variants": [
+            {
+              "name": "fixed-declaration-ranges",
+              "select": [
+                {
+                  "end": 1618,
+                  "file": "src-tauri/src/lyra/turn.rs",
+                  "start": 1618
+                },
+                {
+                  "end": 3466,
+                  "file": "src-tauri/src/lyra/turn.rs",
+                  "start": 3460
+                },
+                {
+                  "end": 624,
+                  "file": "src-tauri/src/lyra/polaris_agent.rs",
+                  "start": 617
+                },
+                {
+                  "end": 3559,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 3551
+                },
+                {
+                  "end": 15,
+                  "file": "src-tauri/src/lyra/read.rs",
+                  "start": 15
+                },
+                {
+                  "end": 828,
+                  "file": "src-tauri/src/lyra/turn.rs",
+                  "start": 828
+                }
+              ]
+            }
+          ],
+          "id": "rust-six-locations"
+        },
+        {
+          "task": "在 src-tauri/src/lyra/provider.rs 定位 content_text_parts、tool_result_text、format_dims、is_zoom_crop、parse_codebuddy_arguments、parse_dsml_attrs、parse_dsml_invoke 的定义位置",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 124,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "dcc6d9630ea03227e87f140efbecdc8fa8c9e75054ee27fecc8a40026c1fb7b1",
+              "symbol": "content_text_parts",
+              "lines": [
+                "fn content_text_parts(content: &[Value]) -> String {"
+              ],
+              "start": 124
+            },
+            {
+              "end": 133,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "fc9d11b7eb9a6322154cfb96bde26e64f8f25df7a33b5d41d77bd0a864ac3595",
+              "symbol": "tool_result_text",
+              "lines": [
+                "fn tool_result_text(message: &Value) -> String {"
+              ],
+              "start": 133
+            },
+            {
+              "end": 142,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "857182a09a608c8dbf6cc08a32ea4858892799d8d9487a99d18eb4a80f8ac349",
+              "symbol": "format_dims",
+              "lines": [
+                "fn format_dims(metadata: &Value) -> Option<String> {"
+              ],
+              "start": 142
+            },
+            {
+              "end": 148,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "ecfdc4306767df0c87c402a33ad01259c2bb1ae2ed568cd42f9a25dc60d10bf9",
+              "symbol": "is_zoom_crop",
+              "lines": [
+                "fn is_zoom_crop(metadata: &Value) -> bool {"
+              ],
+              "start": 148
+            },
+            {
+              "end": 2146,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "fe0cb2cfa0db492f60b983aeb9539818fd9f49d9877870b449269d110127704b",
+              "symbol": "parse_codebuddy_arguments",
+              "lines": [
+                "fn parse_codebuddy_arguments(call: &ToolCallAccum) -> Option<Value> {"
+              ],
+              "start": 2146
+            },
+            {
+              "end": 2263,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "33e40440e9297eeb373c0f4fb6e597f1a78ffde1954abfd6ecf4fea0527f669d",
+              "symbol": "parse_dsml_attrs",
+              "lines": [
+                "fn parse_dsml_attrs(raw: &str) -> Vec<(String, String)> {"
+              ],
+              "start": 2263
+            },
+            {
+              "end": 2512,
+              "kind": "required",
+              "file": "src-tauri/src/lyra/provider.rs",
+              "blob": "b32fc7f6e1d7a585915fef9c8da06bd9199b952c",
+              "sha256": "a3152da4f0f4d201f55a68fb893b6fee98fef2e4956ff67522b5acbce744baba",
+              "symbol": "parse_dsml_invoke",
+              "lines": [
+                "fn parse_dsml_invoke("
+              ],
+              "start": 2512
+            }
+          ],
+          "goal": "location",
+          "variants": [
+            {
+              "name": "fixed-declaration-ranges",
+              "select": [
+                {
+                  "end": 124,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 124
+                },
+                {
+                  "end": 133,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 133
+                },
+                {
+                  "end": 142,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 142
+                },
+                {
+                  "end": 148,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 148
+                },
+                {
+                  "end": 2146,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 2146
+                },
+                {
+                  "end": 2263,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 2263
+                },
+                {
+                  "end": 2512,
+                  "file": "src-tauri/src/lyra/provider.rs",
+                  "start": 2512
+                }
+              ]
+            }
+          ],
+          "id": "rust-file-cap"
+        }
+      ]
+    },
+    {
+      "tree": "9105d1033ac1a901331981f4e8a5d14f95633ef3",
+      "language": "TS",
+      "commit": "a8e44d175bd15ebc704705c7f33763840d4d2e9b",
+      "cases": [
+        {
+          "task": "查找 parseRetryAfterMs 的定义",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 441,
+              "kind": "required",
+              "file": "server/core/engine.ts",
+              "blob": "ea0fc6aa7f059e7d0d1fec9ca43a21f6d7f5a627",
+              "sha256": "c4a541b91bd6a8f93c8e605fe0074146a21705d9be922a52fea9adf3c79d95bf",
+              "symbol": "parseRetryAfterMs",
+              "lines": [
+                "export function parseRetryAfterMs(error: any, now = Date.now()): number | undefined {",
+                "  if (!error) return undefined;",
+                "  const MAX_RETRY_AFTER_MS = 300_000;",
+                "  if (typeof error.retryAfterMs === \"number\" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs >= 0) {",
+                "    return Math.min(MAX_RETRY_AFTER_MS, Math.round(error.retryAfterMs));",
+                "  }",
+                "  const parseHeaderValue = (raw: unknown): number | undefined => {",
+                "    if (typeof raw === \"number\" && Number.isFinite(raw) && raw >= 0) {",
+                "      return Math.min(MAX_RETRY_AFTER_MS, Math.round(raw * 1000));",
+                "    }",
+                "    if (typeof raw !== \"string\") return undefined;",
+                "    const trimmed = raw.trim();",
+                "    if (!trimmed) return undefined;",
+                "    if (/^\\d+(?:\\.\\d+)?$/.test(trimmed)) {",
+                "      return Math.min(MAX_RETRY_AFTER_MS, Math.round(Number(trimmed) * 1000));",
+                "    }",
+                "    const parsedDate = Date.parse(trimmed);",
+                "    if (Number.isFinite(parsedDate)) {",
+                "      return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, parsedDate - now));",
+                "    }",
+                "    return undefined;",
+                "  };",
+                "  const headerRaw =",
+                "    error.retryAfter ??",
+                "    error.headers?.get?.(\"retry-after\") ??",
+                "    error.headers?.[\"retry-after\"] ??",
+                "    error.headers?.[\"Retry-After\"] ??",
+                "    error.response?.headers?.get?.(\"retry-after\");",
+                "  const fromHeader = parseHeaderValue(headerRaw);",
+                "  if (fromHeader !== undefined) return fromHeader;",
+                "  const msg = typeof error.message === \"string\" ? error.message : String(error || \"\");",
+                "  const match =",
+                "    /retry[-_\\s]?after\\s*[:=]?\\s*(\\d+(?:\\.\\d+)?)\\s*(ms|s|sec|secs|seconds?)?/i.exec(msg) ||",
+                "    /try again in\\s+(\\d+(?:\\.\\d+)?)\\s*(ms|s|sec|secs|seconds?)?/i.exec(msg);",
+                "  if (match) {",
+                "    const amount = Number(match[1]);",
+                "    if (Number.isFinite(amount) && amount >= 0) {",
+                "      const unit = (match[2] || \"s\").toLowerCase();",
+                "      const ms = unit === \"ms\" ? amount : amount * 1000;",
+                "      return Math.min(MAX_RETRY_AFTER_MS, Math.round(ms));",
+                "    }",
+                "  }",
+                "  return undefined;",
+                "}"
+              ],
+              "start": 398
+            }
+          ],
+          "goal": "body",
+          "variants": [
+            {
+              "name": "fixed-symbol-control",
+              "select": [
+                {
+                  "symbols": [
+                    "parseRetryAfterMs"
+                  ],
+                  "file": "server/core/engine.ts"
+                }
+              ]
+            }
+          ],
+          "id": "ts-exact"
+        },
+        {
+          "task": "查找 captureCompletionReport、resolveCompletionReport、partialDigest 的定义",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 36,
+              "kind": "required",
+              "file": "server/core/completion-report-source.ts",
+              "blob": "1aee08b05446374f9c4fb967c9dfc1e52c2a5be7",
+              "sha256": "47533b9e936b11012ef7475404d40d9285dc708b8462e63f41cab13b2f202546",
+              "symbol": "captureCompletionReport",
+              "lines": [
+                "export function captureCompletionReport(s: Session, t: Task | undefined, row: Message, generation?: string): CompletionReportSource | undefined {",
+                "  if (!t || !s.explicitReportBodyV1 || !s.asyncCoordinator || s.phaseParent || s.phaseRole || s.relayComputer ||",
+                "      s.novaChecks || t.novaVerify || s.taskId !== t.id || !s.employeeId || s.employeeId !== t.employeeId ||",
+                "      s.id !== t.workSession || t.status !== \"running\" || t.supplementPending || !Number.isSafeInteger(row.seq) ||",
+                "      (row.seq || 0) <= Math.max(t.cycleBoundarySeq || 0, s.checkpointSeq || 0)) return;",
+                "  const call = authoredCall(row);",
+                "  return call ? { seq: row.seq!, callId: call.id, digest: partialDigest(call.body),",
+                "    scope: reportScope(t), ...(generation && { generation }) } : undefined;",
+                "}"
+              ],
+              "start": 28
+            },
+            {
+              "end": 45,
+              "kind": "required",
+              "file": "server/core/completion-report-source.ts",
+              "blob": "1aee08b05446374f9c4fb967c9dfc1e52c2a5be7",
+              "sha256": "383d63e8047c317951c0616729aea9bb4526c9ae6ce9c404f6fc8b142167917a",
+              "symbol": "resolveCompletionReport",
+              "lines": [
+                "export function resolveCompletionReport(rows: readonly Message[], t: Task, source: CompletionReportSource, generation?: string) {",
+                "  if (source.generation !== generation || source.scope !== reportScope(t) ||",
+                "      !Number.isSafeInteger(source.seq) || source.seq <= (t.cycleBoundarySeq || 0)) return;",
+                "  const row = rows.find(r => r.seq === source.seq), finished = t.deliveries?.at(-1)?.finishedAt;",
+                "  if (!row || (t.cycleBoundaryAt && (row.at || 0) <= t.cycleBoundaryAt) || (finished && (row.at || 0) <= finished)) return;",
+                "  const call = authoredCall(row);",
+                "  return call && call.id === source.callId && partialDigest(call.body) === source.digest ? call.body : undefined;",
+                "}"
+              ],
+              "start": 38
+            },
+            {
+              "end": 15,
+              "kind": "required",
+              "file": "server/core/partial-delivery.ts",
+              "blob": "45c54f3013ed59826be686c73e49476c50d15a89",
+              "sha256": "9e2103d54b62bc93b52f67667367e8e343303804d058ed683363ad8188f60ba5",
+              "symbol": "partialDigest",
+              "lines": [
+                "export const partialDigest = (value: unknown) => createHash(\"sha256\").update(JSON.stringify(value)).digest(\"hex\");"
+              ],
+              "start": 15
+            }
+          ],
+          "goal": "body",
+          "variants": [
+            {
+              "name": "fixed-symbols",
+              "select": [
+                {
+                  "symbols": [
+                    "captureCompletionReport"
+                  ],
+                  "file": "server/core/completion-report-source.ts"
+                },
+                {
+                  "symbols": [
+                    "resolveCompletionReport"
+                  ],
+                  "file": "server/core/completion-report-source.ts"
+                },
+                {
+                  "symbols": [
+                    "partialDigest"
+                  ],
+                  "file": "server/core/partial-delivery.ts"
+                }
+              ]
+            }
+          ],
+          "id": "ts-multi"
+        },
+        {
+          "task": "追踪 resolveCompletionReport 如何验证原始报告，覆盖范围、调用和摘要的实际实现",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 45,
+              "kind": "required",
+              "file": "server/core/completion-report-source.ts",
+              "blob": "1aee08b05446374f9c4fb967c9dfc1e52c2a5be7",
+              "sha256": "383d63e8047c317951c0616729aea9bb4526c9ae6ce9c404f6fc8b142167917a",
+              "symbol": "resolveCompletionReport",
+              "lines": [
+                "export function resolveCompletionReport(rows: readonly Message[], t: Task, source: CompletionReportSource, generation?: string) {",
+                "  if (source.generation !== generation || source.scope !== reportScope(t) ||",
+                "      !Number.isSafeInteger(source.seq) || source.seq <= (t.cycleBoundarySeq || 0)) return;",
+                "  const row = rows.find(r => r.seq === source.seq), finished = t.deliveries?.at(-1)?.finishedAt;",
+                "  if (!row || (t.cycleBoundaryAt && (row.at || 0) <= t.cycleBoundaryAt) || (finished && (row.at || 0) <= finished)) return;",
+                "  const call = authoredCall(row);",
+                "  return call && call.id === source.callId && partialDigest(call.body) === source.digest ? call.body : undefined;",
+                "}"
+              ],
+              "start": 38
+            },
+            {
+              "end": 15,
+              "kind": "required",
+              "file": "server/core/completion-report-source.ts",
+              "blob": "1aee08b05446374f9c4fb967c9dfc1e52c2a5be7",
+              "sha256": "e0dfb3ecdbd553cac7121e693da7b9f24d48ad40a6eddbe5fa415b351a03eced",
+              "symbol": "reportScope",
+              "lines": [
+                "function reportScope(t: Task) {",
+                "  return partialDigest([t.employeeId, t.id, t.workSession, t.owner?.token, t.group?.groupId,",
+                "    t.runSeq, t.revision || 0, t.cycleBoundaryAt, t.cycleBoundarySeq]);",
+                "}"
+              ],
+              "start": 12
+            },
+            {
+              "end": 26,
+              "kind": "required",
+              "file": "server/core/completion-report-source.ts",
+              "blob": "1aee08b05446374f9c4fb967c9dfc1e52c2a5be7",
+              "sha256": "1c48d9e5bc94b68e82cb8ab3dcc81071c1f2616d53b8eb0c7b6c496a723e553b",
+              "symbol": "authoredCall",
+              "lines": [
+                "function authoredCall(row?: Message) {",
+                "  if (row?.role !== \"assistant\" || !row.model || row.error || row.runtime || row.agentPhase ||",
+                "      row.privateResultRef || row.historicalRead || row.retiredContextReceipt) return;",
+                "  const calls = row.calls, final = calls?.at(-1), args = final?.arguments;",
+                "  if (!calls || !final?.id || final.name !== \"task_complete\" || typeof args?.reportBody !== \"string\" ||",
+                "      !args.reportBody.trim() || !omittable(undefined, args.deliverableRefs) || !omittable(undefined, args.revision?.edits) ||",
+                "      !omittable({minLength:1}, args.outlineReviewRetry)) return;",
+                "  if (calls.slice(0, -1).some(c => c.id === final.id || ![\"task_progress\", \"memory_propose\"].includes(c.name))) return;",
+                "  return { id: final.id, body: args.reportBody as string };",
+                "}"
+              ],
+              "start": 17
+            },
+            {
+              "end": 15,
+              "kind": "required",
+              "file": "server/core/partial-delivery.ts",
+              "blob": "45c54f3013ed59826be686c73e49476c50d15a89",
+              "sha256": "9e2103d54b62bc93b52f67667367e8e343303804d058ed683363ad8188f60ba5",
+              "symbol": "partialDigest",
+              "lines": [
+                "export const partialDigest = (value: unknown) => createHash(\"sha256\").update(JSON.stringify(value)).digest(\"hex\");"
+              ],
+              "start": 15
+            }
+          ],
+          "goal": "caller-and-deps",
+          "variants": [
+            {
+              "name": "primary-only",
+              "select": [
+                {
+                  "end": 45,
+                  "file": "server/core/completion-report-source.ts",
+                  "start": 38
+                }
+              ]
+            },
+            {
+              "name": "explicit-all-control",
+              "select": [
+                {
+                  "end": 45,
+                  "file": "server/core/completion-report-source.ts",
+                  "start": 38
+                },
+                {
+                  "end": 15,
+                  "file": "server/core/completion-report-source.ts",
+                  "start": 12
+                },
+                {
+                  "end": 26,
+                  "file": "server/core/completion-report-source.ts",
+                  "start": 17
+                },
+                {
+                  "end": 15,
+                  "file": "server/core/partial-delivery.ts",
+                  "start": 15
+                }
+              ]
+            }
+          ],
+          "id": "ts-import"
+        },
+        {
+          "id": "ts-wait-idle",
+          "keywords": [],
+          "goal": "caller-and-deps",
+          "staticHintCheck": {
+            "genuineTargets": [
+              "isDraining",
+              "flushPendingPersistence"
+            ],
+            "caller": "waitIdle",
+            "proof": {
+              "source": "The Promise callback parameter defines resolve in waitIdle. A resolved project edge for that call would be false; a textual call reference is not a resolved edge.",
+              "importLine": 68,
+              "callbackParameterLine": 658,
+              "file": "server/core/engine.ts",
+              "unrelatedImportedCalls": [
+                333,
+                334
+              ],
+              "callLine": 668
+            },
+            "forbiddenResolvedTarget": "resolve"
+          },
+          "explicit": [],
+          "variants": [
+            {
+              "name": "primary-only",
+              "select": [
+                {
+                  "end": 684,
+                  "file": "server/core/engine.ts",
+                  "start": 651
+                }
+              ]
+            },
+            {
+              "name": "explicit-all-control",
+              "select": [
+                {
+                  "end": 684,
+                  "file": "server/core/engine.ts",
+                  "start": 651
+                },
+                {
+                  "end": 639,
+                  "file": "server/core/engine.ts",
+                  "start": 637
+                },
+                {
+                  "end": 650,
+                  "file": "server/core/engine.ts",
+                  "start": 644
+                }
+              ]
+            }
+          ],
+          "task": "分析 server/core/engine.ts 中 Engine.waitIdle 的调用与持久化退出条件",
+          "gold": [
+            {
+              "end": 684,
+              "kind": "required",
+              "file": "server/core/engine.ts",
+              "blob": "ea0fc6aa7f059e7d0d1fec9ca43a21f6d7f5a627",
+              "sha256": "6741d891755d9a3bc4542dce0e44490a72ab4bfcad72f79ea234a3958fe0fe9d",
+              "symbol": "waitIdle",
+              "lines": [
+                "  async waitIdle(timeoutMs: number): Promise<boolean> {",
+                "    const budget = Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : 0);",
+                "    if (this.active.size === 0) {",
+                "      if (budget > 0 && this.isDraining()) await this.flushPendingPersistence();",
+                "      return true;",
+                "    }",
+                "    if (budget === 0) return false;",
+                "    const drained = await new Promise<boolean>((resolve) => {",
+                "      let settled = false;",
+                "      let timer: ReturnType<typeof setTimeout> | undefined;",
+                "      let poll: ReturnType<typeof setInterval> | undefined;",
+                "      const finish = (ok: boolean) => {",
+                "        if (settled) return;",
+                "        settled = true;",
+                "        clearTimeout(timer);",
+                "        clearInterval(poll);",
+                "        this.events.off(\"event\", onEvent);",
+                "        resolve(ok);",
+                "      };",
+                "      const onEvent = (e: AgentEvent) => {",
+                "        if (e.type === \"done\" && this.active.size === 0) finish(true);",
+                "      };",
+                "      this.events.on(\"event\", onEvent);",
+                "      poll = setInterval(() => {",
+                "        if (this.active.size === 0) finish(true);",
+                "      }, 25);",
+                "      poll.unref?.();",
+                "      timer = setTimeout(() => finish(this.active.size === 0), budget);",
+                "      timer.unref?.();",
+                "      if (this.active.size === 0) finish(true);",
+                "    });",
+                "    if (drained && this.isDraining()) await this.flushPendingPersistence();",
+                "    return drained;",
+                "  }"
+              ],
+              "start": 651
+            },
+            {
+              "end": 639,
+              "kind": "required",
+              "file": "server/core/engine.ts",
+              "blob": "ea0fc6aa7f059e7d0d1fec9ca43a21f6d7f5a627",
+              "sha256": "7b512a439b02766b55f2c264749498aff9723a5e95762f446363df5c846b04a3",
+              "symbol": "isDraining",
+              "lines": [
+                "  isDraining(): boolean {",
+                "    return this._draining || this.closing;",
+                "  }"
+              ],
+              "start": 637
+            },
+            {
+              "end": 650,
+              "kind": "required",
+              "file": "server/core/engine.ts",
+              "blob": "ea0fc6aa7f059e7d0d1fec9ca43a21f6d7f5a627",
+              "sha256": "5423e832e9a431d2850db0d72f9485a87968cf2cdaf79b0a6a50cdecd44ac592",
+              "symbol": "flushPendingPersistence",
+              "lines": [
+                "  private async flushPendingPersistence() {",
+                "    await Promise.allSettled([",
+                "      ...this.backgroundWrites,",
+                "      flushSoulUpdates(this.store).catch(() => {}),",
+                "      this.providers.flushUsage().catch(() => {}),",
+                "    ]);",
+                "  }"
+              ],
+              "start": 644
+            }
+          ]
+        },
+        {
+          "task": "在 server/core/coding-design.ts 定位 parseDesign、parsePlannerOutput、reconNotice、designNotice、verifierRunProofs、implementationDesign、implementationContext 的定义位置",
+          "keywords": [],
+          "explicit": [],
+          "gold": [
+            {
+              "end": 94,
+              "kind": "required",
+              "file": "server/core/coding-design.ts",
+              "blob": "43ce23d2ce166f10101624a549c9eea7c2de7f26",
+              "sha256": "af6973e4622846fd07201e76095fa04e46c7e0e10f5c2ebdf078c51f003e3da2",
+              "symbol": "parseDesign",
+              "lines": [
+                "export function parseDesign(answer: string, revision: number): Design {"
+              ],
+              "start": 94
+            },
+            {
+              "end": 97,
+              "kind": "required",
+              "file": "server/core/coding-design.ts",
+              "blob": "43ce23d2ce166f10101624a549c9eea7c2de7f26",
+              "sha256": "6e8820c26969bbd22a4dd21ab678b3b965e08b50da9438e76a6e878c28ac6918",
+              "symbol": "parsePlannerOutput",
+              "lines": [
+                "export function parsePlannerOutput(answer: string, revision: number, pending?: string): ParsedPlannerOutput {"
+              ],
+              "start": 97
+            },
+            {
+              "end": 115,
+              "kind": "required",
+              "file": "server/core/coding-design.ts",
+              "blob": "43ce23d2ce166f10101624a549c9eea7c2de7f26",
+              "sha256": "17b133d91d72eb5234efd3513c3edd14b7c013cf756cc960c8507449009fb793",
+              "symbol": "reconNotice",
+              "lines": [
+                "export function reconNotice(r: PlannerReconNeeded) {"
+              ],
+              "start": 115
+            },
+            {
+              "end": 118,
+              "kind": "required",
+              "file": "server/core/coding-design.ts",
+              "blob": "43ce23d2ce166f10101624a549c9eea7c2de7f26",
+              "sha256": "7898606cda38a23722302c28a91ab99c26566cd41bab3bdaa4fe3500fa0f1a4f",
+              "symbol": "designNotice",
+              "lines": [
+                "export function designNotice(d: Design) {"
+              ],
+              "start": 118
+            },
+            {
+              "end": 460,
+              "kind": "required",
+              "file": "server/core/coding-design.ts",
+              "blob": "43ce23d2ce166f10101624a549c9eea7c2de7f26",
+              "sha256": "d93a50ff708b21891ce5b5467f0dd1638f5f78e42c23cfd55161c28ed4d0fdcf",
+              "symbol": "verifierRunProofs",
+              "lines": [
+                "export async function verifierRunProofs(store:Store,root:Session,stageId:string,startSeq:number,redact:Redactor):Promise<Proof[]> {"
+              ],
+              "start": 460
+            },
+            {
+              "end": 477,
+              "kind": "required",
+              "file": "server/core/coding-design.ts",
+              "blob": "43ce23d2ce166f10101624a549c9eea7c2de7f26",
+              "sha256": "15bf5ad3583940f8c34ef06cfc48ebd472b863ec68468d20de903a3b402cc382",
+              "symbol": "implementationDesign",
+              "lines": [
+                "export function implementationDesign(d: Design): Design {"
+              ],
+              "start": 477
+            },
+            {
+              "end": 527,
+              "kind": "required",
+              "file": "server/core/coding-design.ts",
+              "blob": "43ce23d2ce166f10101624a549c9eea7c2de7f26",
+              "sha256": "4c2be6dea573b28f7e9504cbe521d102552995aa6c7ff867001a999347afac26",
+              "symbol": "implementationContext",
+              "lines": [
+                "export function implementationContext(e: DesignEvidence) {"
+              ],
+              "start": 527
+            }
+          ],
+          "goal": "location",
+          "variants": [
+            {
+              "name": "fixed-declaration-ranges",
+              "select": [
+                {
+                  "end": 94,
+                  "file": "server/core/coding-design.ts",
+                  "start": 94
+                },
+                {
+                  "end": 97,
+                  "file": "server/core/coding-design.ts",
+                  "start": 97
+                },
+                {
+                  "end": 115,
+                  "file": "server/core/coding-design.ts",
+                  "start": 115
+                },
+                {
+                  "end": 118,
+                  "file": "server/core/coding-design.ts",
+                  "start": 118
+                },
+                {
+                  "end": 460,
+                  "file": "server/core/coding-design.ts",
+                  "start": 460
+                },
+                {
+                  "end": 477,
+                  "file": "server/core/coding-design.ts",
+                  "start": 477
+                },
+                {
+                  "end": 527,
+                  "file": "server/core/coding-design.ts",
+                  "start": 527
+                }
+              ]
+            }
+          ],
+          "id": "ts-file-cap"
+        }
+      ]
+    }
+  ],
+  "compactBudgetBytes": 9728,
+  "engines": {
+    "before": "58a631d613476b6e01caccaa34c370f340435a43",
+    "after": "c83973c22ef08881cd01ed736426e21f7ed32801"
+  },
+  "oracle": "Exact path + 1-based physical line number + exact normalized source line text. Location-only cases require declaration lines, not whole bodies. Required helpers are directly visible in actual caller; no model-selected input is simulated.",
+  "schema": 1
+}

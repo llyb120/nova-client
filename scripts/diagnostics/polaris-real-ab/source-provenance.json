@@ -1,0 +1,102 @@
+{
+  "before": {
+    "commit": "58a631d613476b6e01caccaa34c370f340435a43",
+    "files": [
+      {
+        "sha": "c7f90b22333ca9ac0cdc66900e819b6617dd938a",
+        "path": "src-tauri/src/nova_tools_native/context.rs",
+        "bytes": 334435,
+        "local": "context.rs"
+      },
+      {
+        "sha": "15af9db7ca9bdf538489c39fa2899ad67fd010c7",
+        "path": "src-tauri/src/nova_tools_native/context/catalog.rs",
+        "bytes": 17182,
+        "local": "catalog.rs"
+      },
+      {
+        "sha": "7ac6b608160f96ac714631bc55b257fa413a2830",
+        "path": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "bytes": 166802,
+        "local": "explore.rs"
+      },
+      {
+        "sha": "d94b4d64a896fc04b65aa5298b6359465e70c055",
+        "path": "src-tauri/src/nova_tools_native/context/explore/calls.rs",
+        "bytes": 11543,
+        "local": "calls.rs"
+      },
+      {
+        "sha": "b17a5643557ab444c3e5d4c2bf403ed85bb3ff5f",
+        "path": "src-tauri/src/nova_tools_native/context/explore/candidates.rs",
+        "bytes": 28471,
+        "local": "candidates.rs"
+      },
+      {
+        "sha": "fa8efcb9afd1d56ec5a344737a9cdc2bb6e1627c",
+        "path": "src-tauri/src/nova_tools_native/context/explore/compact.rs",
+        "bytes": 5464,
+        "local": "compact.rs"
+      },
+      {
+        "sha": "e8be60652319f18f0a28538dd03c51551a27f018",
+        "path": "src-tauri/src/nova_tools_native/context/go.rs",
+        "bytes": 25016,
+        "local": "go.rs"
+      }
+    ]
+  },
+  "after": {
+    "commit": "c83973c22ef08881cd01ed736426e21f7ed32801",
+    "files": [
+      {
+        "sha": "c7f90b22333ca9ac0cdc66900e819b6617dd938a",
+        "path": "src-tauri/src/nova_tools_native/context.rs",
+        "bytes": 334435,
+        "local": "context.rs"
+      },
+      {
+        "sha": "15af9db7ca9bdf538489c39fa2899ad67fd010c7",
+        "path": "src-tauri/src/nova_tools_native/context/catalog.rs",
+        "bytes": 17182,
+        "local": "catalog.rs"
+      },
+      {
+        "sha": "d9e57acf6e6f79812bef3ca55f45b8a51ff2e0d7",
+        "path": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "bytes": 170811,
+        "local": "explore.rs"
+      },
+      {
+        "sha": "d94b4d64a896fc04b65aa5298b6359465e70c055",
+        "path": "src-tauri/src/nova_tools_native/context/explore/calls.rs",
+        "bytes": 11543,
+        "local": "calls.rs"
+      },
+      {
+        "sha": "b17a5643557ab444c3e5d4c2bf403ed85bb3ff5f",
+        "path": "src-tauri/src/nova_tools_native/context/explore/candidates.rs",
+        "bytes": 28471,
+        "local": "candidates.rs"
+      },
+      {
+        "sha": "fa8efcb9afd1d56ec5a344737a9cdc2bb6e1627c",
+        "path": "src-tauri/src/nova_tools_native/context/explore/compact.rs",
+        "bytes": 5464,
+        "local": "compact.rs"
+      },
+      {
+        "sha": "77f3719fe2cf373789b232bf946f4bf6744223bd",
+        "path": "src-tauri/src/nova_tools_native/context/explore/shadow.rs",
+        "bytes": 10936,
+        "local": "shadow.rs"
+      },
+      {
+        "sha": "e8be60652319f18f0a28538dd03c51551a27f018",
+        "path": "src-tauri/src/nova_tools_native/context/go.rs",
+        "bytes": 25016,
+        "local": "go.rs"
+      }
+    ]
+  }
+}
