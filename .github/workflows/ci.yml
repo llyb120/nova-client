@@ -94,6 +94,13 @@ jobs:
       - name: Retired Lyra setting migration (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib settings::tests::retired_interleaved_setting_is_ignored_and_dropped_on_save
 
+      - name: Compact import lexical binding controls (cross-platform)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib nova_tools_native::context::explore::shadow::tests
+
+      - name: Native compact imported binding regression (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib polaris_compact_
+
       - name: Native Lyra retirement and ordinary dispatch (macOS)
         if: runner.os == 'macOS'
         run: |

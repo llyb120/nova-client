@@ -1179,3 +1179,107 @@ async fn overlap_loopback(compact: bool) {
 async fn polaris_overlap_one_selector_request_compact() { overlap_loopback(true).await; }
 #[tokio::test]
 async fn polaris_overlap_one_selector_request_focused_control() { overlap_loopback(false).await; }
+
+// Fixed authoritative selections from the #146 native diagnostic. The
+// caller is complete, but the imported definition's signature alone is
+// explicitly selected. A lexical shadow is not proof to enlarge that range.
+fn compact_import_shadow_fixture(rust: bool, caller_text: &str, selected_line: Option<usize>, expected_body: bool) {
+    compact_import_shadow_fixture_with_other(rust,caller_text,selected_line,expected_body,"");
+}
+fn compact_import_shadow_fixture_with_other(rust: bool, caller_text: &str, selected_line: Option<usize>, expected_body: bool, other_append: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (caller, dao, other, symbol, dep, wrong) = if rust {
+        put(dir.path(), "Cargo.toml", "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n");
+        put(dir.path(), "src/lib.rs", "pub mod checkout;\npub mod dao;\npub mod other;\n");
+        ("src/checkout.rs", "src/dao.rs", "src/other.rs", "checkout_total",
+            "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+            "pub fn fetch_total() -> u32 {\n    9999\n}\n")
+    } else {
+        ("src/checkout.ts", "src/dao.ts", "other/dao.ts", "checkoutTotal",
+            "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+            "export function loadTotal(): number {\n  return 9999;\n}\n")
+    };
+    put(dir.path(), caller, caller_text);
+    put(dir.path(), dao, dep);
+    put(dir.path(), other, &format!("{wrong}{other_append}"));
+    let ws = Workspace::open(dir.path(), None, &[caller.into(), dao.into()]).unwrap();
+    let select_caller = selected_line.map(|line| overlap_selection(caller, line, line))
+        .unwrap_or_else(|| Selection {file: caller.into(), symbols: vec![symbol.into()], ..Default::default()});
+    let selections = [select_caller, overlap_selection(dao, 1, 1)];
+    let task = if rust {
+        "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义"
+    } else {
+        "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码"
+    };
+    let out = ws.assemble_compact(&selections, &[], CompactAssembleOptions {
+        task, max_total_bytes: 9 * 1024, want_tests: false,
+    }).unwrap();
+    let gold: Vec<_> = if let Some(line) = selected_line {
+        caller_text.lines().skip(line - 1).take(1).collect()
+    } else { caller_text.lines().skip(2).collect() };
+    let signature: Vec<_> = dep.lines().take(1).collect();
+    let body: Vec<_> = dep.lines().skip(1).collect();
+    let wrong: Vec<_> = wrong.lines().skip(1).take(1).collect();
+    let caller_lines = overlap_line_coverage(&out.text, caller, selected_line.unwrap_or(3), &gold, true);
+    let signature_lines = overlap_line_coverage(&out.text, dao, 1, &signature, true);
+    let body_lines = overlap_line_coverage(&out.text, dao, 2, &body, true);
+    let wrong_lines = overlap_line_coverage(&out.text, other, 2, &wrong, true);
+    eprintln!("POLARIS_COMPACT_SHADOW rust={rust} line={selected_line:?} expected_body={expected_body} entry={caller_lines} signature={signature_lines} body={body_lines} wrong={wrong_lines} files={}", out.file_count);
+    assert_eq!(caller_lines, gold.len(), "selected caller lost: {}", out.text);
+    assert_eq!(signature_lines, 1, "explicit signature lost: {}", out.text);
+    // The source map alone does not count. Every expected body line must
+    // actually appear with its exact path, source line number and text.
+    assert_eq!(body_lines, if expected_body {body.len()} else {0}, "unproved body or lost genuine dependency: {}", out.text);
+    assert_eq!(wrong_lines, 0, "unrelated definition: {}", out.text);
+    if !other_append.is_empty() {
+        assert!(!out.text.contains("4319"),"qualified unrelated callable leaked: {}",out.text);
+    }
+    assert_eq!(out.file_count, 2);
+    assert!(out.text.len() <= 9 * 1024);
+}
+
+#[test]
+fn polaris_compact_ts_parameter_shadow() {
+    compact_import_shadow_fixture(false, "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(loadAmount: () => number): number {\n  return loadAmount();\n}\n", None, false);
+}
+#[test]
+fn polaris_compact_ts_local_shadow() {
+    compact_import_shadow_fixture(false, "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  const loadAmount = () => 3141;\n  return loadAmount();\n}\n", None, false);
+}
+#[test]
+fn polaris_compact_rust_parameter_shadow() {
+    compact_import_shadow_fixture(true, "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total(load_total: fn() -> u32) -> u32 {\n    load_total()\n}\n", None, false);
+}
+
+#[test]
+fn polaris_compact_clipped_shadow_retains_binding_identity() {
+    compact_import_shadow_fixture(false, "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(loadAmount: () => number): number {\n  return loadAmount();\n}\n", Some(4), false);
+    compact_import_shadow_fixture(true, "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    let load_total = || 3141;\n    load_total()\n}\n", Some(5), false);
+}
+#[test]
+fn polaris_compact_shadow_does_not_mask_real_other_call() {
+    compact_import_shadow_fixture(false, "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  { const loadAmount = () => 3141; loadAmount(); }\n  return loadAmount();\n}\n", None, true);
+    compact_import_shadow_fixture(false, "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  const invoke = (loadAmount: () => number) => { return loadAmount(); };\n  return invoke(() => 3141) + loadAmount();\n}\n", None, true);
+    compact_import_shadow_fixture(true, "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    let before = load_total();\n    let load_total = || 3141;\n    before + load_total()\n}\n", None, true);
+    compact_import_shadow_fixture(true, "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    let load_total = { let before = load_total(); move || before };\n    load_total()\n}\n", None, true);
+}
+#[test]
+fn polaris_compact_callback_parameter_not_imported_definition() {
+    // Same simple block callback shape as the real Vega Engine.waitIdle:
+    // its Promise resolve parameter encloses the nested finish closure.
+    // An actual later outer call, however, may still bind the import.
+    let scoped = "import { loadTotal as loadAmount } from './dao';\n\nexport async function checkoutTotal(): Promise<number> {\n  return new Promise<number>((loadAmount) => {\n    const finish = (ok: number) => { loadAmount(ok); };\n    finish(3141);\n  });\n}\n";
+    compact_import_shadow_fixture(false, scoped, None, false);
+    let unshadowed = "import { loadTotal as loadAmount } from './dao';\n\nexport async function checkoutTotal(): Promise<number> {\n  const value = await new Promise<number>((loadAmount) => {\n    const finish = (ok: number) => { loadAmount(ok); };\n    finish(3141);\n  });\n  return loadAmount() + value;\n}\n";
+    compact_import_shadow_fixture(false, unshadowed, None, true);
+}
+
+#[test]
+fn polaris_compact_ts_qualified_occurrence_cannot_consume_unqualified_import() {
+    compact_import_shadow_fixture(false, "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(service: any): number {\n  { const loadAmount = () => 3141; loadAmount(); }\n  service.loadAmount();\n  return loadAmount();\n}\n", None, true);
+}
+#[test]
+fn polaris_compact_rust_qualified_occurrence_cannot_consume_unqualified_import() {
+    compact_import_shadow_fixture_with_other(true, "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    { let load_total = || 3141; load_total(); }\n    crate::other::load_total();\n    load_total()\n}\n", None, true,
+        "\npub fn load_total() -> u32 { 4319 }\n");
+}
