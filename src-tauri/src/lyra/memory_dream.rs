@@ -66,6 +66,10 @@ pub fn maybe_spawn(
     thread_id: Option<&str>,
     http: Option<reqwest::Client>,
 ) {
+    // A frozen existing prefix remains available, but the ambient repo
+    // refresh path is not a capability-bound read. Do not launch it from
+    // a protected task; ordinary project memory behavior is unchanged.
+    if crate::lyra::turn::advisor_gate::protected(session){return;}
     let Some(snapshot_path) = session
         .context
         .project_memory_snapshot_path()

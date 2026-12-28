@@ -14,7 +14,7 @@ use super::store::{
     set_sticky_thread_in_file, upsert_and_prune_activity, FILE_NAME,
 };
 use super::types::{
-    DelegateBriefPayload, DelegatePreset, DelegatePresetInput, DelegateRunnerKind,
+    AdvisorRole, DelegateBriefPayload, DelegatePreset, DelegatePresetInput, DelegateRunnerKind,
     DelegateSnapshot, DelegateStageOwner, DelegateTarget, DelegateTargetMode, DelegationActivity,
     DelegationStatus, SessionDelegateConfig, SessionDelegateConfigInput, SessionDelegatesFile,
     EV_DELEGATE_ACTIVITY, EV_DELEGATE_CHANGED,
@@ -25,7 +25,8 @@ use crate::lyra::tools::Tool;
 use crate::threads::{now_ms, AgentKind, Item};
 use crate::AppState;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -68,6 +69,15 @@ static LYRA_SESSION_CONFIGS: OnceLock<RwLock<HashMap<String, SessionDelegateConf
     OnceLock::new();
 static LYRA_FROZEN_TOOL_THREADS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static LYRA_BRIEF_REVISIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static LYRA_ADVISOR_SCOPE_EPOCHS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static ADVISOR_SCOPE_NAMESPACE: OnceLock<String> = OnceLock::new();
+
+fn lyra_advisor_scope_epochs() -> &'static Mutex<HashMap<String, u64>> {
+    LYRA_ADVISOR_SCOPE_EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn bump_lyra_advisor_scope(owner: &str) {
+    lyra_advisor_scope_epochs().lock().unwrap().insert(owner.to_owned(), NEXT_RUN_GENERATION.fetch_add(1, Ordering::Relaxed));
+}
 
 fn lyra_session_configs() -> &'static RwLock<HashMap<String, SessionDelegateConfig>> {
     LYRA_SESSION_CONFIGS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -83,8 +93,10 @@ fn lyra_brief_revisions() -> &'static Mutex<HashMap<String, u64>> {
 
 pub(crate) fn sync_lyra_session_configs_all(sessions: &HashMap<String, SessionDelegateConfig>) {
     if let Ok(mut guard) = lyra_session_configs().write() {
+        for owner in guard.keys() { bump_lyra_advisor_scope(owner); }
         guard.clear();
         for (tid, cfg) in sessions {
+            bump_lyra_advisor_scope(tid);
             if cfg.enabled {
                 guard.insert(tid.clone(), cfg.clone());
             }
@@ -94,6 +106,7 @@ pub(crate) fn sync_lyra_session_configs_all(sessions: &HashMap<String, SessionDe
 
 pub(crate) fn sync_lyra_session_config(config: &SessionDelegateConfig) {
     if let Ok(mut guard) = lyra_session_configs().write() {
+        bump_lyra_advisor_scope(&config.thread_id);
         if config.enabled {
             guard.insert(config.thread_id.clone(), config.clone());
         } else {
@@ -104,6 +117,7 @@ pub(crate) fn sync_lyra_session_config(config: &SessionDelegateConfig) {
 
 pub(crate) fn remove_lyra_session_config(thread_id: &str) {
     if let Ok(mut guard) = lyra_session_configs().write() {
+        bump_lyra_advisor_scope(thread_id.trim());
         guard.remove(thread_id.trim());
     }
 }
@@ -123,6 +137,40 @@ fn get_lyra_session_config(thread_id: &str) -> Option<SessionDelegateConfig> {
         .read()
         .ok()
         .and_then(|map| map.get(tid).cloned())
+}
+
+/// Only the real, enabled advisor configuration, never a model-supplied target.
+pub(crate) fn advisor_config(thread_id: &str) -> Option<SessionDelegateConfig> {
+    get_lyra_session_config(thread_id).filter(|cfg| {
+        cfg.thread_id == thread_id && cfg.enabled && cfg.uses_advisors()
+    })
+}
+
+/// Current authoritative advisor scope, including worker binding identity.
+/// A process-local random namespace intentionally invalidates checkpoints
+/// from previous processes: a historical sticky transcript is not a receipt.
+pub(crate) fn advisor_scope_snapshot(thread_id: &str) -> Option<(SessionDelegateConfig, String)> {
+    if let Some(rt) = GLOBAL_APP.get().and_then(|app| app.try_state::<Arc<OrchestratorRuntime>>()) {
+        let scope = rt.advisor_scope_state(thread_id)?;
+        let stamp = scope.stamp();
+        return Some((scope.config, stamp));
+    }
+    // The synchronized registry is also used by native loopback fixtures
+    // without Tauri. No worker is claimed bound in this fallback.
+    let configs = lyra_session_configs().read().ok()?;
+    let config = configs.get(thread_id)?.clone();
+    if config.thread_id != thread_id || !config.enabled || !config.uses_advisors() { return None; }
+    let epoch = lyra_advisor_scope_epochs().lock().ok()?.get(thread_id).copied().unwrap_or(0);
+    let scope = AdvisorScopeState { bindings: advisor_bindings(&config, None), config, epoch };
+    let stamp = scope.stamp();
+    Some((scope.config, stamp))
+}
+
+#[cfg(test)]
+pub(crate) fn test_reset_advisor_scope(thread_id: &str) {
+    // Same lock order as the synthetic/synchronized registry snapshot;
+    // configuration itself stays byte-for-byte unchanged.
+    if let Ok(_guard) = lyra_session_configs().write() { bump_lyra_advisor_scope(thread_id); }
 }
 
 /// Hard backend gate shared by every internal Nova thread (Antigravity CLI, Antigravity ACP,
@@ -340,6 +388,201 @@ struct RunSignal {
     cli_output: Option<Arc<str>>,
 }
 
+/// The host adapter is intentionally not a JSON tool or an action_status reply.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundAdvisorReceipt {
+    pub role: AdvisorRole,
+    pub config_revision: u64,
+    pub commander_thread_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub status: DelegationStatus,
+    pub output: String,
+    pub scope_stamp: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct AdvisorBinding {
+    key: String,
+    session_id: Option<String>,
+    present: bool,
+}
+
+struct AdvisorScopeState {
+    config: SessionDelegateConfig,
+    epoch: u64,
+    bindings: Vec<AdvisorBinding>,
+}
+
+impl AdvisorScopeState {
+    fn stamp(&self) -> String {
+        let namespace = ADVISOR_SCOPE_NAMESPACE.get_or_init(|| uuid::Uuid::new_v4().to_string());
+        self.stamp_in(namespace)
+    }
+
+    fn stamp_in(&self, namespace: &str) -> String {
+        // Never expose model/account or worker identities in the opaque stamp.
+        let bytes = serde_json::to_vec(&(namespace, &self.config, self.epoch, &self.bindings))
+            .expect("serialize advisor scope");
+        format!("{:x}", Sha256::digest(bytes))
+    }
+}
+
+fn bound_runner_allowed(runner: DelegateRunnerKind) -> bool {
+    runner == DelegateRunnerKind::Lyra
+}
+
+fn advisor_bindings(config: &SessionDelegateConfig, file: Option<&SessionDelegatesFile>) -> Vec<AdvisorBinding> {
+    let unique: BTreeMap<_, _> = config.targets.iter().filter(|target| target.advisor_role.is_some()).map(|target| {
+        let key=target.session_key();
+        let session_id=file.and_then(|file| get_sticky_thread_in_file(file, &config.thread_id, &key));
+        (key.clone(), AdvisorBinding {key, session_id, present:false})
+    }).collect();
+    unique.into_values().collect()
+}
+
+fn advisor_bindings_follow_launch(before: &[AdvisorBinding], after: &[AdvisorBinding], key: &str, session: &str) -> bool {
+    before.len() == after.len() && before.iter().zip(after).all(|(old,new)| {
+        old.key == new.key && if old.key == key {
+            // Only our role's first/missing binding can be established here.
+            // A valid prior worker and every unrelated role must stay the same.
+            new.present && new.session_id.as_deref() == Some(session)
+                && (!old.present || old.session_id == new.session_id)
+        } else { old == new }
+    }) && after.iter().any(|binding| binding.key == key)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BoundAdvisorLaunch {
+    session_id: String,
+    generation: u64,
+    start_item_id: u64,
+    worker: String,
+    scope_stamp: String,
+}
+
+struct BoundAdvisorRun {
+    request_id: String,
+    config: SessionDelegateConfig,
+    epoch: u64,
+    initial_scope_stamp: String,
+    bindings: Vec<AdvisorBinding>,
+    role: AdvisorRole,
+    target: DelegateTarget,
+    cancelled: Arc<AtomicBool>,
+    revoked: AtomicBool,
+    cancel_sent: AtomicBool,
+    launch: Mutex<Option<BoundAdvisorLaunch>>,
+    prompt: Mutex<Option<String>>,
+    // The captured conclusion is from the exact launched turn, never a later
+    // lookup of the worker's historical transcript or a partial report.
+    result: Mutex<Option<Result<String, String>>>,
+}
+
+struct BoundAdvisorCallGuard {
+    run: Arc<BoundAdvisorRun>,
+    completed: bool,
+}
+impl Drop for BoundAdvisorCallGuard {
+    fn drop(&mut self) {
+        if !self.completed { self.run.revoked.store(true, Ordering::SeqCst); }
+    }
+}
+
+impl BoundAdvisorRun {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) || self.revoked.load(Ordering::SeqCst)
+    }
+}
+
+fn bound_track_matches(track: &DelegatedSessionTrack, run: &Arc<BoundAdvisorRun>, launch: &BoundAdvisorLaunch) -> bool {
+    track.bound_advisor.as_ref().is_some_and(|current| Arc::ptr_eq(current, run))
+        && run.launch.lock().unwrap().as_ref() == Some(launch)
+        && track.generation == launch.generation
+        && track.last_start_item_id == launch.start_item_id
+        && track.commander_thread_id == run.config.thread_id
+        && track.target_alias == launch.worker
+        && launch.worker == run.target.alias
+        && run.target.advisor_role == Some(run.role)
+        && track.agent_kind == runner_to_agent_kind(run.target.runner)
+        && track.model == run.target.display_model()
+        && track.signal_tx.borrow().generation == launch.generation
+}
+
+fn bound_cancel_matches(track: &DelegatedSessionTrack, request: Option<&str>, generation: Option<u64>, activity: Option<&str>) -> bool {
+    track.bound_advisor.as_ref().is_none_or(|run|
+        request.is_none_or(|id| id == run.request_id)
+            && generation.is_none_or(|g| g == track.generation)
+            && activity.is_none_or(|id| id == track.activity_id))
+}
+
+fn bound_complete(
+    run: &BoundAdvisorRun, launch: &BoundAdvisorLaunch, signal: &RunSignal,
+) -> Result<Option<BoundAdvisorReceipt>, String> {
+    if run.is_cancelled() || signal.cancelled || signal.generation != launch.generation
+        || run.launch.lock().unwrap().as_ref() != Some(launch) {
+        return Err("规划/验证请求已取消或不属于当前执行".into());
+    }
+    if signal.launch_error.is_some() { return Err("规划/验证当前执行失败".into()); }
+    if signal.running { return Ok(None); }
+    let result = run.result.lock().unwrap().clone().ok_or("规划/验证缺少当前执行的完成回执")?;
+    let output = result?;
+    if output.trim().is_empty() { return Err("规划/验证当前执行没有结论".into()); }
+    Ok(Some(BoundAdvisorReceipt {
+        role: run.role, config_revision: run.config.revision,
+        commander_thread_id: run.config.thread_id.clone(), session_id: launch.session_id.clone(),
+        generation: launch.generation, status: DelegationStatus::Completed, output,
+        scope_stamp: launch.scope_stamp.clone(),
+    }))
+}
+
+/// Native UI history must contain the exact accepted request and one normal
+/// terminal boundary. Earlier partial assistant text is not a conclusion.
+fn bound_lyra_conclusion(items: &[Item], start_item_id: u64, prompt: &str) -> Result<String, String> {
+    let mut user = false;
+    let mut done = false;
+    let mut output = Vec::new();
+    for item in items.iter().filter(|item| item.id() > start_item_id) {
+        match item {
+            Item::User { text, .. } => {
+                if user || done || text != prompt { return Err("规划/验证收到不同或追加的用户请求".into()); }
+                user = true;
+            }
+            Item::System { level, .. } if level == "error" => return Err("规划/验证出现执行错误".into()),
+            Item::Tool { .. } if user && !done => output.clear(),
+            Item::Assistant { printed_tool: Some(_), .. } if user && !done => output.clear(),
+            Item::Assistant { text, .. } if user && !done => {
+                if !text.trim().is_empty() { output.push(text.trim()); }
+            }
+            Item::Turn { stop_reason, .. } => {
+                if !user || done || stop_reason != "end_turn" {
+                    return Err("规划/验证没有正常完成当前请求".into());
+                }
+                done = true;
+            }
+            _ => {}
+        }
+    }
+    if !user || !done || output.is_empty() { return Err("规划/验证当前执行没有完整结论".into()); }
+    Ok(output.join("\n\n"))
+}
+
+fn bound_config_matches(config: Option<&SessionDelegateConfig>, epoch: u64, run: &BoundAdvisorRun) -> bool {
+    config == Some(&run.config) && epoch == run.epoch
+}
+
+fn bound_lyra_active(items: &[Item], start_item_id: u64, prompt: &str) -> bool {
+    let mut found = false;
+    for item in items.iter().filter(|item| item.id() > start_item_id) {
+        match item {
+            Item::User { text, .. } if !found && text == prompt => found = true,
+            Item::User { .. } | Item::Turn { .. } => return false,
+            _ => {}
+        }
+    }
+    found
+}
+
 struct DelegatedSessionTrack {
     agent_kind: AgentKind,
     model: String,
@@ -359,6 +602,7 @@ struct DelegatedSessionTrack {
     last_role_note: Option<String>,
     last_self_planning: bool,
     last_image_turn: Option<ImageTurn>,
+    bound_advisor: Option<Arc<BoundAdvisorRun>>,
     signal_tx: watch::Sender<RunSignal>,
 }
 
@@ -624,6 +868,8 @@ pub struct OrchestratorRuntime {
     sessions: Mutex<HashMap<String, DelegatedSessionTrack>>,
     /// Serialize only advisor lookup + registration, never the model call or wait.
     advisor_launch: AsyncMutex<()>,
+    // Independent epoch invalidates even a clear/recreate with the same revision.
+    advisor_epochs: Mutex<HashMap<String, u64>>,
     /// Request-level cancellation tracking.
     in_flight: Mutex<InFlightDelegateTracker>,
     /// Tracks last injected brief revision per Antigravity ACP thread.
@@ -701,6 +947,199 @@ impl OrchestratorRuntime {
             .and_then(|file| file.sessions.get(thread_id.trim()).cloned())
     }
 
+    fn bump_advisor_epoch(&self, owner: &str) {
+        self.advisor_epochs.lock().unwrap().insert(owner.to_owned(), NEXT_RUN_GENERATION.fetch_add(1, Ordering::Relaxed));
+    }
+
+    fn advisor_scope_state(&self, owner: &str) -> Option<AdvisorScopeState> {
+        // Config, epoch and raw sticky identities are captured under the same
+        // runtime data lock. Actual current thread existence participates too.
+        let scope = self.read(|file| {
+            let config=file.sessions.get(owner)?.clone();
+            if config.thread_id != owner || !config.enabled || !config.uses_advisors() { return None; }
+            let epoch=self.advisor_epochs.lock().unwrap().get(owner).copied().unwrap_or(0);
+            Some(AdvisorScopeState {bindings:advisor_bindings(&config, Some(file)),config,epoch})
+        }).ok()?;
+        let mut scope=scope?;
+        let state=self.app.state::<AppState>();
+        let store=state.store.lock().unwrap();
+        if store.get_metadata(owner).is_none() { return None; }
+        for binding in &mut scope.bindings {
+            binding.present=binding.session_id.as_deref().is_some_and(|id| store.get_metadata(id).is_some());
+        }
+        Some(scope)
+    }
+
+    fn bound_request(
+        &self, owner: &str, revision: u64, expected_scope: &str, role: AdvisorRole, cancelled: Arc<AtomicBool>,
+    ) -> Result<Arc<BoundAdvisorRun>, String> {
+        let scope=self.advisor_scope_state(owner).filter(|scope| scope.config.revision==revision && scope.stamp()==expected_scope)
+            .ok_or("当前规划/验证授权或工作会话已变化，请重新对齐")?;
+        let initial_scope_stamp=scope.stamp();
+        let AdvisorScopeState {config,epoch,bindings}=scope;
+        let mut matching = config.targets.iter().filter(|target| target.advisor_role == Some(role));
+        let target = matching.next().cloned().filter(|target| target.mode == DelegateTargetMode::Model
+            && target.reuse_session).ok_or("当前会话未配置该规划/验证角色")?;
+        if matching.next().is_some() || cancelled.load(Ordering::SeqCst) {
+            return Err("规划/验证角色不唯一或请求已取消".into());
+        }
+        if !bound_runner_allowed(target.runner) {
+            // Configured terminal runners use their existing bypass_permissions
+            // contract; this mandatory host path may never silently use it.
+            return Err("自动规划/验证仅支持受限只读 Lyra。当前配置的终端/旧 ACP 不具备可证明的只读能力，请选择 Lyra 规划器或验证器。".into());
+        }
+        let state = self.app.state::<AppState>();
+        if !state.store.lock().unwrap().get_metadata(owner).is_some() {
+            return Err("规划/验证所属会话不存在".into());
+        }
+        Ok(Arc::new(BoundAdvisorRun {
+            request_id: uuid::Uuid::new_v4().to_string(), config, epoch, initial_scope_stamp, bindings, role, target,
+            cancelled, revoked: AtomicBool::new(false), cancel_sent: AtomicBool::new(false), launch: Mutex::new(None),
+            prompt: Mutex::new(None), result: Mutex::new(None),
+        }))
+    }
+
+    fn bound_authorization_current(&self, run: &BoundAdvisorRun) -> bool {
+        self.read(|file| {
+            let epoch = self.advisor_epochs.lock().unwrap().get(&run.config.thread_id).copied().unwrap_or(0);
+            bound_config_matches(file.sessions.get(&run.config.thread_id), epoch, run)
+        }).unwrap_or(false)
+    }
+
+    fn bound_execution_current(&self, run: &BoundAdvisorRun) -> bool {
+        let launch=run.launch.lock().unwrap().clone();
+        launch.is_some_and(|launch| self.advisor_scope_state(&run.config.thread_id)
+            .is_some_and(|scope| scope.stamp()==launch.scope_stamp))
+    }
+
+    fn bound_current_signal(&self, run: &Arc<BoundAdvisorRun>, launch: &BoundAdvisorLaunch) -> Result<RunSignal, String> {
+        if run.is_cancelled() || !self.bound_execution_current(run)
+            || self.get_sticky_thread(&run.config.thread_id, &run.target.session_key()).as_deref() != Some(launch.session_id.as_str())
+        { return Err("规划/验证授权、请求或绑定会话已变化".into()); }
+        let signal = {
+            let tracks = self.sessions.lock().unwrap();
+            let track = tracks.get(&launch.session_id).filter(|track| bound_track_matches(track, run, launch))
+                .ok_or("规划/验证当前执行已不存在或已被替换")?;
+            let signal = track.signal_tx.borrow().clone();
+            signal
+        };
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let owner_present = store.get_metadata(&run.config.thread_id).is_some();
+        let worker_present = store.get_metadata(&launch.session_id).is_some_and(|thread| {
+            bound_runner_allowed(run.target.runner) && thread.agent_kind == AgentKind::Lyra
+                && !thread.subagent && !thread.employee_thread && !thread.experience_thread && !thread.terminal_thread
+                && thread.model.as_deref() == Some(run.target.model.as_str())
+                && thread.mode.as_deref() == Some("plan")
+        });
+        if !owner_present || !worker_present || launch.session_id == run.config.thread_id {
+            return Err("规划/验证所属会话或工作模型已变化".into());
+        }
+        Ok(signal)
+    }
+
+    fn bound_worker_has_current_native_request(&self, run: &Arc<BoundAdvisorRun>, launch: &BoundAdvisorLaunch) -> bool {
+        if !self.sessions.lock().unwrap().get(&launch.session_id).is_some_and(|track|
+            bound_track_matches(track, run, launch) && track.signal_tx.borrow().running) { return false; }
+        let Some(prompt) = run.prompt.lock().unwrap().clone() else { return false; };
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.get(&launch.session_id).is_some_and(|thread|
+            bound_lyra_active(&thread.items, launch.start_item_id, &prompt))
+    }
+
+    // A public cancellation remains compatible, but cannot leave a bound
+    // completion usable even if its terminal notification races cancellation.
+    fn bound_cancel_scope_matches(&self, thread_id: &str, request: Option<&str>, generation: Option<u64>, activity: Option<&str>) -> bool {
+        self.sessions.lock().unwrap().get(thread_id).is_none_or(|track|
+            bound_cancel_matches(track, request, generation, activity))
+    }
+
+    // Hold both short state locks so a stale public request ID cannot mark the
+    // newer bound worker cancelled. Legacy unbound requests keep their behavior.
+    fn cancel_tracked_request(&self, request_id: &str) -> Option<String> {
+        let tracks = self.sessions.lock().unwrap();
+        let mut in_flight = self.in_flight.lock().unwrap();
+        if let Some(tid) = in_flight.request_to_thread.get(request_id) {
+            if tracks.get(tid).is_some_and(|track|
+                !bound_cancel_matches(track, Some(request_id), None, None)) { return None; }
+        }
+        in_flight.cancel(request_id)
+    }
+
+    fn revoke_bound_for_thread(&self, thread_id: &str) {
+        if let Some(run) = self.sessions.lock().unwrap().get(thread_id)
+            .filter(|track| track.signal_tx.borrow().running).and_then(|track| track.bound_advisor.as_ref()) {
+            run.revoked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // Only cancel the exact still-running registered generation. Never use the
+    // public historical status/cancel path if the sticky worker has been reused.
+    async fn stop_bound_request(&self, run: &Arc<BoundAdvisorRun>, launch: &BoundAdvisorLaunch) {
+        run.revoked.store(true, Ordering::SeqCst);
+        let _guard = self.advisor_launch.lock().await;
+        let current_running = self.sessions.lock().unwrap().get(&launch.session_id)
+            .is_some_and(|track| bound_track_matches(track, run, launch) && track.signal_tx.borrow().running);
+        if current_running {
+            self.in_flight.lock().unwrap().mark_thread_cancelled(&launch.session_id);
+            if run.target.runner.cli_mode().is_none() && self.bound_worker_has_current_native_request(run, launch)
+                && !run.cancel_sent.swap(true, Ordering::SeqCst) {
+                let state = self.app.state::<AppState>();
+                cancel_thread_by_kind(&state, &launch.session_id, &runner_to_agent_kind(run.target.runner)).await;
+            }
+        }
+    }
+
+    async fn wait_bound_request(
+        &self, run: &Arc<BoundAdvisorRun>, launch: &BoundAdvisorLaunch,
+        on_progress: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Result<BoundAdvisorReceipt, String> {
+        let deadline = Instant::now() + Duration::from_secs(MAX_WAIT_SEC);
+        let mut rx = {
+            let tracks = self.sessions.lock().unwrap();
+            tracks.get(&launch.session_id).filter(|track| bound_track_matches(track, run, launch))
+                .map(|track| track.signal_tx.subscribe()).ok_or("规划/验证当前执行已不存在")?
+        };
+        let mut last_progress = Instant::now();
+        loop {
+            let step = self.bound_current_signal(run, launch)
+                .and_then(|signal| bound_complete(run, launch, &signal));
+            match step {
+                Ok(Some(receipt)) => {
+                    // A role, authority or generation switch must not race a
+                    // completed old response into the current host phase.
+                    match self.bound_current_signal(run, launch) {
+                        Ok(signal) if !signal.running && !signal.cancelled && signal.launch_error.is_none() => return Ok(receipt),
+                        _ => {
+                            self.stop_bound_request(run, launch).await;
+                            return Err("规划/验证最终确认时当前执行已变化".into());
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.stop_bound_request(run, launch).await;
+                    return Err(error);
+                }
+            }
+            if Instant::now() >= deadline {
+                self.stop_bound_request(run, launch).await;
+                return Err("规划/验证等待超时，当前请求未完成".into());
+            }
+            if last_progress.elapsed() >= PROGRESS_HEARTBEAT_INTERVAL {
+                if let Some(cb) = &on_progress { cb("正在等待当前规划/验证结论…".into()); }
+                last_progress = Instant::now();
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() { self.stop_bound_request(run, launch).await; return Err("规划/验证当前执行已关闭".into()); }
+                }
+                _ = tokio::time::sleep(CANCEL_POLL_INTERVAL) => {}
+            }
+        }
+    }
+
     pub fn set_session_config(
         &self,
         input: SessionDelegateConfigInput,
@@ -708,6 +1147,7 @@ impl OrchestratorRuntime {
         let saved = self.update(|file| {
             let cfg = set_session_config_in_file(file, input, now_ms())?;
             prune_sticky_for_session_config_in_file(file, &cfg);
+            self.bump_advisor_epoch(&cfg.thread_id);
             Ok(cfg)
         })?;
         sync_lyra_session_config(&saved);
@@ -722,6 +1162,7 @@ impl OrchestratorRuntime {
         }
         self.update(|file| {
             clear_session_config_in_file(file, tid);
+            self.bump_advisor_epoch(tid);
             Ok(())
         })?;
         remove_lyra_session_config(tid);
@@ -741,6 +1182,7 @@ impl OrchestratorRuntime {
         let alias = target_alias.map(str::trim).filter(|s| !s.is_empty());
         self.update(|file| {
             reset_sticky_threads_in_file(file, tid, alias);
+            self.bump_advisor_epoch(tid);
             Ok(())
         })?;
         self.emit_changed("sticky_session_reset");
@@ -833,6 +1275,8 @@ impl OrchestratorRuntime {
         }
 
         let tid = activity.thread_id.clone();
+        if !self.bound_cancel_scope_matches(&tid, None, None, Some(activity_id)) { return Ok(()); }
+        self.revoke_bound_for_thread(&tid);
         self.in_flight.lock().unwrap().mark_thread_cancelled(&tid);
         self.mark_result_delivered(&tid, None);
 
@@ -879,10 +1323,11 @@ impl OrchestratorRuntime {
     }
 
     pub async fn cancel_by_request_id(&self, client_request_id: &str) {
-        let maybe_tid = self.in_flight.lock().unwrap().cancel(client_request_id);
+        let maybe_tid = self.cancel_tracked_request(client_request_id);
         let Some(tid) = maybe_tid else {
             return;
         };
+        self.revoke_bound_for_thread(&tid);
         self.mark_result_delivered(&tid, None);
         let kind = {
             let map = self.sessions.lock().unwrap();
@@ -1035,6 +1480,7 @@ impl OrchestratorRuntime {
                     progress_tx,
                     cancelled,
                     max_wait_sec,
+                    None,
                 )
                 .await
             }
@@ -1202,6 +1648,7 @@ impl OrchestratorRuntime {
         progress_tx: Option<mpsc::UnboundedSender<String>>,
         cancelled: Option<Arc<AtomicBool>>,
         max_wait_sec: u64,
+        bound: Option<Arc<BoundAdvisorRun>>,
     ) -> Result<Value, String> {
         let raw_prompt = arguments
             .get("prompt")
@@ -1337,6 +1784,15 @@ impl OrchestratorRuntime {
             None
         };
 
+        if let Some(run) = &bound {
+            if run.is_cancelled() || !self.bound_authorization_current(run)
+                || self.advisor_scope_state(&run.config.thread_id).is_none_or(|scope| scope.stamp()!=run.initial_scope_stamp)
+                || commander_thread_id != Some(run.config.thread_id.as_str())
+                || matched_target != Some(&run.target)
+                || client_request_id != Some(run.request_id.as_str())
+            { return Err("规划/验证授权或目标已变化".into()); }
+        }
+
         // 2. Resolve whether to drive an explicit/configured existing thread, continue a persisted
         //    sticky thread (default unless `reuse_session == false` or `new_session == true`),
         //    or create a fresh child thread.
@@ -1430,6 +1886,17 @@ impl OrchestratorRuntime {
             ));
             sticky_hit
         };
+
+        if let Some(run) = &bound {
+            let key=run.target.session_key();
+            if run.bindings.iter().find(|binding| binding.key==key).is_some_and(|binding|
+                binding.present && binding.session_id.as_deref()!=existing_target_tid.as_deref())
+            {
+                // The existing worker was part of the accepted scope. Do not
+                // create a replacement or overwrite the sticky mapping.
+                return Err("已有规划/验证工作会话不再匹配，请重新对齐".into());
+            }
+        }
 
         // Guard against self-targeting in all paths.
         if let (Some(cmd_tid), Some(ref tgt_tid)) = (commander_thread_id, &existing_target_tid) {
@@ -1675,6 +2142,7 @@ impl OrchestratorRuntime {
                     last_role_note: None,
                     last_self_planning: false,
                     last_image_turn: None,
+                    bound_advisor: None,
                     signal_tx: tx.clone(),
                 },
             );
@@ -1694,6 +2162,26 @@ impl OrchestratorRuntime {
             )
         };
 
+        if let Some(run) = &bound {
+            let scope=self.advisor_scope_state(&run.config.thread_id);
+            if run.is_cancelled() || !self.bound_authorization_current(run)
+                || effective_kind != runner_to_agent_kind(run.target.runner)
+                || effective_model != run.target.display_model()
+                || target_alias != run.target.alias
+                || scope.as_ref().is_none_or(|scope| !bound_config_matches(Some(&scope.config),scope.epoch,run)
+                    || !advisor_bindings_follow_launch(&run.bindings,&scope.bindings,&run.target.session_key(),&thread_id))
+            {
+                signal_tx.send_replace(RunSignal { generation, running:false, cancelled:true, launch_error:None, cli_output:None });
+                return Err("规划/验证工作会话或授权已变化，未启动".into());
+            }
+            let launch = BoundAdvisorLaunch { session_id: thread_id.clone(), generation, start_item_id,
+                worker: target_alias.clone(), scope_stamp:scope.unwrap().stamp() };
+            let mut tracks = self.sessions.lock().unwrap();
+            let track = tracks.get_mut(&thread_id).filter(|track| track.generation == generation)
+                .ok_or("规划/验证工作会话已变化，未启动")?;
+            track.bound_advisor = Some(run.clone());
+            *run.launch.lock().unwrap() = Some(launch);
+        }
         drop(advisor_launch);
         let agent_label = if is_cli { "terminal_cli" } else { effective_kind.as_str() };
 
@@ -1808,18 +2296,25 @@ impl OrchestratorRuntime {
         let model_bg = effective_model.clone();
         let prompt_preview_bg = prompt_preview;
         let started_config_revision = active_config.map(|c| c.revision).unwrap_or(0);
+        let bound_bg = bound.clone();
+        let bound_prompt = bound.as_ref().map(|run| {
+            *run.prompt.lock().unwrap() = Some(final_prompt.clone());
+            final_prompt.clone()
+        });
 
         tauri::async_runtime::spawn(async move {
             let cancelled_before_start = rt_bg
                 .in_flight
                 .lock()
                 .unwrap()
-                .is_thread_cancelled(&tid_bg);
+                .is_thread_cancelled(&tid_bg)
+                || bound_bg.as_ref().is_some_and(|run| run.is_cancelled() || !rt_bg.bound_execution_current(run));
 
             let mut launch_error: Option<String> = None;
             let mut cli_output: Option<Arc<str>> = is_cli.then(|| Arc::from(""));
             if let Some(mode) = cli_mode.filter(|_| !cancelled_before_start) {
-                let cancelled = || rt_bg.in_flight.lock().unwrap().is_thread_cancelled(&tid_bg);
+                let cancelled = || rt_bg.in_flight.lock().unwrap().is_thread_cancelled(&tid_bg)
+                    || bound_bg.as_ref().is_some_and(|run| run.is_cancelled() || !rt_bg.bound_execution_current(run));
                 match cli::run(&app_bg, &tid_bg, mode, &final_prompt, images, cancelled).await {
                     Ok(text) => cli_output = Some(Arc::from(text)),
                     Err(err) if !cancelled() => launch_error = Some(err),
@@ -1831,8 +2326,24 @@ impl OrchestratorRuntime {
                     AgentKind::Lyra => {
                         let lyra = state.lyra.clone();
                         let opts = PromptRunOptions::default();
-                        lyra.run_prompt_with_options(tid_bg.clone(), final_prompt, images, opts)
-                            .await;
+                        let request = lyra.clone().run_prompt_with_options(tid_bg.clone(), final_prompt, images, opts);
+                        if let Some(run) = &bound_bg {
+                            tokio::pin!(request);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut request => break,
+                                    _ = tokio::time::sleep(CANCEL_POLL_INTERVAL) => {
+                                        if run.is_cancelled() || !rt_bg.bound_execution_current(run) {
+                                            let launch = run.launch.lock().unwrap().clone();
+                                            if launch.as_ref().is_some_and(|launch| rt_bg.bound_worker_has_current_native_request(run, launch))
+                                                && !run.cancel_sent.swap(true, Ordering::SeqCst) {
+                                                lyra.cancel(&tid_bg).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else { request.await; }
                     }
                     _ => {
                         launch_error = Some("目标后端不受支持".into());
@@ -1845,10 +2356,11 @@ impl OrchestratorRuntime {
                     .in_flight
                     .lock()
                     .unwrap()
-                    .is_thread_cancelled(&tid_bg);
+                    .is_thread_cancelled(&tid_bg)
+                || bound_bg.as_ref().is_some_and(|run| run.is_cancelled() || !rt_bg.bound_execution_current(run));
 
             let outcome = inspect_thread_turn(&app_bg, &tid_bg, start_item_id, cli_output.as_deref());
-            let (status, err_opt, change_reason) = if cancelled_flag
+            let (mut status, mut err_opt, mut change_reason) = if cancelled_flag
                 || outcome.stop_reason.as_deref() == Some("cancelled")
             {
                 (DelegationStatus::Cancelled, None, "activity_cancelled")
@@ -1864,6 +2376,29 @@ impl OrchestratorRuntime {
                 (DelegationStatus::Completed, None, "activity_completed")
             };
 
+            if let Some(run) = &bound_bg {
+                let result = if cancelled_flag || status != DelegationStatus::Completed {
+                    Err("规划/验证当前执行未正常完成".into())
+                } else if is_cli {
+                    Err("自动规划/验证不能使用未经证明只读的终端执行回执".into())
+                } else {
+                    let state = app_bg.state::<AppState>();
+                    let store = state.store.lock().unwrap();
+                    store.get(&tid_bg).ok_or_else(|| "规划/验证工作会话已不存在".to_string())
+                        .and_then(|thread| bound_lyra_conclusion(&thread.items, start_item_id, bound_prompt.as_deref().unwrap_or("")))
+                };
+                // The UI activity should not call a missing/partial receipt
+                // completed either. This branch is private to the bound adapter.
+                if let Err(error) = &result {
+                    if status == DelegationStatus::Completed {
+                        status = DelegationStatus::Failed;
+                        change_reason = "activity_failed";
+                        err_opt = Some(error.clone());
+                    }
+                }
+                *run.result.lock().unwrap() = Some(result);
+            }
+
             // Mark only successful deliveries before waking a follow-up. A shared
             // verifier already has the planner's images, but failed turns may retry.
             if status == DelegationStatus::Completed && image_turn.is_some() {
@@ -1873,13 +2408,14 @@ impl OrchestratorRuntime {
                     track.last_image_turn = image_turn;
                 }
             }
-            signal_tx.send_replace(RunSignal {
+            let mut finished_signal = RunSignal {
                 generation,
                 running: false,
                 cancelled: cancelled_flag,
                 launch_error,
                 cli_output,
-            });
+            };
+            if bound_bg.is_none() { signal_tx.send_replace(finished_signal.clone()); }
 
             let finished = now_ms();
             let err_for_cb = err_opt.clone();
@@ -1918,6 +2454,14 @@ impl OrchestratorRuntime {
                     .clear_thread_cancelled(&tid_bg);
             }
 
+            // A bound result wakes its next host phase only after this run has
+            // finalized its activity and removed its own request cancellation
+            // entry. A same-model verifier may immediately reuse this worker.
+            if let Some(run) = &bound_bg {
+                finished_signal.cancelled |= run.is_cancelled() || !rt_bg.bound_execution_current(run);
+                signal_tx.send_replace(finished_signal);
+            }
+
             if !cmd_tid_bg.is_empty() && rt_bg.can_still_notify(&tid_bg, generation) {
                 let callback_payload = BackgroundCallbackPayload {
                     commander_pty,
@@ -1945,6 +2489,10 @@ impl OrchestratorRuntime {
                 });
             }
         });
+
+        // Bound callers wait on the exact registered generation, not on a
+        // public report (which intentionally has a legacy history fallback).
+        if bound.is_some() { return Ok(json!({"status":"running"})); }
 
         // 7. Await completion up to wait_sec (0 = immediate background return),
         //    streaming progress updates and honoring cancellation.
@@ -2300,9 +2848,14 @@ impl OrchestratorRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let tid = match (session_id, client_req_id) {
-            (Some(sid), _) => sid,
-            (None, Some(req_id)) => match self.in_flight.lock().unwrap().cancel(&req_id) {
+        let tid = match (session_id, client_req_id.as_deref()) {
+            (Some(sid), req_id) => {
+                if !self.bound_cancel_scope_matches(&sid, req_id, None, None) {
+                    return Err("取消请求不属于当前规划/验证执行".into());
+                }
+                sid
+            }
+            (None, Some(req_id)) => match self.cancel_tracked_request(req_id) {
                 Some(tid) => tid,
                 None => {
                     return Ok(json!({
@@ -2316,6 +2869,7 @@ impl OrchestratorRuntime {
             }
         };
 
+        self.revoke_bound_for_thread(&tid);
         self.in_flight.lock().unwrap().mark_thread_cancelled(&tid);
         self.mark_result_delivered(&tid, None);
         let state = self.app.state::<AppState>();
@@ -2340,6 +2894,7 @@ impl OrchestratorRuntime {
         let session_id = extract_session_id_arg(arguments)
             .ok_or_else(|| "action=close 时必须提供 session_id".to_string())?;
 
+        self.revoke_bound_for_thread(&session_id);
         self.in_flight
             .lock()
             .unwrap()
@@ -2499,6 +3054,7 @@ impl OrchestratorRuntime {
                 last_role_note: None,
                 last_self_planning: false,
                 last_image_turn: None,
+                bound_advisor: None,
                 signal_tx: tx,
             }
         });
@@ -2522,6 +3078,7 @@ impl OrchestratorRuntime {
         entry.background = background;
         entry.notify_on_complete = notify_on_complete;
         entry.result_delivered = false;
+        entry.bound_advisor = None; // no old receipt can bind a fresh generation
         let gen = entry.generation;
         entry.signal_tx.send_replace(RunSignal {
             generation: gen,
@@ -2568,6 +3125,8 @@ impl OrchestratorRuntime {
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::SeqCst))
             {
+                if !self.bound_cancel_scope_matches(thread_id, None, Some(generation), None) { return true; }
+                self.revoke_bound_for_thread(thread_id);
                 self.in_flight
                     .lock()
                     .unwrap()
@@ -2974,6 +3533,7 @@ pub fn runtime(app: &AppHandle) -> Result<Arc<OrchestratorRuntime>, String> {
         data: Mutex::new(file),
         sessions: Mutex::new(HashMap::new()),
         advisor_launch: AsyncMutex::new(()),
+        advisor_epochs: Mutex::new(HashMap::new()),
         in_flight: Mutex::new(InFlightDelegateTracker::default()),
         acp_briefs: AcpBriefTracker::default(),
         commander_callback_locks: Mutex::new(HashMap::new()),
@@ -4080,6 +4640,48 @@ pub async fn execute_lyra_delegate(
     result.map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()))
 }
 
+/// A trusted Lyra host phase may request only the configured role on its own
+/// thread. No model-provided worker, account, session, request, or generation
+/// enters this adapter. The ordinary public delegate tool remains unchanged.
+pub(crate) async fn execute_bound_advisor(
+    thread_id: &str,
+    config_revision: u64,
+    expected_scope: &str,
+    role: AdvisorRole,
+    prompt: String,
+    cancelled: Arc<AtomicBool>,
+    on_progress: Option<Arc<dyn Fn(String) + Send + Sync>>,
+) -> Result<BoundAdvisorReceipt, String> {
+    if prompt.trim().is_empty() { return Err("规划/验证请求不能为空".into()); }
+    let app = GLOBAL_APP.get().ok_or("会话指挥运行时尚未初始化")?;
+    let rt = runtime(app)?;
+    let run = rt.bound_request(thread_id, config_revision, expected_scope, role, cancelled.clone())?;
+    let mut guard = BoundAdvisorCallGuard {run:run.clone(),completed:false};
+    let args = json!({"worker":&run.target.alias, "prompt":prompt, "wait_sec":0, "background":false, "notify_on_complete":false});
+    let images = AdvisorImages::snapshot(&app.state::<AppState>(), thread_id, None);
+    // Use the ordinary launch/role/sticky/permission machinery; only the receipt
+    // path differs. No fallback to action_status and no automatic relaunch.
+    let started = rt.action_run(
+        &args, images, Some(thread_id), Some(&run.config), None,
+        Some(&run.request_id), None, Some(cancelled), MAX_WAIT_SEC, Some(run.clone()),
+    ).await;
+    let launch = run.launch.lock().unwrap().clone();
+    let result = match (started, launch) {
+        (Ok(_), Some(launch)) => rt.wait_bound_request(&run, &launch, on_progress).await,
+        (Err(error), Some(launch)) => { rt.stop_bound_request(&run, &launch).await; Err(error) }
+        (Err(error), None) => Err(error),
+        (Ok(_), None) => Err("规划/验证没有启动当前工作请求".into()),
+    };
+    if result.is_ok() {
+        guard.completed = true;
+        // Private reply is consumed exactly once; sticky conversation history
+        // remains intact for the next configured role.
+        let _ = run.result.lock().unwrap().take();
+        let _ = run.prompt.lock().unwrap().take();
+    }
+    result
+}
+
 /// MCP tool dispatcher invoked from `automation_mcp.rs`.
 pub async fn handle_mcp_delegate_call(
     app: &AppHandle,
@@ -4105,5 +4707,243 @@ pub async fn handle_mcp_delegate_call(
 pub async fn cancel_mcp_delegate_request(app: &AppHandle, client_request_id: &str) {
     if let Ok(rt) = runtime(app) {
         rt.cancel_by_request_id(client_request_id).await;
+    }
+}
+
+
+// Test-only real history shapes and actual store-normalized advisor roles.
+// These exercise the exact helper predicates in the production adapter; they
+// are not a live Tauri/provider integration or a claim of commercial latency.
+#[cfg(test)]
+mod bound_advisor_tests {
+    use super::*;
+
+    fn configured(role: AdvisorRole) -> Arc<BoundAdvisorRun> {
+        let mut file = SessionDelegatesFile::default();
+        let input = serde_json::from_value(json!({
+            "threadId":"owner", "enabled":true, "targets":[
+                {"advisorRole":"planner","model":"local/strong"},
+                {"advisorRole":"verifier","model":"local/strong"}
+            ]
+        })).unwrap();
+        let config = set_session_config_in_file(&mut file, input, 1).unwrap();
+        let target = config.targets.iter().find(|target| target.advisor_role == Some(role)).unwrap().clone();
+        Arc::new(BoundAdvisorRun {
+            request_id: uuid::Uuid::new_v4().to_string(), bindings:advisor_bindings(&config,None),
+            initial_scope_stamp:"scope-before".into(), config, epoch: 19, role, target,
+            cancelled: Arc::new(AtomicBool::new(false)), revoked: AtomicBool::new(false), cancel_sent: AtomicBool::new(false),
+            launch: Mutex::new(None), prompt: Mutex::new(None), result: Mutex::new(None),
+        })
+    }
+    fn fixture(run: &Arc<BoundAdvisorRun>, gen: u64) -> (BoundAdvisorLaunch, DelegatedSessionTrack) {
+        let launch = BoundAdvisorLaunch {
+            session_id:"worker-thread".into(), generation:gen, start_item_id:10,
+            worker:run.target.alias.clone(), scope_stamp:format!("scope-{gen}"),
+        };
+        *run.launch.lock().unwrap() = Some(launch.clone());
+        let (tx, _) = watch::channel(RunSignal{ generation:gen, running:true, ..Default::default() });
+        let track = DelegatedSessionTrack {
+            agent_kind:AgentKind::Lyra, model:run.target.display_model(), target_alias:run.target.alias.clone(),
+            target_name:run.target.name.clone(), commander_thread_id:run.config.thread_id.clone(),
+            activity_id:"activity".into(), activity_started_at:1, last_start_item_id:10,
+            last_started_at:Instant::now(), turns:1, generation:gen, background:false,
+            notify_on_complete:false, result_delivered:false, active_waiters:0, last_role_note:None,
+            last_self_planning:false, last_image_turn:None, bound_advisor:Some(run.clone()), signal_tx:tx,
+        };
+        (launch, track)
+    }
+
+    #[test]
+    fn bound_advisor_rejects_wrong_role_owner_config_revision_request_and_generation() {
+        let planner = configured(AdvisorRole::Planner);
+        let verifier = configured(AdvisorRole::Verifier);
+        assert_eq!(planner.target.session_key(), verifier.target.session_key());
+        let (first, mut track) = fixture(&planner, 23);
+        assert!(bound_track_matches(&track, &planner, &first));
+        let mut wrong_thread=first.clone();
+        wrong_thread.session_id="foreign-worker".into();
+        assert!(!bound_track_matches(&track, &planner, &wrong_thread));
+        let mut wrong_role=first.clone();
+        wrong_role.worker="verifier".into();
+        assert!(!bound_track_matches(&track, &planner, &wrong_role));
+        let other_request = configured(AdvisorRole::Planner);
+        // A different request is rejected even with otherwise identical scope.
+        assert_ne!(planner.request_id, other_request.request_id);
+        assert!(!bound_track_matches(&track, &other_request, &first));
+        assert!(!bound_track_matches(&track, &verifier, &first));
+        track.commander_thread_id = "other-owner".into();
+        assert!(!bound_track_matches(&track, &planner, &first));
+        track.commander_thread_id = planner.config.thread_id.clone();
+        track.last_start_item_id += 1;
+        assert!(!bound_track_matches(&track, &planner, &first));
+        track.last_start_item_id = first.start_item_id;
+        track.model = "wrong-model".into();
+        assert!(!bound_track_matches(&track, &planner, &first));
+        track.model = planner.target.display_model();
+        assert!(bound_track_matches(&track, &planner, &first));
+
+        let mut cfg = planner.config.clone();
+        assert!(bound_config_matches(Some(&cfg), 19, &planner));
+        assert!(!bound_config_matches(Some(&cfg), 20, &planner)); // clear/recreate ABA
+        assert!(!bound_config_matches(None, 19, &planner)); // revoked
+        cfg.revision += 1;
+        assert!(!bound_config_matches(Some(&cfg), 19, &planner));
+        cfg = planner.config.clone();
+        cfg.targets[0].model = "substituted".into();
+        assert!(!bound_config_matches(Some(&cfg), 19, &planner));
+
+        // Same-model planner and verifier intentionally share one UI worker,
+        // but their requests and terminal generations are never interchangeable.
+        let (next, next_track) = fixture(&verifier, 24);
+        assert_eq!(first.session_id,next.session_id);
+        assert!(!bound_track_matches(&next_track, &planner, &first));
+        assert!(!bound_track_matches(&next_track, &verifier, &first));
+        assert!(bound_track_matches(&next_track, &verifier, &next));
+        assert!(bound_cancel_matches(&next_track, Some(&verifier.request_id), Some(24), Some("activity")));
+        assert!(!bound_cancel_matches(&next_track, Some(&planner.request_id), None, None));
+        assert!(!bound_cancel_matches(&next_track, None, Some(23), None));
+        assert!(!bound_cancel_matches(&next_track, None, None, Some("wrong-activity")));
+        track.signal_tx.send_replace(RunSignal {generation:24, running:false, ..Default::default()});
+        assert!(!bound_track_matches(&track,&planner,&first));
+    }
+
+    #[test]
+    fn bound_advisor_only_returns_current_completed_nonempty_receipt() {
+        let run = configured(AdvisorRole::Verifier);
+        let (launch, _) = fixture(&run, 44);
+        let mut signal = RunSignal{generation:44,running:true,..Default::default()};
+        *run.result.lock().unwrap() = Some(Ok("partial, not yet accepted".into()));
+        assert!(bound_complete(&run,&launch,&signal).unwrap().is_none());
+        signal.running=false;
+        *run.result.lock().unwrap() = None;
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+        *run.result.lock().unwrap() = Some(Ok("  ".into()));
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+        *run.result.lock().unwrap() = Some(Err("denied".into()));
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+        *run.result.lock().unwrap() = Some(Ok("actual verification result".into()));
+        let done=bound_complete(&run,&launch,&signal).unwrap().unwrap();
+        assert_eq!(done.role,AdvisorRole::Verifier);
+        assert_eq!(done.config_revision,run.config.revision);
+        assert_eq!(done.commander_thread_id,"owner");
+        assert_eq!(done.session_id,"worker-thread");
+        assert_eq!(done.generation,44);
+        assert_eq!(done.status,DelegationStatus::Completed);
+        assert_eq!(done.scope_stamp,launch.scope_stamp);
+        assert_eq!(done.output,"actual verification result");
+        signal.cancelled=true;
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+        signal.cancelled=false;signal.generation=45;
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+        signal.generation=44;signal.launch_error=Some("provider failure".into());
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+        signal.launch_error=None;run.cancelled.store(true,Ordering::SeqCst);
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+        run.cancelled.store(false,Ordering::SeqCst);run.revoked.store(true,Ordering::SeqCst);
+        assert!(bound_complete(&run,&launch,&signal).is_err());
+    }
+
+    #[test]
+    fn bound_advisor_abandoned_future_revokes_only_its_own_request() {
+        let planner = configured(AdvisorRole::Planner);
+        let verifier = configured(AdvisorRole::Verifier);
+        drop(BoundAdvisorCallGuard {run:planner.clone(),completed:false});
+        assert!(planner.is_cancelled());
+        assert!(!verifier.is_cancelled());
+        drop(BoundAdvisorCallGuard {run:verifier.clone(),completed:true});
+        assert!(!verifier.is_cancelled());
+    }
+
+    fn item(v: Value) -> Item { serde_json::from_value(v).unwrap() }
+    fn user(id:u64,text:&str) -> Item { item(json!({"type":"user","id":id,"ts":1,"text":text})) }
+    fn assistant(id:u64,text:&str) -> Item { item(json!({"type":"assistant","id":id,"ts":1,"text":text})) }
+    fn terminal(id:u64,stop:&str) -> Item { item(json!({"type":"turn","id":id,"ts":1,"durationMs":1,"stopReason":stop})) }
+    fn tool(id:u64) -> Item { item(json!({"type":"tool","id":id,"ts":1,"toolCallId":"native","title":"read source","status":"completed"})) }
+
+    #[test]
+    fn bound_advisor_exact_native_history_uses_accepted_prompt_and_terminal_not_old_or_partial_text() {
+        let mut rows=vec![user(1,"old task"),assistant(2,"old answer"),terminal(3,"end_turn"),
+            user(11,"current plan"),assistant(12,"partial plan"),tool(13)];
+        assert!(bound_lyra_active(&rows,10,"current plan"));
+        assert!(!bound_lyra_active(&rows,10,"wrong prompt"));
+        assert!(bound_lyra_conclusion(&rows,10,"current plan").is_err());
+        rows.push(terminal(14,"end_turn"));
+        assert!(bound_lyra_conclusion(&rows,10,"current plan").is_err()); // partial earlier tool prefix
+        rows.pop();
+        rows.push(assistant(14,"current full plan"));
+        rows.push(terminal(15,"needs_confirmation"));
+        assert!(bound_lyra_conclusion(&rows,10,"current plan").is_err());
+        rows.pop();
+        rows.push(terminal(15,"end_turn"));
+        assert_eq!(bound_lyra_conclusion(&rows,10,"current plan").unwrap(),"current full plan");
+        assert!(!bound_lyra_active(&rows,10,"current plan"));
+        rows.push(user(16,"different manual turn"));
+        rows.push(assistant(17,"wrong new answer"));
+        rows.push(terminal(18,"end_turn"));
+        assert!(bound_lyra_conclusion(&rows,10,"current plan").is_err());
+        assert!(bound_lyra_conclusion(&rows,18,"current plan").is_err()); // no historical fallback
+        let denied=vec![user(11,"current plan"),assistant(12,"partial"),
+            item(json!({"type":"system","id":13,"ts":1,"level":"error","text":"failed"})),
+            terminal(14,"end_turn")];
+        assert!(bound_lyra_conclusion(&denied,10,"current plan").is_err());
+        let cancelled=vec![user(11,"current plan"),assistant(12,"partial"),terminal(13,"cancelled")];
+        assert!(bound_lyra_conclusion(&cancelled,10,"current plan").is_err());
+    }
+
+    #[test]
+    fn bound_advisor_scope_stamp_invalidates_same_revision_reset_and_process_identity() {
+        let owner=format!("scope-fixture-{}",uuid::Uuid::new_v4());
+        let mut file=SessionDelegatesFile::default();
+        let cfg=set_session_config_in_file(&mut file,serde_json::from_value(json!({
+            "threadId":owner,"enabled":true,"targets":[{"advisorRole":"planner","model":"local/strong"}]
+        })).unwrap(),11).unwrap();
+        sync_lyra_session_config(&cfg);
+        let (before,first)=advisor_scope_snapshot(&owner).unwrap();
+        assert_eq!(before,cfg);
+        assert_eq!(advisor_scope_snapshot(&owner).unwrap().1,first);
+        test_reset_advisor_scope(&owner);
+        let (after,reset)=advisor_scope_snapshot(&owner).unwrap();
+        assert_eq!(before,after);
+        assert_eq!(before.revision,after.revision);
+        assert_ne!(first,reset,"sticky reset without revision increment must invalidate host checkpoint");
+        let scope=AdvisorScopeState {bindings:advisor_bindings(&cfg,None),config:cfg.clone(),epoch:19};
+        assert_ne!(scope.stamp_in("previous-process"),scope.stamp_in("current-process"));
+        // An absent/recreated config with the original revision cannot reuse
+        // the old scope; the process namespace is initialized once lazily.
+        remove_lyra_session_config(&owner);
+        assert!(advisor_scope_snapshot(&owner).is_none());
+        sync_lyra_session_config(&cfg);
+        assert_ne!(advisor_scope_snapshot(&owner).unwrap().1,reset);
+        remove_lyra_session_config(&owner);
+    }
+
+    #[test]
+    fn bound_advisor_scope_allows_own_first_or_missing_binding_only() {
+        let a=AdvisorBinding{key:"planner".into(),session_id:None,present:false};
+        let b=AdvisorBinding{key:"verifier".into(),session_id:Some("existing-verifier".into()),present:true};
+        let before=vec![a.clone(),b.clone()];
+        let mut new=a.clone();new.session_id=Some("planner-thread".into());new.present=true;
+        let after=vec![new.clone(),b.clone()];
+        assert!(advisor_bindings_follow_launch(&before,&after,"planner","planner-thread"));
+        let mut wrong=b.clone();wrong.session_id=Some("other-verifier".into());
+        assert!(!advisor_bindings_follow_launch(&before,&[new.clone(),wrong],"planner","planner-thread"));
+        assert!(!advisor_bindings_follow_launch(&before,&after,"planner","foreign-worker"));
+        let mut replaced=new.clone();replaced.session_id=Some("replacement".into());
+        assert!(!advisor_bindings_follow_launch(&after,&[replaced.clone(),b.clone()],"planner","replacement"));
+        let mut missing=new.clone();missing.present=false;
+        assert!(advisor_bindings_follow_launch(&[missing,b.clone()],&[replaced,b],"planner","replacement"));
+        // Prior planner/verifier variants share one session_key. It is one
+        // binding, not two divergent role-specific worker sessions.
+        let planner=configured(AdvisorRole::Planner);
+        assert_eq!(advisor_bindings(&planner.config,None).len(),1);
+    }
+
+    #[test]
+    fn bound_advisor_mandatory_host_path_rejects_unproven_readonly_runners() {
+        assert!(bound_runner_allowed(DelegateRunnerKind::Lyra));
+        for runner in [DelegateRunnerKind::AntigravityAcp, DelegateRunnerKind::CodexCli,
+            DelegateRunnerKind::AntigravityCli, DelegateRunnerKind::DevinCli] {
+            assert!(!bound_runner_allowed(runner));
+        }
     }
 }

@@ -97,6 +97,23 @@ jobs:
       - name: Compact import lexical binding controls (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib nova_tools_native::context::explore::shadow::tests
 
+      - name: Native builtin skill turn stack regressions (cross-platform)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NOVA_AUTOMATION_MCP_URL NOVA_AUTOMATION_MCP_TOKEN
+          status=0
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::provider::response_state_tests::builtin_skill_activation_keeps_responses_checkpoint -- --exact || status=$?
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::provider::response_state_tests::builtin_skill_wire_and_rollout -- --exact || status=$?
+          exit "$status"
+
+      - name: Native Polaris architecture allocation safeguards (cross-platform)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml --lib polaris_focus_
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra_architecture_returns_implementations_from_whole_files_and_bulk_prefixes
+
       - name: Native scheduled Bot report identity (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib schedule::runner::tests::routine_report_uses_the_persisted_run_identity_and_preserves_outcome -- --exact
 
@@ -129,14 +146,26 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::agy_acp_provider::tests::native_stdio_mock_and_real_nova_read_suspend_and_resume_same_prompt
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::presets::native_agy_catalog_tests
 
+      - name: Native coding advisor gate and scoped CTF feedback (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::turn::advisor_gate
+          cargo test --manifest-path src-tauri/Cargo.toml --lib orchestrator::delegate::bound_advisor_tests
+          cargo test --manifest-path src-tauri/Cargo.toml --lib native_ctf_json_pointer
+
       - name: Rust automation unit tests
         if: runner.os == 'Windows' || runner.os == 'Linux'
         shell: bash
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           unset NOVA_AUTOMATION_MCP_URL NOVA_AUTOMATION_MCP_TOKEN
-          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: nova_tools_native::context::explore::tests::compact_ nova_tools_native::context::explore::tests::assemble_compact automation_mcp tool_experience session_diagnostics visual_guard history_native::tests threads::tests personal_bot::tests::delegated_receipt vega:: printed_tool_ agy_legacy_retirement; do
-            cargo test --manifest-path src-tauri/Cargo.toml --lib "$filter"
+          for filter in starlink:: browser:: jianlai agent_glow jianpu lyra:: nova_tools_native::context::explore::tests::compact_ nova_tools_native::context::explore::tests::assemble_compact automation_mcp orchestrator::delegate::bound_advisor_tests tool_experience session_diagnostics visual_guard history_native::tests threads::tests personal_bot::tests::delegated_receipt vega:: printed_tool_ agy_legacy_retirement; do
+            printf '[%s] BEGIN native filter=%s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$filter"
+            status=0
+            cargo test --manifest-path src-tauri/Cargo.toml --lib "$filter" || status=$?
+            printf '[%s] END native filter=%s exit=%d\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$filter" "$status"
+            if (( status != 0 )); then exit "$status"; fi
           done
 
   build:

@@ -2381,7 +2381,7 @@ impl Workspace {
             }
         }
 
-        let focused = evidence.map(|ev| self.focus_sources(ev, &file_order, &coarse)).unwrap_or_default();
+        let (focused, focus_swap) = evidence.map(|ev| self.focus_sources(ev, &file_order, &coarse)).unwrap_or_default();
         if !focused.is_empty() {
             notes.push("大文件已根据预搜索命中和静态调用线索补选正文，优先保留明确选择，文件头按剩余预算展示。".into());
             for (file, _, _) in &focused {
@@ -2451,8 +2451,16 @@ impl Workspace {
             }
         }
         helpers.sort_by_key(|(_,s,e)| e-s);
+        // A generic coarse body must never pay for a named representative if
+        // that same file was also requested explicitly or inferred as a
+        // dependency. The old pack and its accepted direct evidence are the
+        // authority; the optional swap comes strictly after its allocation.
+        let focus_swap = focus_swap.filter(|swap| swap.preserves_headers(&headers)
+            && !primary.iter().chain(&implementations).chain(&helpers)
+                .any(|(file,_,_)| file == &swap.victim.0));
+        let mut victim_admitted_as_focus = false;
         let mut dep_bytes_used = 0;
-        for (blocks, dependency) in [(primary,false), (implementations,false), (focused,false), (helpers,true), (headers,false)] {
+        for (stage, (blocks, dependency)) in [(primary,false), (implementations,false), (focused,false), (helpers,true), (headers,false)].into_iter().enumerate() {
             for (rel,s,e) in blocks {
                 let Some(lines) = file_lines.get(&rel) else { continue };
                 let included = included_by_file.entry(rel.clone()).or_default();
@@ -2465,8 +2473,17 @@ impl Workspace {
                 }
                 if dependency { dep_bytes_used += bytes; }
                 used_bytes += bytes;
+                if stage == 2 && focus_swap.as_ref().is_some_and(|swap|
+                    swap.victim.0 == rel && swap.victim.1 == s && swap.victim.2 == e)
+                {
+                    victim_admitted_as_focus = true;
+                }
                 included.push((s,e));
             }
+        }
+        if let Some(swap) = focus_swap {
+            swap.apply(&mut included_by_file, &mut omitted, &mut used_bytes, &file_lines,
+                victim_admitted_as_focus);
         }
         included_by_file.retain(|_, ranges| !ranges.is_empty());
 

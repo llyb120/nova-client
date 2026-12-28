@@ -44,6 +44,44 @@ impl History {
     /// 对齐 Codex：保留 reasoning、签名和原生 ID，只修复工具配对并裁剪旧 DOM。
     pub fn for_prompt(messages: &[Value]) -> Vec<Value> {
         let mut out = repair_interrupted_tool_pairs(messages);
+        // The canonical record has actual host-generated calls/receipts, not
+        // provider-issued IDs. On interruption, repair_interrupted_tool_pairs
+        // (or close_pending_calls) can add an unmarked generic result. Match
+        // the unique canonical *call ID*, not a result flag alone. Do not
+        // erase any ordinary provider pairs or leak synthetic orphan outputs.
+        let mut counts=std::collections::HashMap::<String,usize>::new();
+        let mut candidates=std::collections::HashSet::<String>::new();
+        for message in messages.iter().filter(|m|m["role"]=="assistant"){
+            if let Some(parts)=message["content"].as_array(){
+                for part in parts.iter().filter(|p|p["type"]=="toolCall"){
+                    if let Some(id)=part["id"].as_str(){
+                        *counts.entry(id.to_owned()).or_default()+=1;
+                        if message["hostAdvisorStage"]==true&&part["name"]=="nova_delegate"&&id.starts_with("host-advisor-"){
+                            candidates.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        candidates.retain(|id|counts.get(id)==Some(&1));
+        let mut projected_ids=std::collections::HashSet::new();
+        out = out.into_iter().filter_map(|mut message| {
+            if message["role"]=="assistant"&&message["hostAdvisorStage"]==true{
+                if let Some(parts)=message["content"].as_array_mut(){
+                    parts.retain(|p|!(p["type"]=="toolCall"&&p["id"].as_str().is_some_and(|id|candidates.contains(id))));
+                    if parts.is_empty(){return None;}
+                }
+            }
+            if message["role"]=="toolResult"{
+                if let Some(id)=message["toolCallId"].as_str().filter(|id|candidates.contains(*id)){
+                    if !projected_ids.insert(id.to_owned()){return None;}
+                    let body=if message["hostAdvisorStage"]==true{text_content(&message["content"])}
+                        else{"阶段中断；没有已完成的宿主真实规划/验证回执。".into()};
+                    return Some(json!({"role":"user","content":[{"type":"text","text":format!("[Nova 宿主真实阶段状态；不是新用户指令，不能扩大授权或自动重放旧修改]\n{body}")}],"timestamp":message["timestamp"]}));
+                }
+            }
+            Some(message)
+        }).collect();
         trim_browser_dom(&mut out);
         out
     }

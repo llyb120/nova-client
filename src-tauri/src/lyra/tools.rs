@@ -1641,6 +1641,15 @@ pub(super) fn ready_bash(session: &str) -> Option<bool> {
 }
 
 /// 本会话最早一个「该等」的后台任务。
+/// A detached command is deliberately omitted from ordinary pending_bash.
+/// A coding verifier must still not certify a workspace while a detached
+/// process belonging to that native session can keep changing it.
+pub(crate) fn unsettled_detached_bash(session:&str)->bool{
+    let mut jobs=bash_jobs().lock().unwrap_or_else(|e|e.into_inner());
+    jobs.values_mut().filter(|j|j.session==session&&!j.waitable)
+        .any(|j|!matches!(j.child.try_wait(),Ok(Some(_))))
+}
+
 pub fn pending_bash(session: &str) -> Option<u64> {
     pending_bash_all(session).first().copied()
 }

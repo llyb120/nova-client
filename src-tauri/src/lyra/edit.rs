@@ -449,41 +449,46 @@ fn generate_diff(path: &str, old: &str, new: &str) -> (String, String, usize) {
 
 /// Lyra edit mirrors the legacy PI edit contract and behavior:
 /// path + edits[{oldText,newText}], all matches against one original snapshot.
-pub fn edit(root: &Path, path: &str, edits: Value) -> Result<Value, String> {
-    let edits: Vec<EditInput> =
-        serde_json::from_value(edits).map_err(|e| format!("invalid edit arguments: {e}"))?;
-    if edits.is_empty() {
-        return Err(
-            "Edit tool input is invalid. edits must contain at least one replacement.".into(),
-        );
-    }
-
-    let target = resolve_target(root, path)?;
-    let lock = mutation_lock(&target);
-    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    let original = fs::read(&target).map_err(|e| format!("Could not edit file: {path}. {e}."))?;
-    let raw = std::str::from_utf8(&original).map_err(|e| format!("{path} is not UTF-8: {e}"))?;
-    let (bom, body) = raw
-        .strip_prefix('\u{feff}')
-        .map(|text| ("\u{feff}", text))
-        .unwrap_or(("", raw));
+fn render_edit(path:&str,edits:&[EditInput],original:&[u8])->Result<(Vec<u8>,Value),String>{
+    let raw = std::str::from_utf8(original).map_err(|e| format!("{path} is not UTF-8: {e}"))?;
+    let (bom, body) = raw.strip_prefix('\u{feff}').map(|text| ("\u{feff}", text)).unwrap_or(("", raw));
     let line_ending = detect_line_ending(body);
     let normalized = normalize_to_lf(body);
-    let edited = apply_edits(&normalized, &edits, path)?;
+    let edited = apply_edits(&normalized, edits, path)?;
     let final_content = format!("{bom}{}", restore_line_endings(&edited, line_ending));
-    fs::write(&target, final_content.as_bytes())
-        .map_err(|e| format!("Could not edit file: {path}. {e}."))?;
-
     let (diff, patch, first_changed_line) = generate_diff(path, &normalized, &edited);
-    Ok(json!({
+    Ok((final_content.into_bytes(),json!({
         "message": format!("Successfully replaced {} block(s) in {path}.", edits.len()),
-        "details": {
-            "diff": diff,
-            "patch": patch,
-            "firstChangedLine": first_changed_line
-        }
-    }))
+        "details": {"diff":diff,"patch":patch,"firstChangedLine":first_changed_line}
+    })))
+}
+fn parse_edit_input(edits:Value)->Result<Vec<EditInput>,String>{
+    let edits:Vec<EditInput>=serde_json::from_value(edits).map_err(|e|format!("invalid edit arguments: {e}"))?;
+    if edits.is_empty(){return Err("Edit tool input is invalid. edits must contain at least one replacement.".into());}
+    Ok(edits)
+}
+pub fn edit(root: &Path, path: &str, edits: Value) -> Result<Value, String> {
+    let edits=parse_edit_input(edits)?;
+    let target=resolve_target(root,path)?;
+    let lock=mutation_lock(&target);
+    let _guard=lock.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
+    let original=fs::read(&target).map_err(|e|format!("Could not edit file: {path}. {e}."))?;
+    let (bytes,result)=render_edit(path,&edits,&original)?;
+    fs::write(&target,&bytes).map_err(|e|format!("Could not edit file: {path}. {e}."))?;
+    Ok(result)
+}
+// The configured host gate narrows native modifications to the actual
+// no-follow working-root file. Reuse the exact ordinary render/diff logic.
+pub(crate) fn edit_verified(root:&crate::lyra::read::AdvisorRoot,path:&str,edits:Value)->Result<Value,String>{
+    let edits=parse_edit_input(edits)?;
+    let lock=mutation_lock(&root.path().join(path));
+    let _guard=lock.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
+    crate::lyra::read::advisor_transform_existing(root,path,|original|render_edit(path,&edits,original))
+}
+pub(crate) fn write_verified(root:&crate::lyra::read::AdvisorRoot,path:&str,content:&[u8],allow_create:bool)->Result<(),String>{
+    let lock=mutation_lock(&root.path().join(path));
+    let _guard=lock.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
+    crate::lyra::read::advisor_write_bytes(root,path,content,allow_create)
 }
 
 #[cfg(test)]

@@ -343,6 +343,159 @@ struct Catalog {
     order: Vec<usize>,
 }
 
+
+pub(super) type FocusRange = (String, usize, usize);
+type FocusTier = (bool, bool, usize, usize);
+
+#[derive(Clone)]
+struct FocusBody {
+    range: FocusRange,
+    bytes: usize,
+    tier: FocusTier,
+}
+
+pub(super) struct FocusSwap {
+    pub(super) victim: FocusRange,
+    pub(super) replacement: FocusRange,
+    victim_bytes: usize,
+    replacement_bytes: usize,
+}
+
+impl FocusSwap {
+    /// A bulk prefix is a requested preview even when the original focused
+    /// body already contains it and the pack consequently skips its header.
+    /// Never pay for a representative with any overlapping offered header.
+    pub(super) fn preserves_headers(&self, headers: &[FocusRange]) -> bool {
+        !headers.iter().any(|(file,start,end)| file == &self.victim.0
+            && *start <= self.victim.2 && self.victim.1 <= *end)
+    }
+
+    // Run only after the original pack has finished, not as another greedy
+    // allocation. An actually admitted generic body pays for exactly one
+    // complete named body. Every other original accepted range stays intact.
+    pub(super) fn apply(
+        self,
+        included: &mut BTreeMap<String, Vec<(usize, usize)>>,
+        omitted: &mut Vec<FocusRange>,
+        used_bytes: &mut usize,
+        file_lines: &HashMap<String, Arc<Vec<String>>>,
+        victim_admitted_as_focus: bool,
+    ) -> bool {
+        if !victim_admitted_as_focus || self.victim.0 == self.replacement.0
+            || self.replacement_bytes > self.victim_bytes
+            || self.replacement_bytes > 64 * 1024
+        {
+            return false;
+        }
+        let measured = |r: &FocusRange| {
+            let lines = file_lines.get(&r.0)?;
+            (0 < r.1 && r.1 <= r.2 && r.2 <= lines.len())
+                .then(|| block_size(&r.0, lines, r.1, r.2))
+        };
+        if measured(&self.victim) != Some(self.victim_bytes)
+            || measured(&self.replacement) != Some(self.replacement_bytes)
+        {
+            return false;
+        }
+        let Some(new_used) = used_bytes.checked_sub(self.victim_bytes)
+            .and_then(|n| n.checked_add(self.replacement_bytes))
+            .filter(|n| *n <= *used_bytes && *n <= MAX_ASSEMBLED_BYTES) else {
+            return false;
+        };
+        let overlaps = |a: usize, b: usize, r: &FocusRange| a <= r.2 && r.1 <= b;
+        let Some(ranges) = included.get(&self.victim.0) else { return false };
+        let Some(index) = ranges.iter().position(|&(a,b)| (a,b) == (self.victim.1,self.victim.2)) else {
+            return false;
+        };
+        if ranges.iter().enumerate().any(|(i,&(a,b))| i != index && overlaps(a,b,&self.victim))
+            || included.get(&self.replacement.0).is_some_and(|rs|
+                rs.iter().any(|&(a,b)| overlaps(a,b,&self.replacement)))
+            || omitted.iter().any(|(f,a,b)| f == &self.replacement.0
+                && overlaps(*a,*b,&self.replacement))
+        {
+            return false;
+        }
+        // An overlapping accepted or already-omitted replacement is unsafe
+        // to rewrite (it could duplicate lines or make the omission ledger
+        // misleading), so such cases simply keep the original pack.
+        included.get_mut(&self.victim.0).unwrap().remove(index);
+        included.entry(self.replacement.0).or_default()
+            .push((self.replacement.1,self.replacement.2));
+        if !omitted.contains(&self.victim) {
+            omitted.push(self.victim);
+        }
+        *used_bytes = new_used;
+        true
+    }
+}
+
+/// A standalone, case-insensitive task token must identify a unique selected
+/// file stem. Ambiguous stems never qualify and no mentioned file pays for a
+/// different representative. This is only for broad multi-coarse selections.
+fn named_coarse_files(
+    task: &str, files: &[String], coarse: &HashMap<String, usize>, broad: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    if !broad || coarse.len() < 2 {
+        return (HashSet::new(),HashSet::new());
+    }
+    let names = identifiers(task).map(str::to_ascii_lowercase).collect::<HashSet<_>>();
+    let task_lower = task.to_ascii_lowercase();
+    let mut stems: HashMap<String, Option<String>> = HashMap::new();
+    let mut mentioned = HashSet::new();
+    for file in files {
+        let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str()) else { continue };
+        let stem = stem.to_ascii_lowercase();
+        // For the payer, err on the side of retaining a possibly named
+        // file (including hyphenated paths or incidental stem substrings).
+        // The replacement still needs the stricter standalone identifier.
+        if task_lower.contains(&stem) {
+            mentioned.insert(file.clone());
+        }
+        if names.contains(&stem) {
+            stems.entry(stem).and_modify(|f| *f = None).or_insert_with(|| Some(file.clone()));
+        }
+    }
+    let named = stems.into_values().flatten().filter(|f| coarse.contains_key(f)).collect();
+    (named, mentioned)
+}
+
+fn direct_focus_files(graph: &Catalog, hits: &[Anchor]) -> HashSet<String> {
+    // Look at the ENTIRE catalog before deciding eligibility, not just the
+    // first generic candidate encountered. Later raw hits are still direct
+    // evidence, even if their full body did not fit.
+    graph.nodes.iter().filter(|n| n.exact || n.precise || n.anchor.is_some())
+        .map(|n| n.file.clone()).chain(hits.iter().map(|h| h.file.clone())).collect()
+}
+
+fn choose_focus_swap(
+    accepted: &[FocusBody], rejected: &[FocusBody],
+    mentioned: &HashSet<String>, direct: &HashSet<String>,
+) -> Option<FocusSwap> {
+    for target in rejected {
+        // A lower-ranked incidental implementation in the same file does
+        // not represent the first named body. Equal or stronger original
+        // graph tiers still suppress an extra swap; direct evidence remains
+        // an absolute safeguard, irrespective of tier.
+        if direct.contains(&target.range.0)
+            || accepted.iter().any(|a| a.range.0 == target.range.0 && a.tier >= target.tier)
+        {
+            continue;
+        }
+        // Pay with one unmentioned, non-direct implementation in the same
+        // original generic graph tier. No stronger rank, larger budget, or
+        // extra arbitrary source can be used. Prefer the last accepted peer.
+        let Some(victim) = accepted.iter().rev().find(|v|
+            v.tier == target.tier && v.bytes >= target.bytes
+                && v.range.0 != target.range.0 && !mentioned.contains(&v.range.0)
+                && !direct.contains(&v.range.0)) else { continue };
+        return Some(FocusSwap {
+            victim: victim.range.clone(), replacement: target.range.clone(),
+            victim_bytes: victim.bytes, replacement_bytes: target.bytes,
+        });
+    }
+    None
+}
+
 pub(super) fn overview(task: &str) -> bool {
     let task = task.to_ascii_lowercase();
     [
@@ -591,9 +744,9 @@ impl Workspace {
         evidence: &Evidence,
         order: &[String],
         coarse: &HashMap<String, usize>,
-    ) -> Vec<(String, usize, usize)> {
+    ) -> (Vec<FocusRange>, Option<FocusSwap>) {
         if coarse.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let mut ranges = Vec::new();
         let mut budget = MAX_ASSEMBLED_BYTES * 2 / 3;
@@ -607,6 +760,14 @@ impl Workspace {
             .collect::<Vec<_>>();
         files.sort_by_key(|f| !coarse.contains_key(f));
         let graph = self.catalog(&files, task, &evidence.hits, evidence.want_tests);
+        let (mut named, mentioned) = named_coarse_files(task, &files, coarse, broad);
+        let direct = if named.is_empty() { HashSet::new() }
+            else { direct_focus_files(&graph, &evidence.hits) };
+        named.retain(|f| !direct.contains(f));
+        let track = !named.is_empty();
+        let mut seen_named = HashSet::new();
+        let mut accepted = Vec::new();
+        let mut rejected = Vec::new();
         for i in graph.order {
             let n = &graph.nodes[i];
             let Some(&prefix) = coarse.get(&n.file) else {
@@ -631,8 +792,24 @@ impl Workspace {
             };
             let start = expand_leading_comments(&lines, sym.ln);
             let size = block_size(&n.file, &lines, start, sym.end);
+            // Record metadata from the existing actual selection pass only.
+            // Do not change its order, acceptance, file reads, or budget.
+            let implementation = track && matches!(sym.kind.as_str(), "fn" | "method");
+            let first_named = implementation && named.contains(&n.file)
+                && seen_named.insert(n.file.clone());
+            let body = || {
+                let r = n.rank(broad);
+                FocusBody { range: (n.file.clone(), start, sym.end), bytes: size,
+                    tier: (r.0,r.1,r.2,r.3) }
+            };
             if size > budget || size > 64 * 1024 {
+                if first_named && size > budget && size <= 64 * 1024 {
+                    rejected.push(body());
+                }
                 continue;
+            }
+            if implementation {
+                accepted.push(body());
             }
             budget -= size;
             ranges.push((n.file.clone(), start, sym.end));
@@ -672,13 +849,270 @@ impl Workspace {
                 ),
             );
         }
-        ranges
+        let swap = if track { choose_focus_swap(&accepted, &rejected, &mentioned, &direct) }
+            else { None };
+        (ranges, swap)
     }
 }
 
 #[cfg(test)]
 mod protected_name_tests {
     use super::*;
+
+    fn test_body(file: &str, bytes: usize) -> FocusBody {
+        FocusBody { range: (file.into(), 1, 1), bytes,
+            tier: (false,false,1,17) }
+    }
+
+    #[test]
+    fn polaris_focus_single_swap_preserves_late_direct_evidence_and_rank() {
+        let files = ["demo/router.rs", "demo/gateway.rs", "demo/evidence.rs"]
+            .map(str::to_owned).to_vec();
+        let coarse = files.iter().map(|f| (f.clone(), 250)).collect::<HashMap<_, _>>();
+        assert!(named_coarse_files("gateway", &files, &coarse, false).0.is_empty());
+        assert!(named_coarse_files("architecture gateway", &files,
+            &HashMap::from([(files[1].clone(), 250)]), true).0.is_empty());
+        assert!(named_coarse_files("architecture gatewayExtra", &files, &coarse, true).0.is_empty());
+        let mut ambiguous = files.clone();
+        ambiguous.push("other/gateway.rs".into());
+        assert!(named_coarse_files("architecture gateway", &ambiguous, &coarse, true).0.is_empty());
+        let (named, mentioned) = named_coarse_files("architecture gateway", &files, &coarse, true);
+        assert_eq!(named, HashSet::from([files[1].clone()]));
+        assert!(named_coarse_files("architecture gateway routerExtra", &files, &coarse, true)
+            .1.contains(&files[0]), "uncertain source mentions cannot pay for a swap");
+
+        // In the original counterexample A10 is admitted, B11 rejected, and
+        // the later direct body uses 10. The new representative cannot buy
+        // admission by displacing that direct body or using more bytes.
+        let direct = HashSet::from([files[2].clone()]);
+        let accepted = [test_body(&files[0],10),test_body(&files[2],10)];
+        let missing = [test_body(&files[1],11)];
+        assert!(choose_focus_swap(&accepted,&missing,&mentioned,&direct).is_none());
+        let accepted = [test_body(&files[0],12),test_body(&files[2],10)];
+        let swap = choose_focus_swap(&accepted,&missing,&mentioned,&direct).unwrap();
+        assert_eq!(swap.victim.0,files[0]);
+        assert_eq!(swap.replacement.0,files[1]);
+        // An offered prefix is protected even if covered by the original
+        // focus body and absent from the final admitted header ranges.
+        let preview = FocusSwap {victim:(files[0].clone(),1,500),
+            replacement:(files[1].clone(),301,600),victim_bytes:12,replacement_bytes:11};
+        assert!(!preview.preserves_headers(&[(files[0].clone(),1,250)]));
+        assert!(!preview.preserves_headers(&[(files[0].clone(),500,550)]));
+        assert!(preview.preserves_headers(&[(files[0].clone(),501,550)]));
+        assert!(preview.preserves_headers(&[(files[1].clone(),1,250)]));
+        let mut strong = accepted.clone();
+        strong[0].tier.3=18;
+        assert!(choose_focus_swap(&strong,&missing,&mentioned,&direct).is_none());
+
+        // The named file has a late nonprecise raw hit after its first
+        // generic body. Detect it in the whole catalog, not just the current
+        // candidate, and suppress the additional representative.
+        let node = |file: &str, name: &str, anchor: Option<usize>| Candidate {
+            file:file.into(), sym:Symbol {ln:300,end:500,depth:0,kind:"fn".into(),
+                name:name.into(),sig:format!("fn {name}()"),exp:true},
+            unique:true,exact:false,anchor,precise:false,overlap:0,path:true,targets:vec![],weight:17,
+        };
+        let graph = Catalog { nodes:vec![node(&files[1],"main_gateway",None),
+            node(&files[0],"ordinary",None),node(&files[1],"later_raw",Some(420))], order:vec![0,1,2] };
+        let late_direct=direct_focus_files(&graph,&[]);
+        assert!(late_direct.contains(&files[1]));
+        assert!(choose_focus_swap(&accepted,&missing,&mentioned,&late_direct).is_none());
+        let mut represented = [accepted[0].clone(),accepted[1].clone(),test_body(&files[1],3)];
+        // Equal and higher comparable tiers already cover the file's role.
+        assert!(choose_focus_swap(&represented,&missing,&mentioned,&direct).is_none());
+        represented[2].tier.3=18;
+        assert!(choose_focus_swap(&represented,&missing,&mentioned,&direct).is_none());
+        // A little lower-tier helper is incidental, not the representative.
+        // It must not suppress the one otherwise-safe swap.
+        represented[2].tier.3=12;
+        let swap=choose_focus_swap(&represented,&missing,&mentioned,&direct).unwrap();
+        assert_eq!(swap.victim.0,files[0]);
+        assert_eq!(swap.replacement.0,files[1]);
+        assert!(choose_focus_swap(&represented,&missing,&mentioned,&late_direct).is_none(),
+            "late raw evidence is still an absolute prohibition");
+    }
+
+    #[test]
+    fn polaris_focus_single_swap_requires_real_pack_admission_and_preserves_ranges() {
+        let lines = HashMap::from([
+            ("a.rs".to_owned(),Arc::new(vec!["generic ordinary long body".to_owned()])),
+            ("b.rs".to_owned(),Arc::new(vec!["named body".to_owned()])),
+            ("raw.rs".to_owned(),Arc::new(vec!["actual later raw complete body".to_owned()])),
+            ("exact.rs".to_owned(),Arc::new(vec!["explicit selected body".to_owned()])),
+        ]);
+        let bytes = |f:&str| block_size(f,&lines[f],1,1);
+        let make = || FocusSwap {victim:("a.rs".into(),1,1),replacement:("b.rs".into(),1,1),
+            victim_bytes:bytes("a.rs"),replacement_bytes:bytes("b.rs")};
+        let a = BTreeMap::from([("a.rs".to_owned(),vec![(1,1)]),
+            ("raw.rs".to_owned(),vec![(1,1)]),("exact.rs".to_owned(),vec![(1,1)])]);
+        let used = bytes("a.rs")+bytes("raw.rs")+bytes("exact.rs");
+        let mut included=a.clone();
+        let mut omitted=Vec::new();
+        let mut spent=used;
+        assert!(!make().apply(&mut included,&mut omitted,&mut spent,&lines,false));
+        assert_eq!(included,a);
+        assert_eq!(spent,used);
+        included.insert("b.rs".into(),vec![(1,1)]);
+        assert!(!make().apply(&mut included,&mut omitted,&mut spent,&lines,true));
+        included=a.clone();
+        omitted.push(("b.rs".into(),1,1));
+        assert!(!make().apply(&mut included,&mut omitted,&mut spent,&lines,true));
+        omitted.clear();
+        // This overlap stands for a separately accepted exact or helper
+        // range. No replacement is permitted if material would be shared.
+        included.get_mut("a.rs").unwrap().push((1,1));
+        assert!(!make().apply(&mut included,&mut omitted,&mut spent,&lines,true));
+        included=a.clone();
+        assert!(make().apply(&mut included,&mut omitted,&mut spent,&lines,true));
+        assert!(included["a.rs"].is_empty());
+        assert_eq!(included["b.rs"],vec![(1,1)]);
+        assert_eq!(included["raw.rs"],a["raw.rs"]);
+        assert_eq!(included["exact.rs"],a["exact.rs"]);
+        assert_eq!(omitted,vec![("a.rs".into(),1,1)]);
+        assert_eq!(spent,used-bytes("a.rs")+bytes("b.rs"));
+        assert!(spent<=used);
+    }
+
+    #[test]
+    fn polaris_focus_named_coarse_file_gets_one_complete_implementation() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["demo/router.rs", "demo/events.rs", "demo/gateway.rs"]
+            .map(str::to_owned).to_vec();
+        let mut bodies = Vec::new();
+        for (file, name) in files.iter().zip(["alpha", "beta", "gamma"]) {
+            let mut body = format!("pub fn entry_{name}() -> &\'static str {{\n");
+            for i in 0..400 {
+                body.push_str(&format!("    let _padding_{i} = \"{}\";\n",
+                    "x".repeat(if name=="gamma" {110} else {114})));
+            }
+            body.push_str(&format!("    \"TRACE_{name}\"\n}}"));
+            // Place complete bodies beyond both the ordinary and explicit
+            // bulk header. A replacement that overlaps an already admitted
+            // preview must conservatively remain on the old path.
+            let text = format!("{}{body}\n\nfn side_{name}() -> u32 {{\n    1\n}}\n", "\n".repeat(300));
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &text).unwrap();
+            assert!(body.len() > 50_062 && body.len() < 64 * 1024);
+            bodies.push(body);
+        }
+        let ws = Workspace::open(dir.path(), None, &[]).unwrap();
+        for prefixes in [false, true] {
+            let selections = files.iter().map(|f| if prefixes {
+                Selection { file: f.clone(), start: Some(1), end: Some(250), ..Default::default() }
+            } else {
+                Selection { file: f.clone(), full: true, ..Default::default() }
+            }).collect::<Vec<_>>();
+            let ordinary = Evidence { task: "demo architecture".into(), hits: vec![], want_tests: false };
+            let plain = ws.assemble_focused(&selections, &[], &ordinary).unwrap();
+            assert!(plain.text.contains(bodies[0].as_str()) && plain.text.contains(bodies[1].as_str()));
+            assert!(!plain.text.contains("TRACE_gamma"), "three full bodies exceed original focus budget");
+            let named = Evidence { task: "demo architecture gateway".into(), hits: vec![], want_tests: false };
+            let result = ws.assemble_focused(&selections, &[], &named).unwrap();
+            assert!(result.text.contains(bodies[0].as_str()) && result.text.contains(bodies[2].as_str()),
+                "coarse explicitly named file must contribute its complete real implementation; prefixes={prefixes}");
+            assert!(!result.text.contains("TRACE_beta"), "do not increase the original focus budget");
+            assert!(result.text.lines().any(|l| l.starts_with("- demo/events.rs:301-")),
+                "truthful omitted victim source ledger");
+
+            let late = || Anchor { file:files[2].clone(),ln:300+bodies[2].lines().count()+2,
+                text:"fn side_gamma() -> u32 {".into(),precise:false };
+            let raw_only = Evidence { task:"demo architecture".into(),hits:vec![late()],want_tests:false };
+            let named_raw = Evidence { task:"demo architecture gateway".into(),hits:vec![late()],want_tests:false };
+            let baseline = ws.assemble_focused(&selections,&[],&raw_only).unwrap();
+            let unchanged = ws.assemble_focused(&selections,&[],&named_raw).unwrap();
+            assert_eq!(baseline.text,unchanged.text,"late direct hit must suppress the extra named body");
+            assert!(unchanged.text.contains("fn side_gamma() -> u32 {\n    1\n}"));
+            assert!(!unchanged.text.contains("TRACE_gamma"));
+
+            // Multiple explicit definitions in the same file remain
+            // authoritative, with no unrelated coarse representative.
+            let exact = vec![Selection { file: files[1].clone(),
+                symbols: vec!["entry_beta".into(),"side_beta".into()], ..Default::default() }];
+            let explicit = ws.assemble_focused(&exact, &[], &named).unwrap();
+            assert!(explicit.text.contains(bodies[1].as_str()));
+            assert!(explicit.text.contains("fn side_beta() -> u32 {\n    1\n}"));
+            assert!(!explicit.text.contains("TRACE_gamma"));
+        }
+
+        // Genuine bulk-prefix case: the original first two generic bodies
+        // each cover their user's 1-250 preview, so the later header admission
+        // is skipped as already covered. Neither body is a permissible payer.
+        let overlap_dir = tempfile::tempdir().unwrap();
+        for (i, (file,name)) in files.iter().zip(["alpha","beta","gamma"]).enumerate() {
+            let prefix = if i == 2 { "\n".repeat(300) } else { String::new() };
+            let text = format!("{prefix}{}\n\nfn side_{name}() -> u32 {{\n    1\n}}\n", bodies[i]);
+            let path = overlap_dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let overlap_ws = Workspace::open(overlap_dir.path(), None, &[]).unwrap();
+        let bulk = files.iter().map(|file| Selection { file: file.clone(),start:Some(1),end:Some(250),
+            ..Default::default() }).collect::<Vec<_>>();
+        let ordinary = Evidence {task:"demo architecture".into(),hits:vec![],want_tests:false};
+        let named = Evidence {task:"demo architecture gateway".into(),hits:vec![],want_tests:false};
+        let before = overlap_ws.assemble_focused(&bulk,&[],&ordinary).unwrap();
+        let after = overlap_ws.assemble_focused(&bulk,&[],&named).unwrap();
+        assert!(before.text.contains(bodies[0].as_str()) && before.text.contains(bodies[1].as_str()));
+        assert!(!before.text.contains("TRACE_gamma"));
+        assert_eq!(before.text,after.text,"already-covered explicit 1-250 preview remains intact");
+    }
+
+    #[test]
+    fn polaris_focus_lower_tier_helper_does_not_suppress_named_implementation() {
+        let dir=tempfile::tempdir().unwrap();
+        let files=["demo/router.rs","demo/events.rs","demo/gateway.rs"].map(str::to_owned).to_vec();
+        let mut bodies=Vec::new();
+        for (file,name) in files.iter().zip(["alpha","beta","gamma"]) {
+            // Each complete entry body calls two ordinary local helpers. The
+            // entry bodies therefore have a higher graph tier than each
+            // individual helper, while all three entries have the same tier.
+            let mut body=format!("pub fn entry_{name}() -> &\'static str {{\n    let _ = side_{name}_one() + side_{name}_two();\n");
+            for i in 0..400 {
+                body.push_str(&format!("    let _padding_{i} = \"{}\";\n",
+                    "x".repeat(if name=="gamma" {110} else {114})));
+            }
+            body.push_str(&format!("    \"REPRESENTATIVE_{name}\"\n}}"));
+            let text=format!("{}{body}\n\nfn side_{name}_one() -> u32 {{\n    1\n}}\n\nfn side_{name}_two() -> u32 {{\n    2\n}}\n","\n".repeat(300));
+            let path=dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path,text).unwrap();
+            assert!(body.len()>50_062 && body.len()<64*1024);
+            bodies.push(body);
+        }
+        let ws=Workspace::open(dir.path(),None,&[]).unwrap();
+        let ordinary=Evidence {task:"demo architecture".into(),hits:vec![],want_tests:false};
+        let named=Evidence {task:"demo architecture gateway".into(),hits:vec![],want_tests:false};
+        let graph=ws.catalog(&files,&named.task,&[],false);
+        let tier=|name:&str| {
+            let r=graph.nodes.iter().find(|n|n.sym.name==name).unwrap().rank(true);
+            (r.0,r.1,r.2,r.3)
+        };
+        assert_eq!(tier("entry_alpha"),tier("entry_gamma"));
+        assert_eq!(tier("entry_beta"),tier("entry_gamma"));
+        assert!(tier("side_gamma_one")<tier("entry_gamma") && tier("side_gamma_two")<tier("entry_gamma"),
+            "the incidental helper must demonstrably be weaker in the actual graph");
+        for prefixes in [false,true] {
+            let selections=files.iter().map(|file| if prefixes {
+                Selection {file:file.clone(),start:Some(1),end:Some(250),..Default::default()}
+            } else {
+                Selection {file:file.clone(),full:true,..Default::default()}
+            }).collect::<Vec<_>>();
+            let old=ws.assemble_focused(&selections,&[],&ordinary).unwrap();
+            assert!(old.text.contains(bodies[0].as_str()) && old.text.contains(bodies[1].as_str()));
+            assert!(!old.text.contains("REPRESENTATIVE_gamma"));
+            assert!(old.text.contains("fn side_gamma_one() -> u32 {\n    1\n}")
+                && old.text.contains("fn side_gamma_two() -> u32 {\n    2\n}"),
+                "the lower-tier helper must actually be admitted in the baseline");
+            let result=ws.assemble_focused(&selections,&[],&named).unwrap();
+            assert!(result.text.contains(bodies[0].as_str()) && result.text.contains(bodies[2].as_str()),
+                "complete requested representative survives even with an admitted lower-tier helper; prefixes={prefixes}");
+            assert!(!result.text.contains("REPRESENTATIVE_beta"));
+            assert!(result.text.contains("fn side_gamma_one() -> u32 {\n    1\n}")
+                && result.text.contains("fn side_gamma_two() -> u32 {\n    2\n}"),
+                "do not remove previously admitted lower-tier same-file material");
+        }
+    }
 
     #[test]
     fn explicit_names_are_token_bound_and_bounded() {
