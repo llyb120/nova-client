@@ -25,6 +25,7 @@ mod stream_recovery_tests;
 /// In-flight leases are invalidated too; history-prefix checks handle ordinary compaction.
 pub(crate) fn reset_response_state(session_id: &str) {
     response_state::reset(Some(session_id));
+    super::agy_acp_provider::reset(Some(session_id));
 }
 
 /// Read these from ResolvedModel.extra_options; never forward them to an upstream API.
@@ -3423,6 +3424,13 @@ async fn stream_chat_once(
 ) -> Result<StreamResult, String> {
     // 提示词增强档位只用于客户端，上游使用标准思考强度。
     let thinking_level = thinking_level.map(|level| super::config::boosted_effort(level).unwrap_or(level));
+    if model.api == "agy-acp" {
+        response_state::reset(session_id);
+        return super::agy_acp_provider::stream(model, thinking_level, system_prompt, messages, tools, session_id, cancel, on_event).await;
+    }
+    // Switching a Lyra conversation to another provider closes its own AGY worker.
+    super::agy_acp_provider::reset(session_id);
+
     if model.api != "openai-responses" { response_state::reset(session_id); }
     let (mut body, field) = match model.api.as_str() {
         "codebuddy" | "openai-completions" =>
@@ -3575,16 +3583,16 @@ pub async fn stream_chat(
         local_http = local_api_client();
         &local_http
     } else { http };
-    let mut meter = crate::usage::RequestMeter::new(model);
+    let mut meter = (model.api != "agy-acp").then(||crate::usage::RequestMeter::new(model));
     let mut text_guard = RepetitionGuard::default();
     let mut thinking_guard = RepetitionGuard::default();
     let mut repetitive = false;
     let repetition = tokio::sync::Notify::new();
     let result = {
         let mut guarded = |event| {
-            if let StreamEvent::Usage(usage) = &event { meter.observe(usage); return; }
-            if matches!(event, StreamEvent::RetryBoundary) { meter = crate::usage::RequestMeter::new(model); return; }
-            if let StreamEvent::ActualModel(id) = &event { meter.set_model(id); return; }
+            if let StreamEvent::Usage(usage) = &event { if let Some(m)=meter.as_mut(){m.observe(usage);} return; }
+            if matches!(event, StreamEvent::RetryBoundary) { if meter.is_some(){meter=Some(crate::usage::RequestMeter::new(model));} return; }
+            if let StreamEvent::ActualModel(id) = &event { if let Some(m)=meter.as_mut(){m.set_model(id);} return; }
             if repetitive { return; }
             repetitive = match &event {
                 StreamEvent::TextDelta(delta) => text_guard.push(delta),
@@ -3600,8 +3608,8 @@ pub async fn stream_chat(
                 messages, tools, session_id, cache_key, cancel, &mut guarded) => result,
         }
     };
-    if let Ok(result) = &result {
-        meter.complete(&result.usage, !matches!(result.stop_reason.as_str(), "aborted" | "error"));
+    if let (Ok(result),Some(m)) = (&result,meter.as_mut()) {
+        m.complete(&result.usage, !matches!(result.stop_reason.as_str(), "aborted" | "error"));
     }
     // 同一网络块可能同时含重复输出和成功终态，不能让后者覆盖熔断。
     let result = if repetitive { Err(REPETITIVE_OUTPUT_ERROR.into()) } else { result };

@@ -625,3 +625,40 @@ cold.models[0].fields.push({key:"baseURL",value:"https://other.example"});
 assert.deepEqual(caps(),{});cold.models[0].fields.pop();
 cold.models[0].headers.push({key:"X-Route",value:"other"});assert.deepEqual(caps(),{});cold.models[0].headers.pop();
 assert.deepEqual(caps(),{context:200000,output:32000});
+
+// Independent local AGY ACP: no HTTP route/key, exact selected account, and no model-level account override.
+{
+  const native = providerDraft("agy-test", {
+    preset: "agy-acp", api: "agy-acp", localAuth: "old", options: {
+      agyAccount: "isolated-a", agyProxy: "socks5://127.0.0.1:1080", agyBinary: "C:/AGY/agy.exe",
+      baseURL: "https://irrelevant.example", apiKey: "fixture-ignored", headers: { "X-Fixture": "ignored" },
+    },
+    models: { "native-model": { name: "Native custom", providerOutputCap: 999999, api: "openai-responses", options: { agyAccount: "evil", agyProxy: "hidden", apiKey: "ignored" } } },
+  });
+  assert.equal(validate([native], []), null);
+  const saved = serializeProvider(native);
+  assert.deepEqual(saved.options, { agyAccount: "isolated-a", agyProxy: "socks5://127.0.0.1:1080", agyBinary: "C:/AGY/agy.exe" });
+  assert.equal(saved.api, "agy-acp");
+  assert.equal(saved.localAuth, undefined);
+  assert.equal(saved.models["native-model"].options, undefined);
+  assert.equal(saved.models["native-model"].api, undefined);
+  assert.equal(saved.models["native-model"].providerOutputCap, undefined);
+  assert.equal(directoryFor(native, "native-model", { "NATIVE-MODEL": { name: "other" } }), undefined);
+  assert.equal(captureSavedEndpointObservations([native]).size, 0);
+  const bad = providerDraft("bad", { preset: "agy-acp", options: { agyAccount: "../escape" } });
+  assert.match(validate([bad], []) ?? "", /账号标识/);
+  bad.agyAccount="";
+  assert.match(validate([bad], []) ?? "", /账号标识/);
+  assert.throws(()=>providerDraft("bad",{preset:"agy-acp",options:{agyAccount:42}}),/须为字符串/);
+  native.agyProxy = "https://proxy.example/query?token=private";
+  assert.match(validate([native], []) ?? "", /代理/);
+  native.agyProxy = "";
+  native.agyBinary = "https://evil.example/agy";
+  assert.match(validate([native], []) ?? "", /路径/);
+  const http = providerDraft("http", { api: "openai-completions", options: {
+    baseURL: "https://example.invalid", agyAccount: "leak", agyProxy: "leak", agyBinary: "leak", temperature: 0.7,
+  }, models: { m: { options: { agyAccount: "leak", top_p: 0.5 } } } });
+  assert.deepEqual(serializeProvider(http).options, { baseURL: "https://example.invalid", temperature: 0.7 });
+  assert.deepEqual(serializeProvider(http).models.m.options, { top_p: 0.5 });
+  assert.equal(draftFromConfig({ provider: { old: { preset: "antigravity", options: { token: "retired" } }, new: saved } }).providers.length, 1);
+}

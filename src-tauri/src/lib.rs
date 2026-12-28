@@ -4296,9 +4296,46 @@ async fn lyra_login_poll(state: State<'_, AppState>, preset: String, site: Strin
     Ok(done)
 }
 
+/// Native AGY Provider account controls, deliberately not the old ACP terminal account commands.
+fn ensure_agy_provider_settings(state: &AppState) -> Result<(), String> {
+    if state.settings.lock().unwrap().simple_mode {
+        return Err("简易模式下无法管理本机 AGY Provider".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn nova_agy_provider_accounts(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    ensure_agy_provider_settings(&state)?;
+    Ok(lyra::agy_acp_provider::accounts(&lyra::config::nova_root()))
+}
+
+#[tauri::command]
+fn nova_agy_provider_create_account(state: State<'_, AppState>, name: String) -> Result<Value, String> {
+    ensure_agy_provider_settings(&state)?;
+    lyra::agy_acp_provider::create_account(&lyra::config::nova_root(), &name)
+}
+
+#[tauri::command]
+async fn nova_agy_provider_login(state: State<'_, AppState>, options: Value) -> Result<(), String> {
+    ensure_agy_provider_settings(&state)?;
+    let options = lyra::config::agy_provider_options(&json!({"api":"agy-acp","options":options}))?;
+    lyra::agy_acp_provider::login(&lyra::config::nova_root(), &options).await?;
+    state.lyra.notify_config_changed();
+    Ok(())
+}
+
+#[tauri::command]
+async fn nova_agy_provider_auth_status(state: State<'_, AppState>, options: Value) -> Result<bool, String> {
+    ensure_agy_provider_settings(&state)?;
+    let options = lyra::config::agy_provider_options(&json!({"api":"agy-acp","options":options}))?;
+    lyra::agy_acp_provider::auth_status(&lyra::config::nova_root(), &options).await
+}
+
 /// 设置页「获取模型」：按编辑中的 provider（可未保存）立即拉取模型列表写入缓存并返回。
 #[tauri::command]
 async fn fetch_lyra_models(state: State<'_, AppState>, id: String, provider: Value) -> Result<Value, String> {
+    if lyra::config::is_agy_provider(&provider) { ensure_agy_provider_settings(&state)?; }
     let http = lyra::provider::http_client();
     let root = lyra::config::nova_root();
     let (persisted, models) = lyra::presets::fetch_for_settings(&http, &root, &id, &provider).await?;
@@ -4315,6 +4352,7 @@ fn save_lyra_config(app: tauri::AppHandle, state: State<'_, AppState>, mut confi
     }
     lyra::mcp::validate_config(&config)?;
     lyra::config::validate_context_rules(&config)?;
+    lyra::config::validate_agy_providers(&config, &lyra::config::nova_root())?;
     lyra::presets::preserve_saved_caps_on_save(&lyra::config::nova_root(),&mut config)?;
     let dir = lyra::config::nova_root().join("alkaid");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Lyra 配置目录失败：{e}"))?;
@@ -6278,6 +6316,10 @@ pub fn run() {
             lyra_login_status,
             lyra_login_start,
             lyra_login_poll,
+            nova_agy_provider_accounts,
+            nova_agy_provider_create_account,
+            nova_agy_provider_login,
+            nova_agy_provider_auth_status,
             save_lyra_config,
             test_lyra_mcp_server,
             probe_lyra_mcp_servers,

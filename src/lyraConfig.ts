@@ -26,6 +26,10 @@ export type ProviderDraft = {
   apiKey: string;
   /** 绕过系统代理直连并自动优选就近边缘 IP；缺省关闭。 */
   autoRoute: boolean;
+  /** AGY ACP 独立本机账号及连接选项，不是 HTTP 请求字段。 */
+  agyAccount: string;
+  agyProxy: string;
+  agyBinary: string;
   /** 模型关键词过滤（逗号分隔），空表示不过滤。 */
   modelFilter: string;
   contextRules: ContextRuleDraft[];
@@ -38,12 +42,32 @@ export type ProviderDraft = {
 export const APIS = ["openai-completions", "openai-responses", "anthropic-messages"];
 /** 后端 lyra/presets.rs 的自适应预设：只填 Key 即自动拉取模型列表；baseURL 为空表示需自填。 */
 export type Preset = { id: string; name: string; baseURL: string; local?: boolean };
-export const isLocalPreset = (id: string) => id === "local-codex" || id === "local-claude-code" || id === "server-support" || id === "codebuddy";
+export const isLocalPreset = (id: string) => id === "local-codex" || id === "local-claude-code" || id === "server-support" || id === "codebuddy" || id === "agy-acp";
 const RETIRED_PROVIDERS = new Set(["antigravity", "devin"]);
 const isRetiredProvider = (raw: Record<string, any>) =>
   (typeof raw.preset === "string" && RETIRED_PROVIDERS.has(raw.preset)) ||
   (typeof raw.api === "string" && RETIRED_PROVIDERS.has(raw.api));
-const OPTION_KEYS = ["baseURL", "baseUrl", "apiKey", "autoRoute", "proxy", "headers"];
+const AGY_OPTIONS = ["agyAccount", "agyProxy", "agyBinary"];
+const OPTION_KEYS = ["baseURL", "baseUrl", "apiKey", "autoRoute", "proxy", "headers", ...AGY_OPTIONS];
+export const isAgyProvider = (p: { preset?: string; api?: string }) => p.preset === "agy-acp" || p.api === "agy-acp";
+export type AgyProviderOptions = { agyAccount: string; agyProxy?: string; agyBinary?: string };
+export const agyProviderOptions = (p: ProviderDraft): AgyProviderOptions => ({
+  agyAccount: p.agyAccount.trim(),
+  ...(p.agyProxy.trim() ? { agyProxy: p.agyProxy.trim() } : {}),
+  ...(p.agyBinary.trim() ? { agyBinary: p.agyBinary.trim() } : {}),
+});
+export function validateAgyOptions(p: ProviderDraft): string | null {
+  const o = agyProviderOptions(p);
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(o.agyAccount)) return "AGY ACP 账号标识无效";
+  if (o.agyBinary && /[\0\r\n]|:\/\//.test(o.agyBinary)) return "AGY ACP CLI 路径无效";
+  if (o.agyProxy) {
+    try {
+      const u = new URL(o.agyProxy);
+      if (!["http:", "https:", "socks5:", "socks5h:", "socks4:"].includes(u.protocol) || !u.hostname || u.search || u.hash || !["", "/"].includes(u.pathname)) throw Error();
+    } catch { return "AGY ACP 代理须为 HTTP(S) 或 SOCKS 地址"; }
+  }
+  return null;
+}
 
 export const isObject = (v: unknown): v is Record<string, any> =>
   !!v && typeof v === "object" && !Array.isArray(v);
@@ -119,6 +143,7 @@ export function pairedModelId(id: string, from: string[], to: string[]): string 
 }
 export function directoryFor(p: ProviderDraft, id: string, models?: Record<string, Record<string, any>>) {
   if (!models) return;
+  if (isAgyProvider(p)) return models[id];
   const key = pairedModelId(id, p.models.map(m => m.id.trim()), Object.keys(models));
   if (key === undefined) return;
   const manual=p.models.find(m=>m.id.trim()===id);
@@ -137,7 +162,7 @@ function matchingManual(p: ProviderDraft, id: string, _catalogIds?: string[]) {
 export function contextPreview(p: ProviderDraft, id: string, name?: string, catalogContext?: number, cap?: number, nativeSubscription = false, catalogIds?: string[], savedCap?: number): string {
   const m = matchingManual(p, id, catalogIds);
   const format = (n: number) => n % 1000 === 0 ? `${n / 1000}k` : n.toLocaleString();
-  if (m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) {
+  if (!isAgyProvider(p) && m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) {
     catalogContext=undefined;cap=undefined;
   }
   catalogContext = validCap(catalogContext);
@@ -164,7 +189,7 @@ export function contextPreview(p: ProviderDraft, id: string, name?: string, cata
 export function outputPreview(p: ProviderDraft, id: string, catalog?: Record<string, any>, catalogIds?: string[], savedCap?: number): string {
   const m = matchingManual(p, id, catalogIds);
   const override = m && validCap(Math.floor(Number(m.output)));
-  if(m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) catalog=undefined;
+  if(!isAgyProvider(p) && m && (m.fields.some(f=>f.key==="baseURL" || f.key==="baseUrl") || m.headers.length>0)) catalog=undefined;
   const directoryOutput = validCap(catalog?.limit?.output);
   const freshCap = validCap(catalog?.providerOutputCap);
   savedCap = validCap(savedCap);
@@ -181,6 +206,7 @@ export function outputPreview(p: ProviderDraft, id: string, catalog?: Record<str
 
 // Private, in-memory identity for discarding stale UI results. Never logged or persisted.
 export const connectionViewKey = (p: ProviderDraft) =>
+  isAgyProvider(p) ? JSON.stringify([p.id.trim(), "agy-acp", agyProviderOptions(p)]) :
   JSON.stringify([p.id.trim(), p.preset, p.api, p.baseURL.trim(), p.apiKey, p.headers, p.autoRoute]);
 
 // The raw model object is editable and travels with a draft; it cannot itself
@@ -280,13 +306,17 @@ export function modelDraft(id: string, raw: Record<string, any>): ModelDraft {
     context: raw.fieldSources?.context === "auto" ? "" : raw.limit?.context?.toString() ?? "",
     output: raw.fieldSources?.output === "auto" ? "" : raw.limit?.output?.toString() ?? "",
     headers: toKv(options.headers),
-    fields: fieldsOf(options, ["headers"]),
+    fields: fieldsOf(options, ["headers", ...AGY_OPTIONS]),
     raw,
   };
 }
 
 export function providerDraft(id: string, raw: Record<string, any>): ProviderDraft {
   const options = isObject(raw.options) ? raw.options : {};
+  if (isAgyProvider(raw) && ((raw.options !== undefined && !isObject(raw.options))
+      || AGY_OPTIONS.some(key => Object.hasOwn(options, key) && typeof options[key] !== "string"))) {
+    throw new Error("AGY ACP Provider 的账号、代理和 CLI 路径须为字符串");
+  }
   if (raw.contextRules !== undefined && !Array.isArray(raw.contextRules)) throw new Error(`Provider ${id} 的 contextRules 必须是数组`);
   const contextRules = (raw.contextRules ?? []).map((rule: unknown, index: number) => {
     if (!isObject(rule) || typeof rule.keyword !== "string" || typeof rule.context !== "number" || Object.keys(rule).some((key) => !["keyword", "context"].includes(key))) {
@@ -300,12 +330,15 @@ export function providerDraft(id: string, raw: Record<string, any>): ProviderDra
     raw.name === (prefix === "local-codex" ? "本地 Codex" : "本地 Claude Code"));
   return {
     id,
-    preset: raw.preset === "workbuddy" ? "codebuddy" : typeof raw.preset === "string" ? raw.preset : legacy || "",
+    preset: isAgyProvider(raw) ? "agy-acp" : raw.preset === "workbuddy" ? "codebuddy" : typeof raw.preset === "string" ? raw.preset : legacy || "",
     name: raw.name ?? "",
-    api: raw.api ?? "",
+    api: isAgyProvider(raw) ? "agy-acp" : raw.api ?? "",
     baseURL: options.baseURL ?? options.baseUrl ?? "",
     apiKey: options.apiKey ?? "",
     autoRoute: options.autoRoute === true,
+    agyAccount: typeof options.agyAccount === "string" ? options.agyAccount : "default",
+    agyProxy: typeof options.agyProxy === "string" ? options.agyProxy : "",
+    agyBinary: typeof options.agyBinary === "string" ? options.agyBinary : "",
     modelFilter: Array.isArray(raw.modelFilter) ? raw.modelFilter.join(", ") : "",
     contextRules,
     headers: toKv(options.headers),
@@ -322,7 +355,7 @@ function setOrDelete(target: Record<string, any>, key: string, value: unknown) {
   else target[key] = value;
 }
 
-function serializeModel(m: ModelDraft) {
+function serializeModel(m: ModelDraft, agy: boolean) {
   const out: Record<string, any> = { ...m.raw };
   setOrDelete(out, "name", m.name.trim());
   const sources = { ...m.raw.fieldSources };
@@ -348,7 +381,16 @@ function serializeModel(m: ModelDraft) {
     else delete limit[key];
   }
   setOrDelete(out, "limit", limit);
-  setOrDelete(out, "options", { ...fromKv(m.fields, false), ...withHeaders(m.headers) });
+  const options: Record<string, any> = { ...fromKv(m.fields, false), ...withHeaders(m.headers) };
+  for (const key of AGY_OPTIONS) delete options[key];
+  if (agy) {
+    // Routing/capabilities belong to the selected account's native catalog, not a manual model row.
+    for (const key of ["api", "npm", "localAuth", "localModel", "relayModel", "relayPath", "relayPreset", "relayApi", "providerContextCap", "providerOutputCap", "variants", "reasoning", "modalities", "nativeSubscription"]) delete out[key];
+    setOrDelete(out, "options", {});
+  } else {
+    if (out.api === "agy-acp") delete out.api;
+    setOrDelete(out, "options", options);
+  }
   return out;
 }
 
@@ -361,7 +403,8 @@ export function serializeProvider(p: ProviderDraft) {
   const out: Record<string, any> = { ...p.raw };
   setOrDelete(out, "preset", p.preset);
   setOrDelete(out, "name", p.name.trim());
-  setOrDelete(out, "api", p.api);
+  const agy = isAgyProvider(p);
+  setOrDelete(out, "api", agy ? "agy-acp" : p.api);
   setOrDelete(out, "modelFilter", splitFilter(p.modelFilter).length ? splitFilter(p.modelFilter) : "");
   setOrDelete(out, "contextRules", p.contextRules.length ? serializeContextRules(p.contextRules) : "");
   const options: Record<string, any> = { ...fromKv(p.fields, false), baseURL: p.baseURL.trim() };
@@ -371,8 +414,13 @@ export function serializeProvider(p: ProviderDraft) {
   // 关闭时写 false（开过的 provider 不能残留 true）；从未开过的不写，避免给所有配置添噪声。
   if (p.autoRoute || (isObject(p.raw.options) && Object.hasOwn(p.raw.options, "autoRoute"))) options.autoRoute = p.autoRoute;
   else delete options.autoRoute;
-  out.options = { ...options, ...withHeaders(p.headers) };
-  const models = Object.fromEntries(p.models.map((m) => [m.id.trim(), serializeModel(m)]));
+  for (const key of AGY_OPTIONS) delete options[key];
+  if (agy) {
+    out.preset = "agy-acp";
+    for (const key of ["npm", "localAuth", "relayServer", "relayModel", "relayPath", "relayPreset", "relayApi"]) delete out[key];
+    out.options = agyProviderOptions(p);
+  } else out.options = { ...options, ...withHeaders(p.headers) };
+  const models = Object.fromEntries(p.models.map((m) => [m.id.trim(), serializeModel(m, agy)]));
   // 预设的模型自动拉取，手写模型只用于补充/覆盖，没有就不写。
   if (p.preset) setOrDelete(out, "models", models);
   else out.models = models;
@@ -387,7 +435,10 @@ export function validate(providers: ProviderDraft[], presets: Preset[]): string 
     if (ids.has(id)) return `Provider ID 重复：${id}`;
     ids.add(id);
     const preset = presets.find((x) => x.id === p.preset);
-    if (!p.baseURL.trim() && !preset?.baseURL && !preset?.local) return `Provider ${id} 缺少 Base URL`;
+    if (isAgyProvider(p)) {
+      const issue = validateAgyOptions(p);
+      if (issue) return "AGY ACP：" + issue;
+    } else if (!p.baseURL.trim() && !preset?.baseURL && !preset?.local) return `Provider ${id} 缺少 Base URL`;
     if (!p.api && !p.raw.npm && !preset) return `Provider ${id} 需要选择协议`;
     try { serializeContextRules(p.contextRules); } catch (e) { return `Provider ${id}：${(e as Error).message}`; }
     const models = new Set<string>();

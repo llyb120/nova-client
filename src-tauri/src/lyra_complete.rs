@@ -57,8 +57,28 @@ pub async fn complete_direct(
     prompt: &str,
 ) -> Result<String, String> {
     let config = load_config(data_dir)?;
-    let target = resolve_target(&config, model_selection, env)?;
     let provider_id = model_selection.split_once('/').map(|(id, _)| id).unwrap_or("");
+    if crate::lyra::config::is_agy_provider(&config["provider"][provider_id]) {
+        if data_dir != crate::lyra::config::nova_root().as_path() {
+            return Err("借用额度不能使用本机 AGY ACP Provider".into());
+        }
+        let resolved = crate::lyra::config::resolve_model(&config, Some(model_selection), env)?;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let messages = [json!({"role":"user","content":prompt})];
+        let mut text = String::new();
+        // No tools, no persistent conversation. AGY owns its native generation limits.
+        let result = tokio::time::timeout(Duration::from_secs(12), crate::lyra::provider::stream_chat(
+            http, &resolved.model, &resolved.api_key, resolved.thinking_level.as_deref(), "", &messages, &[], None, None, &cancel, &mut |event| {
+                if let crate::lyra::provider::StreamEvent::TextDelta(delta) = event { text.push_str(&delta); }
+            },
+        )).await.map_err(|_| "AGY ACP 补全请求超时")??;
+        if let Some(error) = result.error_message { return Err(error); }
+        if !matches!(result.stop_reason.as_str(), "stop" | "end_turn") || text.trim().is_empty() {
+            return Err("AGY ACP 补全未完整结束".into());
+        }
+        return Ok(text.trim().to_string());
+    }
+    let target = resolve_target(&config, model_selection, env)?;
     if matches!(target.api.as_str(), "codebuddy" | "anthropic-messages")
         || config["provider"][provider_id]["localAuth"].is_string() {
         let mut resolved = crate::lyra::config::resolve_model(&config, Some(model_selection), env)?;
@@ -544,6 +564,14 @@ fn resolve_target(
 
 /// 模型级 api 覆盖 provider 级（同一网关下 Claude 走 messages、GPT 走 responses）。
 pub(crate) fn model_api(model: &Value, provider: &Value) -> Result<String, String> {
+    if crate::lyra::config::is_agy_provider(provider) {
+        crate::lyra::config::agy_provider_options(provider)?;
+        if model.get("api").is_some_and(|v| v.as_str() != Some("agy-acp")) {
+            return Err("AGY ACP 模型不能覆盖接入协议".into());
+        }
+        return Ok("agy-acp".into());
+    }
+    if model["api"] == "agy-acp" { return Err("AGY ACP 模型需要独立 AGY ACP Provider".into()); }
     match model.get("api").and_then(Value::as_str) {
         Some(api) => Ok(api.to_string()),
         None => provider_api(provider),
@@ -551,6 +579,10 @@ pub(crate) fn model_api(model: &Value, provider: &Value) -> Result<String, Strin
 }
 
 pub(crate) fn provider_api(provider: &Value) -> Result<String, String> {
+    if crate::lyra::config::is_agy_provider(provider) {
+        crate::lyra::config::agy_provider_options(provider)?;
+        return Ok("agy-acp".into());
+    }
     if let Some(api) = provider.get("api").and_then(Value::as_str) {
         return Ok(api.to_string());
     }

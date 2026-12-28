@@ -1127,7 +1127,13 @@ async fn models_data(
 ) -> Result<Value, String> {
     let mut config_value = roots.load_config(request.get("alkaidServerConfig").cloned())?;
     // 预设 provider（Command Code / OpenCode 等）按需拉取远端模型列表，更新后重新加载。
-    let refreshed = super::presets::refresh(http, roots.nova(), &super::presets::saved_config(roots.nova())?, false).await;
+    let mut saved = super::presets::saved_config(roots.nova())?;
+    if roots.is_borrowed() {
+        if let Some(providers) = saved["provider"].as_object_mut() {
+            providers.retain(|_, p| !config::is_agy_provider(p));
+        }
+    }
+    let refreshed = super::presets::refresh(http, roots.nova(), &saved, false).await;
     if refreshed.unwrap_or_else(|error| {
         eprintln!("[lyra] {error}");
         false
@@ -1136,7 +1142,19 @@ async fn models_data(
     }
     // 沿用旧 bridge的 configOptions 形状：前端与漫游/雷达都只认 id=="model" 的包裹结构，
     // 直接返回扁平选项列表会导致选择器永远为空。
-    let current = config::default_model(&config_value)?; // 与 JS 一样先校验存在可用模型
+    let current = match config::default_model(&config_value) {
+        Ok(current) => current,
+        Err(error) => {
+            // Keep the explicit native selection visible even when the account
+            // has no current directory. The user can select another real model;
+            // never pretend the selected AGY model automatically became HTTP.
+            let selected = config_value["model"].as_str().unwrap_or("");
+            if roots.is_borrowed() || !selected.split_once('/').is_some_and(|(id, _)| config::is_agy_provider(&config_value["provider"][id])) {
+                return Err(error);
+            }
+            selected.to_string()
+        }
+    };
     let mut payload = json!({
         "configOptions": [{
             "id": "model",
@@ -1175,16 +1193,18 @@ async fn one_shot_text_data(
     let mut text = String::new();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut oversized = false;
+    let native = resolved.model.api == "agy-acp";
+    let one_shot_id = (!native).then(new_session_id);
     let routed = super::route::client(&resolved.model).unwrap_or_else(|| http.clone());
     let result = stream_chat(
         &routed,
         &resolved.model,
         &resolved.api_key,
-        Some("off"),
+        if native { resolved.thinking_level.as_deref() } else { Some("off") },
         "你是代码助手。",
         &messages,
         &[],
-        Some(&new_session_id()),
+        one_shot_id.as_deref(),
         None,
         &cancel,
         &mut |event| {
@@ -1204,7 +1224,7 @@ async fn one_shot_text_data(
         return Err(format!("生成结果不能超过 {GENERATE_TEXT_MAX_BYTES} UTF-8 字节"));
     }
     let result = result?;
-    if result.stop_reason == "error" {
+    if result.stop_reason == "error" || (resolved.model.api == "agy-acp" && result.stop_reason != "stop") {
         return Err(result
             .error_message
             .unwrap_or_else(|| format!("{action} 生成失败")));
@@ -1221,6 +1241,13 @@ async fn complete_data(
         .get("prompt")
         .and_then(Value::as_str)
         .ok_or_else(|| "complete 请求缺少 prompt".to_string())?;
+    if roots.is_borrowed() {
+        let config = roots.load_config(None)?;
+        let selected = request.get("model").and_then(Value::as_str).unwrap_or("");
+        if selected.split_once('/').is_some_and(|(id, _)| config::is_agy_provider(&config["provider"][id])) {
+            return Err("借用额度不能使用本机 AGY ACP Provider".into());
+        }
+    }
     let data = crate::lyra_complete::complete_direct(
         http,
         roots.nova(),
