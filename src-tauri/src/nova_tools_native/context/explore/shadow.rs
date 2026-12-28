@@ -251,9 +251,128 @@ pub(super) fn analyze(raw: &str, code: &str, name: &str, rust: bool) -> Vec<Bind
     out
 }
 
+// A positive proof of an ordinary TS method body is intentionally narrower
+// than the existing call-hint scanner. Do not infer a body or receiver from
+// a fragment, getter, static/override declaration, or uncertain JS syntax.
+fn ts_method_body<'a>(
+    raw: &str,
+    code: &'a str,
+    name: &str,
+) -> Option<(Vec<Token<'a>>, Vec<Option<usize>>, usize, usize)> {
+    if !code.is_ascii()
+        || raw.contains(['\x60', '\''])
+        || raw.contains("/*")
+        || code.contains(['\\', '/'])
+    {
+        return None;
+    }
+    let ts = tokens(code);
+    let links = pairs(&ts)?;
+    let decl = ts.iter().position(|t| !matches!(t.word, "public" | "private" | "protected" | "async"))?;
+    if ts.get(decl)?.word != name || ts.get(decl + 1)?.word != "(" {
+        return None;
+    }
+    let param_end = links.get(decl + 1).copied().flatten()?;
+    // TypeScript can explicitly specify a different receiver via a
+    // this parameter (including a later default/type expression). Do
+    // not infer the class's ordinary instance receiver when it occurs.
+    if ts[decl + 2..param_end].iter().any(|t| t.word == "this") {
+        return None;
+    }
+    let body = (param_end + 1..ts.len()).find(|&i| ts[i].word == "{")?;
+    let end = links[body]?;
+    if end <= body || ts[end + 1..].iter().any(|t| t.word != ";") {
+        return None;
+    }
+    Some((ts, links, body, end))
+}
+
+pub(super) fn ordinary_ts_method(raw: &str, code: &str, name: &str) -> bool {
+    ts_method_body(raw, code, name).is_some()
+}
+
+// Return only literal, selected name-token positions of direct this.name()
+// in the method's own ordinary blocks. Other braces (object/class methods,
+// callback bodies, unknown expressions) are opaque. An unbound/dynamic
+// receiver or an assignment/indirect access to the same member is not a
+// positive binding proof. This is source lookup, not runtime dispatch.
+pub(super) fn direct_this_calls(raw: &str, code: &str, name: &str) -> Option<Vec<(usize, String)>> {
+    let (ts, links, body, end) = ts_method_body(raw, code, name)?;
+    if ts[body + 1..end].iter().any(|t| matches!(t.word, "function" | "class" | "eval" | "with")) {
+        return None;
+    }
+    let mut braces = vec![true];
+    let mut out = Vec::new();
+    let mut uncertain = std::collections::HashSet::new();
+    for i in body + 1..end {
+        match ts[i].word {
+            "{" => {
+                let controlled = if ts[i - 1].word == ")" {
+                    links[i - 1].and_then(|p| p.checked_sub(1)).is_some_and(|j|
+                        matches!(ts[j].word, "if" | "for" | "while" | "switch" | "catch"))
+                } else {
+                    matches!(ts[i - 1].word, "else" | "try" | "finally" | "do")
+                };
+                braces.push(braces.last().copied().unwrap_or(false) && controlled);
+            }
+            "}" => { braces.pop()?; }
+            "this" => {
+                // A property named this on a different receiver is not this.
+                if matches!(ts[i - 1].word, "." | "::") {
+                    continue;
+                }
+                if ts.get(i + 1)?.word != "." || !identifier(ts.get(i + 2)?.word) {
+                    return None; // computed/optional receiver or escaped this
+                }
+                let target = ts[i + 2];
+                if ts.get(i + 3)?.word != "(" {
+                    uncertain.insert(target.word);
+                } else if ts[i - 1].word != "new" && braces.last().copied().unwrap_or(false) {
+                    out.push((target.start, target.word.to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out.retain(|(_, member)| !uncertain.contains(member.as_str()));
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_this_proof_respects_control_blocks_and_opaque_receivers() {
+        let src = "async entry(ok: boolean) { if (ok) { this.helper(); } const obj = { call() { this.wrong(); } }; const later = () => { this.opaque(); }; other.this.bad(); this.finalize(); }";
+        let calls = direct_this_calls(src, src, "entry").unwrap();
+        assert_eq!(calls.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["helper", "finalize"]);
+        for (pos, name) in calls {
+            assert_eq!(&src[pos..pos + name.len()], name);
+        }
+        assert!(!ordinary_ts_method("static entry() {}", "static entry() {}", "entry"));
+        assert!(!ordinary_ts_method("entry(): { x: number } { return obj; }", "entry(): { x: number } { return obj; }", "entry"));
+        assert!(!ordinary_ts_method("entry() { this.helper();", "entry() { this.helper();", "entry"));
+    }
+
+    #[test]
+    fn ordinary_this_proof_rejects_dynamic_or_nested_scope() {
+        for src in [
+            "entry() { function other() { this.helper(); } other(); }",
+            "entry() { let obj = this; obj.helper(); }",
+            "entry() { this[helper](); }",
+            "entry() { this?.helper(); }",
+            "entry(this: Other) { this.helper(); }",
+            "entry(this: Own) { this.helper(); }",
+        ] {
+            assert!(direct_this_calls(src, src, "entry").is_none(), "{src}");
+        }
+        let src = "entry() { this.helper = other; this.helper(); this.remaining(); }";
+        let calls = direct_this_calls(src, src, "entry").unwrap();
+        assert_eq!(calls.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["remaining"]);
+        let src = "entry() { new this.helper(); }";
+        assert!(direct_this_calls(src, src, "entry").unwrap().is_empty());
+    }
     fn flags(code: &str, name: &str, rust: bool) -> Vec<bool> {
         let bindings = analyze(code, code, "checkout", rust);
         code.match_indices(name)
