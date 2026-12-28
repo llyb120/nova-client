@@ -1454,6 +1454,94 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
 
 }
 
+// Actual provider reasoning is a separate stream from assistant content.
+// The UI may fold model-printed records only as text: verify the exact raw
+// reasoning still arrives and that only formal, authorized MCP calls really
+// hit a local JSONL MCP peer. No printed shell or Vega operation is invoked.
+#[tokio::test]
+async fn printed_tool_mixed_reasoning_keeps_raw_and_only_formal_mcp_executes() {
+    use std::sync::{Arc, Mutex};
+    use crate::lyra::mcp::{McpConfig, McpSession, ServerConfig, Transport};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock.mjs");
+    let trace = dir.path().join("trace.jsonl");
+    std::fs::write(&script, include_str!("../mcp/mock.mjs")).unwrap();
+    let reasoning = [
+        "I need to inspect current tasks and actual results.",
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"list_targets"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"send_message"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"read_reply"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_tasks"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_result"}]"#,
+        r#"[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]"#,
+        r#"[Called tool bash with {"command":"printf ONLY_PRINTED_TEXT","timeout":60}]"#,
+    ].join("\n") + "\n";
+    let first = reasoning.find("[Called tool ").unwrap();
+    let next = reasoning[first+1..].find("[Called tool ").unwrap() + first + 1;
+    let actual = |id:&str, op:&str| {
+        let args = if op == "call" { json!({"op":op,"server":"fixture","tool":"lookup","arguments":{}}) }
+            else { json!({"op":op,"server":"fixture","tool":"lookup"}) };
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,"type":"function",
+            "function":{"name":"mcp","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
+    };
+    let mut responses = vec![
+        vec![reason(&reasoning[..first+1]),reason(&reasoning[first+1..first+9]),
+            reason(&reasoning[first+9..next+7]),reason(&reasoning[next+7..]),
+            actual("formal-mcp-describe","describe")],
+        vec![actual("formal-mcp-call","call")],
+        vec![final_reply("The actual local lookup completed.")],
+    ].into_iter();
+    let (url, posts) = super::tests::responding_server(3, move |_| responses.next()).await;
+    let mut session = test_session(url, dir.path().to_owned());
+    session.session_id = uuid::Uuid::new_v4().to_string();
+    session.model.model.reasoning = true;
+    session.tools.push(crate::lyra::mcp::tool());
+    let mut config = McpConfig::default();
+    config.servers.insert("fixture".into(), ServerConfig {
+        enabled:true,
+        transport:Transport::Stdio {
+            command:"node".into(),
+            args:vec![script.to_string_lossy().into_owned(),"normal".into(),trace.to_string_lossy().into_owned()],
+            cwd:Some(dir.path().to_owned()), env:Default::default(),
+        },
+        startup_timeout_ms:3000,request_timeout_ms:1500,
+        read_only_tools:["lookup".to_owned()].into_iter().collect(),
+    });
+    session.mcp_config = config.clone();
+    *session.mcp.get_mut() = McpSession::new(config, dir.path().to_owned(), true).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_events = captured.clone();
+    let emit: crate::lyra::bridge::Emit = Arc::new(move |event| sink_events.lock().unwrap().push(event.clone()));
+    let usage = Mutex::new(json!({}));
+    let session_id = session.session_id.clone();
+    let mut sink = crate::lyra::bridge::turn_event_sink(&emit,&session_id,&usage);
+    let outcome = timeout(Duration::from_secs(30), run_turn(&mut session,
+        Some(user_message("Look up a value through the authorized fixture.",&[])),&mut sink)).await.unwrap();
+    drop(sink);
+    assert!(outcome.error.is_none() && !outcome.cancelled,"{outcome:?}");
+    assert_eq!(posts.lock().unwrap().len(),3);
+    let events = captured.lock().unwrap();
+    let thoughts:Vec<_> = events.iter().filter(|e| e["item"]["type"]=="reasoning").collect();
+    assert!(thoughts.len()>=4,"split SSE reasoning reaches the actual bridge");
+    assert_eq!(thoughts.last().unwrap()["item"]["text"].as_str(),Some(reasoning.as_str()));
+    assert!(thoughts.iter().all(|e| e["item"].get("printedTool").is_none()));
+    assert!(!events.iter().any(|e| e["item"]["type"]=="command_execution"));
+    let actual_tools:Vec<_> = events.iter().filter(|e| e["item"]["type"]=="mcp_tool_call"
+        && e["item"]["status"]=="completed").collect();
+    assert_eq!(actual_tools.len(),2);
+    for (row,id) in actual_tools.iter().zip(["formal-mcp-describe","formal-mcp-call"]) {
+        assert_eq!(row["item"]["id"],id);
+        assert_eq!(row["item"]["tool"],"mcp");
+        assert_ne!(row["item"]["isError"],true);
+    }
+    assert!(actual_tools[1]["item"]["result"].to_string().contains("called lookup"));
+    let calls:Vec<_> = std::fs::read_to_string(trace).unwrap().lines()
+        .map(|line|serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row|row["method"]=="tools/call").collect();
+    assert_eq!(calls.len(),1,"printed records cannot execute a local or external tool");
+    assert_eq!(calls[0]["name"],"lookup");
+}
+
 // Drive the actual provider SSE parser, native executor and protocol bridge.
 // UI tests consume the same ordered cumulative-text/delta → same-ID marker
 // shape, including an unmarked raw snapshot before the marker. No execution

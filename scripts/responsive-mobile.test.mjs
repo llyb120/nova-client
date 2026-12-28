@@ -2734,6 +2734,94 @@ try {
       assert.equal(await row.locator(".ht-printed-tool-pending").count(),0);
       assert.equal(await row.locator(".ht-printed-tool").count(),0);
     }
+    // The bridge emits reasoning separately as Thought items, not as
+    // assistant snapshots. Replay a real stream shape matching the user's
+    // completed thought and mixed MCP/bash printed records.
+    const thoughtPrefix="I should inspect Vega task outputs.\n";
+    const thoughtRaw=[
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"list_targets"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"send_message"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"read_reply"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_tasks"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_result"}]',
+      '[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]',
+      '[Called tool bash with {"command":"git status; printf STARLINK_THOUGHT_RAW","timeout":60}]',
+    ].join("\n")+"\n";
+    const thoughtOriginal=thoughtPrefix+thoughtRaw;
+    live.running=true;
+    items.splice(1,items.length-1,{type:"thought",id:2,ts:0,text:thoughtPrefix});
+    await page.setViewportSize({width:390,height:844});
+    await page.reload({waitUntil:"commit"});
+    const turn=page.locator(".html-turn").last();
+    const thoughtFold=turn.locator(".ht-process-fold");
+    await thoughtFold.waitFor();
+    const startThoughtProbe=()=>page.evaluate(()=>{
+      window.__thoughtLeaks=[];
+      const sample=()=>{
+        const current=[...document.querySelectorAll(".html-turn")].at(-1);
+        const visible=current?.innerText??"";
+        const titles=[...(current?.querySelectorAll(".ht-live-preview[title]")??[])]
+          .map(el=>el.getAttribute("title")??"");
+        if(visible.includes("[Called tool")||titles.some(title=>title.includes("[Called tool"))) {
+          window.__thoughtLeaks.push({visible:visible.slice(0,2000),titles});
+        }
+      };
+      window.__thoughtObserver=new MutationObserver(sample);
+      window.__thoughtObserver.observe(document,{childList:true,characterData:true,attributes:true,attributeFilter:["title"],subtree:true});
+      window.__thoughtSampler=setInterval(sample,16);
+    });
+    const stopThoughtProbe=()=>page.evaluate(()=>{
+      window.__thoughtObserver.disconnect();clearInterval(window.__thoughtSampler);
+      return window.__thoughtLeaks;
+    });
+    const thoughtNoLeak=async()=>{
+      await waitFrames();await page.waitForTimeout(250);
+      assert.ok(!(await turn.innerText()).includes("[Called tool"),"raw printed MCP/bash must not flash in reasoning");
+      for(const title of await turn.locator(".ht-live-preview").evaluateAll(els=>els.map(e=>e.getAttribute("title")))) {
+        assert.ok(!title?.includes("[Called tool"));
+      }
+    };
+    await startThoughtProbe();
+    let at=0;
+    for(const end of [1,7,12,18,thoughtRaw.indexOf("send_message")+5,thoughtRaw.length]) {
+      delta(thoughtRaw.slice(at,end));at=end;
+      await thoughtNoLeak();
+    }
+    await thoughtFold.click();
+    if(!await row.locator(".ht-thought-body").isVisible())await row.locator(".ht-thought-fold").click();
+    await row.getByText(/I should inspect Vega task outputs/).waitFor();
+    await thoughtNoLeak();
+    assert.deepEqual(await stopThoughtProbe(),[],"no painted thought preview, title or DOM mutation may reveal printed text");
+    await row.locator(".ht-printed-thought button").click();
+    assert.equal(await row.locator(".ht-printed-thought pre").textContent(),thoughtRaw);
+    await row.locator(".ht-printed-thought button").click();
+    await thoughtNoLeak();
+    upsert({type:"tool",id:3,ts:0,kind:"other",title:"Lyra / mcp",toolCallId:"actual-mcp",status:"completed",locations:[],
+      content:[{type:"content",content:{type:"text",text:"STARLINK_REAL_MCP_RECEIPT"}}]});
+    const actualMcp=page.locator('[data-item-id="3"]');
+    await actualMcp.waitFor(); assert.equal(await actualMcp.getAttribute("data-status"),"completed");
+    await actualMcp.locator(".ht-tool-line").click();
+    await actualMcp.getByText(/STARLINK_REAL_MCP_RECEIPT/).waitFor();
+    upsert({type:"assistant",id:4,ts:0,text:"已取得真实工具结果。"});
+    upsert({type:"system",id:5,ts:0,level:"answer-boundary",text:""});
+    live.running=false;
+    upsert({type:"turn",id:6,ts:0,durationMs:2300,stopReason:"end_turn"});
+    emitProgress("acp:turn",{threadId:live.id,running:false,stopReason:"end_turn"});
+    assert.equal(items[1].text,thoughtOriginal);
+    for(const width of [390,1280]) {
+      await page.setViewportSize({width,height:844});
+      await page.reload({waitUntil:"commit"});
+      const turnFold=turn.locator(".ht-turn-fold");
+      await turnFold.waitFor();
+      if(await turnFold.getAttribute("aria-expanded")==="false")await turnFold.click();
+      if(await thoughtFold.getAttribute("aria-expanded")==="false")await thoughtFold.click();
+      if(await row.locator(".ht-thought-fold").getAttribute("aria-expanded")==="false")await row.locator(".ht-thought-fold").click();
+      await row.getByText(/I should inspect Vega task outputs/).waitFor();
+      assert.ok(!(await row.innerText()).includes("[Called tool"),"completed thought replay folds without a new host marker");
+      await row.locator(".ht-printed-thought button").click();
+      assert.equal(await row.locator(".ht-printed-thought pre").textContent(),thoughtRaw);
+      await row.locator(".ht-printed-thought button").click();
+    }
     assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
     console.log("PASS real Starlink relay split stream + running reload with no exposed frame, exact raw retained, marked reload folds and unverified/cancelled history restores");
   } else if (process.argv.includes("--resume-only")) {

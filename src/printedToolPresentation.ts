@@ -67,11 +67,15 @@ function printedObjectShape(args: string): PrintedLineShape | undefined {
   return "partial";
 }
 
-function printedLineShape(tail: string): PrintedLineShape | undefined {
+function printedLineShape(tail: string, anyToolName = false): PrintedLineShape | undefined {
   if (PRINTED_SENTINEL.startsWith(tail)) return "partial";
   if (!tail.startsWith(PRINTED_SENTINEL)) return;
   const remainder = tail.slice(PRINTED_SENTINEL.length);
-  for (const name of ["read", "bash"]) {
+  // Reasoning can print any provider tool identifier. Assistant recovery
+  // remains limited to its original native read/bash declaration shape.
+  const nameMatch = anyToolName ? /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}(?= |$)/.exec(remainder) : undefined;
+  const names = anyToolName ? (nameMatch ? [nameMatch[0]] : []) : ["read", "bash"];
+  for (const name of names) {
     if (name.startsWith(remainder)) return "partial";
     if (!remainder.startsWith(name + " ")) continue;
     let args = remainder.slice(name.length + 1).trimStart();
@@ -129,4 +133,82 @@ export function streamingPrintedToolPrefix(item: Item): string | undefined {
     || /(?:^|\n)[ \t]*(?:```|~~~|>|<pre|<code|<blockquote|<!--)/i.test(prefix)
     || /示例|样例|举例|演示|引用原文|日志原文|以下是原文|下面是原文|逐字|原样|example|verbatim|quote|literal/i.test(prefix)) return;
   return prefix;
+}
+
+
+/**
+ * Presentation only for reasoning, including pre-existing completed Thought
+ * rows. A syntactically standalone printed tool line is just model text:
+ * never a tool event, receipt, authority or evidence. Actual ToolItem rows
+ * are independent and untouched. Group the exact raw lines in one optional
+ * disclosure, retaining the other thought text and all original item data.
+ */
+export function thoughtPrintedProjection(item: Item, live = false): {
+  visible: string; raw: string; count: number; pending: boolean;
+} | undefined {
+  if (item.type !== "thought" || item.deferred) return;
+  const text = item.text;
+  // Common ordinary thought path: do not split or allocate line arrays.
+  const last = text.lastIndexOf("\n") + 1;
+  const partialSentinel = live && text.length > last && text.length - last <= PRINTED_SENTINEL.length
+    && PRINTED_SENTINEL.startsWith(text.slice(last).trimEnd());
+  if (!partialSentinel && !text.startsWith(PRINTED_SENTINEL) && !text.includes("\n" + PRINTED_SENTINEL)) return;
+
+  const visible: string[] = [], records: string[] = [];
+  let keepFrom = 0, pending = false;
+  let fence: string | undefined, htmlClose: string | undefined, literalLead = false;
+  const encoder = new TextEncoder();
+  for (let start = 0; start < text.length;) {
+    const nl = text.indexOf("\n", start);
+    const end = nl < 0 ? text.length : nl;
+    const next = nl < 0 ? end : end + 1;
+    const line = text.slice(start, end);
+    const trimmed = line.trimEnd();
+    const fenceLine = /^[ \t]{0,3}(```+|~~~+)/.exec(trimmed);
+    if (fence) {
+      if (fenceLine && fenceLine[1][0] === fence[0] && fenceLine[1].length >= fence.length
+        && !trimmed.slice(fenceLine[0].length).trim()) fence = undefined;
+    } else if (htmlClose) {
+      if (trimmed.toLowerCase().includes(htmlClose)) htmlClose = undefined;
+    } else if (fenceLine) {
+      fence = fenceLine[1];
+    } else {
+      const html = /^[ \t]*(?:<(pre|code|blockquote)(?:\s|>)|<!--)/i.exec(trimmed);
+      if (html) {
+        const close = html[1] ? "</" + html[1].toLowerCase() + ">" : "-->";
+        if (!trimmed.toLowerCase().includes(close)) htmlClose = close;
+      } else {
+        const candidate = !!trimmed && (trimmed.startsWith(PRINTED_SENTINEL)
+          || live && nl < 0 && PRINTED_SENTINEL.startsWith(trimmed));
+        if (candidate) {
+          // An explicit example/quote lead protects a whole consecutive
+          // block; physical code/quote lines above are never candidates.
+          if (!literalLead && trimmed.length <= PRINTED_RECORD_MAX_BYTES && !/[\r\n]/.test(trimmed)
+            && encoder.encode(trimmed).byteLength <= PRINTED_RECORD_MAX_BYTES) {
+            const shape = printedLineShape(trimmed, true);
+            const hold = shape === "partial" && live && nl < 0
+              && line.length < PRINTED_RECORD_MAX_BYTES && encoder.encode(line).byteLength < PRINTED_RECORD_MAX_BYTES;
+            if (shape === "complete" || hold) {
+              visible.push(text.slice(keepFrom, start)); keepFrom = next;
+              if (hold) pending = true;
+              else records.push(text.slice(start, next));
+            }
+          }
+        } else if (trimmed.trim()) {
+          // Do not turn explicit examples, quoted logs or blockquote
+          // continuations into folded protocol records. A subsequent
+          // ordinary sentence resets this local cue.
+          literalLead = /^[ \t]*>/.test(trimmed)
+            // These standalone labels explicitly introduce literal text,
+            // not ordinary prospective reasoning about reference material.
+            || /^[ \t]*(?:原文|参考原文|例如|比如|reference text|for instance)\s*[:：]$/i.test(trimmed)
+            || /示例|样例|举例|演示|引用|日志原文|以下是原文|下面是原文|逐字|原样|\b(?:example|sample|quote|quoted|verbatim|literal)\b/i.test(trimmed);
+        }
+      }
+    }
+    start = next;
+  }
+  if (!records.length && !pending) return;
+  visible.push(text.slice(keepFrom));
+  return { visible: visible.join(""), raw: records.join(""), count: records.length, pending };
 }

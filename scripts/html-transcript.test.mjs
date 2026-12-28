@@ -865,6 +865,181 @@ async function run(browser, port, report, browserPath) {
         assert.equal(await row.locator('.ht-printed-tool').count(),0);
       }
     });
+    await check('printed-tool-stream-lifecycle-thought-live', async () => {
+      const make=text=>({type:'thought',id:911,ts:0,text});
+      const prefix='I need to inspect Vega tasks and their outputs.\n';
+      const records=[
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"list_targets"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"send_message"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"read_reply"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_tasks"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_result"}]',
+        '[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]',
+        '[Called tool bash with {"command":"git status; printf THOUGHT_RAW_FIXTURE","timeout":60}]',
+      ];
+      const raw=records.join('\n')+'\n';
+      for(const width of [390,1280]) {
+        await page.setViewportSize({width,height:800});
+        await page.evaluate(item=>window.test.printedTool([item],true),make(prefix));
+        const turn=page.locator('.html-turn').last();
+        const fold=turn.locator('.ht-process-fold');
+        await fold.waitFor();
+        const noLeaks=async()=>{
+          await settle();await page.waitForTimeout(250);
+          assert.equal((await turn.innerText()).includes('[Called tool'),false,'printed protocol must not leak in live thought preview or expanded thought');
+          for(const title of await turn.locator('.ht-live-preview').evaluateAll(els=>els.map(e=>e.getAttribute('title')))) {
+            assert.ok(!title?.includes('[Called tool'),'hover preview must not leak raw arguments');
+          }
+        };
+        // Split inside the first actual provider sentinel while the normal
+        // thought is visible in the compact live preview.
+        for(const end of [1,5,12,19,30,raw.indexOf('send_message')+5,raw.length]) {
+          await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+raw.slice(0,end)));
+          await noLeaks();
+        }
+        await fold.click();
+        const thought=turn.locator('[data-item-id="911"]');
+        await thought.waitFor();
+        if(!await thought.locator('.ht-thought-body').isVisible())await thought.locator('.ht-thought-fold').click();
+        await thought.getByText(/I need to inspect Vega tasks/).waitFor();
+        await noLeaks();
+        const card=thought.locator('.ht-printed-thought');
+        await card.waitFor();
+        assert.equal(await card.count(),1,'all complete printed lines share one quiet disclosure');
+        assert.match(await card.innerText(),/非执行记录/);
+        await card.getByRole('button').click();
+        assert.equal(await card.locator('pre').textContent(),raw);
+        await card.getByRole('button').click();
+        await noLeaks();
+        const after='The actual evidence must come from formal tool results.';
+        await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+raw+after));
+        await thought.getByText(/The actual evidence/).waitFor();
+        await noLeaks();
+        // A structured MCP result remains a distinct real tool card.
+        await page.evaluate(()=>window.test.printedAppend({type:'tool',id:912,ts:0,kind:'other',title:'Lyra / mcp',
+          toolCallId:'actual-mcp',status:'completed',locations:[],
+          content:[{type:'content',content:{type:'text',text:'ACTUAL_MCP_RESULT_FIXTURE'}}]}));
+        const actual=turn.locator('[data-item-id="912"]');
+        await actual.waitFor();
+        assert.equal(await actual.getAttribute('data-status'),'completed');
+        await actual.locator('.ht-tool-line').click();
+        await actual.getByText(/ACTUAL_MCP_RESULT_FIXTURE/).waitFor();
+        assert.equal(await card.count(),1);
+      }
+      await page.setViewportSize({width:1280,height:800});
+    });
+    await check('printed-tool-stream-lifecycle-thought-history', async () => {
+      const make=text=>({type:'thought',id:911,ts:0,text});
+      const thoughtPrefix='I should check the current task outputs.\n';
+      const raw='[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]\n'
+        +'[Called tool bash with {"command":"git status; printf THOUGHT_HISTORY_RAW","timeout":60}]\n';
+      const suffix='Normal reasoning remains visible.';
+      const original=thoughtPrefix+raw+suffix;
+      const openThought=async()=>{
+        const turn=page.locator('.html-turn').last();
+        const turnFold=turn.locator('.ht-turn-fold');
+        if(await turnFold.isVisible()&&await turnFold.getAttribute('aria-expanded')==='false')await turnFold.click();
+        const fold=turn.locator('.ht-process-fold');
+        if(await fold.getAttribute('aria-expanded')==='false')await fold.click();
+        const row=turn.locator('[data-item-id="911"]');
+        if(await row.locator('.ht-thought-fold').getAttribute('aria-expanded')==='false')await row.locator('.ht-thought-fold').click();
+        return row;
+      };
+      // Exact older persisted Thought has no optional host marker, yet its
+      // completed process UI remains human readable on a fresh replay.
+      await page.evaluate(item=>window.test.printedTool([JSON.parse(JSON.stringify(item))]),make(original));
+      let row=await openThought();
+      await row.getByText(/Normal reasoning remains visible/).waitFor();
+      assert.equal((await row.innerText()).includes('[Called tool'),false,'historical completed thought must not show the printed record by default');
+      let card=row.locator('.ht-printed-thought');
+      await card.getByRole('button').click();
+      assert.equal(await card.locator('pre').textContent(),raw);
+      await card.getByRole('button').click();
+      await page.evaluate(()=>window.test.search(911,'THOUGHT_HISTORY_RAW'));
+      await card.locator('pre').getByText(/THOUGHT_HISTORY_RAW/).waitFor();
+      assert.equal(await card.getByRole('button').getAttribute('aria-expanded'),'true');
+      // Intentionally quoted examples, code fences, inline and malformed
+      // text are not presented as execution and not hidden by the projection.
+      for(const ordinary of [
+        'Here is an example of the protocol:\n'+raw,
+        'Quoted source follows:\n> '+raw.replaceAll('\n','\n> '),
+        'Example:\n~~~text\n'+raw+'~~~',
+        'In the raw log the text is '+raw.trim().replaceAll('\n',' ; '),
+        'Reference text:\n[Called tool bash with {"command":"THOUGHT_HISTORY_RAW",}]',
+      ]) {
+        await page.evaluate(item=>window.test.printedTool([item]),make(ordinary));
+        row=await openThought();
+        await row.getByText(/THOUGHT_HISTORY_RAW/).first().waitFor();
+        assert.equal(await row.locator('.ht-printed-thought').count(),0);
+      }
+      // Live partial prefix bounded and cancelled without becoming a valid
+      // record: it is ordinary raw text on completed history, never discarded.
+      const partial='I need to check something.\n[Called tool mcp with {"op":"call","tool":"THOUGHT_HISTORY_RAW"';
+      await page.evaluate(item=>window.test.printedTool([item],true),make(partial));
+      row=await openThought();
+      assert.equal((await row.innerText()).includes('THOUGHT_HISTORY_RAW'),false);
+      await page.evaluate(()=>window.test.printedFinish('cancelled'));
+      row=await openThought();
+      await row.getByText(/THOUGHT_HISTORY_RAW/).first().waitFor();
+      assert.equal(await row.locator('.ht-printed-thought').count(),0);
+    });
+    await check('printed-tool-stream-lifecycle-thought-literal-leads', async () => {
+      const make=text=>({type:'thought',id:911,ts:0,text});
+      const raw='[Called tool mcp with {"op":"call","server":"vega","tool":"LITERAL_MCP_RECORD","arguments":{}}]\n'
+        +'[Called tool bash with {"command":"printf LITERAL_BASH_RECORD","timeout":60}]\n';
+      const openThought=async()=>{
+        const turn=page.locator('.html-turn').last();
+        const turnFold=turn.locator('.ht-turn-fold');
+        if(await turnFold.isVisible()&&await turnFold.getAttribute('aria-expanded')==='false')await turnFold.click();
+        const fold=turn.locator('.ht-process-fold');
+        if(await fold.getAttribute('aria-expanded')==='false')await fold.click();
+        const row=turn.locator('[data-item-id="911"]');
+        if(await row.locator('.ht-thought-fold').getAttribute('aria-expanded')==='false')await row.locator('.ht-thought-fold').click();
+        return row;
+      };
+      const visibleLiteral=async(row,label)=>{
+        await settle();
+        // Valid JSON matters: malformed records already fail the structural
+        // predicate and cannot prove correct handling of an explicit quote.
+        await row.getByText(/LITERAL_MCP_RECORD/).first().waitFor({timeout:4000});
+        await row.getByText(/LITERAL_BASH_RECORD/).first().waitFor({timeout:4000});
+        const shown=await row.innerText();
+        assert.ok(shown.includes(label),'explicit literal lead remains visible');
+        assert.ok(shown.includes('[Called tool mcp')&&shown.includes('[Called tool bash'),'valid quoted protocol wording stays visible');
+        assert.equal(await row.locator('.ht-printed-thought').count(),0,'explicit quoted examples are ordinary text');
+      };
+      for(const label of ['原文：','例如：','比如：','参考原文：','Reference text:','For instance:']) {
+        const source=label+'\n'+raw;
+        await page.evaluate(item=>window.test.printedTool([item],true),make(label+'\n'));
+        let row=await openThought();
+        await page.evaluate(item=>window.test.printedUpsert(item),make(label+'\n'+raw.slice(0,18)));
+        await settle();
+        await page.evaluate(item=>window.test.printedUpsert(item),make(source));
+        await visibleLiteral(row,label);
+        await page.evaluate(()=>window.test.printedFinish('end_turn'));
+        row=await openThought();await visibleLiteral(row,label);
+        await page.evaluate(item=>window.test.printedTool([item]),make(source));
+        row=await openThought();await visibleLiteral(row,label);
+      }
+      // These ordinary prospective sentences have the same words, but they
+      // are not explicit standalone literal labels. Do not exempt them from
+      // the exact mixed printed-record disclosure.
+      for(const label of ['我还需要查原文来核实实际结果：','I should look up the reference text first:']) {
+        await page.evaluate(item=>window.test.printedTool([item],true),make(label+'\n'+raw));
+        let row=await openThought();
+        await row.locator('.ht-printed-thought').waitFor();
+        assert.ok((await row.innerText()).includes(label));
+        assert.equal((await row.innerText()).includes('LITERAL_MCP_RECORD'),false);
+        assert.equal((await row.innerText()).includes('LITERAL_BASH_RECORD'),false);
+        await row.locator('.ht-printed-thought button').click();
+        assert.equal(await row.locator('.ht-printed-thought pre').textContent(),raw);
+        await row.locator('.ht-printed-thought button').click();
+        await page.evaluate(()=>window.test.printedFinish('end_turn'));
+        row=await openThought();
+        await row.locator('.ht-printed-thought').waitFor();
+        assert.equal((await row.innerText()).includes('LITERAL_MCP_RECORD'),false);
+      }
+    });
     await check('printed-tool-legacy-compat', async () => {
       // Run this explicit compatibility check with --revision pointing at
       // the previous UI. The old renderer ignores the unknown field, keeps

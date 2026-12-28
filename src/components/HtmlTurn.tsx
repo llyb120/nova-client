@@ -6,7 +6,7 @@ import { backgroundDeliveryNotice, processLiveLines, processSegments, processSum
 import type { ProcessSegment } from "../processDisplay";
 import { isMobileViewport } from "../responsive";
 import { promptDisplayOf } from "../promptDisplay";
-import { printedToolProjection, streamingPrintedToolPrefix } from "../printedToolPresentation";
+import { printedToolProjection, streamingPrintedToolPrefix, thoughtPrintedProjection } from "../printedToolPresentation";
 import { editUserMessage, isExpanded, state, toggleExpanded } from "../store";
 import type { Item, ToolContent, ToolItem, UserItem } from "../types";
 import { displayToolTitle, stripAnsi, toolDisplayText } from "../utils";
@@ -411,6 +411,9 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenTh
   const printedOpen = () => isExpanded(printedKey(), false, props.threadId);
   const thoughtKey = () => `thought-${props.item.id}`;
   const thoughtOpen = () => isExpanded(thoughtKey(), !!props.autoOpenThought && props.active, props.threadId);
+  const printedThought = createMemo(() => thoughtPrintedProjection(props.item, props.active));
+  const printedThoughtKey = () => `printed-thought-${props.item.id}`;
+  const printedThoughtOpen = () => isExpanded(printedThoughtKey(), false, props.threadId);
   return <Switch>
     <Match when={props.item.type === "assistant" && !!text().trim() && text().trim() !== "None"}>
       <div class={["ht-assistant", { "ht-large-markdown": text().length > 32_768 }]} data-item-id={props.item.id}>
@@ -441,7 +444,26 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenTh
             onClick={() => { props.onBrowseDetail?.(); toggleExpanded(thoughtKey(), !thoughtOpen(), props.threadId); }}>
             <IconChevron size={12} open={thoughtOpen()} /><span>思考过程</span>
           </button>
-          <Show when={thoughtOpen()}><div class={["ht-thought-body", { "ht-large-markdown": text().length > 32_768 }]}><Markdown text={text()} markFiles live={props.active} virtual /></div></Show>
+          <Show when={thoughtOpen()}>
+            <div class={["ht-thought-body", { "ht-large-markdown": text().length > 32_768 }]}>
+              <Markdown text={printedThought()?.visible ?? text()} markFiles live={props.active} virtual />
+              <Show when={!!printedThought()?.count}>
+                <div class="ht-printed-thought ht-printed-tool">
+                  <button type="button" class="ht-fold ht-printed-tool-toggle"
+                    aria-expanded={printedThoughtOpen() ? "true" : "false"}
+                    onClick={() => { props.onBrowseDetail?.(); toggleExpanded(printedThoughtKey(), !printedThoughtOpen(), props.threadId); }}>
+                    <IconChevron size={12} open={printedThoughtOpen()} />
+                    <span>{printedThought()?.count ?? 0} 条模型调用文字 · 非执行记录</span>
+                    <span class="ht-printed-tool-action">{printedThoughtOpen() ? "收起原文" : "查看原文"}</span>
+                  </button>
+                  <Show when={printedThoughtOpen()}><pre class="ht-printed-tool-raw">{printedThought()?.raw ?? ""}</pre></Show>
+                </div>
+              </Show>
+              <Show when={printedThought()?.pending && !printedThought()?.visible.trim() && !printedThought()?.count}>
+                <span class="ht-printed-tool-pending" role="status">思考中…</span>
+              </Show>
+            </div>
+          </Show>
         </Show>
       </div>
     </Match>
