@@ -435,6 +435,24 @@ window.test={
   appendThought(delta){
     setSession(s=>({...s,groups:s.groups.map(g=>({...g,body:g.body.map(item=>({...item,text:item.text+delta}))}))}));
   },
+  downScrollRace(above=false){
+    const row=(i)=>'SCROLL-ROW-'+String(i).padStart(4,'0')+' '+('Stable native thought content as the task reads its data and waits for a background result. '.repeat(3));
+    let n=240;
+    const thought={type:'thought',id:2001,ts:0,text:Array.from({length:n},(_,i)=>row(i)).join('\\n\\n')};
+    const tool={type:'tool',id:2002,ts:0,title:'Lyra / bash_poll',kind:'execute',status:'in_progress',toolCallId:'background-scroll',locations:[],content:[],rawOutput:{durationMs:0}};
+    replace([{user:{type:'user',id:2000,ts:0,text:'Check the task while I read.'},body:above?[tool,thought]:[thought,tool]}],'scroll-race');
+    for(const key of ['process-2001','process-2002','thought-2001','tool-2002'])toggleExpanded(key,true);
+    setSession(s=>({...s,running:true}));
+    stream=setInterval(()=>{
+      streamTicks++;
+      const delta='\\n\\n'+row(n++);
+      setSession(s=>({...s,groups:s.groups.map(g=>({...g,body:g.body.map(t=>t.id===2001?{...t,text:t.text+delta}:above?t:{...t,status:streamTicks>5?'completed':'in_progress',rawOutput:{durationMs:streamTicks*13},content:[{type:'content',content:{type:'text',text:'Background work progress '+streamTicks}}]})}))}));
+    },26);
+  },
+  pauseThought(){stop();},
+  growUpperTool(){
+    this.updateToolStream(2002,{status:'completed',rawOutput:{durationMs:1032},content:[{type:'content',content:{type:'text',text:Array.from({length:60},(_,i)=>'Background result line '+i+' actual retained data').join('\\n')}}]});
+  },
   startStream(){
     stop();streamTicks=0;
     setSession(s=>({...s,running:true,groups:s.groups.map((g,i)=>i===s.groups.length-1?{...g,turn:undefined}:g)}));
@@ -1204,6 +1222,100 @@ async function run(browser, port, report, browserPath) {
     });
     await page.evaluate(() => window.test.stopStream());
 
+    for(const [above,width] of [[false,1280],[true,1280],[true,390]]) await check(above?(width===390?'native-downward-wheel-upper-tool-growth-mobile':'native-downward-wheel-upper-tool-growth'):'native-downward-wheel-stream-race',async()=>{
+      const name=above?(width===390?'native-downward-wheel-upper-tool-growth-mobile':'native-downward-wheel-upper-tool-growth'):'native-downward-wheel-stream-race';
+      await page.setViewportSize({width,height:800});
+      await page.evaluate(mobile=>{if(mobile)document.documentElement.dataset.mobile='1';else delete document.documentElement.dataset.mobile;},width===390);
+      const trace=[];
+      await page.evaluate(above=>window.test.downScrollRace(above),above);
+      await settle();
+      await waitBottom();
+      const bounds=await page.locator('#fixture').boundingBox();
+      await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+      // A native user browse away from the growing bottom first, then only
+      // downward wheel input while same-group thought/tool updates continue.
+      await page.mouse.wheel(0,-3600);
+      await page.waitForFunction(()=>{const s=window.test.stats();return s.max-s.top>2000&&!s.stickToBottom;});
+      await settle();
+      await page.evaluate(()=>{
+        const host=document.querySelector('.html-transcript'),d=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop');
+        window.__downRace=[];window.__downFrames=[];window.__downPainted=[];window.__downActive=true;
+        Object.defineProperty(host,'scrollTop',{get(){return d.get.call(this);},set(value){
+          const before=d.get.call(this),max=host.scrollHeight-host.clientHeight;
+          d.set.call(this,value);
+          window.__downRace.push({before,after:d.get.call(this),max,at:performance.now()});
+        },configurable:true});
+        function sample(target){
+          if(!window.__downActive)return;
+          const rect=host.getBoundingClientRect();
+          const nodes=[...host.querySelectorAll('p')];
+          const visible=nodes.find(p=>p.getBoundingClientRect().bottom>rect.top+12&&p.getBoundingClientRect().top<rect.bottom&&/SCROLL-ROW-\d+/.test(p.textContent));
+          const match=visible?.textContent.match(/SCROLL-ROW-(\d+)/);
+          target.push({top:host.scrollTop,max:host.scrollHeight-host.clientHeight,line:match?Number(match[1]):null,offset:visible?visible.getBoundingClientRect().top-rect.top:null,toolHeight:host.querySelector('[data-item-id="2002"]')?.getBoundingClientRect().height??null});
+        }
+        function frame(){
+          if(!window.__downActive)return;
+          sample(window.__downFrames);
+          setTimeout(()=>sample(window.__downPainted),0);
+          requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+      });
+      const start=await stats();
+      for(let i=0;i<27;i++){
+        if(above&&i===7)await page.evaluate(()=>window.test.growUpperTool());
+        await page.mouse.wheel(0,95);
+        await page.waitForTimeout(32);
+        trace.push(await page.evaluate(()=>({position:window.test.position(),ticks:window.test.stats().streamTicks})));
+      }
+      await settle();
+      const end=await stats();
+      const observed=await page.evaluate(()=>{window.__downActive=false;return{writes:window.__downRace,frames:window.__downFrames,painted:window.__downPainted};});
+      await page.evaluate(()=>window.test.stopStream());
+      const backwardsIn=frames=>frames.filter((f,i)=>i&&f.line!==null&&frames[i-1].line!==null&&f.line<frames[i-1].line);
+      const backwards=backwardsIn(observed.painted);
+      const transientBackwards=backwardsIn(observed.frames);
+      const toolHeights=observed.frames.flatMap(f=>f.toolHeight===null?[]:[f.toolHeight]);
+      const toolGrowth=Math.max(0,...toolHeights)-Math.min(...toolHeights);
+      report.scenarios.push({name,toolGrowth,start:summarize(start),end:summarize(end),trace,backwards,transientBackwards,writes:observed.writes.filter(x=>x.after<x.before-3),frames:observed.frames,painted:observed.painted});
+      assert.ok(observed.painted.length>45,'actual post-frame samples remained exercised');
+      if(above)assert.ok(toolGrowth>200,'actual earlier tool height increased by over 200px');
+      assert.ok(end.streamTicks>start.streamTicks+5,'active streaming remained exercised');
+      assert.ok(end.top>start.top+900,`downward native wheel was lost: ${start.top} -> ${end.top}`);
+      assert.ok(!backwards.length,`downward scroll visibly rebounded to earlier thought paragraphs: ${JSON.stringify(backwards.slice(0,6))}`);
+      await screenshot(name);
+    });
+    await page.evaluate(()=>{delete document.documentElement.dataset.mobile;window.__downActive=false;window.test.stopStream();});
+    await page.setViewportSize({width:1280,height:800});
+    await check('native-upper-tool-growth-idle-reader',async()=>{
+      await page.evaluate(()=>{window.test.downScrollRace(true);window.test.pauseThought();});
+      await settle();
+      await waitBottom();
+      const bounds=await page.locator('#fixture').boundingBox();
+      await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+      await page.mouse.wheel(0,-3600);
+      await page.waitForFunction(()=>{const s=window.test.stats();return s.max-s.top>2000&&!s.stickToBottom;});
+      await settle();
+      const reading=()=>page.evaluate(()=>{
+        const host=document.querySelector('.html-transcript'),rect=host.getBoundingClientRect();
+        const node=[...host.querySelectorAll('p')].find(p=>p.getBoundingClientRect().bottom>rect.top+12&&p.getBoundingClientRect().top<rect.bottom&&/SCROLL-ROW-\d+/.test(p.textContent));
+        return {top:host.scrollTop,line:node?.textContent.match(/SCROLL-ROW-(\d+)/)?.[1],offset:node?node.getBoundingClientRect().top-rect.top:null,
+          height:host.querySelector('[data-item-id="2002"]')?.getBoundingClientRect().height};
+      });
+      const before=await reading();
+      await page.evaluate(()=>window.test.growUpperTool());
+      await settle();
+      await page.waitForTimeout(120);
+      const after=await reading();
+      report.scenarios.push({name:'native-upper-tool-growth-idle-reader',before,after});
+      assert.ok(after.height-before.height>200,'real upper tool body grew');
+      assert.ok(before.line,'idle reader anchored to visible paragraph');
+      assert.equal(after.line,before.line,'background result changed the idle reading paragraph');
+      assert.ok(Math.abs(after.offset-before.offset)<=3,'background result moved idle reading offset');
+      assert.ok(Math.abs((after.top-before.top)-(after.height-before.height))<=3,'scroll adjustment must equal actual content above the reader');
+      await screenshot('native-upper-tool-growth-idle-reader');
+      await page.evaluate(()=>window.test.stopStream());
+    });
     await check('resize', async () => {
     if (selectedChecks.length) { await page.evaluate(() => window.test.load(2000)); await waitText('answer-end-1999'); }
     await page.evaluate(() => window.test.jump(1900));
