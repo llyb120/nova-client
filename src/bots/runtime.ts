@@ -1,4 +1,4 @@
-import { analyzeRecipients, recipientIntent, createJournal, boundChild, reserveChild, settleChild, recoverChildren, type DraftChild } from "./compound";
+import { analyzeRecipients, recipientIntent, resumesNamed, standaloneBody, isMixedPlan, mixedCandidates, confirmMixedPlan, mixedChildAuthorized, createJournal, boundChild, reserveChild, settleChild, recoverChildren, type CompoundChild, type DraftChild } from "./compound";
 import { answerDiscussion, checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
 import { isDirectStop, stopIntent } from "./stopIntent";
 import { forbidsDelegation } from "./quickTurn";
@@ -41,7 +41,7 @@ import { missingTerminalReceipt, projectTerminal } from "./terminalStatus";
 import { replyText, workSummary } from "./workReply";
 import { buildRouting, clarificationReference, isExecutorClarificationChoice, pendingRouteChoice, pendingRouteChoiceRequestId, referencedId, routePacket, narrowsScope, sessionNameInInput, sessionTitleMatches, type RouteChoice, type RoutingContext } from "./routing";
 import {
-  abandonFollowUp, active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, clearFollowUps, discussionOnly, evaluateDependencies, focusContext, focusContextWithHistory, createCompoundRequestSource,
+  abandonFollowUp, active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, clearFollowUps, discussionOnly, evaluateDependencies, focusContext, focusContextWithHistory, createCompoundRequestSource, sourceDigest,
   followUpTitle, hasAdditiveAppealCue, hasWaitForCompletionIntent, inspectBrainControlProgress, isAbandonFollowUpInput, isSubstantiveAppeal, mergeObservedControlProgress, parseBrainTurnItems,
   questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
   queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, summarizeCompletedControlWrite, unfinished, upsertFollowUp, workInput, workMatters, workUpdate,
@@ -643,10 +643,18 @@ function startProfile(
   input = "",
   decisionCwd?: string,
   previous?: Task,
-  options?: { allowBare?: boolean; fallbackInput?: string; executorHint?: string },
+  options?: { allowBare?: boolean; fallbackInput?: string; executorHint?: string; independent?:boolean },
 ): StartProfileResolution {
   if (override) return { profile: hasWorkTarget({ profile: override }) ? override : undefined };
   const baseCtx = buildInferenceContext(bot, input, decisionCwd);
+  if(options?.independent) {
+    // An explicitly separate matter cannot inherit a sibling's repo,
+    // model, earlier chat lines, or a recently opened session. Retain Bot
+    // settings and its explicit rules; only a literally named project is a
+    // candidate for this clause, otherwise use the configured default/scratch.
+    baseCtx.sessions=[];baseCtx.recentUserLines=[];
+    baseCtx.projects=baseCtx.projects.filter(p=>input.includes(p));
+  }
   if (previous?.projectReview && previous.projectReview.request === previous.request) {
     baseCtx.continuationScope = previous.projectReview.scope;
   }
@@ -812,10 +820,10 @@ function shortAcknowledgement(customReply?: string) {
   return custom.match(/^.{1,180}?[。！？]/s)?.[0] ?? "";
 }
 
-function acknowledge(bot: Bot, task: Task, customReply?: string) {
+function acknowledge(bot: Bot, task: Task, customReply?: string, quiet=false) {
   const goal = task.stepTitle || task.title;
   const fallback = task.sessionName ? `已交给 ${task.sessionName} 处理「${goal}」。` : `正在处理「${goal}」。`;
-  workUpdate(bot, task, "dispatch", shortAcknowledgement(customReply) || fallback);
+  workUpdate(bot, task, "dispatch", shortAcknowledgement(customReply) || fallback, quiet);
 }
 
 // Only conversational decisions share a model turn. Each work session owns
@@ -892,6 +900,7 @@ async function launchWorkSession(params: {
   reply?: string;
   checkStopped: () => void;
   release?: () => void;
+  onCreated?: (confirmed:boolean) => void;
 }): Promise<boolean> {
   const {
     botId: id, request, input, workText, displayText, profile, images,
@@ -994,6 +1003,7 @@ async function launchWorkSession(params: {
         work.linked = true;
         const source = images.length && bot.lines.find(l => l.role === "user" && l.id === request);
         if (source) source.filesForwarded = true;
+        if(params.onCreated && !work.project && profile.freshScratch && receipt?.cwd && !receipt.inputBinding)work.project=receipt.cwd;
         work.confirmed = receipt?.confirmed;
         work.attention = receipt?.attention;
         if (work.terminal === "command") {
@@ -1002,7 +1012,7 @@ async function launchWorkSession(params: {
         } else if (receipt?.inputBinding) {
           unconfirmWorkInput(bot, work, receipt.inputBinding, inputBindingObservation(work, receipt));
         } else {
-          if (!receipt?.report) acknowledge(bot, work, reply);
+          if (!receipt?.report) acknowledge(bot, work, reply, !!params.onCreated);
           if (receipt?.report) applyReport(bot, work, receipt.report, state.modelOptions.antigravity);
           else if (receipt?.running) work.phase = "running";
         }
@@ -1010,6 +1020,7 @@ async function launchWorkSession(params: {
           work.updatedAt = Math.max(work.updatedAt ?? 0, Date.now());
         }
       });
+      params.onCreated?.(!receipt?.inputBinding);
       if (receipt?.report || receipt?.inputBinding) void advanceQueuedTasks(id);
       if (!receipt?.inputBinding && remember && (!background || receipt?.report?.answer)) {
         void maybeExtractMemories(id, request, input, receipt?.report?.answer || reply || `已安排任务：${taskTitle}`);
@@ -1609,6 +1620,40 @@ async function appendWork(
 // One root human line, one stable native UUID per recipient. Register the
 // whole plan before any worker is contacted. Only untouched children may be
 // claimed after restart. Sending without a receipt is an unknown, not success.
+function separateProfile(bot:Bot,body:string):SessionProfile|undefined {
+  const {profile,ambiguity}=startProfile(bot,undefined,body,undefined,undefined,{independent:true});
+  if(ambiguity||!profile||profile.agentKind!=="lyra"||!profile.model||profile.terminalMenuId||profile.agyAccountId||profile.roam)return;
+  if (profile.cwd && ![bot.cwd,bot.profile?.cwd,...(state.projects??[]).map(p=>p.path)].some(p=>p && normPath(p)===normPath(profile.cwd)))return;
+  if (!profile.cwd && /仓库|工作区|项目|工程|\b(?:repo(?:sitory)?|workspace|project)\b/iu.test(body))return;
+  return profile;
+}
+const profileBinding=(p?:SessionProfile)=>p&&JSON.stringify([p.cwd,p.freshScratch,p.agentKind,p.model,p.reasoningEffort,p.mode,p.simple??false]);
+async function startCompoundWork(id:string,root:string,child:Exclude<CompoundChild,{state:"held"}>,source:ChatLine,check:()=>void) {
+  const bot=bots().find(b=>b.id===id),body=source.text.slice(child.start,child.end),title=child.newTitle;
+  if(!bot||!title||child.target!==child.request||source.id!==root||source.preference||!body||
+    !Number.isSafeInteger(child.start)||!Number.isSafeInteger(child.end)||child.start<0||child.end>source.text.length||
+    !standaloneBody(body,bot.tasks.map(t=>taskMatter(t).title)))return "blocked";
+  const profile=separateProfile(bot,body);
+  if(!profile||profileBinding(profile)!==child.binding)return "blocked";
+  const now=Date.now(),request=child.request,displayText=body;
+  const saved=await edit(id,b=>{
+    check();
+    const stored=b.compound?.children.find(c=>c.request===request);
+    if(b.pending!==root||stored?.state!=="sending"||stored.target!==request||stored.newTitle!==title||
+       stored.start!==child.start||stored.end!==child.end||stored.binding!==profileBinding(separateProfile(b,body))||
+       b.tasks.some(t=>t.id===request||taskMatter(t).title.normalize("NFKC").toLowerCase()===title.normalize("NFKC").toLowerCase()))return false;
+    const task:Task={id:request,request,title,matter:{id:request,title},started:now,updatedAt:now,after:0,phase:"starting",linked:false,
+      project:profile.cwd,target:{agentKind:profile.agentKind,model:profile.model,reasoningEffort:profile.reasoningEffort||undefined},
+      dispatchedText:displayText,updates:[{at:now,stage:"starting",text:body}]};
+    task.compoundSources=[createCompoundRequestSource(task,request,source,stored.start,stored.end)];
+    b.tasks.push(task);
+  });
+  if(!saved)return "blocked";
+  let confirmed=false;
+  await launchWorkSession({botId:id,request,input:body,profile,workText:workInput(body),displayText,images:[],
+    allowSubagents:!!saved.allowSubagents,remember:false,background:false,checkStopped:check,onCreated:ok=>{confirmed=ok}});
+  return confirmed?"submitted":"unknown";
+}
 const activeCompounds = new Set<string>();
 async function deliverCompound(id:string, root:string, recovering:boolean) {
   if (activeCompounds.has(id)) return true;
@@ -1622,7 +1667,9 @@ async function deliverCompound(id:string, root:string, recovering:boolean) {
   try {
     check();
     const source=await storage.line(id,root);
-    if(!source || source.role!=="user" || source.attachmentCount || sensitive(source.text)){
+    const journal=current()?.compound;
+    if(!source || source.role!=="user" || source.attachmentCount || sensitive(source.text) ||
+       (journal?.children.some(c=>c.newTitle) && journal.rootWitness!==sourceDigest(source.text))){
       await edit(id,b=>{
         if(b.pending!==root || b.compound?.request!==root)return false;
         const started=b.compound.children.some(c=>["sending","submitted","unknown"].includes(c.state));
@@ -1645,7 +1692,12 @@ async function deliverCompound(id:string, root:string, recovering:boolean) {
       if(!saved)continue;
       const task=boundChild(saved.tasks,child),text=source.text.slice(child.start,child.end);
       let result:"submitted"|"busy"|"blocked"|"unknown"="blocked";
-      if(task && text && recipientIntent(text)?.disposition==="execute-now" && !launches.has(task.id) && !stoppingWorkers.has(task.id)){
+      const mixed=!!saved.compound?.children.some(c=>c.newTitle);
+      if(mixed&&!mixedChildAuthorized(child,source.text,task&&taskMatter(task).title)){
+        result="blocked";
+      } else if(child.newTitle){
+        try {result=await startCompoundWork(id,root,child,source,check);}catch{result="unknown";}
+      } else if(task && text && (recipientIntent(text)?.disposition==="execute-now"||resumesNamed(text,taskMatter(task).title)) && !launches.has(task.id) && !stoppingWorkers.has(task.id)){
         try {
           const pending=appendWork(id,task,child.request,text,[],undefined,check,task.project,undefined,[],root,source);
           launches.set(task.id,pending);
@@ -1668,11 +1720,14 @@ async function deliverCompound(id:string, root:string, recovering:boolean) {
       if(b.pending!==root || b.compound?.request!==root || b.compound.children.some(c=>c.state==="ready" || c.state==="sending"))return false;
       const text=b.compound.children.map(c=>{
         const title=b.tasks.find(t=>t.id===c.target);
-        const state=c.state==="held"?(c.when==="condition"?"等待条件，未派发（需另行确认）":c.disposition==="defer"?"按要求暂缓，未派发":c.disposition==="clarify"?"需明确是否现在执行，未派发":"按要求保持不变，未派发"):c.state==="submitted"?"已追加":c.state==="busy"?"原会话正在运行，本次未追加（结束后仅补充此项）":c.state==="unknown"?"送达未确认，未重复发送":"未派发，原工作已变化";
-        return "「"+(title?taskMatter(title).title:"原工作")+"」"+state;
+        const state=c.state==="held"?(c.when==="condition"?"等待条件，未派发（需另行确认）":c.disposition==="defer"?"按要求暂缓，未派发":c.disposition==="clarify"?(c.newTitle?"需明确新工作的对象、要求或配置，未派发":"需明确是否现在执行，未派发"):"按要求保持不变，未派发"):c.state==="submitted"?(c.newTitle?"已新建":"已追加"):c.state==="busy"?"原会话正在运行，本次未追加（结束后仅补充此项）":c.state==="unknown"?"送达未确认，未重复发送":"未派发，原工作已变化";
+        return "「"+(title?taskMatter(title).title:c.newTitle||"原工作")+"」"+state;
       }).join("；")+"。";
       line(b,"assistant",text);
-      b.lines[b.lines.length-1].topicTasks=b.compound.children.map(c=>c.target);
+      const targets=b.compound.children.map(c=>c.target).filter(target=>target&&b.tasks.some(t=>t.id===target));
+      b.lines[b.lines.length-1].topicTasks=targets;
+      const original=b.lines.find(l=>l.id===root&&l.role==="user");
+      if(original){ delete original.topicTask; original.topicTasks=targets; }
       b.context.push({role:"assistant",content:text});
       // A partial or unconfirmed handoff is not a wholly unstarted appeal.
       // Offering a full-root retry could submit a completed child again.
@@ -2289,7 +2344,12 @@ function buildBrainPrompt(
   if (briefing?.reference) {
     parts.push("【用户本轮引用】\n" + JSON.stringify(briefing.reference));
   }
-  if (extraPacket && Object.keys(extraPacket).length) {
+  if (extraPacket?.mixedWork) {
+    parts.push("【混合事项授权核对】\n"+JSON.stringify(extraPacket.mixedWork)+
+      "\n以上仅为宿主切分的候选，不意味着均已授权。仍只调用一次 delegate_work，compound_parts 必须逐项核对与原文完全相同的 source、recipient、operation；authorization 仅在用户明确授权现在执行时填 now，未来/前置审批填 condition 或 later，只讨论填 discussion，维持/禁止填 denied，引用/假设/目标不清填 unclear。now 还必须原样带出候选 frame 中的 verb/object。不得将功能名词（等待页面、审批流程文档）当作授权门槛，也不得将审批、等待、仅讨论等谓词冒充宾语。一个子项暂缓不阻塞另一个独立已授权的子项。混合事项不填全局 wait_for，不能只发一个包含整句的普通操作。");
+    const rest={...extraPacket};delete rest.mixedWork;
+    if(Object.keys(rest).length)parts.push("【上下文线索】\n"+JSON.stringify(rest));
+  } else if (extraPacket && Object.keys(extraPacket).length) {
     parts.push("【上下文线索】\n" + JSON.stringify(extraPacket));
   }
   if (route?.statusOnly || discussionOnly(input, true)) {
@@ -3045,6 +3105,8 @@ async function sendLocal(
     let historyMatches: ChatLine["historyMatches"];
     let compoundPlan: DraftChild[] | undefined;
     const recipients=analyzeRecipients(snapshot,input,route,referencedId(reference));
+    if(recipients.kind==="group"&&recipients.plan&&isMixedPlan(recipients.plan))
+      extraPacket={...extraPacket,mixedWork:mixedCandidates(recipients.plan,input)};
     const unresolvedGroup = ():Decision => ({action:"chat",title:"",
       reply:"这条消息涉及多项工作，暂未派发。请分别明确各项的改动或执行器，避免把要求发错。"});
     const heldReply=():Decision=>({action:"chat",title:"",reply:"明白，相关工作保持原样，未派发新的操作。"});
@@ -3056,16 +3118,21 @@ async function sendLocal(
       if(scope.kind==="group")return unresolvedGroup();
       return scope.target&&d.action==="continue"&&d.threadId===scope.target?d:unresolvedSingle();
     };
-    const permittedCompound=():DraftChild[]|undefined=>{
+    const permittedCompound=(packet?:Record<string,unknown>):DraftChild[]|undefined=>{
       if(recipients.kind!=="group" || !recipients.plan || clarification || images.length || override ||
         (reference && !recipients.plan.some(c=>c.target===referencedId(reference))))return;
+      const mixed=isMixedPlan(recipients.plan);
+      if(mixed&&Array.isArray(packet?.wait_for)&&packet.wait_for.length)return;
+      const authorized=mixed?confirmMixedPlan(recipients.plan,input,packet?.compound_parts):recipients.plan;
+      const plan:DraftChild[]=authorized.map(c=>c.newTitle&&c.disposition==="execute-now"&&
+        !separateProfile(snapshot,input.slice(c.start,c.end))?{...c,disposition:"clarify",when:"unspecified"}:c);
       if(recipients.executor){
         if(!recipients.executor.genericLyra)return;
         // A shared executor name is not authorization to copy one worker's
         // model/cwd onto another. Resolve each established native profile
         // independently; the existing journal may continue only exact
         // compatible bindings, not create/switch sessions by inference.
-        for(const child of recipients.plan){
+        for(const child of plan){
           if(child.disposition!=="execute-now")continue;
           const task=snapshot.tasks.find(t=>t.id===child.target);
           if(!task?.project || task.terminal || task.target.agentKind!=="lyra")return;
@@ -3075,7 +3142,7 @@ async function sendLocal(
             chosen.model!==task.target.model || (chosen.reasoningEffort??"")!==(task.target.reasoningEffort??""))return;
         }
       }
-      return recipients.plan;
+      return plan;
     };
     const sendToWork = (handoff: NativeHandoff & { historyTexts?: string[] }): Decision => {
       if (resume?.pendingTurn?.needsFiles || resume?.pendingTurn?.needsProfile) {
@@ -3091,7 +3158,7 @@ async function sendLocal(
       ])];
       if(recipients.kind==="held")return heldReply();
       if(recipients.kind==="group" && (action.packet.action==="start" || action.packet.action==="continue")){
-        const plural=permittedCompound();
+        const plural=permittedCompound(action.packet);
         if(!plural || firstAnswer)return unresolvedGroup();
         compoundPlan=plural;
       }
@@ -3265,10 +3332,10 @@ async function sendLocal(
     if (compoundPlan) {
       const saved=await edit(id,b=>{
         if(b.pending!==request || b.compound)return false;
-        b.compound=createJournal(b,request,compoundPlan!,uuid);
+        b.compound=createJournal(b,request,compoundPlan!,uuid,{source:input,binding:c=>profileBinding(separateProfile(b,input.slice(c.start,c.end)))});
         delete b.pendingTurn;
         const entry=b.lines.find(l=>l.id===request);
-        if(entry){ delete entry.topicTask; entry.topicTasks=compoundPlan!.map(c=>c.target); }
+        if(entry){ delete entry.topicTask; entry.topicTasks=b.compound.children.map(c=>c.target).filter(Boolean); }
       });
       return saved ? await deliverCompound(id,request,false) : false;
     }

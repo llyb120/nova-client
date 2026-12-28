@@ -1,22 +1,23 @@
 // A plan is created from this exact live human line. Provider IDs, paths,
 // attachments and generated prompts are never copied between recipients.
 import { publicText, sensitive } from "./privacy.ts";
-import { discussionOnly, taskMatter, type Bot, type Task } from "./conversation.ts";
+import { discussionOnly, sourceDigest, taskMatter, type Bot, type Task } from "./conversation.ts";
 import { forbidsDelegation } from "./quickTurn.ts";
-import type { RoutingContext } from "./routing.ts";
+import { buildRouting, type RoutingContext } from "./routing.ts";
 
 type Execute = { disposition:"execute-now"; when:"now" };
 type Hold = { disposition:"keep-unchanged"; when:"not-now" } |
             { disposition:"defer"; when:"later"|"condition" } |
             { disposition:"clarify"; when:"unspecified" };
 type Intent = Execute | Hold;
-type Span = { target:string; start:number; end:number };
+type CommandFrame={verb:string;object:string};
+type Span = { target:string; start:number; end:number; newTitle?:string; frame?:CommandFrame; authority?:CommandFrame };
 export type DraftChild = Span & Intent;
 type Stage = "ready"|"sending"|"submitted"|"busy"|"blocked"|"unknown";
 type DispatchChild = Span & Execute & { request:string; parent:string; binding:string; state:Stage };
 type HeldChild = Span & Hold & { state:"held"; request?:never; parent?:never; binding?:never };
 export type CompoundChild = DispatchChild | HeldChild;
-export type Compound = { request:string; children:CompoundChild[] };
+export type Compound = { request:string; children:CompoundChild[]; rootWitness?:string };
 const quote = (s:string) => s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 const opaque = (x:Task) => JSON.stringify([x.project,x.target,x.terminal,x.menuId,x.agyAccountId]);
 const owned = (t:Task) => !!t.linked && !!t.project && !t.projectReview && !t.adopted && !t.approval &&
@@ -366,6 +367,230 @@ function recipientScope(text:string,names:string,parsed:ReturnType<typeof recipi
   }
   return new RegExp("^\\s*"+englishLead+englishVerb+"\\s+(?:the\\s+)?(?:"+names+")\\s+(?:and|&)\\s+(?:the\\s+)?(?:"+names+")","iu").test(text);
 }
+// Recognize the scope of an independent-work declaration before any
+// ordinary focus/quoted-reply fallback. Recognition is intentionally broader
+// than authorization: an unparsed clause can block routing but cannot start work.
+const opening = String.raw`(?:(?:另外|另行|单独|独立|同时|并且|并|再|请)\s*)*(?:另开|新开|新建|新设|创建|另做|开)(?:一个|一项|一件|个|项|件)?(?:独立的?|新的?)?(?:事项|任务|会话|工作|专项|事情|事)|(?:(?:also|separately|and|please)\s+)*(?:start|open|create|take on)\s+(?:(?:a\s+|an\s+)?(?:separate\s+|independent\s+|new\s+)+|another\s+|one more\s+)(?:matter|task|session|job)\b`;
+const opener=new RegExp("^(?:"+opening+")","iu");
+const openingAnywhere=new RegExp(opening,"iu");
+const newRecipientDeclaration=/(?:另(?:一|一个|一项)?|另一件|其他一项)(?:事项|任务|会话|工作|专项|事情)|\b(?:another|one more|a separate|an independent)\s+(?:matter|task|session|job)\b/iu;
+const hasNewScope=(s:string)=>openingAnywhere.test(s)||newRecipientDeclaration.test(s);
+const continuationCue=/(?:继续|接着|续做)|\b(?:continue|resume|carry on|follow up|keep (?:doing|working|going))\b/iu;
+const mixedFence=/[，,；;。\n]\s*|另外|同时|并且|然后|接着|以及|\b(?:and(?:\s+(?:then|also))?|then|also|separately)\b\s*/giu;
+const hardFence=/[；;。\n]/u;
+const noCommit=/^(?:\s*(?:如果|假如|假设|设想|想象|比如|例如|举例|试想|引述|引用|我(?:是说|说过|说的是|举例)|(?:他|她|对方)(?:说|提到)|原文|引言)|\s*(?:if|suppose|imagine|hypothetically|assuming|assume|for example|quote|let's say)\b)|[?？]|例子|示例|原话|是否|能否|可否/iu;
+const groupControl=/(?:这|上述|前面)?(?:两|二|2|所有|全部)(?:项|个)?(?:工作|事项|任务|会话)?(?:都|均|一起|一律|先|暂|再|等|待|不要|不得|不|别)|(?:两边|双方|两者)(?:都|均|一起)|\b(?:both|all (?:the )?(?:tasks|matters))\s+(?:must|should|need|wait|do not|don't|only|are|will)\b/iu;
+export function resumesNamed(body:string,title:string):boolean {
+  return new RegExp("^\\s*(?:请\\s*)?(?:继续|接着(?:做)?|(?:please\\s+)?continue(?:\\s+with)?\\s+)\\s*"+literalTitle(title)+"\\s*$","iu").test(body);
+}
+// Grammatical control operators, not isolated nouns. “等待页面” and
+// “审批流程文档” name objects; a modal/temporal clause governing execution
+// withholds permission. An unparsed nominal is separately rejected below.
+const dependencyControl=/(?:^(?:等(?:待|到)?|待).{0,80}(?:后|再|才|通过|同意|批准|签字|点头)$|(?:但|不过|还|先|须|需|要|必须)(?:要|先|必须)?(?:等(?:待|到)?|等待|待)|(?:必须|须|需|尚未|未获|需要)(?:先|再|经|经过|由|获得|获|取得|得到|通过|被|等待|等|待).{0,80}|(?:须|需|需要|必须|得|要).{0,48}(?:批准|审批|确认|同意|许可|授权|签字|签核|审阅|点头)(?:后|之后|再|才|方|$)|(?:等|待).{1,60}(?:批准|审批|确认|同意|许可|授权|签字|签核|点头)(?:后|再|才|方|$)|(?:只有|除非|如果)|(?:后|之后)(?:再|才)|(?:确认|批准|同意|授权|许可|获批|点头|签字|签核)(?:后(?!的)|再|才)|(?:方|才)(?:可|能|允许|开始|执行)|\b(?:until|unless|upon|after|before|if|pending|subject to|provided that|conditional on|only when|only if)\b|\b(?:wait(?:ing)?\s+(?:for|until)|(?:must|requires?|needs?|without)\s+.{0,48}(?:approval|confirmation|authorization|permission|sign-off|consent))\b)/iu;
+const delayControl=/(?:暂缓|暂停|延迟|延期|推迟|稍后|晚点|回头|到时候|届时)|(?:改|延|推|放|挪|安排)到(?:明天|明日|后天|下周|下个月)|\b(?:later|hold off|defer|postpone|not yet)\b/iu;
+const negativeControl=/(?:禁止|不得|不能|不允许|不许|无需|不用|不要|不必|不再|暂不|先不|暂时不|先别|别(?:急|做|动|开始|执行|派发)|勿(?:动|做|执行))|\b(?:do not|don't|don’t|never|no need to)\b/iu;
+// A demonstrative or backward reference cannot independently identify
+// the subject of a new job. Never borrow the sibling's subject/history.
+const backReference=/(?:刚才|刚刚|之前|此前|先前|前面|前述|上述|上次|所说|说过|提过|提到的|(?:这|那|哪)(?:一)?(?:个|份|件|项|些|种|段|条|里|部分|批|套|版)|(?:同一|相同)(?:个|份|件|项|内容)|刚(?:提|说))|\b(?:this|that|these|those|it|them|same|previous|earlier|aforementioned|above|mentioned|as discussed|former|latter)\b/iu;
+const groupReference=/(?:这|那|上述|前面)?(?:两|二|2|所有|全部)(?:项|个)?(?:工作|事项|任务|会话)|(?:两项|两边|双方|两者)|\b(?:both|all (?:the )?(?:tasks|matters))\b/iu;
+const groupRestriction=(text:string)=>groupControl.test(text)||text.split(/[，,；;。\n]/u).some(s=>groupReference.test(s)&&
+  (dependencyControl.test(s)||delayControl.test(s)||negativeControl.test(s)||discussionGate.test(s)));
+const unclosedGrammar=/[；;，,。!?！？\n]|(?:另外|然后|并且|以及|同时|但是|但要|不过|然而|只是|否则|而且|要等|需等|须等|参考|参照|对照|保持|照旧|暂定)|\b(?:and|then|but|however|rather than|or|reference|refer to|keep|preserve)\b/iu;
+// A mixed child is automatically executable only in the supported closed
+// imperative grammar. For unquoted text the object must be a complete
+// nominal (a work artifact, UI/code field, named document, data or file),
+// not an arbitrary sequence of letters containing a second predicate.
+// Literal object names may also be quoted. Unknown grammar is clarification.
+const zhNominal=/(?:报告|报表|月报|日报|周报|简报|清单|名单|计划|方案|文档|文件|说明|纪要|稿件|草案|记录|材料|资料|数据|信息|日志|表格|指标|工时|汇总|统计|预算|财报|清点|代码|模块|功能|接口|测试|用例|页面|表头|标题|按钮|布局|样式|字段|参数|选项|设置|配置|目录|路径|规则|流程|任务|菜单|列表|页面|页|图表|说明书|公告|通知|日程|摘要)$/u;
+const enNominal=/\b(?:reports?|summar(?:y|ies)|notes?|minutes|documents?|files?|lists?|plans?|drafts?|records?|materials?|data|logs?|tables?|metrics?|hours?|budgets?|code|modules?|features?|interfaces?|tests?|pages?|headers?|titles?|buttons?|layouts?|styles?|fields?|parameters?|options?|settings?|configurations?|directories|paths?|rules?|workflows?|tasks?|menus?|forms?|charts?|instructions?|notices?|schedules?)$/iu;
+// A recognized noun head followed by a second predicate is not one
+// atomic object, even if the phrase ends in another valid noun. This
+// closes scope structurally rather than accumulating particular endings.
+const zhSecondPredicate=new RegExp("(?:"+zhNominal.source.replace(/\$$/,"")+")"+"[^，,；;。\\n]{0,48}(?:"+changeVerb+"|"+stageVerb+"|"+generalVerb+"|整理|汇总|撰写|统计|归纳|总结|签字|签核|批准|同意|审批|授权)","u");
+const enSecondPredicate=new RegExp(enNominal.source.replace(/\$$/,"")+"\\s+.{0,60}\\b(?:"+englishVerb+"|draft|summarize|count|approve[ds]?|sign(?:s|ed)?|authoriz(?:e|es|ed)|launch(?:es|ed)?|submit(?:s|ted)?|start(?:s|ed)?|execute[ds]?)\\b","iu");
+const discussionGate=/(?:只|仅)(?:作|做|进行)?(?:讨论|咨询|解释|记录|参考|评估|研究|询问)|(?:不|别|勿)(?:派单|派发|委派|执行|动手|启动|开工|实际操作)|\b(?:discussion only|only discuss|only for discussion|for reference only|no dispatch|no execution|do not delegate|not for execution)\b/iu;
+const modalObject=/(?:须经|需经|须由|需由|必须|应当|方可|才可|仅限|仅作|只作|不得|不允许|未经|等到|待到|尚未|未获)|\b(?:must|should|may only|can only|shall|requires?|needs?|upon|subject to|provided that)\b/iu;
+function nominalObject(object:string):boolean {
+  const s=object.trim();
+  if(!s||s.length>100||noCommit.test(s)||groupRestriction(s)||dependencyControl.test(s)||delayControl.test(s)||
+     negativeControl.test(s)||discussionGate.test(s)||modalObject.test(s)||unclosedGrammar.test(s)||backReference.test(s))return false;
+  if(/^(?:「[^「」\n]+」|“[^“”\n]+”|"[^"\n]+")$/u.test(s))return true;
+  if(/^[A-Za-z0-9_./\\-]{1,80}\.[A-Za-z0-9]{1,8}$/u.test(s))return true;
+  return /^[\p{L}\p{N} _-]{1,100}$/u.test(s)&&
+    (zhNominal.test(s)&&!zhSecondPredicate.test(s)||enNominal.test(s)&&!enSecondPredicate.test(s));
+}
+const synthesisVerb="(?:整理|汇总|撰写|统计|归纳|总结)";
+const englishSynthesis="(?:draft|summarize|summarise|count|outline)";
+const simpleScalar=/^(?:[\d.]+(?:\s*(?:毫秒|秒|分钟|小时|天|px|rem|em|ms|s|%))?|true|false|on|off|yes|no|中文|英文|简体中文|繁体中文|深色|浅色|红色|蓝色|黑色|白色|启用|关闭|开启|禁用|「[^「」\n]+」|"[^"\n]+")$/iu;
+export function closedMixedFrame(body:string,existingTitle?:string):CommandFrame|undefined {
+  const s=body.normalize("NFKC").trim();
+  if(existingTitle&&resumesNamed(s,existingTitle))return {verb:"resume",object:existingTitle};
+  if(!s||noCommit.test(s)||groupRestriction(s)||dependencyControl.test(s)||delayControl.test(s)||
+     negativeControl.test(s)||discussionGate.test(s)||modalObject.test(s)||unclosedGrammar.test(s))return;
+  const assignment=new RegExp("^"+lead+"(把|将)\\s*(.+?)\\s*(改成|改为|换成|调整为|更新为|替换为)\\s*(.+)$","u").exec(s);
+  if(assignment&&nominalObject(assignment[2])&&simpleScalar.test(assignment[4]))
+    return {verb:assignment[1],object:s.slice(s.indexOf(assignment[1])+assignment[1].length).trim()};
+  const zh=new RegExp("^"+lead+"(?:(?:继续|接着|现在|直接|先)\\s*)*("+changeVerb+"|"+synthesisVerb+")\\s*(.+)$","iu").exec(s);
+  const en=new RegExp("^"+englishLead+"("+englishVerb+"|"+englishSynthesis+")\\s+(.+)$","iu").exec(s);
+  const direct=zh??en;
+  if(!direct||!nominalObject(direct[2]))return;
+  return {verb:direct[1],object:direct[2]};
+}
+function newWorkIntent(body:string,peers:string[],existingTitle?:string):Intent {
+  const text=body.normalize("NFKC").trim();
+  if(existingTitle&&resumesNamed(text,existingTitle))return {disposition:"execute-now",when:"now"};
+  if(dependencyControl.test(text))return conditionalHold;
+  if(delayControl.test(text)||calendarHead.test(text)||calendarTail.test(text))return delayed;
+  if(negativeControl.test(text)||discussionGate.test(text)||forbidsDelegation(text))return unchanged;
+  // Reuse the established permission/recipient interpreter on the same
+  // literal imperative. Synthesis verbs are not edits, so normalize only
+  // their leading verb for the common timing/polarity interpreter.
+  const synthesis=new RegExp("^"+lead+synthesisVerb+"\\s*(.+)$","iu").exec(text);
+  const english=new RegExp("^"+englishLead+englishSynthesis+"\\s+(.+)$","iu").exec(text);
+  const canonical=synthesis?"新增"+synthesis[1]:english?"add "+english[1]:text;
+  const directive=recipientIntent(canonical,peers);
+  if(directive?.disposition==="defer"||directive?.disposition==="keep-unchanged")return directive;
+  if(!text||sensitive(text)||publicText(text)!==text||discussionOnly(text,false)||!closedMixedFrame(text,existingTitle)||
+     backReference.test(text)||hasNewScope(text)||peers.some(name=>mentionsTitle(text,name)))return clarify;
+  return directive?.disposition==="execute-now"?directive:clarify;
+}
+export function standaloneBody(body:string,peers:string[]):boolean {
+  return newWorkIntent(body,peers).disposition==="execute-now";
+}
+
+// The existing single brain turn supplies a typed verdict for each literal
+// child. These data cannot authorize a new recipient or extend any span.
+export const isMixedPlan=(plan:DraftChild[])=>plan.some(c=>c.newTitle!==undefined);
+export function mixedCandidates(plan:DraftChild[],source:string) {
+  return plan.map(c=>({recipient:c.target||"new",operation:c.newTitle?"start":"continue",source:source.slice(c.start,c.end),
+    local:c.disposition==="execute-now"?"candidate":c.when,frame:c.frame}));
+}
+const sameFrame=(a?:CommandFrame,b?:CommandFrame)=>!!a&&!!b&&a.verb===b.verb&&a.object===b.object;
+type ModelPart={recipient:string;operation:"start"|"continue";source:string;authorization:"now"|"condition"|"later"|"discussion"|"denied"|"unclear";verb?:string;object?:string};
+function validModelPart(x:unknown):x is ModelPart {
+  if(!x||typeof x!=="object"||Array.isArray(x))return false;
+  const o=x as Record<string,unknown>,str=(k:string,max:number)=>typeof o[k]==="string"&&(o[k] as string).trim().length>0&&(o[k] as string).length<=max;
+  return Object.keys(o).every(k=>["recipient","operation","source","authorization","verb","object"].includes(k))&&
+    str("recipient",120)&&str("source",1400)&&(o.operation==="start"||o.operation==="continue")&&
+    typeof o.authorization==="string"&&["now","condition","later","discussion","denied","unclear"].includes(o.authorization)&&
+    (o.authorization!=="now"||str("verb",80)&&str("object",180))&&
+    (o.verb===undefined||str("verb",80))&&(o.object===undefined||str("object",180));
+}
+export function confirmMixedPlan(plan:DraftChild[],source:string,packet?:unknown):DraftChild[] {
+  if(!isMixedPlan(plan))return plan;
+  const parts=Array.isArray(packet)&&packet.length===plan.length?packet:[];
+  const expected=mixedCandidates(plan,source);
+  return plan.map((c,i)=>{
+    if(c.disposition!=="execute-now"||!c.frame)return c.disposition==="execute-now"?{...c,...clarify}:c;
+    const own=parts.filter(p=>p&&typeof p==="object"&&p.recipient===expected[i].recipient);
+    const part=own.length===1&&validModelPart(own[0])&&own[0].operation===expected[i].operation&&
+      own[0].source===expected[i].source?own[0]:undefined;
+    if(part&&part.authorization!=="now"){
+      const intent=part.authorization==="condition"?conditionalHold:part.authorization==="later"?delayed:
+        part.authorization==="denied"||part.authorization==="discussion"?unchanged:clarify;
+      return {...c,...intent};
+    }
+    if(part&&sameFrame(c.frame,{verb:part.verb!,object:part.object!}))return {...c,authority:c.frame};
+    // Legacy/malformed packets may acknowledge an *exact* already-owned
+    // continuation; never create new work or a broader edit by inference.
+    if(packet===undefined&&!c.newTitle&&c.frame.verb==="resume")return {...c,authority:c.frame};
+    return {...c,...clarify};
+  });
+}
+export function mixedChildAuthorized(child:DraftChild,source:string,existingTitle?:string):boolean {
+  return child.disposition==="execute-now"&&sameFrame(child.authority,closedMixedFrame(source.slice(child.start,child.end),existingTitle));
+}
+type Fragment={body:string;at:number};
+const fragment=(s:string,at:number):Fragment=>{
+  const body=s.trim();return {body,at:at+(s.length-s.trimStart().length)};
+};
+function mixedRecipients(bot:Pick<Bot,"tasks">,source:string,names:string):RecipientAuthorization|undefined {
+  const text=source.trimEnd().replace(/[。！!.]$/u,"");
+  if(!hasNewScope(text.normalize("NFKC")))return;
+  const titles=bot.tasks.map(t=>taskMatter(t).title).filter(Boolean);
+  const group:RecipientAuthorization={kind:"group"};
+  // Detect a plausible old-recipient clause independently of the new
+  // opener grammar, including quoted/focused/deictic continuations.
+  // A conditional or malformed clause still establishes a refusal scope.
+  const oldCue=(s:string)=>continuationCue.test(s)||recipientIntent(s)?.disposition==="execute-now"||!!names&&(
+    !!namedNaturalClause(s,names)||titles.some(t=>mentionsTitle(s,t))&&
+    (actionable.test(s)||new RegExp("\\b"+englishVerb+"\\b","iu").test(s)));
+  const splits=[...text.matchAll(mixedFence)].filter(m=>/^[，,；;。\n]/.test(m[0])||
+    !/[，,；;。\n]\s*$/.test(text.slice(0,m.index))).map(m=>
+    [fragment(text.slice(0,m.index),0),fragment(text.slice(m.index!+m[0].length),m.index!+m[0].length)] as const);
+  const mixed=splits.filter(([a,b])=>(hasNewScope(b.body.normalize("NFKC"))&&
+    (oldCue(a.body)||!!a.body&&!/^(?:请|帮我|麻烦|please|thanks)[\s。！!]*$/iu.test(a.body)))||
+    (hasNewScope(a.body.normalize("NFKC"))&&oldCue(b.body)));
+  // A new-work opener preceded by an old-recipient instruction cannot
+  // escape just because an unsupported conjunction was used.
+  const firstOpen=openingAnywhere.exec(text.normalize("NFKC"));
+  if(!mixed.length){
+    if(!firstOpen||firstOpen.index===0)return;
+    const prefix=text.slice(0,firstOpen.index).trim();
+    const named=names?namedNaturalClause(prefix,names):undefined;
+    // A control/button named "新建任务" is an object, not a second
+    // task. Require a complete prior directive before an unfenced opener.
+    const closed=titles.some(t=>resumesNamed(prefix,t))||
+      (named?named.intent?.disposition==="execute-now":recipientIntent(prefix)?.disposition==="execute-now")||
+      (continuationCue.test(prefix)&&noCommit.test(prefix));
+    if(!closed)return;
+  }
+  if(noCommit.test(text)||groupRestriction(text)||sensitive(source)||publicText(source)!==source.trim()||
+     source.length>1400||source.normalize("NFKC").length!==source.length)return group;
+  const plans=new Map<string,DraftChild[]>();
+  for(const split of mixed){
+    const [prior,item]=hasNewScope(split[1].body)?split:[split[1],split[0]];
+    if(!names||!prior.body||!item.body||hardFence.test(prior.body)||hardFence.test(item.body)||
+      hasNewScope(prior.body)||hasNewScope(item.body.replace(openingAnywhere,""))||
+      /(?:另外|同时|并且|然后|以及|\b(?:and|then|also))\s*$/iu.test(prior.body))continue;
+    const resume=titles.find(t=>resumesNamed(prior.body,t));
+    const present=resume?{name:resume,body:prior.body,start:0,reference:false}:namedNaturalClause(prior.body,names);
+    if(!present||present.reference||noCommit.test(present.body))continue;
+
+    const candidates=bot.tasks.filter(t=>titleKey(taskMatter(t).title)===titleKey(present.name));
+    // Resolve the literal prior clause alone. The new title's quotes may
+    // legitimately override the *whole* message's named routing result;
+    // they cannot override the recipient of a separately bound clause.
+    const matches=buildRouting({tasks:bot.tasks,lines:[]},prior.body).matches.filter(m=>m.kind==="task"&&candidates.some(t=>t.id===m.id));
+    if(matches.length!==1||new Set(candidates.map(t=>taskMatter(t).id)).size!==1)continue;
+    // Recognize the new marker in its own complete clause. A modifier
+    // preceding it can withhold permission, never grant it.
+    const open=opener.exec(item.body)??openingAnywhere.exec(item.body);
+    if(!open)continue;
+    const payload=item.body.slice(open.index+open[0].length);
+    const rest=payload.trim().replace(/^[:：]\s*/u,"");
+    const fresh=/^\s*(?:「([^「」]+)」|“([^“”]+)”|"([^"]+)")\s*[:：]\s*(\S(?:.*?\S)?)\s*$/u.exec(payload);
+    const body=fresh?fresh[4]:rest,proposed=fresh?(fresh[1]??fresh[2]??fresh[3]).trim():body;
+    const titleSafe=!!proposed&&proposed.length<=80&&!/[\n，,；;:：?!？。]/u.test(proposed)&&
+      !titles.some(t=>titleKey(t)===titleKey(proposed))&&!backReference.test(proposed);
+    if(recipientScope(prior.body,names,recipientClauses(prior.body,names)))continue;
+    const oldPeers=titles.filter(t=>titleKey(t)!==titleKey(present.name));
+    if(fresh&&titleSafe)oldPeers.push(proposed);
+    let existingIntent=newWorkIntent(present.body,oldPeers,present.name);
+    if(existingIntent.disposition==="execute-now"&&!owned(candidates.find(t=>t.id===matches[0].id)!))existingIntent=clarify;
+    let intent=newWorkIntent(body,titles);
+    if(open.index>0){
+      const prefix=item.body.slice(0,open.index);
+      const timing=newWorkIntent(prefix,titles);
+      intent=timing.disposition==="execute-now"?clarify:timing;
+    }
+    if(intent.disposition==="execute-now"&&!titleSafe)intent=clarify;
+    // A hold has no native UUID or navigation target. Retain its precise
+    // wording for acknowledgement, not an executable synthesized task.
+    const newTitle=titleSafe&&intent.disposition==="execute-now"?proposed:"另一项新工作";
+    const i=prior.at+present.start,j=intent.disposition==="execute-now"?item.at+item.body.lastIndexOf(body):item.at;
+    const plan:DraftChild[]=[{target:matches[0].id,start:i,end:i+present.body.length,...existingIntent,
+      ...(existingIntent.disposition==="execute-now"?{frame:closedMixedFrame(present.body,present.name)}:{})},
+      {target:"",newTitle,start:j,end:intent.disposition==="execute-now"?j+body.length:item.at+item.body.length,...intent,
+        ...(intent.disposition==="execute-now"?{frame:closedMixedFrame(body)}:{})}];
+    const ordered=plan.sort((a,b)=>a.start-b.start);
+    plans.set(JSON.stringify(ordered),ordered);
+  }
+  // More than one decomposition is not authority to choose a favorable
+  // interpretation. No worker receives an ambiguous unsplit request.
+  return plans.size===1?{kind:"group",plan:[...plans.values()][0]}:group;
+}
+
 function buildCompound(bot:Pick<Bot,"tasks">,text:string,route:RoutingContext):DraftChild[]|undefined {
   if(sensitive(text) || publicText(text)!==text.trim() || text.length>1400 || /[?？]|只改|仅改|只讨论|例子|示例|假设|举例|是否|能否|可否|引述|原话/.test(text))return;
   const routed=route.matches;
@@ -418,8 +643,10 @@ function buildCompound(bot:Pick<Bot,"tasks">,text:string,route:RoutingContext):D
 export function analyzeRecipients(bot:Pick<Bot,"tasks">,raw:string,route:RoutingContext,selected?:string):RecipientAuthorization {
   const text=raw.normalize("NFKC");
   const known=[...new Set(bot.tasks.map(t=>t.matter?.title || t.title).filter(t=>t && mentionsTitle(text,t)))];
-  if(!known.length)return {kind:"ordinary"};
   const names=known.sort((a,b)=>b.length-a.length).map(literalTitle).join("|");
+  const mixed=mixedRecipients(bot,raw,names);
+  if(mixed)return mixed;
+  if(!known.length)return {kind:"ordinary"};
   const executor=executorPrefix(text),offset=executor?.raw.length??0,rest=text.slice(offset);
   // Comparison/advice with an explicit no-edit qualifier is a question,
   // not even a request to suspend an existing worker.
@@ -468,9 +695,21 @@ export function analyzeRecipients(bot:Pick<Bot,"tasks">,raw:string,route:Routing
 export function planCompound(bot:Pick<Bot,"tasks">,text:string,route:RoutingContext):DraftChild[]|undefined {
   const scope=analyzeRecipients(bot,text,route);return scope.kind==="group"?scope.plan:undefined;
 }
-export function createJournal(bot:Pick<Bot,"tasks">,request:string,plan:DraftChild[],uuid:()=>string):Compound {
+export function createJournal(bot:Pick<Bot,"tasks">,request:string,plan:DraftChild[],uuid:()=>string,start?:{source:string;binding:(p:DraftChild)=>string|undefined}):Compound {
   if(plan.length<2 || new Set(plan.map(c=>c.target)).size!==plan.length)throw Error("目标不明确");
   const children:CompoundChild[]=plan.map(p=>{
+    const existing=bot.tasks.find(t=>t.id===p.target);
+    if(isMixedPlan(plan)&&p.disposition==="execute-now"&&(!start||!mixedChildAuthorized(p,start.source,existing&&taskMatter(existing).title)))throw Error("子项授权或配置不完整");
+    if(p.newTitle){
+      if(p.target)throw Error("新事项目标已变化");
+      if(p.disposition!=="execute-now")return {...p,state:"held"};
+      if(bot.tasks.some(t=>titleKey(taskMatter(t).title)===titleKey(p.newTitle!)))throw Error("新事项目标已变化");
+      const binding=start?.binding(p);
+      if(!binding)throw Error("新事项的工作配置不明确");
+      const child=uuid();
+      if(bot.tasks.some(t=>t.id===child))throw Error("派发编号重复");
+      return {...p,target:child,request:child,parent:"",binding,state:"ready"};
+    }
     const task=bot.tasks.find(t=>t.id===p.target);
     if(!task)throw Error("目标工作已变化");
     if(p.disposition!=="execute-now")return {...p,state:"held"};
@@ -479,10 +718,10 @@ export function createJournal(bot:Pick<Bot,"tasks">,request:string,plan:DraftChi
   });
   const requests=children.flatMap(c=>c.state==="held"?[]:[c.request]);
   if(new Set([request,...requests]).size!==requests.length+1)throw Error("派发编号重复");
-  return {request,children};
+  return {request,children,...(start&&children.some(c=>c.newTitle)?{rootWitness:sourceDigest(start.source)}:{})};
 }
 export function boundChild(tasks:Task[],child:CompoundChild):Task|undefined {
-  if(child.state==="held")return;
+  if(child.state==="held"||child.newTitle)return;
   return tasks.find(t=>t.id===child.target && t.request===child.parent && owned(t) && opaque(t)===child.binding);
 }
 export function reserveChild(j:Compound,id:string):boolean {
