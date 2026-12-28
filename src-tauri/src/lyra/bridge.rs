@@ -377,6 +377,20 @@ fn turn_event_sink_with_permissions<'a>(
                 "item": { "id": format!("agent_message-{agent_message_index}"), "type": "agent_message", "text": current_text.as_str() },
             }));
         }
+        TurnEvent::PrintedToolText { source, recovery_requested } => {
+            // A mismatch (partial, stale or provider-normalized text) must
+            // leave the original plain assistant row alone. Never add a
+            // synthetic tool card, history message or new presentation row.
+            if current_text == source {
+                if let Some(display) = crate::threads::PrintedToolPresentation::verified_suffix(&source, recovery_requested) {
+                    emit(&json!({
+                        "type": "item",
+                        "item": { "id": format!("agent_message-{agent_message_index}"), "type": "agent_message",
+                            "text": current_text.as_str(), "printedTool": display },
+                    }));
+                }
+            }
+        }
         TurnEvent::ThinkingDelta(delta) => {
             current_thinking.push_str(&delta);
             emit(&json!({
@@ -1355,6 +1369,38 @@ pub async fn run() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn printed_tool_annotation_reuses_exact_stream_assistant_id_without_tool_event() {
+        use super::*;
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = events.clone();
+        let emit: Emit = Arc::new(move |event| captured.lock().unwrap().push(event.clone()));
+        let usage = Mutex::new(json!({}));
+        let mut sink = turn_event_sink(&emit, "printed-ui-fixture", &usage);
+        let lead = "真实结果 A。😀\n接下来读取 B：\n";
+        let raw = "[Called tool read with {\"path\":\"b.txt\"}]\n";
+        let source = format!("{lead}{raw}");
+        sink(TurnEvent::MessageStart { model:"fixture".into(), effort_only:false });
+        sink(TurnEvent::TextDelta(lead.into()));
+        sink(TurnEvent::PrintedToolText { source:source.clone(), recovery_requested:true });
+        sink(TurnEvent::TextDelta(raw.into()));
+        sink(TurnEvent::PrintedToolText { source:source.clone(), recovery_requested:true });
+        drop(sink);
+        let rows = events.lock().unwrap();
+        let messages: Vec<_> = rows.iter().filter(|e| e["item"]["type"] == "agent_message")
+            .map(|e| &e["item"]).collect();
+        assert_eq!(messages.len(),3, "mismatched partial snapshot emits no annotation");
+        assert!(messages[0].get("printedTool").is_none());
+        assert!(messages[1].get("printedTool").is_none());
+        assert_eq!(messages[1]["text"], source);
+        assert_eq!(messages[2]["id"], messages[1]["id"]);
+        assert_eq!(messages[2]["text"], messages[1]["text"]);
+        let marker:crate::threads::PrintedToolPresentation = serde_json::from_value(messages[2]["printedTool"].clone()).unwrap();
+        assert!(marker.matches_source(&source));
+        assert_eq!(marker.suffix_start_utf16, lead.encode_utf16().count());
+        assert!(!rows.iter().any(|e| e["item"]["type"] == "mcp_tool_call"));
+    }
+
     #[test]
     fn answer_and_wait_events_have_explicit_persistent_levels() {
         use super::*;

@@ -1,4 +1,5 @@
 import type { Item, ThoughtItem, ToolItem } from "./types";
+import { thoughtPrintedProjection } from "./printedToolPresentation.ts";
 
 type ProcessItem = ThoughtItem | ToolItem;
 
@@ -207,7 +208,9 @@ export function processLiveLines(items: ProcessItem[], wrap?: (text: string) => 
       : "";
     const target = item.type === "tool" ? toolTargets(item)[0] : undefined;
     const title = item.type === "tool" ? (item.title || item.kind).replace(/\s+/g, " ").trim() : "";
-    const text = item.type === "thought" ? item.text.trimEnd() || "思考中…"
+    const thought = item.type === "thought" ? thoughtPrintedProjection(item, i === items.length - 1) : undefined;
+    const text = item.type === "thought"
+      ? (thought?.visible ?? item.text).trimEnd() || (thought?.count ? "模型打印的调用文字 · 非执行记录" : "思考中…")
       : `${status} · ${title}${target && !title.includes(target) ? ` · ${target}` : ""}`;
     if (wrap) {
       lines = [...wrap(text).filter(line => line.trim()).slice(-(2 - lines.length)), ...lines];

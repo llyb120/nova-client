@@ -3707,6 +3707,21 @@ mod tests {
     }
 
     #[test]
+    fn roaming_same_assistant_upsert_retains_optional_printed_tool_display_without_new_row() {
+        let mut thread = Thread::new("/synthetic".into(), AgentKind::Lyra, None, None, None, false);
+        let source = "当前真实工作。\n接下来读取：\n[Called tool read with {\"path\":\"b.txt\"}]\n";
+        let plain = json!({"type":"assistant","id":21,"ts":1,"text":source});
+        apply_op_to_thread(&mut thread,&json!({"t":"upsert","item":plain}));
+        let transcript = build_transcript(&thread.items);
+        let display = crate::threads::PrintedToolPresentation::verified_suffix(source,true).unwrap();
+        let new = json!({"type":"assistant","id":21,"ts":1,"text":source,"printedTool":display});
+        apply_op_to_thread(&mut thread,&json!({"t":"upsert","item":new}));
+        assert_eq!(thread.items.len(),1);
+        assert_eq!(build_transcript(&thread.items),transcript);
+        assert_eq!(serde_json::to_value(&thread.items[0]).unwrap(),new);
+    }
+
+    #[test]
     fn coalesce_merges_adjacent_deltas_only() {
         let m = |op: Value| ("p".to_string(), "roaming.update".to_string(), json!({"guestThreadId": "g", "op": op}));
         let out = coalesce_outbound(vec![

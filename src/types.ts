@@ -348,11 +348,21 @@ export interface UserItem {
   images?: PromptImage[];
 }
 
+/** Host-origin display metadata only; never a tool call, result, or model message. */
+export interface PrintedToolPresentation {
+  version: 1;
+  suffixStartUtf16: number;
+  sourceUtf16Len: number;
+  sourceSha256: string;
+  recoveryRequested: boolean;
+}
+
 export interface AssistantItem {
   type: "assistant";
   id: number;
   text: string;
   ts: number;
+  printedTool?: PrintedToolPresentation;
 }
 
 export interface ThoughtItem {

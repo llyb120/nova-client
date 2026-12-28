@@ -2539,7 +2539,292 @@ try {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
-  if (process.argv.includes("--resume-only")) {
+  if (process.argv.includes("--printed-tool-only")) {
+    const prefix = "实际结果 A 已核实。😀\n接下来通过终端核实 B：\n";
+    const raw = '[Called tool bash with {"command":"cat STARLINK_RAW_FIXTURE","timeout":12}]\n';
+    const text = prefix + raw;
+    const mark = {version:1,suffixStartUtf16:prefix.length,sourceUtf16Len:text.length,
+      sourceSha256:crypto.createHash("sha256").update(text).digest("hex"),recoveryRequested:true};
+    // Real Starlink transport sends the same persisted assistant item
+    // returned by the simulated host; no extra fake tool or status row.
+    demoThreadFull.items[1] = {id:2,type:"assistant",ts:0,text,printedTool:mark};
+    demoThreadFull.items[2] = {...demoThreadFull.items[2],id:4};
+    demoThreadFull.items.splice(2,0,{id:3,type:"assistant",ts:0,
+      text:'用户要求的原文示例：[Called tool read with {"path":"STARLINK_LEGACY_EXAMPLE"}]'});
+    windowTabs = hostLayout("printed-tool-display",1,[demoThreadMeta],demoThreadMeta);
+    const openWork = async () => {
+      await page.locator(".mobile-bar").waitFor({state:"attached"});
+      await page.locator(".home-composer:visible, .chat-foot .composer:visible").first().waitFor();
+      if (!await page.locator(".chat-foot .composer").isVisible()) {
+        await page.getByRole("button",{name:"搜索会话",exact:true}).click();
+        await page.locator(".session-manager-row .session-search-recent-main").first().click();
+      }
+      await page.locator(".chat-foot .composer").waitFor();
+    };
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode,{waitUntil:"commit"});
+    await openWork();
+    const checkFolded = async (width) => {
+      const row=page.locator('[data-item-id="2"]').first();
+      const card=row.locator(".ht-printed-tool");
+      await card.waitFor();
+      assert.equal(await page.locator('[data-item-id="2"]').count(),1);
+      assert.equal((await row.innerText()).includes("STARLINK_RAW_FIXTURE"),false);
+      assert.ok((await page.locator('[data-item-id="3"]').innerText()).includes("STARLINK_LEGACY_EXAMPLE"));
+      const toggle=card.getByRole("button");
+      if(process.env.TEST_OUTPUT_DIR) {
+        fs.mkdirSync(process.env.TEST_OUTPUT_DIR,{recursive:true});
+        await page.screenshot({path:path.join(process.env.TEST_OUTPUT_DIR,"starlink-printed-"+width+"-folded.png")});
+      }
+      await toggle.click();
+      assert.equal(await card.locator("pre").textContent(),raw);
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+      if(process.env.TEST_OUTPUT_DIR) {
+        fs.mkdirSync(process.env.TEST_OUTPUT_DIR,{recursive:true});
+        await page.screenshot({path:path.join(process.env.TEST_OUTPUT_DIR,"starlink-printed-"+width+".png")});
+      }
+      await toggle.click();
+      assert.equal((await row.innerText()).includes("STARLINK_RAW_FIXTURE"),false);
+    };
+    for(const width of [320,390,1280]) {
+      await page.setViewportSize({width,height:844});
+      await checkFolded(width);
+    }
+    await page.setViewportSize({width:390,height:844});
+    await page.reload({waitUntil:"commit"});
+    await openWork();
+    await checkFolded("reload");
+    assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
+    console.log("PASS actual Starlink relay mobile/desktop, optional same-row source metadata, reload and raw legacy example");
+  } else if (process.argv.includes("--printed-tool-stream-only")) {
+    const live={...demoThreadMeta,id:"progress",title:"流式原文回归",running:true};
+    listedThreads=[live];windowTabs=hostLayout("printed-tool-stream",1,[live],live);
+    const items=[{id:1,type:"user",ts:0,text:"继续核实尚未完成的本地任务。"}];
+    progressItems=items;
+    await page.goto(baseUrl + "/starlink/#token=" + pairingCode,{waitUntil:"commit"});
+    await page.locator(".chat-foot .composer").waitFor();
+    const row=page.locator('[data-item-id="2"]').first();
+    const prefix="真实结果 A 已核实。😀\n接下来还需要通过终端核实 B：\n";
+    const raw='[Called tool bash with {"command":"cat STARLINK_STREAM_RAW_FIXTURE","timeout":12}]\n';
+    const full=prefix+raw;
+    const waitFrames=()=>page.evaluate(async()=>{for(let i=0;i<8;i++)await new Promise(requestAnimationFrame)});
+    const upsert=item=>{
+      const index=items.findIndex(x=>x.id===item.id);
+      if(index<0)items.push(item);else items[index]=item;
+      emitProgress("acp:update",{threadId:live.id,op:{t:"upsert",item}});
+    };
+    const delta=text=>{
+      items[1].text+=text;
+      emitProgress("acp:update",{threadId:live.id,op:{t:"delta",itemId:2,text}});
+    };
+    // Runs before the UI is initialized on the in-flight reload as well.
+    const installProbe=()=>{
+      window.__printedLeaks=[];
+      const sample=()=>{
+        const text=document.querySelector('[data-item-id="2"]')?.innerText??"";
+        if(text.includes("[Called tool")||text.includes("STARLINK_STREAM_RAW_FIXTURE"))window.__printedLeaks.push(text);
+      };
+      window.__printedObserver=new MutationObserver(sample);
+      window.__printedObserver.observe(document,{childList:true,characterData:true,subtree:true});
+      window.__printedSampling=setInterval(sample,16);
+    };
+    await page.evaluate(installProbe);
+    await page.addInitScript(installProbe);
+    const collectLeaks=()=>page.evaluate(()=>{
+      window.__printedObserver.disconnect();clearInterval(window.__printedSampling);
+      return window.__printedLeaks;
+    });
+    upsert({type:"assistant",id:2,ts:0,text:prefix});
+    await row.getByText(/真实结果 A 已核实/).waitFor();
+    for(const width of [320,390,1280]) {
+      await page.setViewportSize({width,height:844});
+      // First width carries the actual split provider/relay updates. Later
+      // resizes exercise the same still-unconfirmed full snapshot.
+      if(width===320) {
+        let at=0;
+        for(const end of [1,7,12,18,raw.indexOf("FIXTURE")+3,raw.length]) {
+          delta(raw.slice(at,end));at=end;
+          await waitFrames();await page.waitForTimeout(250);
+        }
+      }
+      await waitFrames();
+      await page.waitForTimeout(750);
+      assert.ok(!(await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),"the full unconfirmed raw snapshot must not flash");
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+    }
+    assert.equal(items[1].text,full);
+    assert.deepEqual(await collectLeaks(),[],"no emitted DOM frame may expose the protocol before confirmation");
+    // While still running, reopen the actual view against the unannotated
+    // persisted source. The first frame must not flash the raw text either.
+    await page.reload({waitUntil:"commit"});
+    await row.getByText(/真实结果 A 已核实/).waitFor();
+    await waitFrames();await page.waitForTimeout(750);
+    assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+    const mark={version:1,suffixStartUtf16:prefix.length,sourceUtf16Len:full.length,
+      sourceSha256:crypto.createHash("sha256").update(full).digest("hex"),recoveryRequested:true};
+    upsert({...items[1],printedTool:mark});
+    await row.locator(".ht-printed-tool-toggle").waitFor();
+    await waitFrames();
+    assert.deepEqual(await collectLeaks(),[],"no frame on live reload through authoritative marker may expose the protocol");
+    await row.locator(".ht-printed-tool-toggle").click();
+    assert.equal(await row.locator("pre").textContent(),raw);
+    await row.locator(".ht-printed-tool-toggle").click();
+    assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+    // The exact previously received full raw source is persisted in the
+    // simulated host. A real Starlink reload must retrieve it with its marker.
+    const realTool={type:"tool",id:3,ts:0,kind:"read",title:"Lyra / read",toolCallId:"actual-read-b",
+      status:"completed",locations:[],content:[{type:"content",content:{type:"text",text:"STARLINK_REAL_RECEIPT"}}]};
+    upsert(realTool);
+    await page.locator(".ht-process-fold").click();
+    await page.locator('[data-item-id="3"]').waitFor();
+    assert.equal(await page.locator('[data-item-id="3"]').getAttribute("data-status"),"completed");
+    upsert({type:"assistant",id:4,ts:0,text:"实际读取完成。"});
+    upsert({type:"system",id:5,ts:0,level:"answer-boundary",text:""});
+    live.running=false;
+    upsert({type:"turn",id:6,ts:0,durationMs:2300,stopReason:"end_turn"});
+    emitProgress("acp:turn",{threadId:live.id,running:false});
+    await page.reload({waitUntil:"commit"});
+    await page.locator(".ht-turn-fold").first().waitFor();
+    if(!await row.isVisible())await page.locator(".ht-turn-fold").first().click();
+    await row.locator(".ht-printed-tool-toggle").waitFor();
+    assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+    await row.locator(".ht-printed-tool-toggle").click();
+    assert.equal(await row.locator("pre").textContent(),raw);
+    // In a new unverified/aborted turn the host never supplies the marker.
+    // On its actual turnaround, the original text is restored rather than
+    // staying hidden (including interrupted snapshots restored by reload).
+    for(const reason of ["cancelled","end_turn"]) {
+      live.running=true;
+      items.splice(1,items.length-1,{type:"assistant",id:2,ts:0,text:full});
+      await page.reload({waitUntil:"commit"});
+      await row.getByText(/真实结果 A 已核实/).waitFor();
+      await waitFrames();
+      assert.equal((await row.innerText()).includes("STARLINK_STREAM_RAW_FIXTURE"),false);
+      if(reason==="end_turn") upsert({type:"system",id:3,ts:0,level:"answer-boundary",text:""});
+      live.running=false;
+      upsert({type:"turn",id:4,ts:0,durationMs:2300,stopReason:reason});
+      emitProgress("acp:turn",{threadId:live.id,running:false,stopReason:reason});
+      await row.getByText(/STARLINK_STREAM_RAW_FIXTURE/).first().waitFor();
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+      await page.reload({waitUntil:"commit"});
+      await row.getByText(/STARLINK_STREAM_RAW_FIXTURE/).first().waitFor();
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+    }
+    // An overlong possible protocol and a closed root object followed by
+    // normal same-line text are not awaited until the entire turn stops.
+    // Keep the exact raw snapshot in the simulated host while applying real
+    // incremental relay events. This test uses multibyte text at the byte
+    // boundary, so counting UTF-16 code units would fail.
+    const startPayload='bash with {"command":"STARLINK_CAP_FIXTURE';
+    const available=8189-Buffer.byteLength("[Called tool "+startPayload);
+    const capPartial='[Called tool '+startPayload+'界'.repeat(Math.floor(available/3))+'x'.repeat(available%3);
+    const closed='[Called tool bash with '+JSON.stringify({command:'STARLINK_SUFFIX_FIXTURE } ] " \\ end'})+']';
+    for(const [initial,suffix,visible] of [
+      [capPartial,'xxxx','STARLINK_CAP_FIXTURE'],
+      [closed,' 普通后续结论','普通后续结论'],
+    ]) {
+      live.running=true;
+      items.splice(1,items.length-1,{type:"assistant",id:2,ts:0,text:prefix+initial});
+      await page.reload({waitUntil:"commit"});
+      await row.getByText(/真实结果 A 已核实/).waitFor();
+      await waitFrames();
+      assert.equal((await row.innerText()).includes(initial.includes('STARLINK_CAP_FIXTURE')?'STARLINK_CAP_FIXTURE':'STARLINK_SUFFIX_FIXTURE'),false);
+      assert.deepEqual(await collectLeaks(),[],"valid bounded in-flight source is hidden");
+      delta(suffix);
+      await row.getByText(new RegExp(visible)).first().waitFor({timeout:4000});
+      assert.equal(await row.locator(".ht-printed-tool-pending").count(),0);
+      assert.equal(await row.locator(".ht-printed-tool").count(),0);
+    }
+    // The bridge emits reasoning separately as Thought items, not as
+    // assistant snapshots. Replay a real stream shape matching the user's
+    // completed thought and mixed MCP/bash printed records.
+    const thoughtPrefix="I should inspect Vega task outputs.\n";
+    const thoughtRaw=[
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"list_targets"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"send_message"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"read_reply"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_tasks"}]',
+      '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_result"}]',
+      '[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]',
+      '[Called tool bash with {"command":"git status; printf STARLINK_THOUGHT_RAW","timeout":60}]',
+    ].join("\n")+"\n";
+    const thoughtOriginal=thoughtPrefix+thoughtRaw;
+    live.running=true;
+    items.splice(1,items.length-1,{type:"thought",id:2,ts:0,text:thoughtPrefix});
+    await page.setViewportSize({width:390,height:844});
+    await page.reload({waitUntil:"commit"});
+    const turn=page.locator(".html-turn").last();
+    const thoughtFold=turn.locator(".ht-process-fold");
+    await thoughtFold.waitFor();
+    const startThoughtProbe=()=>page.evaluate(()=>{
+      window.__thoughtLeaks=[];
+      const sample=()=>{
+        const current=[...document.querySelectorAll(".html-turn")].at(-1);
+        const visible=current?.innerText??"";
+        const titles=[...(current?.querySelectorAll(".ht-live-preview[title]")??[])]
+          .map(el=>el.getAttribute("title")??"");
+        if(visible.includes("[Called tool")||titles.some(title=>title.includes("[Called tool"))) {
+          window.__thoughtLeaks.push({visible:visible.slice(0,2000),titles});
+        }
+      };
+      window.__thoughtObserver=new MutationObserver(sample);
+      window.__thoughtObserver.observe(document,{childList:true,characterData:true,attributes:true,attributeFilter:["title"],subtree:true});
+      window.__thoughtSampler=setInterval(sample,16);
+    });
+    const stopThoughtProbe=()=>page.evaluate(()=>{
+      window.__thoughtObserver.disconnect();clearInterval(window.__thoughtSampler);
+      return window.__thoughtLeaks;
+    });
+    const thoughtNoLeak=async()=>{
+      await waitFrames();await page.waitForTimeout(250);
+      assert.ok(!(await turn.innerText()).includes("[Called tool"),"raw printed MCP/bash must not flash in reasoning");
+      for(const title of await turn.locator(".ht-live-preview").evaluateAll(els=>els.map(e=>e.getAttribute("title")))) {
+        assert.ok(!title?.includes("[Called tool"));
+      }
+    };
+    await startThoughtProbe();
+    let at=0;
+    for(const end of [1,7,12,18,thoughtRaw.indexOf("send_message")+5,thoughtRaw.length]) {
+      delta(thoughtRaw.slice(at,end));at=end;
+      await thoughtNoLeak();
+    }
+    await thoughtFold.click();
+    if(!await row.locator(".ht-thought-body").isVisible())await row.locator(".ht-thought-fold").click();
+    await row.getByText(/I should inspect Vega task outputs/).waitFor();
+    await thoughtNoLeak();
+    assert.deepEqual(await stopThoughtProbe(),[],"no painted thought preview, title or DOM mutation may reveal printed text");
+    await row.locator(".ht-printed-thought button").click();
+    assert.equal(await row.locator(".ht-printed-thought pre").textContent(),thoughtRaw);
+    await row.locator(".ht-printed-thought button").click();
+    await thoughtNoLeak();
+    upsert({type:"tool",id:3,ts:0,kind:"other",title:"Lyra / mcp",toolCallId:"actual-mcp",status:"completed",locations:[],
+      content:[{type:"content",content:{type:"text",text:"STARLINK_REAL_MCP_RECEIPT"}}]});
+    const actualMcp=page.locator('[data-item-id="3"]');
+    await actualMcp.waitFor(); assert.equal(await actualMcp.getAttribute("data-status"),"completed");
+    await actualMcp.locator(".ht-tool-line").click();
+    await actualMcp.getByText(/STARLINK_REAL_MCP_RECEIPT/).waitFor();
+    upsert({type:"assistant",id:4,ts:0,text:"已取得真实工具结果。"});
+    upsert({type:"system",id:5,ts:0,level:"answer-boundary",text:""});
+    live.running=false;
+    upsert({type:"turn",id:6,ts:0,durationMs:2300,stopReason:"end_turn"});
+    emitProgress("acp:turn",{threadId:live.id,running:false,stopReason:"end_turn"});
+    assert.equal(items[1].text,thoughtOriginal);
+    for(const width of [390,1280]) {
+      await page.setViewportSize({width,height:844});
+      await page.reload({waitUntil:"commit"});
+      const turnFold=turn.locator(".ht-turn-fold");
+      await turnFold.waitFor();
+      if(await turnFold.getAttribute("aria-expanded")==="false")await turnFold.click();
+      if(await thoughtFold.getAttribute("aria-expanded")==="false")await thoughtFold.click();
+      if(await row.locator(".ht-thought-fold").getAttribute("aria-expanded")==="false")await row.locator(".ht-thought-fold").click();
+      await row.getByText(/I should inspect Vega task outputs/).waitFor();
+      assert.ok(!(await row.innerText()).includes("[Called tool"),"completed thought replay folds without a new host marker");
+      await row.locator(".ht-printed-thought button").click();
+      assert.equal(await row.locator(".ht-printed-thought pre").textContent(),thoughtRaw);
+      await row.locator(".ht-printed-thought button").click();
+    }
+    assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
+    console.log("PASS real Starlink relay split stream + running reload with no exposed frame, exact raw retained, marked reload folds and unverified/cancelled history restores");
+  } else if (process.argv.includes("--resume-only")) {
     page.setDefaultTimeout(12000);
     await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });
     await page.locator(".mobile-bar").waitFor();

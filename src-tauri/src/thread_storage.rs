@@ -493,6 +493,7 @@ mod tests {
         let mut thread = Thread::new("project".into(), AgentKind::Lyra, None, None, None, false);
         thread.items = (0..count)
             .map(|id| Item::Assistant {
+                printed_tool: None,
                 id: id as u64,
                 ts: 1,
                 text: format!("answer {id}"),
@@ -539,6 +540,7 @@ mod tests {
         let object = path.with_extension("parts").join(&first.chunks[0]);
         let modified = fs::metadata(&object).unwrap().modified().unwrap();
         thread.items.push(Item::Assistant {
+            printed_tool: None,
             id: 130,
             ts: 2,
             text: "tail".into(),
@@ -549,6 +551,7 @@ mod tests {
         assert_ne!(first.chunks[2], second.chunks[2]);
         assert_eq!(fs::metadata(&object).unwrap().modified().unwrap(), modified);
         thread.items[70] = Item::Assistant {
+            printed_tool: None,
             id: 70,
             ts: 3,
             text: "updated old tool/message".into(),

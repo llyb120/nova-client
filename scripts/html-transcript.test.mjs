@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -146,6 +147,25 @@ function loadItems(ids){
   }});return promise;
 }
 window.test={
+  // Presentation fixture mirrors the actual same-ID assistant upsert and
+  // serialized thread reload. It never connects to real IPC or a provider.
+  printedTool(items, running=false) {
+    const g={user:{type:'user',id:910,ts:0,text:'继续核实尚未完成的本地任务。'},body:items,
+      ...(running?{}:{turn:{type:'turn',id:919,ts:0,durationMs:1100,stopReason:'end_turn'}})};
+    replace([g],'printed-tool');
+    if(running)setSession(s=>({...s,running:true}));
+  },
+  printedUpsert(item) {
+    setSession(s=>({...s,groups:s.groups.map(g=>({...g,
+      body:g.body.map(old=>old.id===item.id?item:old)}))}));
+  },
+  printedAppend(item) {
+    setSession(s=>({...s,groups:s.groups.map(g=>({...g,body:[...g.body,item]}))}));
+  },
+  printedFinish(reason='end_turn') {
+    setSession(s=>({...s,running:false,groups:s.groups.map(g=>({...g,
+      turn:{type:'turn',id:919,ts:0,durationMs:1100,stopReason:reason}}))}));
+  },
   load(count){replace(Array.from({length:count},(_,i)=>group(i)));},
   position(){return {top:handle.scrollTop(),max:handle.maxScrollTop()};},
   scrollTop(){return handle.scrollTop();},
@@ -578,6 +598,469 @@ async function run(browser, port, report, browserPath) {
     if (selectedChecks.some(prefix => prefix.startsWith('scroll-hotpath'))) {
       await check('scroll-hotpath', () => scrollHotpath({ page, context, output, report, check, settle }));
     }
+    await check('printed-tool-presentation', async () => {
+      const prefix = '实际 A 已核实为 11。😀\n接下来还需要通过终端读取 B：\n';
+      const raw = '[Called tool bash with {"command":"cat b.txt && printf SAFE_FIXTURE_ONLY","timeout":12}]\n';
+      const text = prefix + raw;
+      const mark = {
+        version: 1, suffixStartUtf16: prefix.length, sourceUtf16Len: text.length,
+        sourceSha256: createHash('sha256').update(text).digest('hex'), recoveryRequested: true,
+      };
+      const base = {type:'assistant',id:911,ts:0,text};
+      const marked = {...base,printedTool:mark};
+      const original = JSON.stringify(marked);
+      for (const width of [390,1280]) {
+        await page.setViewportSize({width,height:800});
+        // The bridge already emitted the original cumulative text before its
+        // stop→Recovery annotation. It must not flash the printed arguments.
+        const partial = {...base,text:text.slice(0,-3)};
+        await page.evaluate(item => window.test.printedTool([item],true), partial);
+        await waitText('实际 A 已核实为 11');
+        await settle();
+        // Wait through the renderer's real stream reveal/prebuffer.
+        await page.waitForTimeout(750);
+        assert.equal((await page.locator('[data-item-id="911"]').innerText()).includes('SAFE_FIXTURE_ONLY'),false,'unconfirmed active tail must not flash raw protocol');
+        assert.equal(await page.locator('.ht-printed-tool').count(),0,'unconfirmed stream is not verified');
+        await page.evaluate(item => window.test.printedUpsert(item), base);
+        await settle();
+        await page.waitForTimeout(750);
+        assert.equal((await page.locator('[data-item-id="911"]').innerText()).includes('SAFE_FIXTURE_ONLY'),false,'completed raw snapshot must wait for the authoritative marker');
+        assert.equal(await page.locator('.ht-printed-tool').count(),0,'pending text is not a tool');
+        await page.evaluate(item => window.test.printedUpsert(item), marked);
+        await waitText('实际 A 已核实为 11');
+        await settle();
+        const row=page.locator('[data-item-id="911"]');
+        const card=row.locator('.ht-printed-tool');
+        assert.equal(await card.count(),1,'only a host-authenticated completed record folds');
+        assert.equal(await row.count(),1,'same assistant row, no extra message');
+        assert.equal((await row.innerText()).includes('SAFE_FIXTURE_ONLY'),false,'raw protocol stays folded by default');
+        assert.match(await card.innerText(), /未执行/);
+        const toggle=card.getByRole('button');
+        assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+        await screenshot('printed-tool-'+width+'-folded');
+        await toggle.click();
+        assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+        assert.equal(await card.locator('pre').textContent(),raw,'expand retains exact original suffix including whitespace');
+        await screenshot('printed-tool-'+width+'-expanded');
+        assert.ok(await row.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'mobile/desktop record must not overflow');
+        await toggle.click();
+        assert.equal((await row.innerText()).includes('SAFE_FIXTURE_ONLY'),false);
+
+        // Persisted metadata roundtrips as part of the same assistant row.
+        await page.evaluate(item => window.test.printedTool([JSON.parse(item)]),original);
+        await waitText('实际 A 已核实为 11');
+        await settle();
+        assert.equal(await page.locator('.ht-printed-tool').count(),1,'reload retains typed metadata');
+        assert.equal((await page.locator('[data-item-id="911"]').innerText()).includes('SAFE_FIXTURE_ONLY'),false);
+        await page.evaluate(() => window.test.search(911,'SAFE_FIXTURE_ONLY'));
+        await waitText('SAFE_FIXTURE_ONLY');
+        assert.equal(await page.locator('[data-item-id="911"] .ht-printed-tool-toggle').getAttribute('aria-expanded'),'true');
+
+        // A genuine tool card remains an independent actual tool display.
+        const tool = {type:'tool',id:912,ts:0,kind:'execute',title:'Lyra / bash',toolCallId:'real-fixture-tool',
+          status:'completed',locations:[],content:[{type:'content',content:{type:'text',text:'ACTUAL_TOOL_RESULT_FIXTURE'}}]};
+        await page.evaluate(({item,tool})=>{window.test.printedTool([item,tool],true);}, {item:marked,tool});
+        await waitText('实际 A 已核实为 11');
+        const actual = page.locator('[data-item-id="912"]');
+        await page.locator('.ht-process-fold').click();
+        await actual.waitFor();
+        assert.equal(await actual.getAttribute('data-status'),'completed');
+        await actual.locator('.ht-tool-line').click();
+        await waitText('ACTUAL_TOOL_RESULT_FIXTURE');
+        assert.equal(await page.locator('.ht-printed-tool').count(),1);
+
+        // Deferred history does not fold an empty or incomplete view. The
+        // real full item arriving for the same ID restores its annotation.
+        await page.evaluate(item=>window.test.printedTool([item]), {...marked,text:'',deferred:true});
+        await page.locator('[data-history-loading]').waitFor();
+        assert.equal(await page.locator('.ht-printed-tool').count(),0);
+        await page.evaluate(item=>{window.test.printedUpsert(item);window.test.noopLoads();}, marked);
+        await waitText('实际 A 已核实为 11');
+        assert.equal(await page.locator('.ht-printed-tool').count(),1);
+
+        // No raw suppression or fabricated tool card on absent/stale/unknown
+        // metadata. Real examples, quotes and later text remain untouched.
+        for (const invalid of [
+          base,
+          {...marked,printedTool:{...mark,sourceSha256:'0'.repeat(64)}},
+          {...marked,text:text+'后续真实文字'},
+          {...marked,printedTool:{...mark,version:99}},
+          {...base,text:'~~~text\n'+raw+'~~~'},
+          {...base,text:'> '+raw},
+        ]) {
+          await page.evaluate(item=>window.test.printedTool([item]),invalid);
+          await waitText('SAFE_FIXTURE_ONLY');
+          assert.equal(await page.locator('.ht-printed-tool').count(),0);
+          assert.equal(await page.locator('[data-item-id="911"]').count(),1);
+        }
+      }
+      await page.setViewportSize({width:1280,height:800});
+    });
+    await check('printed-tool-stream-lifecycle', async () => {
+      const prefix='已记录 A。😀\n接下来还需要读取 B：\n';
+      const raw='[Called tool bash with {"command":"cat STREAM_RAW_FIXTURE","timeout":12}]\n';
+      const make = text => ({type:'assistant',id:911,ts:0,text});
+      const row = page.locator('[data-item-id="911"]');
+      const assertHidden = async () => {
+        await settle();
+        await page.waitForTimeout(250);
+        assert.equal((await row.innerText()).includes('STREAM_RAW_FIXTURE'),false);
+        assert.equal((await row.innerText()).includes('[Called tool'),false);
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+      };
+      // Chunk boundary can occur inside the sentinel, tool name or command.
+      // Reasoning and usage can arrive during the same response.
+      await page.evaluate(item=>window.test.printedTool([item],true),make(prefix));
+      await waitText('已记录 A');
+      for(const end of [1,7,12,17,24,raw.indexOf('FIXTURE')+3,raw.length]) {
+        await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+raw.slice(0,end)));
+        await assertHidden();
+      }
+      await page.evaluate(()=>window.test.printedAppend({type:'thought',id:912,ts:0,text:'同一响应中的晚到思考'}));
+      await assertHidden();
+      const full=prefix+raw;
+      // A fresh live snapshot (e.g. reopen while generation is in flight)
+      // still protects only the transient tail, even with no host marker yet.
+      await page.evaluate(item=>window.test.printedTool([item],true),make(full));
+      await assertHidden();
+      const marker={version:1,suffixStartUtf16:prefix.length,sourceUtf16Len:full.length,
+        sourceSha256:createHash('sha256').update(full).digest('hex'),recoveryRequested:true};
+      await page.evaluate(item=>window.test.printedUpsert(item),{...make(full),printedTool:marker});
+      await row.locator('.ht-printed-tool-toggle').waitFor();
+      await row.locator('.ht-printed-tool-toggle').click();
+      assert.equal(await row.locator('.ht-printed-tool-raw').textContent(),raw);
+      await row.locator('.ht-printed-tool-toggle').click();
+      assert.equal((await row.innerText()).includes('STREAM_RAW_FIXTURE'),false);
+      // Legitimate examples/quotes, invalid tool names, and normal text that
+      // continues after a suspect line must be readable during the stream.
+      for(const ordinary of [
+        '展示代码示例：\n~~~text\n'+raw+'~~~',
+        '引用原文：\n> '+raw,
+        '这里是普通文字，内联 '+raw,
+        prefix+raw+'这是后来继续生成的普通句子。',
+        prefix+'[Called tool unknown with {"path":"STREAM_RAW_FIXTURE"}]',
+        prefix+'[Called to another person] STREAM_RAW_FIXTURE',
+        prefix+'[Called tool bash is merely a label] STREAM_RAW_FIXTURE',
+      ]) {
+        await page.evaluate(item=>window.test.printedTool([item],true),make(ordinary));
+        await row.getByText(/STREAM_RAW_FIXTURE/).first().waitFor();
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+      }
+      // A matching-looking unverified line is not discarded. A genuine
+      // answer boundary, genuine tool, or interrupted final turn releases it.
+      for(const end of ['boundary','actual tool','cancelled','error','end_turn']) {
+        await page.evaluate(item=>window.test.printedTool([item],true),make(full));
+        await assertHidden();
+        if (end==='boundary') {
+          await page.evaluate(()=>window.test.printedAppend({type:'system',id:912,ts:0,level:'answer-boundary',text:''}));
+        } else if(end==='actual tool') {
+          await page.evaluate(()=>window.test.printedAppend({type:'tool',id:912,ts:0,kind:'read',title:'实际读文件',
+            toolCallId:'real-fixture-tool',status:'completed',locations:[],content:[]}));
+        } else {
+          await page.evaluate(reason=>window.test.printedFinish(reason),end);
+        }
+        await row.getByText(/STREAM_RAW_FIXTURE/).first().waitFor();
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+      }
+      const malformed=prefix+'[Called tool bash with {"command":"STREAM_RAW_FIXTURE"';
+      await page.evaluate(item=>window.test.printedTool([item],true),make(malformed));
+      await assertHidden();
+      await page.evaluate(()=>window.test.printedFinish('error'));
+      await row.getByText(/STREAM_RAW_FIXTURE/).first().waitFor();
+      assert.equal(await row.locator('.ht-printed-tool').count(),0);
+    });
+    await check('printed-tool-stream-lifecycle-bounded-cap', async () => {
+      const prefix='已记录 A。😀\n接下来还需要核实 B：\n';
+      const sentinel='[Called tool ';
+      const make=text=>({type:'assistant',id:911,ts:0,text});
+      const row=page.locator('[data-item-id="911"]');
+      // Actual marker guard measures the complete record's UTF-8 bytes,
+      // including the sentinel and closing bracket (not UTF-16).
+      const makePayload=(bytes,char,complete)=>{
+        const before='bash with {"command":"CAP_BOUNDARY_FIXTURE';
+        const after=complete?'"}':'';
+        const available=bytes-Buffer.byteLength(sentinel+before+after+(complete?']':''));
+        const units=Math.floor(available/Buffer.byteLength(char));
+        return before+char.repeat(units)+'x'.repeat(available-units*Buffer.byteLength(char))+after;
+      };
+      const hidden=async()=>{
+        await row.getByText(/已记录 A/).waitFor();
+        await settle();await page.waitForTimeout(250);
+        assert.equal((await row.innerText()).includes('CAP_BOUNDARY_FIXTURE'),false,"valid/bounded prefix must stay held");
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+      };
+      for(const char of ['x','界','😀']) {
+        const payload=makePayload(8192,char,true);
+        assert.equal(Buffer.byteLength(sentinel+payload+']'),8192);
+        const raw=sentinel+payload+']\n';
+        const text=prefix+raw;
+        await page.evaluate(item=>window.test.printedTool([item],true),make(text));
+        await hidden();
+        const marker={version:1,suffixStartUtf16:prefix.length,sourceUtf16Len:text.length,
+          sourceSha256:createHash('sha256').update(text).digest('hex'),recoveryRequested:true};
+        await page.evaluate(item=>window.test.printedUpsert(item),{...make(text),printedTool:marker});
+        await row.locator('.ht-printed-tool-toggle').click();
+        assert.equal(await row.locator('pre').textContent(),raw);
+        const partial=makePayload(8189,char,false);
+        assert.equal(Buffer.byteLength(sentinel+partial),8189);
+        await page.evaluate(item=>window.test.printedTool([item],true),make(prefix+sentinel+partial));
+        await hidden();
+        // Actual appended character crosses the hard payload boundary without
+        // waiting for provider stop. Original source must now be readable.
+        await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+sentinel+partial+'xxxx'));
+        await row.getByText(/CAP_BOUNDARY_FIXTURE/).first().waitFor({timeout:4000});
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+        assert.equal(await row.locator('.ht-printed-tool-pending').count(),0);
+        const tooLarge=makePayload(8193,char,true);
+        assert.equal(Buffer.byteLength(sentinel+tooLarge+']'),8193);
+        await page.evaluate(item=>window.test.printedTool([item],true),make(prefix+sentinel+tooLarge+']'));
+        await row.getByText(/CAP_BOUNDARY_FIXTURE/).first().waitFor({timeout:4000});
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+      }
+      // Trailing whitespace belongs to an unfinished physical line. It is
+      // not discounted until the complete outer ] exists.
+      const partial=makePayload(8189,'x',false);
+      await page.evaluate(item=>window.test.printedTool([item],true),make(prefix+sentinel+partial+'    '));
+      await row.getByText(/CAP_BOUNDARY_FIXTURE/).first().waitFor({timeout:4000});
+      assert.equal(await row.locator('.ht-printed-tool-pending').count(),0);
+    });
+    await check('printed-tool-stream-lifecycle-closed-suffix', async () => {
+      const prefix='已记录 A。😀\n接下来还需要核实 B：\n';
+      const make=text=>({type:'assistant',id:911,ts:0,text});
+      const row=page.locator('[data-item-id="911"]');
+      const json=JSON.stringify({command:'CAP_SUFFIX_FIXTURE quoted } ] [ { " and \\ escaped'});
+      const object='[Called tool bash with '+json;
+      const valid=object+']';
+      // Literal brackets, braces and escaped quotes inside JSON strings
+      // must not be confused with the end of the printed protocol.
+      for(const text of [object.slice(0,object.indexOf('} ]')+4),object,valid]) {
+        await page.evaluate(item=>window.test.printedTool([item],true),make(prefix+text));
+        await row.getByText(/已记录 A/).waitFor();
+        await settle();await page.waitForTimeout(250);
+        assert.equal((await row.innerText()).includes('CAP_SUFFIX_FIXTURE'),false);
+        await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+text+'\n'));
+        if(text===valid) {
+          // Blank lines after a full record do not invalidate the host shape.
+          await settle();
+          assert.equal((await row.innerText()).includes('CAP_SUFFIX_FIXTURE'),false);
+        }
+      }
+      for(const suffixBase of [object,valid]) {
+        await page.evaluate(item=>window.test.printedTool([item],true),make(prefix+suffixBase));
+        await row.getByText(/已记录 A/).waitFor();
+        await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+suffixBase+' 后续普通文字'));
+        await row.getByText(/后续普通文字/).first().waitFor({timeout:4000});
+        assert.equal(await row.locator('.ht-printed-tool-pending').count(),0);
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+      }
+      // A definite malformed closed object or an incomplete record ending
+      // its physical line cannot acquire a host marker. Show the raw text.
+      for(const raw of [
+        '[Called tool bash with {"command":"CAP_SUFFIX_FIXTURE",}]',
+        '[Called tool bash with {"command":"CAP_SUFFIX_FIXTURE"\n',
+        '[Called tool bash with {"command":"CAP_SUFFIX_FIXTURE"}\n',
+      ]) {
+        await page.evaluate(item=>window.test.printedTool([item],true),make(prefix+raw));
+        await row.getByText(/CAP_SUFFIX_FIXTURE/).first().waitFor({timeout:4000});
+        assert.equal(await row.locator('.ht-printed-tool').count(),0);
+      }
+    });
+    await check('printed-tool-stream-lifecycle-thought-live', async () => {
+      const make=text=>({type:'thought',id:911,ts:0,text});
+      const prefix='I need to inspect Vega tasks and their outputs.\n';
+      const records=[
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"list_targets"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"send_message"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"read_reply"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_tasks"}]',
+        '[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_result"}]',
+        '[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]',
+        '[Called tool bash with {"command":"git status; printf THOUGHT_RAW_FIXTURE","timeout":60}]',
+      ];
+      const raw=records.join('\n')+'\n';
+      for(const width of [390,1280]) {
+        await page.setViewportSize({width,height:800});
+        await page.evaluate(item=>window.test.printedTool([item],true),make(prefix));
+        const turn=page.locator('.html-turn').last();
+        const fold=turn.locator('.ht-process-fold');
+        await fold.waitFor();
+        const noLeaks=async()=>{
+          await settle();await page.waitForTimeout(250);
+          assert.equal((await turn.innerText()).includes('[Called tool'),false,'printed protocol must not leak in live thought preview or expanded thought');
+          for(const title of await turn.locator('.ht-live-preview').evaluateAll(els=>els.map(e=>e.getAttribute('title')))) {
+            assert.ok(!title?.includes('[Called tool'),'hover preview must not leak raw arguments');
+          }
+        };
+        // Split inside the first actual provider sentinel while the normal
+        // thought is visible in the compact live preview.
+        for(const end of [1,5,12,19,30,raw.indexOf('send_message')+5,raw.length]) {
+          await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+raw.slice(0,end)));
+          await noLeaks();
+        }
+        await fold.click();
+        const thought=turn.locator('[data-item-id="911"]');
+        await thought.waitFor();
+        if(!await thought.locator('.ht-thought-body').isVisible())await thought.locator('.ht-thought-fold').click();
+        await thought.getByText(/I need to inspect Vega tasks/).waitFor();
+        await noLeaks();
+        const card=thought.locator('.ht-printed-thought');
+        await card.waitFor();
+        assert.equal(await card.count(),1,'all complete printed lines share one quiet disclosure');
+        assert.match(await card.innerText(),/非执行记录/);
+        await card.getByRole('button').click();
+        assert.equal(await card.locator('pre').textContent(),raw);
+        await card.getByRole('button').click();
+        await noLeaks();
+        const after='The actual evidence must come from formal tool results.';
+        await page.evaluate(item=>window.test.printedUpsert(item),make(prefix+raw+after));
+        await thought.getByText(/The actual evidence/).waitFor();
+        await noLeaks();
+        // A structured MCP result remains a distinct real tool card.
+        await page.evaluate(()=>window.test.printedAppend({type:'tool',id:912,ts:0,kind:'other',title:'Lyra / mcp',
+          toolCallId:'actual-mcp',status:'completed',locations:[],
+          content:[{type:'content',content:{type:'text',text:'ACTUAL_MCP_RESULT_FIXTURE'}}]}));
+        const actual=turn.locator('[data-item-id="912"]');
+        await actual.waitFor();
+        assert.equal(await actual.getAttribute('data-status'),'completed');
+        await actual.locator('.ht-tool-line').click();
+        await actual.getByText(/ACTUAL_MCP_RESULT_FIXTURE/).waitFor();
+        assert.equal(await card.count(),1);
+      }
+      await page.setViewportSize({width:1280,height:800});
+    });
+    await check('printed-tool-stream-lifecycle-thought-history', async () => {
+      const make=text=>({type:'thought',id:911,ts:0,text});
+      const thoughtPrefix='I should check the current task outputs.\n';
+      const raw='[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]\n'
+        +'[Called tool bash with {"command":"git status; printf THOUGHT_HISTORY_RAW","timeout":60}]\n';
+      const suffix='Normal reasoning remains visible.';
+      const original=thoughtPrefix+raw+suffix;
+      const openThought=async()=>{
+        const turn=page.locator('.html-turn').last();
+        const turnFold=turn.locator('.ht-turn-fold');
+        if(await turnFold.isVisible()&&await turnFold.getAttribute('aria-expanded')==='false')await turnFold.click();
+        const fold=turn.locator('.ht-process-fold');
+        if(await fold.getAttribute('aria-expanded')==='false')await fold.click();
+        const row=turn.locator('[data-item-id="911"]');
+        if(await row.locator('.ht-thought-fold').getAttribute('aria-expanded')==='false')await row.locator('.ht-thought-fold').click();
+        return row;
+      };
+      // Exact older persisted Thought has no optional host marker, yet its
+      // completed process UI remains human readable on a fresh replay.
+      await page.evaluate(item=>window.test.printedTool([JSON.parse(JSON.stringify(item))]),make(original));
+      let row=await openThought();
+      await row.getByText(/Normal reasoning remains visible/).waitFor();
+      assert.equal((await row.innerText()).includes('[Called tool'),false,'historical completed thought must not show the printed record by default');
+      let card=row.locator('.ht-printed-thought');
+      await card.getByRole('button').click();
+      assert.equal(await card.locator('pre').textContent(),raw);
+      await card.getByRole('button').click();
+      await page.evaluate(()=>window.test.search(911,'THOUGHT_HISTORY_RAW'));
+      await card.locator('pre').getByText(/THOUGHT_HISTORY_RAW/).waitFor();
+      assert.equal(await card.getByRole('button').getAttribute('aria-expanded'),'true');
+      // Intentionally quoted examples, code fences, inline and malformed
+      // text are not presented as execution and not hidden by the projection.
+      for(const ordinary of [
+        'Here is an example of the protocol:\n'+raw,
+        'Quoted source follows:\n> '+raw.replaceAll('\n','\n> '),
+        'Example:\n~~~text\n'+raw+'~~~',
+        'In the raw log the text is '+raw.trim().replaceAll('\n',' ; '),
+        'Reference text:\n[Called tool bash with {"command":"THOUGHT_HISTORY_RAW",}]',
+      ]) {
+        await page.evaluate(item=>window.test.printedTool([item]),make(ordinary));
+        row=await openThought();
+        await row.getByText(/THOUGHT_HISTORY_RAW/).first().waitFor();
+        assert.equal(await row.locator('.ht-printed-thought').count(),0);
+      }
+      // Live partial prefix bounded and cancelled without becoming a valid
+      // record: it is ordinary raw text on completed history, never discarded.
+      const partial='I need to check something.\n[Called tool mcp with {"op":"call","tool":"THOUGHT_HISTORY_RAW"';
+      await page.evaluate(item=>window.test.printedTool([item],true),make(partial));
+      row=await openThought();
+      assert.equal((await row.innerText()).includes('THOUGHT_HISTORY_RAW'),false);
+      await page.evaluate(()=>window.test.printedFinish('cancelled'));
+      row=await openThought();
+      await row.getByText(/THOUGHT_HISTORY_RAW/).first().waitFor();
+      assert.equal(await row.locator('.ht-printed-thought').count(),0);
+    });
+    await check('printed-tool-stream-lifecycle-thought-literal-leads', async () => {
+      const make=text=>({type:'thought',id:911,ts:0,text});
+      const raw='[Called tool mcp with {"op":"call","server":"vega","tool":"LITERAL_MCP_RECORD","arguments":{}}]\n'
+        +'[Called tool bash with {"command":"printf LITERAL_BASH_RECORD","timeout":60}]\n';
+      const openThought=async()=>{
+        const turn=page.locator('.html-turn').last();
+        const turnFold=turn.locator('.ht-turn-fold');
+        if(await turnFold.isVisible()&&await turnFold.getAttribute('aria-expanded')==='false')await turnFold.click();
+        const fold=turn.locator('.ht-process-fold');
+        if(await fold.getAttribute('aria-expanded')==='false')await fold.click();
+        const row=turn.locator('[data-item-id="911"]');
+        if(await row.locator('.ht-thought-fold').getAttribute('aria-expanded')==='false')await row.locator('.ht-thought-fold').click();
+        return row;
+      };
+      const visibleLiteral=async(row,label)=>{
+        await settle();
+        // Valid JSON matters: malformed records already fail the structural
+        // predicate and cannot prove correct handling of an explicit quote.
+        await row.getByText(/LITERAL_MCP_RECORD/).first().waitFor({timeout:4000});
+        await row.getByText(/LITERAL_BASH_RECORD/).first().waitFor({timeout:4000});
+        const shown=await row.innerText();
+        assert.ok(shown.includes(label),'explicit literal lead remains visible');
+        assert.ok(shown.includes('[Called tool mcp')&&shown.includes('[Called tool bash'),'valid quoted protocol wording stays visible');
+        assert.equal(await row.locator('.ht-printed-thought').count(),0,'explicit quoted examples are ordinary text');
+      };
+      for(const label of ['原文：','例如：','比如：','参考原文：','Reference text:','For instance:']) {
+        const source=label+'\n'+raw;
+        await page.evaluate(item=>window.test.printedTool([item],true),make(label+'\n'));
+        let row=await openThought();
+        await page.evaluate(item=>window.test.printedUpsert(item),make(label+'\n'+raw.slice(0,18)));
+        await settle();
+        await page.evaluate(item=>window.test.printedUpsert(item),make(source));
+        await visibleLiteral(row,label);
+        await page.evaluate(()=>window.test.printedFinish('end_turn'));
+        row=await openThought();await visibleLiteral(row,label);
+        await page.evaluate(item=>window.test.printedTool([item]),make(source));
+        row=await openThought();await visibleLiteral(row,label);
+      }
+      // These ordinary prospective sentences have the same words, but they
+      // are not explicit standalone literal labels. Do not exempt them from
+      // the exact mixed printed-record disclosure.
+      for(const label of ['我还需要查原文来核实实际结果：','I should look up the reference text first:']) {
+        await page.evaluate(item=>window.test.printedTool([item],true),make(label+'\n'+raw));
+        let row=await openThought();
+        await row.locator('.ht-printed-thought').waitFor();
+        assert.ok((await row.innerText()).includes(label));
+        assert.equal((await row.innerText()).includes('LITERAL_MCP_RECORD'),false);
+        assert.equal((await row.innerText()).includes('LITERAL_BASH_RECORD'),false);
+        await row.locator('.ht-printed-thought button').click();
+        assert.equal(await row.locator('.ht-printed-thought pre').textContent(),raw);
+        await row.locator('.ht-printed-thought button').click();
+        await page.evaluate(()=>window.test.printedFinish('end_turn'));
+        row=await openThought();
+        await row.locator('.ht-printed-thought').waitFor();
+        assert.equal((await row.innerText()).includes('LITERAL_MCP_RECORD'),false);
+      }
+    });
+    await check('printed-tool-legacy-compat', async () => {
+      // Run this explicit compatibility check with --revision pointing at
+      // the previous UI. The old renderer ignores the unknown field, keeps
+      // its original single assistant and displays the complete raw source.
+      const prefix='旧客户端原文\n接下来读取 B：\n';
+      const raw='[Called tool read with {"path":"LEGACY_COMPAT_RAW"}]\n';
+      const text=prefix+raw;
+      const item={type:'assistant',id:911,ts:0,text,printedTool:{version:1,suffixStartUtf16:prefix.length,
+        sourceUtf16Len:text.length,sourceSha256:createHash('sha256').update(text).digest('hex'),recoveryRequested:true}};
+      if (!revision) return; // This scenario tests the explicit old archive only.
+      for (const width of [390,1280]) {
+        await page.setViewportSize({width,height:800});
+        await page.evaluate(item=>window.test.printedTool([item]),item);
+        await waitText('LEGACY_COMPAT_RAW');
+        assert.equal(await page.locator('[data-item-id="911"]').count(),1);
+        assert.equal(await page.locator('.ht-printed-tool').count(),0);
+        assert.ok((await page.locator('[data-item-id="911"]').innerText()).includes('LEGACY_COMPAT_RAW'));
+        await screenshot('printed-tool-legacy-'+width);
+      }
+      await page.setViewportSize({width:1280,height:800});
+    });
     await check('streaming-tool-preview', async () => {
       // The first trim starts between the two halves of this emoji.
       const text = 'a'.repeat(511) + '😀' + 'b'.repeat(1023);

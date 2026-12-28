@@ -8,6 +8,7 @@ import { TranscriptHeights } from "../transcriptHeights";
 import type { PermissionRequest } from "../types";
 import type { Group } from "./TurnGroup";
 import { HtmlTurn } from "./HtmlTurn";
+import { printedToolProjection, thoughtPrintedProjection } from "../printedToolPresentation";
 import type { MarkdownRevealDetail } from "./LongMarkdown";
 import "./HtmlTranscript.css";
 
@@ -622,6 +623,12 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       }
       const item = group.body.find(it => it.id === itemId);
       if (item?.type === "tool" || item?.type === "thought") toggleExpanded(`${item.type}-${itemId}`, true, props.threadId);
+      if (item?.type === "assistant" && printedToolProjection(item)?.raw.toLowerCase().includes(q)) {
+        toggleExpanded(`printed-tool-${itemId}`, true, props.threadId);
+      }
+      if (item?.type === "thought" && thoughtPrintedProjection(item)?.raw.toLowerCase().includes(q)) {
+        toggleExpanded(`printed-thought-${itemId}`, true, props.threadId);
+      }
     }
     markedElement = null;
     scrollToGroup(index);

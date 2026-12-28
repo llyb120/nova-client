@@ -457,6 +457,51 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Optional host-only display metadata. This is never a tool result or a
+/// canonical model message. Keep the immutable original assistant text.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintedToolPresentation {
+    pub version: u8,
+    pub suffix_start_utf16: usize,
+    pub source_utf16_len: usize,
+    pub source_sha256: String,
+    pub recovery_requested: bool,
+}
+
+impl PrintedToolPresentation {
+    /// Called only by a typed runtime recovery event, not by a prose scan in
+    /// the UI. The complete streamed source must match that event exactly.
+    pub(crate) fn verified_suffix(text: &str, recovery_requested: bool) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let end = text.trim_end().len();
+        let start = text.get(..end)?.rfind('\n')? + 1;
+        let record = text.get(start..end)?;
+        if record.len() > 8192 || !record.starts_with("[Called tool ") ||
+            !record.ends_with(']') || record.contains(['\r', '\n'])
+        { return None; }
+        Some(Self {
+            version: 1,
+            suffix_start_utf16: text[..start].encode_utf16().count(),
+            source_utf16_len: text.encode_utf16().count(),
+            source_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            recovery_requested,
+        })
+    }
+
+    pub(crate) fn matches_source(&self, text: &str) -> bool {
+        Self::verified_suffix(text, self.recovery_requested).as_ref() == Some(self)
+    }
+}
+
+fn deserialize_printed_tool<'de, D: serde::Deserializer<'de>>(d: D)
+    -> Result<Option<PrintedToolPresentation>, D::Error>
+{
+    Ok(Option::<Value>::deserialize(d)?.and_then(|value| {
+        serde_json::from_value::<PrintedToolPresentation>(value).ok().filter(|m| m.version == 1)
+    }))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(
     tag = "type",
@@ -475,6 +520,8 @@ pub enum Item {
         id: u64,
         text: String,
         ts: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_printed_tool")]
+        printed_tool: Option<PrintedToolPresentation>,
     },
     Thought {
         id: u64,
@@ -1276,8 +1323,8 @@ fn search_snippet_skips_thoughts_and_tools() {
     thread.title = "Deploy Plan".into();
     thread.push_user("帮我看看 nginx 配置".into(), Vec::new());
     thread.items.push(Item::Thought { id: 90, text: "secret-thought".into(), ts: 0 });
-    thread.items.push(Item::Assistant { id: 91, text: "中间结论：端口是 8080".into(), ts: 0 });
-    thread.items.push(Item::Assistant { id: 92, text: "最终结论：nginx 已重启".into(), ts: 0 });
+    thread.items.push(Item::Assistant { printed_tool: None, id: 91, text: "中间结论：端口是 8080".into(), ts: 0 });
+    thread.items.push(Item::Assistant { printed_tool: None, id: 92, text: "最终结论：nginx 已重启".into(), ts: 0 });
     let snippets = |q: &str| search_thread(&thread, q, 5).map(|r| (r.title_hit, r.total, r.hits.into_iter().map(|h| (h.item_id, h.snippet)).collect::<Vec<_>>()));
     assert_eq!(snippets("deploy"), Some((true, 0, vec![])));
     let user_id = thread.items[0].id();
@@ -3310,6 +3357,7 @@ mod tests {
                 },
             });
             items.push(Item::Assistant {
+                printed_tool: None,
                 id: index * 4 + 2,
                 text: format!("结论 {index}"),
                 ts: now_ms(),
@@ -3412,6 +3460,7 @@ mod tests {
         );
         thread.push_user("先定位问题".into(), Vec::new());
         thread.items.push(Item::Assistant {
+            printed_tool: None,
             id: thread.next_item_id(),
             text: "问题位于会话恢复逻辑。".into(),
             ts: now_ms(),
@@ -3560,7 +3609,7 @@ fn native_100k_append_captures_only_the_new_item(){
     let mut store=ThreadStore::load_runtime(root.path().to_path_buf()).unwrap();
     let mut thread=Thread::new("/synthetic".into(),AgentKind::Lyra,None,None,None,false);
     let id=thread.id.clone();
-    thread.items=(1..=100_000).map(|id|Item::Assistant{id,ts:id as i64,text:"真实历史".repeat(30)}).collect();
+    thread.items=(1..=100_000).map(|id|Item::Assistant{ printed_tool: None,id,ts:id as i64,text:"真实历史".repeat(30)}).collect();
     store.threads.push(thread);store.save_thread(&id);
     ThreadStore::write_persist_snapshot(&mut store.take_persist_snapshot().unwrap()).unwrap();
     let conn=history_db::open(root.path()).unwrap();
@@ -3574,4 +3623,61 @@ fn native_100k_append_captures_only_the_new_item(){
     assert_eq!(conn.query_row("SELECT count(*) FROM writes",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     assert_eq!(conn.query_row("SELECT k FROM writes",[],|r|r.get::<_,String>(0)).unwrap(),"insert");
     eprintln!("native 100k live append: capture_us={} transaction_us={} one insert, no prior rewrites",capture.as_micros(),t.elapsed().as_micros());
+}
+
+
+#[cfg(test)]
+#[test]
+fn printed_tool_assistant_display_metadata_survives_sqlite_page_and_legacy_decode_without_context_change() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "真实 A 已核实。😀\n接下来读取 B：\n[Called tool read with {\"path\":\"b.txt\"}]\n";
+    let marker = PrintedToolPresentation::verified_suffix(source,true).unwrap();
+    let mut store = ThreadStore::load_runtime(root.path().to_path_buf()).unwrap();
+    let mut thread = Thread::new(root.path().to_string_lossy().into_owned(), AgentKind::Lyra, None, None, None, false);
+    let id = thread.id.clone();
+    thread.push_user("继续实际核实任务。".into(),vec![]);
+    let item_id = thread.next_item_id();
+    let plain = Item::Assistant { id:item_id, ts:1, text:source.into(), printed_tool:None };
+    thread.items.push(plain.clone());
+    let handoff_before = render_handoff_context(&thread.items,None,"Lyra","Other");
+    let transcript_before = crate::relay::build_transcript(&thread.items);
+    store.threads.push(thread);
+    store.save_thread(&id);
+    ThreadStore::write_persist_snapshot(&mut store.take_persist_snapshot().unwrap()).unwrap();
+
+    let annotated = Item::Assistant { id:item_id, ts:1, text:source.into(), printed_tool:Some(marker.clone()) };
+    let thread = store.get_mut(&id).unwrap();
+    assert_eq!(thread.items.len(),2);
+    thread.items[1] = annotated.clone();
+    assert_eq!(render_handoff_context(&thread.items,None,"Lyra","Other"),handoff_before);
+    assert_eq!(crate::relay::build_transcript(&thread.items),transcript_before);
+    store.save_thread_from(&id,1);
+    ThreadStore::write_persist_snapshot(&mut store.take_persist_snapshot().unwrap()).unwrap();
+
+    let serialized = serde_json::to_value(&annotated).unwrap();
+    assert_eq!(serialized["text"],source);
+    assert!(serialized["printedTool"].is_object());
+    // A legacy reader that knows only the existing assistant fields decodes
+    // the same original row and ignores the optional presentation property.
+    #[derive(Deserialize)]
+    struct LegacyAssistant { id:u64, text:String, ts:i64 }
+    let legacy:LegacyAssistant = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!((legacy.id,legacy.text.as_str(),legacy.ts),(item_id,source,1));
+    let mut corrupt = serialized.clone();
+    corrupt["printedTool"] = serde_json::json!({"version":99,"invalid":true});
+    let decoded:Item = serde_json::from_value(corrupt).unwrap();
+    assert!(serde_json::to_value(decoded).unwrap().get("printedTool").is_none());
+    assert!(serde_json::to_value(&plain).unwrap().get("printedTool").is_none());
+
+    drop(store);
+    let reloaded = ThreadStore::load_runtime(root.path().to_path_buf()).unwrap();
+    let page = reloaded.history_page(&id,None).unwrap().unwrap();
+    let row = page.items.iter().find(|r|r["id"].as_u64() == Some(item_id)).unwrap();
+    assert_eq!(row,&serialized);
+    let raw = reloaded.history_items(&id,&[item_id]).unwrap();
+    assert_eq!(raw.len(),1);
+    assert_eq!(serde_json::to_value(&raw[0]).unwrap(),serialized);
+    let Item::Assistant { text, printed_tool:Some(restored), .. } = &raw[0] else { panic!("display metadata missing after real SQLite reload") };
+    assert!(restored.matches_source(text));
+    assert_eq!(text,source);
 }

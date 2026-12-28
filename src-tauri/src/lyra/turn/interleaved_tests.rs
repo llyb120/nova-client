@@ -1237,7 +1237,7 @@ async fn delegated_delivery_fixture(final_text: String, delegated: bool, expecte
             raw_input:Some(args.clone()),raw_output:Some(result),
         }});
     }
-    worker.items.push(Item::Assistant{id:worker.next_item_id(),ts:0,text:answer.clone()});
+    worker.items.push(Item::Assistant{ printed_tool: None,id:worker.next_item_id(),ts:0,text:answer.clone()});
     worker.push_turn(1,None,"end_turn",false);
     let report=crate::personal_bot::fixture_native_delivery_report(&worker.items,goal,delegated);
     assert_eq!(report["reason"],expected_reason,"work completion is not the same as native turn termination");
@@ -1310,10 +1310,12 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
     let mut starts = Vec::new();
     let mut ends = Vec::new();
     let mut boundaries = 0usize;
+    let mut presentation_events = Vec::new();
     let mut sink = |event| match event {
         TurnEvent::ToolStart { id, name, args } => starts.push((id, name, args)),
         TurnEvent::ToolEnd { id, outcome } => ends.push((id, outcome)),
         TurnEvent::AnswerBoundary => boundaries += 1,
+        TurnEvent::PrintedToolText { source, recovery_requested } => presentation_events.push((source, recovery_requested)),
         TurnEvent::PermissionRequest { .. } => panic!("printed text cannot request tool permission"),
         _ => {}
     };
@@ -1322,6 +1324,7 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
         let server = async {
             loop {
                 let (mut socket, body) = request(&listener).await;
+                assert!(!body.to_string().contains("\"printedTool\":"), "presentation metadata is never in model wire messages");
                 requests.push(body);
                 let n = requests.len();
                 // Every later request must retain the actual original wire
@@ -1392,6 +1395,14 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
     }).await.expect("actual native turn must settle; no waiting for absent red request");
     drop(sink);
     let count = requests.len();
+    assert!(!serde_json::to_string(s.history.items()).unwrap().contains("\"printedTool\":"));
+    let expected: Vec<_> = match case {
+        PrintedWorkCase::Resume => vec![(printed.to_owned(),true)],
+        PrintedWorkCase::Repeat => vec![(printed.to_owned(),true),(printed.to_owned(),false)],
+        _ => vec![],
+    };
+    // Check the protocol behaviour first in the match below. A genuine
+    // recovered turn must also produce only these typed display events.
     assert!(!out.cancelled && out.pending_confirmation.is_none(), "{out:?}");
     let ids: Vec<_> = starts.iter().map(|(id, _, _)| id.as_str()).collect();
     let genuine: Vec<_> = ends.iter().map(|(id, outcome)| {
@@ -1439,6 +1450,159 @@ async fn printed_work_fixture(case: PrintedWorkCase, delegated: bool, goal: &str
             assert_eq!(assistants.last().unwrap(), PRINTED_WORK_DONE);
         }
     }
+    assert_eq!(presentation_events, expected);
+
+}
+
+// Actual provider reasoning is a separate stream from assistant content.
+// The UI may fold model-printed records only as text: verify the exact raw
+// reasoning still arrives and that only formal, authorized MCP calls really
+// hit a local JSONL MCP peer. No printed shell or Vega operation is invoked.
+#[tokio::test]
+async fn printed_tool_mixed_reasoning_keeps_raw_and_only_formal_mcp_executes() {
+    use std::sync::{Arc, Mutex};
+    use crate::lyra::mcp::{McpConfig, McpSession, ServerConfig, Transport};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock.mjs");
+    let trace = dir.path().join("trace.jsonl");
+    std::fs::write(&script, include_str!("../mcp/mock.mjs")).unwrap();
+    let reasoning = [
+        "I need to inspect current tasks and actual results.",
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"list_targets"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"send_message"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"read_reply"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_tasks"}]"#,
+        r#"[Called tool mcp with {"op":"describe","server":"vega","tool":"nova_result"}]"#,
+        r#"[Called tool mcp with {"op":"call","server":"vega","tool":"list_targets","arguments":{}}]"#,
+        r#"[Called tool bash with {"command":"printf ONLY_PRINTED_TEXT","timeout":60}]"#,
+    ].join("\n") + "\n";
+    let first = reasoning.find("[Called tool ").unwrap();
+    let next = reasoning[first+1..].find("[Called tool ").unwrap() + first + 1;
+    let actual = |id:&str, op:&str| {
+        let args = if op == "call" { json!({"op":op,"server":"fixture","tool":"lookup","arguments":{}}) }
+            else { json!({"op":op,"server":"fixture","tool":"lookup"}) };
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,"type":"function",
+            "function":{"name":"mcp","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
+    };
+    let mut responses = vec![
+        vec![reason(&reasoning[..first+1]),reason(&reasoning[first+1..first+9]),
+            reason(&reasoning[first+9..next+7]),reason(&reasoning[next+7..]),
+            actual("formal-mcp-describe","describe")],
+        vec![actual("formal-mcp-call","call")],
+        vec![final_reply("The actual local lookup completed.")],
+    ].into_iter();
+    let (url, posts) = super::tests::responding_server(3, move |_| responses.next()).await;
+    let mut session = test_session(url, dir.path().to_owned());
+    session.session_id = uuid::Uuid::new_v4().to_string();
+    session.model.model.reasoning = true;
+    session.tools.push(crate::lyra::mcp::tool());
+    let mut config = McpConfig::default();
+    config.servers.insert("fixture".into(), ServerConfig {
+        enabled:true,
+        transport:Transport::Stdio {
+            command:"node".into(),
+            args:vec![script.to_string_lossy().into_owned(),"normal".into(),trace.to_string_lossy().into_owned()],
+            cwd:Some(dir.path().to_owned()), env:Default::default(),
+        },
+        startup_timeout_ms:3000,request_timeout_ms:1500,
+        read_only_tools:["lookup".to_owned()].into_iter().collect(),
+    });
+    session.mcp_config = config.clone();
+    *session.mcp.get_mut() = McpSession::new(config, dir.path().to_owned(), true).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_events = captured.clone();
+    let emit: crate::lyra::bridge::Emit = Arc::new(move |event| sink_events.lock().unwrap().push(event.clone()));
+    let usage = Mutex::new(json!({}));
+    let session_id = session.session_id.clone();
+    let mut sink = crate::lyra::bridge::turn_event_sink(&emit,&session_id,&usage);
+    let outcome = timeout(Duration::from_secs(30), run_turn(&mut session,
+        Some(user_message("Look up a value through the authorized fixture.",&[])),&mut sink)).await.unwrap();
+    drop(sink);
+    assert!(outcome.error.is_none() && !outcome.cancelled,"{outcome:?}");
+    assert_eq!(posts.lock().unwrap().len(),3);
+    let events = captured.lock().unwrap();
+    let thoughts:Vec<_> = events.iter().filter(|e| e["item"]["type"]=="reasoning").collect();
+    assert!(thoughts.len()>=4,"split SSE reasoning reaches the actual bridge");
+    assert_eq!(thoughts.last().unwrap()["item"]["text"].as_str(),Some(reasoning.as_str()));
+    assert!(thoughts.iter().all(|e| e["item"].get("printedTool").is_none()));
+    assert!(!events.iter().any(|e| e["item"]["type"]=="command_execution"));
+    let actual_tools:Vec<_> = events.iter().filter(|e| e["item"]["type"]=="mcp_tool_call"
+        && e["item"]["status"]=="completed").collect();
+    assert_eq!(actual_tools.len(),2);
+    for (row,id) in actual_tools.iter().zip(["formal-mcp-describe","formal-mcp-call"]) {
+        assert_eq!(row["item"]["id"],id);
+        assert_eq!(row["item"]["tool"],"mcp");
+        assert_ne!(row["item"]["isError"],true);
+    }
+    assert!(actual_tools[1]["item"]["result"].to_string().contains("called lookup"));
+    let calls:Vec<_> = std::fs::read_to_string(trace).unwrap().lines()
+        .map(|line|serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row|row["method"]=="tools/call").collect();
+    assert_eq!(calls.len(),1,"printed records cannot execute a local or external tool");
+    assert_eq!(calls[0]["name"],"lookup");
+}
+
+// Drive the actual provider SSE parser, native executor and protocol bridge.
+// UI tests consume the same ordered cumulative-text/delta → same-ID marker
+// shape, including an unmarked raw snapshot before the marker. No execution
+// or history change is delegated to the frontend's transient presentation.
+#[tokio::test]
+async fn printed_tool_split_sse_native_bridge_orders_marker_before_recovery() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture-A=11").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "fixture-B=23").unwrap();
+    let start = PRINTED_WORK_PENDING.find("[Called tool ").unwrap();
+    let mut sequence = vec![
+        vec![printed_work_read("printed-read-a", "a.txt")],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":&PRINTED_WORK_PENDING[..start+1]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":&PRINTED_WORK_PENDING[start+1..start+9]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":&PRINTED_WORK_PENDING[start+9..start+18]},"finish_reason":null}]}),
+            final_reply(&PRINTED_WORK_PENDING[start+18..]),
+        ],
+        vec![printed_work_read("printed-read-b", "b.txt")],
+        vec![final_reply(PRINTED_WORK_DONE)],
+    ].into_iter();
+    let (url, posts) = super::tests::responding_server(4, move |_| sequence.next()).await;
+    let mut session = test_session(url, dir.path().to_owned());
+    session.session_id = uuid::Uuid::new_v4().to_string();
+    session.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink_events = captured.clone();
+    let emit: crate::lyra::bridge::Emit = Arc::new(move |event| sink_events.lock().unwrap().push(event.clone()));
+    let usage = Mutex::new(json!({}));
+    let session_id = session.session_id.clone();
+    let mut sink = crate::lyra::bridge::turn_event_sink(&emit, &session_id, &usage);
+    let goal = "实际读取 A 和 B 两个文件，给出真实值。";
+    let outcome = timeout(DEADLINE, run_turn(&mut session, Some(user_message(goal, &[])), &mut sink)).await.unwrap();
+    drop(sink);
+    assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
+    assert_eq!(posts.lock().unwrap().len(), 4);
+    let events = captured.lock().unwrap();
+    let (marked_at, marked) = events.iter().enumerate()
+        .find(|(_, e)| e["item"].get("printedTool").is_some()).expect("verified marker");
+    assert_eq!(events.iter().filter(|e| e["item"].get("printedTool").is_some()).count(), 1);
+    let marker: crate::threads::PrintedToolPresentation =
+        serde_json::from_value(marked["item"]["printedTool"].clone()).unwrap();
+    assert!(marker.matches_source(PRINTED_WORK_PENDING));
+    let same_row: Vec<_> = events[..marked_at].iter()
+        .filter(|e| e["item"]["id"] == marked["item"]["id"]).collect();
+    assert!(same_row.len() >= 4, "each scripted split emitted a cumulative snapshot");
+    let prefix = &PRINTED_WORK_PENDING[..start+1];
+    assert_eq!(same_row[0]["item"]["text"].as_str(), Some(prefix));
+    assert_eq!(same_row.last().unwrap()["item"]["text"].as_str(), Some(PRINTED_WORK_PENDING));
+    assert!(same_row.iter().all(|e| e["item"].get("printedTool").is_none()));
+    assert_eq!(marked["item"]["text"].as_str(), Some(PRINTED_WORK_PENDING));
+    // In this real backend ordering the old printed row must be annotated
+    // before its next provider request or any terminal answer boundary.
+    assert!(!events[..marked_at].iter().any(|e| e["item"]["level"] == "answer-boundary"));
+    assert!(events[marked_at+1..].iter().any(|e| e["phase"] == "provider_turn"));
+    assert_eq!(events.iter().filter(|e| e["item"]["level"] == "answer-boundary").count(), 1);
+    let texts: Vec<_> = session.history.items().iter().filter(|m| m["role"]=="assistant")
+        .map(|m| crate::lyra::history::text_content(&m["content"])).collect();
+    assert!(texts.iter().any(|t| t==PRINTED_WORK_PENDING));
+    assert_eq!(texts.last().map(String::as_str), Some(PRINTED_WORK_DONE));
 }
 
 #[tokio::test]

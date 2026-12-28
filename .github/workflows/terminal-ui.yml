@@ -73,6 +73,10 @@ jobs:
       - run: npm run test:terminal
       - run: npm run build
       - run: npm run test:starlink-web
+      - name: Printed protocol presentation and split stream regression
+        run: |
+          node scripts/html-transcript.test.mjs --only=printed-tool-presentation,printed-tool-stream-lifecycle
+          node scripts/responsive-mobile.test.mjs --printed-tool-stream-only
       - name: Setup Rust for compiled SQLite history fixture
         if: runner.os == 'Linux'
         uses: dtolnay/rust-toolchain@stable

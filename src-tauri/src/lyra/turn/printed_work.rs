@@ -17,12 +17,13 @@ pub(super) struct Recovery {
     // A corrective request alone is not work. Keep this until a genuine
     // authorized native operation actually runs (or starts a real job), or the user steers.
     awaiting_real_receipt: bool,
+    display_record_digest: Option<[u8; 32]>,
 }
 
 impl Recovery {
     pub(super) fn new(input: Option<&Value>, start: usize) -> Self {
         let user_start = input.filter(|m| m["role"] == "user").map(|_| start);
-        Self { user_start, used: false, awaiting_real_receipt: false }
+        Self { user_start, used: false, awaiting_real_receipt: false, display_record_digest: None }
     }
 
     // Normal answers do not need another job-registry check or history walk.
@@ -42,6 +43,28 @@ impl Recovery {
         // tied to the older input or take a second correction in this turn.
         self.user_start = None;
         self.awaiting_real_receipt = false;
+        self.display_record_digest = None;
+    }
+
+    /// Returns only the original typed assistant message already selected by
+    /// the runtime. A repeated error reply qualifies only if its exact
+    /// complete record matches the prior recovery's digest.
+    pub(super) fn presentation_text(&mut self, session: &Session, recovery_requested: bool) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let last = session.history.items().last()?.as_object()?;
+        if last.get("role")?.as_str()? != "assistant" { return None; }
+        let mut parts = last.get("content")?.as_array()?.iter().filter(|p| p["type"] == "text");
+        let text = parts.next()?.get("text")?.as_str()?;
+        if parts.next().is_some() { return None; }
+        pending_record(text)?;
+        let record = text.lines().rev().find(|l| !l.trim().is_empty())?.trim_end();
+        let digest: [u8; 32] = Sha256::digest(record.as_bytes()).into();
+        if recovery_requested {
+            self.display_record_digest = Some(digest);
+        } else if self.display_record_digest != Some(digest) {
+            return None;
+        }
+        Some(text.to_owned())
     }
 
     pub(super) fn start_correction(&mut self) {
