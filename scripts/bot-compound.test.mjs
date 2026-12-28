@@ -3,13 +3,108 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { resolveHandoff } from '../src/bots/handoff.ts';
 import { buildRouting } from '../src/bots/routing.ts';
-import { planCompound, createJournal, reserveChild, settleChild, recoverChildren, boundChild } from '../src/bots/compound.ts';
+import { planCompound, mixedCandidates, confirmMixedPlan, createJournal, reserveChild, settleChild, recoverChildren, boundChild } from '../src/bots/compound.ts';
 import { testHostStore } from './bot-store-fixture.mjs';
 const make=(id,title,project)=>({id,title,request:id,after:7,linked:true,phase:'running',target:{agentKind:'lyra',model:'model-'+id},project});
 const a=make('a','日报表','/data'), b=make('b','导出页','/app');
 const raw='日报表：把表头换成中文；导出页：修复按钮对齐。';
 const bot=()=>({id:'bot',name:'bot',revision:0,tasks:structuredClone([a,b]),lines:[]});
 function plan(text, state=bot()) { return planCompound(state,text,buildRouting(state,text)); }
+// The model fixture proposes all clauses immediately, even ones the host
+// already identified as conditional. This is a deliberately over-eager brain.
+function prove(plan,text){return confirmMixedPlan(plan,text,mixedCandidates(plan,text).map(c=>(
+  {recipient:c.recipient,operation:c.operation,source:c.source,authorization:"now",verb:c.frame?.verb||"假动词",object:c.frame?.object||"假宾语"})));}
+
+test('one message can continue owned work and open an independent new matter without guessing its ID',()=>{
+  for(const [text,expect] of [
+    ['日报表：修改表头；另开一个事项「月度清点」：新增月度汇总。',[['a','修改表头'],['月度清点','新增月度汇总']]],
+    ['继续日报表，另外新开一个任务整理月度汇总。',[['a','继续日报表'],['整理月度汇总','整理月度汇总']]],
+    ['新增按钮',null],
+    ['另开一项任务统计工时；日报表：修复表头。',[['统计工时','统计工时'],['a','修复表头']]],
+    ['继续日报表；再开一项独立工作统计工时。',[['a','继续日报表'],['统计工时','统计工时']]],
+    ['继续日报表另外新开一个任务整理月度汇总。',[['a','继续日报表'],['整理月度汇总','整理月度汇总']]],
+  ]){
+    const state=bot(),p=plan(text,state);
+    if(!expect){assert.equal(p,undefined);continue;}
+    assert.deepEqual(p?.map(c=>[c.newTitle||c.target,text.slice(c.start,c.end)]),expect,text);
+    const verified=prove(p,text);
+    const j=createJournal(state,'root',verified,randomUUID,{source:text,binding:()=>'/scoped-model'}),c=j.children.find(c=>c.newTitle);
+    assert.equal(c.target,c.request);assert.notEqual(c.request,'root');assert.ok(j.rootWitness);
+    assert.throws(()=>createJournal(state,'root',p,randomUUID,{source:text,binding:()=>'/scoped-model'}),/授权/);
+    assert.throws(()=>createJournal(state,'root',verified,randomUUID),/配置/);
+    const other=j.children.find(x=>!x.newTitle);reserveChild(j,other.request);settleChild(j,other.request,'submitted');
+    recoverChildren(j);assert.equal(c.state,'ready');reserveChild(j,c.request);recoverChildren(j);assert.equal(c.state,'unknown');
+    assert.equal(settleChild(j,c.request,'submitted'),false);assert.equal(reserveChild(j,c.request),false);
+  }
+  const eng={...bot(),tasks:[make('w','Weekly Review','/weekly')]},txt='Update Weekly Review headers; open a new task "Overview": draft usage notes.';
+  assert.deepEqual(plan(txt,eng)?.map(c=>[c.newTitle||c.target,txt.slice(c.start,c.end)]),[['w','Update Weekly Review headers'],['Overview','draft usage notes']]);
+  const englishGate='Continue Weekly Review; open a new task: draft monthly report upon manager approval.';
+  assert.deepEqual(plan(englishGate,eng)?.map(c=>c.when),['now','condition']);
+  for(const text of ['日报表：修改等待页面；另开任务整理审批流程文档。',
+    '继续日报表；另开任务整理待审批材料。','Continue Weekly Review; open a new task: draft approval process notes.']){
+    const state=text.startsWith('Continue')?eng:bot();
+    const p=plan(text,state);assert.deepEqual(p?.map(c=>c.when),['now','now'],text);
+    const confirmed=prove(p,text);assert.ok(confirmed.every(c=>c.authority));
+  }
+  const oldGate='日报表：修改表头须经经理签字；另开任务整理月度汇总。';
+  assert.deepEqual(plan(oldGate)?.map(c=>c.when),['condition','now']);
+  const gateJournal=createJournal(bot(),'root',prove(plan(oldGate),oldGate),randomUUID,{source:oldGate,binding:()=>'/model'});
+  assert.deepEqual(gateJournal.children.map(c=>c.state),['held','ready']);assert.equal(gateJournal.children[0].request,undefined);
+  const exact='继续日报表；另开任务整理审批流程文档。',parts=plan(exact),good=mixedCandidates(parts,exact).map(c=>({recipient:c.recipient,operation:c.operation,source:c.source,authorization:"now",...c.frame}));
+  assert.deepEqual(confirmMixedPlan(parts,exact,undefined).map(c=>c.when),['now','unspecified']);
+  assert.deepEqual(confirmMixedPlan(parts,exact,[good[0],{...good[1],source:'替换原文'}]).map(c=>c.when),['now','unspecified']);
+  assert.deepEqual(confirmMixedPlan(parts,exact,[good[0],{...good[1],object:'偷换对象'}]).map(c=>c.when),['now','unspecified']);
+  assert.deepEqual(confirmMixedPlan(parts,exact,[good[0],{...good[1],authorization:'condition'}]).map(c=>c.when),['now','condition']);
+  assert.deepEqual(confirmMixedPlan(parts,exact,[{...good[0],authorization:'condition'},{...good[1],source:'替换原文'}]).map(c=>c.when),['condition','unspecified']);
+  assert.deepEqual(confirmMixedPlan(parts,exact,[{...good[0],source:'错误'},good[1]]).map(c=>c.when),['unspecified','now']);
+  // Independently authorized prior work survives a new clause whose
+  // object or permission is not settled. No new task ID exists for a hold.
+  for(const [text,when] of [
+    ['继续日报表，另外新开一个任务整理刚才那个。','unspecified'],
+    ['继续日报表，另外新开一个任务整理月报但要等团队点头。','condition'],
+    ['继续日报表；另开任务「月报」：假设表头换成中文。','unspecified'],
+    ['继续日报表；另开任务整理月报须先经审批。','condition'],
+    ['继续日报表；新开一个任务「月报」：整理月报须经团队批准方可启动。','condition'],
+    ['继续日报表；新开一个任务「月报」：整理月报仅讨论不派单。','not-now'],
+    ['继续日报表；另开任务整理月报经理签字后提交报告。','condition'],
+    ['继续日报表，另外新开一个任务汇总之前提过的内容。','unspecified'],
+    ['继续日报表，另外新开一个任务整理已完成的。','unspecified'],
+    ['继续日报表，另外新开一个任务整理其他。','unspecified'],
+    ['继续日报表；另开一个任务统计工时，等客户同意后再做。','condition'],
+    ['继续日报表；另外新开一个任务整理上月财报，先不要动手。','not-now'],
+    ['继续日报表；另开一个任务：明天再整理会议纪要。','later'],
+    ['继续日报表；新开一个任务「新作」：参考导出页。','unspecified'],
+  ]){
+    const state=bot(),p=plan(text,state);
+    assert.deepEqual(p?.map(c=>c.when),['now',when],text);
+    const j=createJournal(state,'root',prove(p,text),randomUUID,{source:text,binding:()=>{throw Error("held work must not resolve a profile")}});
+    assert.equal(j.children[0].target,'a');assert.equal(j.children[1].state,'held');
+    assert.equal(j.children[1].request,undefined);assert.equal(j.children[1].target,'');
+    assert.equal(text.slice(j.children[0].start,j.children[0].end),'继续日报表');
+  }
+  for(const text of [
+    '如果我说继续日报表，另外新开一个任务整理月度汇总。',
+    '日报表：假如表头换成中文；另开一个任务整理工时。',
+    '日报表：假设表头换成中文；另开一个任务整理工时。',
+    'Continue that one and start another task to draft a budget.',
+    '继续日报表，另一项工作整理月报。',
+    '想象一下继续日报表，然后另开一个任务整理周报。',
+    'Continue that one and open a new task to draft the finance report.',
+    'Keep working on that one and start a separate task to draft a budget.',
+    'Fix the bug; open a new task to draft a budget.',
+    '继续日报表；新建一个任务整理财报，先别做这两项。',
+    'If I say continue Daily Report and open a new task to draft the finance report.',
+    '继续日报表；新开一个任务整理工时；两项都等我确认后再做。',
+    '继续日报表；另外新开一个任务整理月度汇总；第四个事项也要改。',
+    '继续日报表；等我批准后才新建任务统计工时；等两项确认后执行。',
+    '继续原来的；另外新开一个任务整理周报。',
+    'Continue that task; open a new task to edit notes.',
+  ]){
+    const state=bot(),route=buildRouting(state,text);assert.equal(plan(text,state),undefined,text);
+    const d=resolveHandoff({handoff:true,packet:{action:'continue',matter_id:'a'}},state,'r',text,undefined,route);
+    assert.equal(d.action,'chat',text);
+  }
+});
 test('each child receives only its authorized exact human clause; shared edits require an explicit list',()=>{
   const split=plan(raw); assert.deepEqual(split?.map(e=>[e.target,raw.slice(e.start,e.end)]),[['a','把表头换成中文'],['b','修复按钮对齐']]);
   const shared='日报表和导出页都要改，把表头换成中文。';assert.deepEqual(plan(shared)?.map(e=>[e.target,shared.slice(e.start,e.end)]),[['a','把表头换成中文'],['b','把表头换成中文']]);

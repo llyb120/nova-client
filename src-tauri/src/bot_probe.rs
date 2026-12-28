@@ -49,6 +49,8 @@ struct NoArgs {}
 struct DispatchArgs {
     action: String,
     #[serde(default)]
+    compound_parts: Option<Vec<CompoundPartArgs>>,
+    #[serde(default)]
     matter_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
@@ -72,9 +74,38 @@ struct DispatchArgs {
     wait_for: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompoundPartArgs {
+    recipient: String,
+    operation: String,
+    source: String,
+    authorization: String,
+    #[serde(default)]
+    verb: Option<String>,
+    #[serde(default)]
+    object: Option<String>,
+}
+
+impl CompoundPartArgs {
+    fn valid(&self) -> bool {
+        let nonempty = |s: &str, max: usize| !s.trim().is_empty() && s.chars().count() <= max;
+        nonempty(&self.recipient, 120)
+            && nonempty(&self.source, 1400)
+            && matches!(self.operation.as_str(), "start" | "continue")
+            && matches!(self.authorization.as_str(), "now" | "condition" | "later" | "discussion" | "denied" | "unclear")
+            && self.verb.as_ref().is_none_or(|s| nonempty(s, 80))
+            && self.object.as_ref().is_none_or(|s| nonempty(s, 180))
+            && (self.authorization != "now" || (self.verb.is_some() && self.object.is_some()))
+    }
+}
+
 impl DispatchArgs {
     fn valid(&self) -> bool {
         matches!(self.action.as_str(), "start" | "continue")
+            && self.compound_parts.as_ref().is_none_or(|parts| parts.len() == 2
+                && parts.iter().all(CompoundPartArgs::valid)
+                && parts[0].recipient != parts[1].recipient)
             && self.matter_id.as_ref().is_none_or(|s| s.chars().count() <= 120)
             && self.title.as_ref().is_none_or(|s| s.chars().count() <= 80)
             && self.step_title.as_ref().is_none_or(|s| s.chars().count() <= 80)
@@ -153,6 +184,14 @@ impl Kind {
                     "delivery":{"type":"string","enum":["report","answer"],"description":"默认 report，概括改动、实际影响、验证和限制。只读调查用 answer，聊天保留结论、关键数字和依据，明细留在工作会话。"},
                     "cwd":{"type":"string","maxLength":260,"description":"目标项目绝对路径（从已知项目目录、历史会话或关联事项获取）"},
                     "executor_hint":{"type":"string","maxLength":80,"description":"仅当用户明确指定由某执行器/CLI预设名/账号/Lyra普通模型（如 Codex、119 N哥、aj、llyb119、DeepSeek V4.1 Flash 1214 或完整 model ID）执行工作任务时填写；务必保留用户指定的具体预设名、账号名或模型名，不要泛化成「反重力」。若用户是要求修改 Nova 自身的场景模型，模型名是传给 nova_control 的设置值，不是工作执行器，不得派单。"},
+                    "compound_parts":{"type":"array","minItems":2,"maxItems":2,"description":"仅用于【混合事项授权核对】的两项候选。每项必须复制宿主原文 source 与 recipient/operation；只有明确即时授权且对象自包含才填 now 并复制字面 frame。审批、条件、延期、仅讨论、保持不变、引用/假设、未知对象必须分类暂缓。不得自创目标或改写原文，宿主另行核查。","items":{"type":"object","properties":{
+                        "recipient":{"type":"string","minLength":1,"maxLength":120},
+                        "operation":{"type":"string","enum":["start","continue"]},
+                        "source":{"type":"string","minLength":1,"maxLength":1400},
+                        "authorization":{"type":"string","enum":["now","condition","later","discussion","denied","unclear"]},
+                        "verb":{"type":"string","minLength":1,"maxLength":80},
+                        "object":{"type":"string","minLength":1,"maxLength":180}
+                    },"required":["recipient","operation","source","authorization"],"additionalProperties":false}},
                     "wait_for":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":120},"description":"当用户要求「等某任务/前置步骤完成后再做这件事」时，填入前置事项的 matterId 或 latestTaskId（来自【当前事项列表】）。填写后系统会登记为等待步骤、不中止前置任务，并在所有前置任务成功完成后自动启动并带入前置结果。"}
                 },"required":["action"],"additionalProperties":false})
             }
@@ -744,6 +783,31 @@ mod tests {
             "wait_for": ["   "]
         })).is_err());
         assert!(validate_action("bash", &json!({"command":"echo"})).is_err());
+    }
+
+    #[test]
+    fn mixed_dispatch_requires_two_distinct_typed_parts_with_immediate_frames() {
+        let good = json!({
+            "action":"continue",
+            "compound_parts":[
+                {"recipient":"m1","operation":"continue","source":"继续日报表","authorization":"now","verb":"resume","object":"日报表"},
+                {"recipient":"new","operation":"start","source":"整理月报须经团队批准方可启动","authorization":"condition"}
+            ]
+        });
+        assert!(validate_delegate(&good).is_ok());
+        assert!(validate_delegate(&json!({"action":"start"})).is_ok()); // ordinary legacy action
+        let mut bad = good.clone(); bad["compound_parts"][1]["recipient"] = json!("m1");
+        assert!(validate_delegate(&bad).is_err());
+        let mut bad = good.clone(); bad["compound_parts"][1]["authorization"] = json!("now");
+        assert!(validate_delegate(&bad).is_err()); // no verb/object proof
+        let mut bad = good.clone(); bad["compound_parts"][1]["unknown"] = json!(true);
+        assert!(validate_delegate(&bad).is_err());
+        let mut bad = good.clone(); bad["compound_parts"][1]["authorization"] = json!("maybe");
+        assert!(validate_delegate(&bad).is_err());
+        let mut bad = good.clone(); bad["compound_parts"] = json!([]);
+        assert!(validate_delegate(&bad).is_err());
+        let schema=Kind::Delegate.schema();
+        assert_eq!(schema["properties"]["compound_parts"]["items"]["additionalProperties"],json!(false));
     }
 
     #[test]

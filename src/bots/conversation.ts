@@ -413,7 +413,7 @@ export function workMatters(tasks: Task[], context?: MatterActivityContext) {
     .sort((a, b) => matterActivityTime(b, context) - matterActivityTime(a, context));
 }
 
-const sourceDigest = (text:string) => bytesToHex(sha256(new TextEncoder().encode(text)));
+export const sourceDigest = (text:string) => bytesToHex(sha256(new TextEncoder().encode(text)));
 function compoundSourceWitness(s: Omit<CompoundRequestSource,"witness">) {
   // Detect a changed identity, offset, fragment or original. Local consistency
   // witness only; not protection against full database rewrites.

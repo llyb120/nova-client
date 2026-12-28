@@ -57,6 +57,18 @@ try {
         push({type:"user",text:a.text});
         window.intentPrompts.push({input,text:a.text});
         const call=(kind,rawInput)=>{
+          const mixed=a.text.split("【混合事项授权核对】\n")[1]?.split("\n")[0];
+          if(kind==="bot_dispatch"&&mixed&&window.compoundProofMode!=="missing"){
+            const candidates=JSON.parse(mixed);
+            rawInput={...rawInput,compound_parts:candidates.map(c=>({
+              recipient:c.recipient,operation:c.operation,source:c.source,
+              authorization:c.operation==="start"&&window.compoundProofMode==="defer"?"condition":"now",
+              // An over-eager provider asserts 'now' even when the host
+              // classifies a clause as held, including a made-up object.
+              verb:c.frame?.verb||"错误动作",
+              object:c.operation==="start"&&window.compoundProofMode==="forged"?"偷换对象":c.frame?.object||"错误宾语",
+            }))};
+          }
           push({type:"tool",kind,status:"completed",rawInput});
           push({type:"turn",stopReason:"bot_handoff"});
         };
@@ -161,14 +173,34 @@ try {
     return rt.bots().find(b=>b.id===id).tasks[0].phase==="done";
   },id);
   const countBefore=await page.locator(".bot-history article").count();
+  const beforeStatusIds=await page.evaluate(async id=>
+    (await window.nativeBotStore({kind:"read",id})).bot.lines.map(l=>l.id),id);
   await sendDesktop("好了吗？");
-  await page.waitForFunction(async id=>{
+  const statusIds=await page.evaluate(async ({id,work,beforeStatusIds})=>{
+    // Match Playwright's original default 30s budget, but await the
+    // actual asynchronous SQLite read rather than a Promise-valued
+    // browser predicate. The prior report is not this status receipt.
+    const deadline=performance.now()+30000;
     const rt=await import("/src/bots/runtime.ts");
-    return rt.bots().find(b=>b.id===id).lines.at(-1)?.text.includes("已完成交付");
-  },id);
+    while(performance.now()<deadline){
+      const saved=(await window.nativeBotStore({kind:"read",id})).bot.lines;
+      const newQuestions=saved.filter(l=>l.role==="user"&&l.text==="好了吗？"&&!beforeStatusIds.includes(l.id));
+      if(newQuestions.length===1){
+        const question=newQuestions[0],answer=saved[saved.findIndex(l=>l.id===question.id)+1];
+        const visible=rt.bots().find(b=>b.id===id).lines;
+        if(question.topicTask===work&&answer?.role==="assistant"&&answer.topicTask===work&&
+          answer.text.includes("已完成交付")&&visible.at(-2)?.id===question.id&&visible.at(-1)?.id===answer.id)
+          return {request:question.id,answer:answer.id};
+      }
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    throw Error("本次状态询问未取得精确绑定的持久化回复");
+  },{id,work,beforeStatusIds});
   await page.waitForFunction(n=>document.querySelectorAll(".bot-history article").length>=n+2,countBefore);
   const history=await page.evaluate(async id=>(await import("/src/bots/runtime.ts")).bots().find(b=>b.id===id).lines,id);
   assert.equal(history.filter(l=>l.workUpdate==="dispatch").length,0,"no duplicate acknowledgment on immediate completion");
+  assert.equal(history.at(-2).id,statusIds.request);
+  assert.equal(history.at(-1).id,statusIds.answer);
   assert.equal(history.at(-2).topicTask,work);
   assert.match(history.at(-1).text,/完成/);
   // Start from the mobile transport's claim/ack/read boundary, not sendLocal.
@@ -449,7 +481,7 @@ try {
     async function pair(english=false){
       const id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),titles=english?["Daily Report","Export Page"]:["日报表","导出页"];
       const bot=()=>rt.bots().find(x=>x.id===id);
-      await rt.createBot("明确对象",id);rt.select(id);
+      await rt.createBot("明确对象"+id.slice(0,8),id);rt.select(id);
       const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
       await rt.send(id,"持续运行"+titles[0],{...settings,cwd:"/scope-a-"+id,model:"test/worker"},a);
       await rt.send(id,"持续运行"+titles[1],{...settings,cwd:"/scope-b-"+id,model:"test/manual"},b);
@@ -465,6 +497,10 @@ try {
         const rows=window.calls.slice(from),saved=(await window.nativeBotStore({kind:"read",id})).bot;
         const result={text,replay,turns:window.intentPrompts.length-turns,claims:rows.filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId),
           sends:rows.filter(c=>c.cmd==="send_prompt"&&[a,b].includes(c.threadId)).map(c=>[c.threadId,c.text]),
+          newTargets:rows.filter(c=>c.cmd==="create_thread"&&c.botLink).map(c=>c.botLink.requestId),
+          nativeInputs:rows.filter(c=>c.cmd==="send_prompt"&&rows.some(x=>x.cmd==="create_thread"&&x.botLink?.requestId===c.threadId)).map(c=>({display:c.displayText,text:c.text})),
+          linked:saved.lines.find(l=>l.id===request)?.topicTasks,
+          workerInputs:saved.tasks.filter(t=>t.compoundSources?.some(s=>s.root===request)).map(t=>({title:t.title,id:t.id,scope:t.compoundSources.find(s=>s.root===request).text,project:t.project})),
           newWorkers:rows.filter(c=>c.cmd==="create_thread"&&!!c.botLink).length,cancels:rows.filter(c=>c.cmd==="cancel_turn"&&[a,b].includes(c.threadId)).length,
           original:saved.lines.filter(l=>l.id===request).length,tail:saved.lines.at(-1)?.text};
         for(let i=0;i<600&&result.claims.some(id=>bot().tasks.find(t=>t.id===id)?.phase!=="done");i++)await new Promise(r=>setTimeout(r,20));
@@ -493,6 +529,38 @@ try {
       }
       return {a,b,run,unlink,restoredChoice};
     }
+    const mixedPair=await pair();
+    const mixed=await mixedPair.run("日报表：修改表头；另开一个事项「月度清点」：新增月度汇总。");
+    const naturalMixed=await mixedPair.run("继续日报表，另外新开一个任务整理月度汇总。");
+    const unclear=await mixedPair.run("继续日报表，另外新开一个任务看前面说的那个。");
+    const unsafeNew=[];
+    for(const text of ["继续日报表，另外新开一个任务整理刚才那个。","继续日报表，另外新开一个任务整理月报但要等团队点头。",
+      "继续日报表；另开一个任务统计工时，等客户同意后再做。","继续日报表；另开一个任务整理上月财报，先不要动手。",
+      "继续日报表；另开任务「月报」：假设表头换成中文。","继续日报表；另开任务整理月报须先经审批。",
+      "继续日报表；新开一个任务「月报」：整理月报须经团队批准方可启动。",
+      "继续日报表；新开一个任务「月报」：整理月报仅讨论不派单。"])
+      unsafeNew.push(await mixedPair.run(text));
+    const another=await mixedPair.run("继续日报表；再开一项独立工作统计工时。");
+    const literalSingle=await mixedPair.run("日报表：修复新建任务按钮。");
+    const unsafeGroup=[];
+    for(const text of ["如果我说继续日报表，另外新开一个任务整理月度汇总。","Continue that one and open a new task to draft the finance report.",
+      "继续日报表；新开一个任务整理工时；两项都等我确认后再做。",
+      "日报表：假如表头换成中文；另开一个任务整理工时。",
+      "日报表：假设表头换成中文；另开一个任务整理工时。",
+      "Continue that one and start another task to draft a budget."])
+      unsafeGroup.push(await mixedPair.run(text,true));
+    const contractPair=await pair();
+    const normalTerms=await contractPair.run("日报表：修改等待页面；另开任务整理审批流程文档。");
+    const oldGate=await contractPair.run("日报表：修改表头须经经理签字；另开任务整理月度汇总。");
+    const noProof=[];
+    for(const [mode,object] of [["missing","会议纪要"],["forged","进度报告"],["defer","交接清单"]]){
+      window.compoundProofMode=mode;
+      noProof.push(await contractPair.run("继续日报表；另开任务整理"+object+"。"));
+    }
+    delete window.compoundProofMode;
+    const enContractPair=await pair(true);
+    const englishGate=await enContractPair.run("Continue Daily Report; open a new task: draft monthly report upon manager approval.");
+    const englishTerms=await enContractPair.run("Continue Daily Report; open a new task: draft approval process notes.");
     const zh=await pair();
     const natural=await zh.run("将日报表的表头换成中文，导出页的背景换成深色。");
     const singleZh=await zh.run("导出页修复按钮。");
@@ -529,8 +597,40 @@ try {
     const deniedEn=[];
     for(const text of ["Continue editing Daily Report and fix the Export Page button.","Do not modify Export Page.","Leave Export Page unchanged.","Use Lyra to update Daily Report and Export Page."])
       deniedEn.push(await en.run(text,true));
-    return {zh:{a:zh.a,b:zh.b},en:{a:en.a,b:en.b},natural,shared,mismatch,possessiveExecutor,choice,denied,reference,english,deniedEn,singleZh,singleEn,unavailableZh,unavailableEn,unknown,unknownAdjZh,unknownAdjEn,compareZh,compareEn,singleTailZh,singleTailEn,unavailableTailZh,unavailableTailEn,onlyZh,unavailableOnly};
+    return {mixed,naturalMixed,unclear,unsafeNew,unsafeGroup,another,literalSingle,normalTerms,oldGate,noProof,englishGate,englishTerms,contractOld:contractPair.a,englishOld:enContractPair.a,oldMixed:mixedPair.a,zh:{a:zh.a,b:zh.b},en:{a:en.a,b:en.b},natural,shared,mismatch,possessiveExecutor,choice,denied,reference,english,deniedEn,singleZh,singleEn,unavailableZh,unavailableEn,unknown,unknownAdjZh,unknownAdjEn,compareZh,compareEn,singleTailZh,singleTailEn,unavailableTailZh,unavailableTailEn,onlyZh,unavailableOnly};
   });
+  const {mixed,naturalMixed,unclear,unsafeNew,unsafeGroup,another,literalSingle,normalTerms,oldGate,noProof,englishGate,englishTerms,contractOld,englishOld,oldMixed}=recipientMatrix;
+  console.log("MIXED_RECEIPTS "+JSON.stringify({mixed,naturalMixed,unclear,unsafeNew,unsafeGroup,another,literalSingle,normalTerms,oldGate,noProof,englishGate,englishTerms}));
+  assert.equal(mixed.newWorkers,1,JSON.stringify(mixed));
+  assert.deepEqual(mixed.sends,[[oldMixed,"补充要求\n修改表头"]]);assert.deepEqual(mixed.linked,[oldMixed,mixed.newTargets[0]]);
+  assert.deepEqual(mixed.workerInputs.map(x=>[x.title,x.scope]),[["日报表","修改表头"],["月度清点","新增月度汇总"]]);
+  assert.notEqual(mixed.workerInputs[0].project,mixed.workerInputs[1].project);
+  assert.deepEqual(mixed.nativeInputs.map(x=>x.display),["新增月度汇总"]);assert.match(mixed.nativeInputs[0].text,/新增月度汇总/);
+  assert.doesNotMatch(mixed.nativeInputs[0].text,/日报表|修改表头/);
+  assert.equal(mixed.replay,true);assert.equal(mixed.original,1);assert.equal(mixed.turns,1);
+  assert.match(mixed.tail,/日报表.*已追加.*月度清点.*已新建/);
+  assert.equal(naturalMixed.newWorkers,1,JSON.stringify(naturalMixed));
+  assert.deepEqual(naturalMixed.sends,[[oldMixed,"补充要求\n继续日报表"]]);
+  assert.equal(naturalMixed.workerInputs.find(x=>x.id===naturalMixed.newTargets[0])?.scope,"整理月度汇总");
+  assert.equal(naturalMixed.original,1);assert.equal(naturalMixed.turns,1);assert.equal(naturalMixed.replay,true);
+  assert.equal(another.newWorkers,1);assert.deepEqual(another.sends,[[oldMixed,"补充要求\n继续日报表"]]);assert.deepEqual(another.nativeInputs.map(t=>t.display),["统计工时"]);
+  assert.equal(literalSingle.newWorkers,0);assert.deepEqual(literalSingle.sends,[[oldMixed,"补充要求\n日报表：修复新建任务按钮。"]]);
+  assert.equal(normalTerms.newWorkers,1,JSON.stringify(normalTerms));assert.deepEqual(normalTerms.sends,[[contractOld,"补充要求\n修改等待页面"]]);
+  assert.deepEqual(normalTerms.nativeInputs.map(x=>x.display),["整理审批流程文档"]);
+  assert.equal(oldGate.newWorkers,1,JSON.stringify(oldGate));assert.deepEqual(oldGate.sends,[]);assert.deepEqual(oldGate.nativeInputs.map(x=>x.display),["整理月度汇总"]);
+  assert.match(oldGate.tail,/等待条件，未派发/);
+  for(const x of noProof){assert.equal(x.newWorkers,0,JSON.stringify(x));assert.deepEqual(x.sends,[[contractOld,"补充要求\n继续日报表"]]);assert.deepEqual(x.linked,[contractOld]);assert.match(x.tail,/未派发/);}
+  assert.equal(englishGate.newWorkers,0);assert.deepEqual(englishGate.sends,[[englishOld,"补充要求\nContinue Daily Report"]]);assert.match(englishGate.tail,/等待条件，未派发/);
+  assert.equal(englishTerms.newWorkers,1);assert.deepEqual(englishTerms.nativeInputs.map(x=>x.display),["draft approval process notes"]);
+  for(const x of [normalTerms,oldGate,...noProof,englishGate,englishTerms]){assert.equal(x.turns,1);assert.equal(x.replay,true);assert.equal(x.original,1);}
+  for(const held of [unclear,...unsafeNew]){
+    assert.equal(held.newWorkers,0,JSON.stringify(held));assert.deepEqual(held.sends,[[oldMixed,"补充要求\n继续日报表"]],JSON.stringify(held));
+    assert.deepEqual(held.linked,[oldMixed]);assert.match(held.tail,/未派发/);assert.equal(held.original,1);assert.equal(held.replay,true);assert.equal(held.turns,1);
+  }
+  for(const denied of unsafeGroup){
+    assert.equal(denied.newWorkers,0,JSON.stringify(denied));assert.deepEqual(denied.sends,[],JSON.stringify(denied));
+    assert.deepEqual(denied.claims,[],JSON.stringify(denied));assert.match(denied.tail,/未派发/);assert.equal(denied.replay,true);assert.equal(denied.original,1);
+  }
   assert.deepEqual(recipientMatrix.natural.sends,[[recipientMatrix.zh.a,"补充要求\n表头换成中文"],[recipientMatrix.zh.b,"补充要求\n背景换成深色"]],JSON.stringify(recipientMatrix.natural));
   assert.equal(recipientMatrix.natural.turns,1);
   assert.deepEqual(recipientMatrix.shared.sends,[[recipientMatrix.zh.a,"补充要求\n表头换成中文"],[recipientMatrix.zh.b,"补充要求\n表头换成中文"]],JSON.stringify(recipientMatrix.shared));
@@ -794,6 +894,47 @@ try {
   assert.equal(restoredBatch.turns,0);assert.deepEqual(restoredBatch.workers.map(c=>[c.threadId,c.text]),[[crash.b,"补充要求\n修复按钮对齐"]]);
   assert.deepEqual(restoredBatch.claims.map(c=>c.threadId),[crash.b]);assert.match(restoredBatch.tail,/日报表.*已追加.*导出页.*已追加/);
   console.log("PASS real renderer restart after A's committed receipt before B: only B sent, original mobile ID deduped, zero model re-requests");
+  for(const point of ["ready","sending","accepted"]){
+    const before=await page.evaluate(async point=>{
+      const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),request=crypto.randomUUID();
+      await rt.createBot("混合恢复"+point,id);
+      await rt.send(id,"持续运行日报表",{freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:"",
+        model:"test/worker",cwd:"/existing-only-"+point},a);
+      const base=window.__TAURI_INTERNALS__.invoke,from=window.calls.length,turns=window.intentPrompts.length;
+      window.__TAURI_INTERNALS__.invoke=async(cmd,args)=>{
+        const data=await base(cmd,args),journal=args?.op?.body?.compound;
+        const c=journal?.children?.[1];
+        if(c?.newTitle && journal.request===request)window.mixedNewTarget=c.request;
+        if(point==="accepted"&&cmd==="send_prompt"&&args.threadId===window.mixedNewTarget){
+          // The synthetic native transcript durably holds the input/result,
+          // while the renderer never got the acknowledgement.
+          window.mixedCrash={child:args.threadId,state:"accepted"};await new Promise(()=>{});
+        }
+        if(cmd==="personal_bot_store"&&args.op?.kind==="commit"&&journal?.request===request&&journal.children[0]?.state==="submitted"&&
+           c?.newTitle&&c.state===point){window.mixedCrash={child:c.request,state:c.state};await new Promise(()=>{});}
+        return data;
+      };
+      const msg={kind:"send",id,revision:rt.bots().find(b=>b.id===id).revision,request,text:"日报表：修改表头；另开一个事项「归纳」：新增汇总。",images:[]};
+      await window.viewerBotAction(msg);for(let i=0;i<600&&!window.mixedCrash;i++)await new Promise(r=>setTimeout(r,20));
+      return {id,a,msg,child:window.mixedCrash?.child,turns:window.intentPrompts.length-turns,claims:window.calls.slice(from).filter(c=>c.cmd==="claim_bot_input").map(c=>c.threadId)};
+    },point);
+    assert.ok(before.child);assert.deepEqual(before.claims,[before.a]);assert.equal(before.turns,1);
+    await page.reload({waitUntil:"domcontentloaded"});await installBrain();
+    const settled=await page.evaluate(async({id,a,msg,child})=>{
+      const rt=await import("/src/bots/runtime.ts");
+      for(let i=0;i<700;i++){const data=(await window.nativeBotStore({kind:"read",id})).bot;if(!data.pending)break;await new Promise(r=>setTimeout(r,25));}
+      const replay=await window.viewerBotAction(msg),b=(await window.nativeBotStore({kind:"read",id})).bot;
+      return {replay,pending:!!b.pending,turns:window.intentPrompts.length,
+        starts:window.calls.filter(c=>c.cmd==="create_thread"&&c.botLink?.botId===id).map(c=>c.botLink.requestId),
+        claims:window.calls.filter(c=>c.cmd==="claim_bot_input"&&c.botId===id).map(c=>c.threadId),
+        original:b.lines.filter(l=>l.id===msg.request).length,tail:b.lines.findLast(l=>l.text.includes("「日报表」已追加；"))?.text,child,
+        sends:window.calls.filter(c=>c.cmd==="send_prompt"&&[child,a].includes(c.threadId)).length};
+    },before);
+    console.log("MIXED_RESTART "+JSON.stringify({point,settled}));
+    assert.equal(settled.pending,false);assert.equal(settled.replay,true);assert.equal(settled.original,1);assert.equal(settled.turns,0);
+    assert.deepEqual(settled.claims,[]);assert.deepEqual(settled.starts,point==="ready"?[before.child]:[]);assert.equal(settled.sends,point==="ready"?1:0);
+    assert.match(settled.tail,point==="ready"?/已新建/:/送达未确认/);
+  }
   const noVolatileReplay=await page.evaluate(async previous=>{
     const rt=await import("/src/bots/runtime.ts");
     rt.select(previous.id);
@@ -1054,6 +1195,12 @@ try {
   assert.match(checked.stored.lines.at(-1).text,/默认显示预览[\s\S]*按版本记住选择[\s\S]*47 项测试通过[\s\S]*未实测/);
   const syncBot = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts"), id = crypto.randomUUID();
+    const {setState}=await import("/src/store.ts");
+    // This fixture supplies a native Lyra report. The earlier CLI tests
+    // leave synthetic presets/history behind, so explicitly restore the
+    // native-only fixture configuration before testing report formatting.
+    sessionStorage.removeItem("restore-git");
+    setState(s=>{s.settings.terminalMenuItems=[];});
     await rt.createBot("同步查询", id);
     const api = window.__TAURI_INTERNALS__, base = api.invoke;
     api.invoke = async (cmd, args) => {
@@ -1065,13 +1212,22 @@ try {
     };
     return id;
   });
-  await sendDesktop("查一下文件同步完了没有");
-  const row = page.locator(`[data-bot-pane="${syncBot}"] .bot-msg-row`).filter({ hasText: "还有 2 个文件未同步" });
+  const syncPane=page.locator(`[data-bot-pane="${syncBot}"]`);
+  const syncComposer=syncPane.getByLabel("Bot 消息",{exact:true});
+  await syncComposer.fill("查一下文件同步完了没有");
+  await syncComposer.press("Enter");
+  const row = syncPane.locator(".bot-msg-row").filter({ hasText: "还有 2 个文件未同步" });
   const receipt = row.locator(".bot-assistant");
   await receipt.waitFor({timeout:12000});
   assert.match(await receipt.innerText(), /^还有 2 个文件未同步。[\s\S]*18 个已同步，剩下的需要等设备联网/);
   assert.doesNotMatch(await receipt.innerText(), /答复：|扫描成功|日志仅保留/);
   assert.ok(await row.getByText("打开工作会话", {exact:false}).isVisible());
+  const syncTarget=await page.evaluate(async id=>{
+    const bot=(await window.nativeBotStore({kind:"read",id})).bot;
+    return bot.tasks.at(-1);
+  },syncBot);
+  assert.equal(syncTarget.target.agentKind,"lyra");
+  assert.equal(!!syncTarget.terminal,false,"the receipt fixture must exercise native work, not the earlier synthetic CLI");
   console.log("PASS the complete user-facing answer stays separate from diagnostic output and links to the work session");
   console.log("PASS delayed terminal receipt and exact old-record repair without a resend or duplicate bubble");
   console.log("PASS terminal preset reuse sends a single steer to the active CLI");
