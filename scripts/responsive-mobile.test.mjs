@@ -10,7 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import { checkJeanneBattle } from "./jeanne-battle.mjs";
+import { checkJeanneBattle, testJeanneAtlas } from "./jeanne-battle.mjs";
 import { attachWsStream, createStarlinkRelayServer } from "./starlink-web-server.mjs";
 
 const distDir = path.resolve("dist");
@@ -1886,6 +1886,11 @@ async function testMobileFate(browser) {
     await page.locator(".fate-expand").tap();
     await back(".fate-gallery");
     await input.fill("切换主题时保留");
+    // A cold mobile relay must still play the full-resolution sheet after 1.5 s.
+    await page.route(/\/avenger-[^/]+\.webp$/, async route => {
+      await new Promise(resolve => setTimeout(resolve, 2100));
+      await route.continue();
+    }, { times: 1 });
     await page.getByRole("button", { name: "黑贞德 · 暗色", exact: true }).tap();
     await page.locator(".jeanne-page").waitFor();
     const stage = await page.locator(".jeanne-battle").boundingBox();
@@ -2539,7 +2544,11 @@ try {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
-  if (process.argv.includes("--printed-tool-only")) {
+  if (process.argv.includes("--jeanne-only")) {
+    mockSettings.theme = "fate-jeanne";
+    await testJeanneAtlas(browser, baseUrl + "/starlink/#token=" + pairingCode);
+    await testMobileFate(browser);
+  } else if (process.argv.includes("--printed-tool-only")) {
     const prefix = "实际结果 A 已核实。😀\n接下来通过终端核实 B：\n";
     const raw = '[Called tool bash with {"command":"cat STARLINK_RAW_FIXTURE","timeout":12}]\n';
     const text = prefix + raw;
