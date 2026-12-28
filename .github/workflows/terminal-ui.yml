@@ -23,6 +23,9 @@ on:
       - 'src/vegaAvailability.ts'
       - 'src/components/VegaHandoff*'
       - 'src/components/ChatView.tsx'
+      - 'src/components/HtmlTranscript.tsx'
+      - 'src/components/LongMarkdown.tsx'
+      - 'scripts/html-transcript.test.mjs'
       - 'src/components/HomeView.tsx'
       - 'scripts/thread-history-*.mjs'
       - 'scripts/fixtures/nova-history-ipc/**'
@@ -85,6 +88,8 @@ jobs:
         run: |
           node scripts/html-transcript.test.mjs --only=printed-tool-presentation,printed-tool-stream-lifecycle
           node scripts/responsive-mobile.test.mjs --printed-tool-stream-only
+      - name: Native transcript reading anchor and bottom-follow regression
+        run: node scripts/html-transcript.test.mjs --only=native-downward-wheel,native-upper-tool-growth-idle-reader,stream-follow-and-browse,bottom-wheel-fractional-dpi "--output=$TEST_OUTPUT_DIR/scroll-anchor"
       - name: Setup Rust for compiled SQLite history fixture
         if: runner.os == 'Linux'
         uses: dtolnay/rust-toolchain@stable

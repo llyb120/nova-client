@@ -411,6 +411,11 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const anchor = readingAnchor?.index ?? at(prevTop + 32);
     const anchorOffset = readingAnchor?.inset ?? prevTop - offset(anchor);
     const hadAnchor = readingAnchor !== null;
+    // When a tool's body above the reading block grows inside one tall turn,
+    // its row offset stays unchanged. Reconcile that row's visible virtual
+    // Markdown anchor in this layout pass, instead of one stream/IO tick later.
+    const previousAnchorHeight = heights.length ? heights.get(anchor) : 0;
+    const explicitReadingAnchor = readingAnchor?.explicit || jump !== null || !!detailAnchor || !!match?.pending;
     const changed = commitPendingMeasurements();
     if (jump !== null) {
       setTop(offset(jump) - 20);
@@ -437,6 +442,22 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       } else {
         setTop(offset(anchor) + Math.min(anchorOffset, heights.get(anchor) - 1));
         if (host.scrollTop !== prevTop) expectedTop = lastTop = host.scrollTop;
+      }
+    }
+    if (changed && !keepBottom && jump === null && !detailAnchor && !match?.pending &&
+        !explicitReadingAnchor && heights.length && heights.get(anchor) !== previousAnchorHeight) {
+      const row = rows.get(anchor);
+      if (row) {
+        const y = host.getBoundingClientRect().top + 32;
+        // At most one reading Markdown block; don't walk its chunks/paragraphs
+        // or inspect DOM on ordinary native scroll events.
+        for (const markdown of row.querySelectorAll<HTMLElement>("[data-markdown-virtual]")) {
+          const rect = markdown.getBoundingClientRect();
+          if (rect.top <= y && rect.bottom > y) {
+            markdown.dispatchEvent(new Event("markdown-reconcile-reading-anchor"));
+            break;
+          }
+        }
       }
     }
     readingAnchor = null;

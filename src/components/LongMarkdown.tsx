@@ -135,6 +135,15 @@ export function LongMarkdown(props: {
     rememberAnchor();
   }
 
+  function reconcileReadingAnchor() {
+    // Only a real, still-mounted reading block may reconcile a parent layout.
+    // An intervening native wheel/drag or parent jump owns the new position;
+    // never restore a stale anchor or use the above-viewport tail as a reader.
+    if (!root || !anchor || anchor.edge === "bottom" || !anchor.element.isConnected ||
+        Math.abs(root.scrollTop - anchorScrollTop) > 0.01) return;
+    restoreAnchor();
+  }
+
   function refresh(candidates: Iterable<Entry> = entries, forceAnchor = false) {
     if (root && Math.abs(root.scrollTop - anchorScrollTop) > 1) rememberAnchor();
     const selection = window.getSelection(), active = document.activeElement;
@@ -377,6 +386,7 @@ export function LongMarkdown(props: {
     document.addEventListener("selectionchange", selectionChanged);
     host.addEventListener("focusout", focusChanged);
     host.addEventListener("markdown-reveal", reveal);
+    host.addEventListener("markdown-reconcile-reading-anchor", reconcileReadingAnchor);
   });
   onCleanup(() => {
     clearTimeout(timer);
@@ -386,6 +396,7 @@ export function LongMarkdown(props: {
     root?.removeEventListener("scroll", scrolled);
     host?.removeEventListener("focusout", focusChanged);
     host?.removeEventListener("markdown-reveal", reveal);
+    host?.removeEventListener("markdown-reconcile-reading-anchor", reconcileReadingAnchor);
   });
   return <div ref={host} class="md-virtual" data-markdown-virtual />;
 }
