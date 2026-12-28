@@ -30,7 +30,7 @@ export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: str
       if (row) put(row);
       return row?.bot;
     }),
-    edit: (id: string, change: (bot: Bot) => void | false, create?: Bot, remove = false) => locked(id, async () => {
+    edit: (id: string, change: (bot: Bot) => void | false, create?: Bot, remove = false, once?: string) => locked(id, async () => {
       const row = await record(id);
       if (create && row) {
         if (row.bot.name !== create.name) throw Error(stale);
@@ -39,6 +39,21 @@ export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: str
       }
       const bot = row?.bot ?? create;
       if (!bot || bot.id !== id) return null;
+      // A native receipt may be replayed even after its original line has
+      // paged out of the renderer. Check under the same per-Bot lock; SQL's
+      // UNIQUE(bot,id) and revision CAS also protect the committing writer.
+      // A lost acknowledgement can be repaired by publishing the durable
+      // row without appending another line.
+      if (row && once && (bot.lines.some(l => l.id === once) ||
+          await call<ChatLine | null>({kind:"line", id, line:once}))) {
+        // The exact line lookup may have observed a commit from another
+        // renderer after our initial snapshot. Publish only a fresh row
+        // (or remove a deleted Bot), never that older snapshot.
+        const latest = await record(id);
+        if (latest) put(latest);
+        else deleted(id);
+        return null;
+      }
       const expected = row?.bot.revision ?? null, total = row?.total ?? 0;
       const originals = bot.lines.map(line => ({ id: line.id, text: JSON.stringify(line) }));
       if (change(bot) === false) return null;
