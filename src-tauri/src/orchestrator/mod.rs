@@ -163,6 +163,28 @@ mod tests {
     }
 
     #[test]
+    fn agy_legacy_retirement_delegate_rejects_old_chat_and_keeps_terminal_choices() {
+        use crate::settings::TerminalMenuMode;
+        let mut file = SessionDelegatesFile::default();
+        let mut old = sample_session_input("cmd-old");
+        old.targets[0].runner = DelegateRunnerKind::AntigravityAcp;
+        let legacy = serde_json::to_value(&old).unwrap();
+        assert!(set_session_config_in_file(&mut file, old.clone(), 1000).is_err());
+        assert!(file.sessions.is_empty());
+        let decoded: SessionDelegateConfigInput = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+        old.enabled = false;
+        assert!(!set_session_config_in_file(&mut file, old, 1001).unwrap().enabled);
+        for (runner, mode) in [(DelegateRunnerKind::AntigravityCli, TerminalMenuMode::Antigravity),
+            (DelegateRunnerKind::CodexCli, TerminalMenuMode::Codex), (DelegateRunnerKind::DevinCli, TerminalMenuMode::Devin)] {
+            assert_eq!(runner.cli_mode(), Some(mode));
+        }
+        assert!(DelegateRunnerKind::AntigravityAcp.cli_mode().is_none());
+        assert!(super::delegate::parse_delegate_agent_kind("agy").unwrap().ensure_not_retired_agy_chat().is_err());
+        assert!(super::delegate::parse_delegate_agent_kind("lyra").unwrap().is_supported());
+    }
+
+    #[test]
     fn dto_serde_matches_contract_v2_camel_and_snake_case() {
         let input = sample_session_input("thread-main");
         let v = serde_json::to_value(&input).unwrap();

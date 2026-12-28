@@ -48,8 +48,6 @@ import {
 import { isSupportedAgentKind, type AgentKind, type PromptImage } from "../types";
 import { agentLabel } from "../utils";
 import { ConfigSelects, stepModelEffort } from "./ConfigSelects";
-import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
-import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { fmtDuration, fmtTokens } from "./TurnGroup";
 import { MobileChatSheet } from "./MobileChatSheet";
 import { SessionDelegateBar } from "./SessionDelegateBar";
@@ -250,6 +248,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
   const empty = () => !text().trim() && attach.images().length === 0;
   const providerName = () => agentLabel(view.agentKind());
   const backendAvailable = () => isSupportedAgentKind(view.agentKind());
+  const retiredAgyChat = () => view.agentKind() === "antigravity";
   const simpleMode = () => !!state.settings?.simpleMode;
   // 仅 Lyra 支持运行中原生注入当前轮（steer）；Antigravity ACP 等后端需等本轮结束后自动发送。
   const supportsSteer = () => view.agentKind() === "lyra";
@@ -698,10 +697,6 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
             favorites
             disabled={running()}
           />
-          <Show when={!usesPeerModels() && view.agentKind() === "antigravity" && state.settings?.antigravityEnabled}>
-            <AntigravityAccountPicker disabled={running()} />
-            <AntigravityQuotaBadge model={shownModel()} />
-          </Show>
         </div>
       </Show>
       <Show when={hasUsage()}>
@@ -760,7 +755,9 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
   );
 
   return (
-    <>
+    <Show when={!retiredAgyChat()} fallback={
+      <div class="composer" role="status">旧 Antigravity ACP 会话仅供查阅。继续工作请新建会话并选择新 AGY provider。</div>
+    }>
       <Show when={background().length > 0}>
         <section class="background-tasks" aria-label="后台任务">
           <div class="background-tasks-head">
@@ -1005,6 +1002,6 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
         </div>
       </div>
     </div>
-    </>
+    </Show>
   );
 }

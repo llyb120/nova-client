@@ -54,7 +54,7 @@ import type {
   UsageStats,
   WorktreeRecord,
 } from "./types";
-import type { Preset } from "./lyraConfig";
+import type { Preset, AgyProviderOptions } from "./lyraConfig";
 import type { WorkspaceLayoutPrefs } from "./workspaceLayout";
 import type { ModelSelectionMigrationTarget, ModelSelectionMigrationResult } from "./modelSelectionMigration";
 
@@ -263,7 +263,6 @@ export const api = {
   /** Starlink：从 JSON 文本导入 Codex 账号。 */
   importCodexAccountsContent: (content: string) =>
     invoke<CodexAccountsImportResult>("import_codex_accounts_content", { content }),
-  warmAntigravityDraft: (cwd: string) => invoke<void>("warm_antigravity_draft", { cwd }),
   createThread: (
     cwd: string,
     agentKind: AgentKind,
@@ -426,6 +425,11 @@ export const api = {
   lyraLoginStart: (preset: string, site: string) => invoke<{ state: string; url: string }>("lyra_login_start", { preset, site }),
   lyraLoginPoll: (preset: string, site: string, loginState: string, pasted?: string) =>
     invoke<boolean>("lyra_login_poll", { preset, site, loginState, pasted: pasted || null }),
+  /** 本机 AGY ACP Provider 独立账号，不读取旧终端登录。 */
+  agyProviderAccounts: () => invoke<{ id: string; name: string }[]>("nova_agy_provider_accounts"),
+  agyProviderCreateAccount: (name: string) => invoke<{ id: string; name: string }>("nova_agy_provider_create_account", { name }),
+  agyProviderLogin: (options: AgyProviderOptions) => invoke<void>("nova_agy_provider_login", { options }),
+  agyProviderAuthStatus: (options: AgyProviderOptions) => invoke<boolean>("nova_agy_provider_auth_status", { options }),
   getSlashCommands: (agentKind: AgentKind) =>
     invoke<SlashCommand[]>("get_slash_commands", { agentKind }),
   renameThread: (threadId: string, title: string) =>

@@ -3,6 +3,7 @@
 //! load_config 时合并进 provider.models（手写的同名模型覆盖缓存），下游解析无需感知。
 
 use serde_json::{json, Map, Value};
+use super::config::{is_agy_provider, agy_provider_options};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -230,6 +231,7 @@ const PRESETS: &[Preset] = &[
     preset("server-support", "server support", "", false),
     preset("local-codex", "本地 Codex", "", false),
     preset("local-claude-code", "本地 Claude Code", "", false),
+    preset("agy-acp", "AGY · 本地 ACP", "", false),
     preset("codebuddy", "CodeBuddy", "", false),
     preset("commandcode", "Command Code", "https://api.commandcode.ai/provider/v1", false),
     preset("opendesign", "OpenDesign", "https://amr-link.open-design.ai/v1", false),
@@ -259,7 +261,7 @@ const PRESETS: &[Preset] = &[
 
 /// 设置页的预设下拉：[{ id, name, baseURL }]。
 pub(crate) fn list() -> Value {
-    PRESETS.iter().map(|p| json!({ "id": p.id, "name": p.name, "baseURL": p.base_url, "local": local_source(p.id).is_some() })).collect()
+    PRESETS.iter().map(|p| json!({ "id": p.id, "name": p.name, "baseURL": p.base_url, "local": local_source(p.id).is_some() || p.id == "agy-acp" })).collect()
 }
 
 /// 登录型预设当前是否可用；CodeBuddy 仅用 Nova 登录，其它预设可复用 CLI。
@@ -351,7 +353,7 @@ const CACHE_TTL_SECS: u64 = 6 * 3600;
 const DEFAULT_API: &str = "openai-completions";
 
 fn preset_of(provider: &Value) -> Option<&'static Preset> {
-    let id = provider.get("preset")?.as_str()?;
+    let id = if is_agy_provider(provider) { "agy-acp" } else { provider.get("preset")?.as_str()? };
     let id = if id == "workbuddy" { "codebuddy" } else { id };
     PRESETS.iter().find(|preset| preset.id == id)
 }
@@ -371,6 +373,10 @@ fn read_cache(nova_root: &Path) -> Value {
 // Account-scoped data is never looked up by display name/model id alone.
 // No credentials are serialized into the cache. Decode env placeholders on use.
 fn connection_key(provider: &Value) -> String {
+    if is_agy_provider(provider) {
+        let options = agy_provider_options(provider).ok();
+        return fingerprint(&["agy-acp-v1", &options.map(|o| o.to_string()).unwrap_or_else(|| "invalid".into())]);
+    }
     let preset = preset_of(provider);
     let opt = &provider["options"];
     let env = super::config::process_env();
@@ -453,6 +459,11 @@ fn retain_directory_on_outage(models: &mut Map<String, Value>, previous: &Value,
 // Compute identities only; never refresh or write a credential here.
 fn cache_scope(root: &Path, p: &Value) -> Option<String> {
     let base = connection_key(p);
+    if is_agy_provider(p) {
+        let native = agy_provider_options(p).ok()?;
+        let account = super::agy_acp_provider::catalog_identity(root, &native)?;
+        return Some(fingerprint(&[&base, &account]));
+    }
     match preset_of(p).and_then(|p| local_source(p.id)) {
         None => Some(base),
         Some("server-support") => {
@@ -484,7 +495,7 @@ pub(crate) fn preserve_saved_caps_on_save(root: &Path, config: &mut Value) -> Re
     let Some(providers)=config["provider"].as_object_mut() else { return Ok(()) };
     for (id,new) in providers {
         let prior=previous["provider"].get(id).filter(|p| connection_key(p)==connection_key(new));
-        let prior_rows=prior.map(|p| flatten_model_map(&p["models"])).unwrap_or_default();
+        let prior_rows=prior.filter(|p| !is_agy_provider(p)).map(|p| flatten_model_map(&p["models"])).unwrap_or_default();
         fn scrub(node:&mut Value,prefix:&str,old:&Map<String,Value>) {
             let Some(rows)=node.as_object_mut() else { return };
             for (id,row) in rows {
@@ -736,6 +747,37 @@ fn collect_leaf_model_ids(node: &Value, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Retain only the actual AGY directory IDs. A manual row can change the local
+/// display/budget, but cannot invent capability, change transport, or impersonate another account.
+fn native_agy_models(models: &mut Map<String, Value>, explicit: &mut Map<String, Value>) {
+    explicit.retain(|id, _| models.contains_key(id));
+    for row in explicit.values_mut() {
+        if let Some(row) = row.as_object_mut() {
+            row.retain(|key, _| matches!(key.as_str(), "name" | "limit" | "fieldSources"));
+        }
+    }
+    // Start from the native row itself so a display-name/budget override cannot lose
+    // ACP-reported modalities, thinking flags, variants, capabilities or hard caps.
+    for (id, row) in explicit.iter() {
+        let Some(model) = models.get_mut(id).and_then(Value::as_object_mut) else { continue };
+        if let Some(name) = row["name"].as_str().filter(|name| !name.trim().is_empty()) {
+            model.insert("name".into(), json!(name));
+        }
+        for key in ["context", "output"] {
+            if let Some(n) = output_tokens(&row["limit"][key]) {
+                let limit = model.entry("limit").or_insert_with(|| json!({}));
+                if !limit.is_object() { *limit = json!({}); }
+                limit[key] = json!(n);
+            }
+        }
+        if row["fieldSources"].is_object() { model.insert("fieldSources".into(), row["fieldSources"].clone()); }
+    }
+    for model in models.values_mut() {
+        model["api"] = json!("agy-acp");
+        model["nativeSubscription"] = json!(true);
+    }
+}
+
 /// 补齐预设 provider 的默认值并合并缓存的模型（同步，供 load_config 调用）。
 pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
     let cache = scoped_cache(read_cache(nova_root), config, nova_root);
@@ -748,6 +790,7 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
             && !matches!(provider["api"].as_str(), Some("antigravity" | "devin"))
     });
     let env = super::config::process_env();
+    let mut native_account_names: Option<std::collections::HashMap<String, String>> = None;
     for (id, provider) in providers.iter_mut() {
         let mut explicit = flatten_model_map(&provider["models"]);
         for model in explicit.values_mut() { clear_auto_fields(model); }
@@ -759,6 +802,35 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
             super::config::apply_context_rules(provider, &explicit);
             continue;
         };
+        if preset.id == "agy-acp" {
+            let Ok(options) = agy_provider_options(provider) else {
+                provider["models"] = json!({});
+                continue;
+            };
+            let mut models = cache[id.as_str()]["models"].as_object().cloned().unwrap_or_default();
+            native_agy_models(&mut models, &mut explicit);
+            let Some(object) = provider.as_object_mut() else { continue };
+            if !object.get("name").and_then(Value::as_str).is_some_and(|name| !name.trim().is_empty()) {
+                // A model picker must distinguish two unnamed AGY providers even
+                // if their account nicknames match. Read only dedicated public labels,
+                // once per expansion, not credentials or local profile paths.
+                let labels = native_account_names.get_or_insert_with(|| {
+                    super::agy_acp_provider::accounts(nova_root).into_iter().filter_map(|account| {
+                        Some((account["id"].as_str()?.to_owned(), account["name"].as_str()?.to_owned()))
+                    }).collect()
+                });
+                let account_id = options["agyAccount"].as_str().unwrap_or("default");
+                let name = labels.get(account_id).map(String::as_str).unwrap_or("未找到账号");
+                object.insert("name".into(), json!(format!("AGY · {name} ({id})")));
+            }
+            for key in ["npm", "localAuth", "relayServer", "relayModel", "relayPath", "relayPreset", "relayApi"] { object.remove(key); }
+            object.insert("preset".into(), json!("agy-acp"));
+            object.insert("api".into(), json!("agy-acp"));
+            object.insert("options".into(), options);
+            object.insert("models".into(), Value::Object(models));
+            super::config::apply_context_rules(provider, &explicit);
+            continue;
+        }
         if let Some(source) = local_source(preset.id) {
             match resolve_local(provider, source, &env, nova_root) {
                 Ok(mut local) => {
@@ -932,6 +1004,39 @@ async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value,
     let mut changed = false;
     let mut errors = Vec::new();
     for (id, provider) in providers {
+        if matches!(provider["preset"].as_str(), Some("antigravity" | "devin"))
+            || matches!(provider["api"].as_str(), Some("antigravity" | "devin")) { continue; }
+        if is_agy_provider(provider) {
+            let native = match agy_provider_options(provider) {
+                Ok(options) => options,
+                Err(error) => { if force { errors.push(format!("{id}：{error}")); } continue; }
+            };
+            let Some(scope) = launch_scopes.get(id.as_str()) else {
+                if force { errors.push(format!("{id}：AGY ACP 账号或连接配置无效")); }
+                continue;
+            };
+            let print = fingerprint(&["agy-native-v1", scope]);
+            if !force && cache_fresh(&cache[id.as_str()], &print, now) { continue; }
+            match super::agy_acp_provider::fetch_models(nova_root, &native).await {
+                Ok(mut models) => {
+                    // Check generation even for unsaved preview; a login racing the list cannot
+                    // make old-account observations visible in the changed account's draft.
+                    if cache_scope(nova_root, provider).as_ref() != Some(scope) {
+                        if force { errors.push(format!("{id}：AGY ACP 账号认证发生变化，请重新获取。")); }
+                        continue;
+                    }
+                    native_agy_models(&mut models, &mut Map::new());
+                    cache[id.as_str()] = json!({ "fingerprint": print, "fetchedAt": now, "models": models, "noCatalog": false, "providersMissing": false });
+                    updated.push(id.clone());
+                    changed = true;
+                }
+                Err(error) => {
+                    if force { errors.push(format!("{id}：{error}")); }
+                    else { eprintln!("[lyra] AGY ACP 模型目录刷新失败"); }
+                }
+            }
+            continue;
+        }
         let Some(preset) = preset_of(provider) else {
             if matches!(provider["preset"].as_str(), Some("antigravity" | "devin"))
                 || matches!(provider["api"].as_str(), Some("antigravity" | "devin"))
@@ -1172,13 +1277,14 @@ async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value,
             let no_catalog=cache[&id]["noCatalog"]==true;
             let providers_missing=cache[&id]["providersMissing"]==true;
             if let Some(rows) = cache[&id]["models"].as_object_mut() {
-                if previous {
+                let native = is_agy_provider(current.unwrap());
+                if previous && !native {
                     retain_omitted_hard_caps(rows, &merged[&id]);
                     if no_catalog { retain_directory_on_outage(rows,&merged[&id],providers_missing); }
                 }
                 // Cold-cache migration trusts only the same persisted provider and exact model.
                 let saved_provider=current.unwrap();
-                if preset_of(saved_provider).and_then(|p| local_source(p.id)).is_none() {
+                if !native && preset_of(saved_provider).and_then(|p| local_source(p.id)).is_none() {
                     let saved_rows=flatten_model_map(&saved_provider["models"]);
                     retain_omitted_hard_caps(rows,&json!({"connection":key,"models":saved_rows}));
                 }
@@ -4583,5 +4689,51 @@ mod directory_scope_regressions {
         cfg["provider"]["gw"]["models"]["sku"]["options"]["baseURL"]=json!("http://127.0.0.1/other");
         preserve_saved_caps_on_save(r.path(),&mut cfg).unwrap();
         assert!(cfg["provider"]["gw"]["models"]["sku"].get("providerOutputCap").is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_agy_catalog_tests {
+    use super::*;
+    #[test]
+    fn exact_native_account_directory_expands_without_stale_caps_or_fake_ids() {
+        let r=tempfile::tempdir().unwrap();
+        let a=super::super::agy_acp_provider::create_account(r.path(),"Account A").unwrap();
+        let b=super::super::agy_acp_provider::create_account(r.path(),"Account B").unwrap();
+        let mut provider=json!({"preset":"agy-acp","options":{"agyAccount":a["id"]},"models":{
+            "native-id":{"name":"New name","limit":{"output":64000},"providerOutputCap":123456,"variants":{"max":{"reasoningEffort":"max"}},"api":"openai-completions","options":{"agyAccount":b["id"]}},
+            "made-up":{"name":"Not on native catalog"}
+        }});
+        let scope=cache_scope(r.path(),&provider).unwrap();
+        let mut named = provider.clone();
+        named["name"] = json!("手动命名");
+        let mut cfg=json!({"model":"p/native-id","provider":{"p":provider.clone(),"p2":provider.clone(),"manual":named,"legacy":{"preset":"antigravity","models":{"old":{}}}}});
+        std::fs::create_dir_all(r.path().join("alkaid")).unwrap();
+        std::fs::write(cache_path(r.path()),json!({"p":{"connection":scope,"models":{"native-id":{"name":"Actual","limit":{"context":123456,"output":8192},"providerOutputCap":8192,"reasoning":true,"modalities":{"input":["text","image"]},"options":{"supportsThinkingToggle":false}},"native-alt":{"name":"Actual Alt"}}}}).to_string()).unwrap();
+        let mut expanded=cfg.clone();
+        expand(&mut expanded,r.path());
+        assert!(expanded["provider"].get("legacy").is_none());
+        let got=&expanded["provider"]["p"];
+        assert_eq!(got["api"],"agy-acp");
+        assert_eq!(got["name"],"AGY · Account A (p)");
+        assert_eq!(expanded["provider"]["p2"]["name"],"AGY · Account A (p2)");
+        assert_eq!(expanded["provider"]["manual"]["name"],"手动命名");
+        assert!(super::super::config::model_options(&expanded).iter().any(|row|row["name"].as_str().is_some_and(|name|name.starts_with("AGY · Account A (p) / "))));
+        assert_eq!(got["models"]["native-id"]["name"],"New name");
+        assert_eq!(got["models"]["native-id"]["providerOutputCap"],8192);
+        assert!(got["models"]["native-id"].get("variants").is_none());
+        assert_eq!(got["models"]["native-id"]["reasoning"],true);
+        assert_eq!(got["models"]["native-id"]["modalities"]["input"],json!(["text","image"]));
+        assert_eq!(got["models"]["native-id"]["options"]["supportsThinkingToggle"],false);
+        assert!(got["models"].get("made-up").is_none());
+        let resolved=super::super::config::resolve_model(&expanded,None,&Default::default()).unwrap();
+        assert_eq!(resolved.model.max_output_tokens,8192);
+        assert_eq!(resolved.model.extra_options["agyAccount"],a["id"]);
+        provider["options"]["agyAccount"]=b["id"].clone();
+        assert_ne!(cache_scope(r.path(),&provider).unwrap(),scope);
+        cfg["provider"]["p"]=provider;
+        expand(&mut cfg,r.path());
+        assert!(cfg["provider"]["p"]["models"].as_object().unwrap().is_empty());
+        assert!(super::super::config::default_model(&cfg).is_err());
     }
 }

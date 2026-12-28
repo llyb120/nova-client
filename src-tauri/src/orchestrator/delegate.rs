@@ -1319,6 +1319,9 @@ impl OrchestratorRuntime {
 
         let state = self.app.state::<AppState>();
 
+        if matched_target.is_some_and(|t| t.runner == DelegateRunnerKind::AntigravityAcp) {
+            return Err("旧 Antigravity ACP 委派配置已停用，请重新选择新 AGY provider 或终端 CLI".into());
+        }
         let advising = matched_target.is_some_and(|t| t.advisor_role.is_some());
         let cli_config = matched_target.filter(|t| t.runner.cli_mode().is_some())
             .map(|t| t.cli_config(&state.settings.lock().unwrap().terminal_menu_items))
@@ -1362,6 +1365,7 @@ impl OrchestratorRuntime {
             } else {
                 AgentKind::Lyra
             };
+            if !is_cli { target_kind.ensure_not_retired_agy_chat()?; }
             if !is_cli && !state.agent_enabled(&target_kind) {
                 return Err(format!(
                     "目标后端「{}」未在 Nova 设置中启用，请先在设置中开启",
@@ -1437,9 +1441,6 @@ impl OrchestratorRuntime {
             }
         }
 
-        let target_agy_account_id = matched_target
-            .map(|t| t.agy_account_id.trim().to_string())
-            .filter(|s| !s.is_empty());
         let resolved_effort = effort_arg.or_else(|| {
             matched_target
                 .map(|t| t.reasoning_effort.trim().to_string())
@@ -1535,7 +1536,6 @@ impl OrchestratorRuntime {
                 &existing_tid,
                 model_override.as_deref(),
                 resolved_effort.as_deref(),
-                target_agy_account_id.as_deref(),
                 advising,
                 cli_config.as_ref(),
                 &provisional_alias,
@@ -1631,11 +1631,6 @@ impl OrchestratorRuntime {
                     t.title_locked = true;
                     if is_cli {
                         t.parent_thread_id = parent_thread_id;
-                    }
-                    if target_kind == AgentKind::Antigravity {
-                        if let Some(ref acc) = target_agy_account_id {
-                            t.acp_account_id = Some(acc.clone());
-                        }
                     }
                     store.save_thread(&tid);
                 }
@@ -1838,15 +1833,6 @@ impl OrchestratorRuntime {
                         let opts = PromptRunOptions::default();
                         lyra.run_prompt_with_options(tid_bg.clone(), final_prompt, images, opts)
                             .await;
-                    }
-                    AgentKind::Antigravity => {
-                        let agy = state.antigravity.clone();
-                        if let Some(epoch) = agy.try_reserve_run(&tid_bg) {
-                            agy.run_prompt_reserved(tid_bg.clone(), epoch, final_prompt, images)
-                                .await;
-                        } else {
-                            launch_error = Some("Antigravity 会话当前正在运行中".into());
-                        }
                     }
                     _ => {
                         launch_error = Some("目标后端不受支持".into());
@@ -2395,7 +2381,6 @@ impl OrchestratorRuntime {
         thread_id: &str,
         requested_model: Option<&str>,
         requested_effort: Option<&str>,
-        requested_agy_account_id: Option<&str>,
         advising: bool,
         cli_config: Option<&crate::threads::TerminalSessionConfig>,
         target_alias: &str,
@@ -2473,11 +2458,6 @@ impl OrchestratorRuntime {
                     thread.reasoning_effort = requested_effort.map(str::to_string);
                 } else if let Some(e) = requested_effort.filter(|s| !s.is_empty()) {
                     thread.reasoning_effort = Some(e.to_string());
-                }
-                if thread.agent_kind == AgentKind::Antigravity {
-                    if let Some(acc) = requested_agy_account_id.filter(|s| !s.is_empty()) {
-                        thread.acp_account_id = Some(acc.to_string());
-                    }
                 }
                 let model = thread.model.clone().unwrap_or_default();
                 store.save_thread(thread_id);
@@ -2665,7 +2645,6 @@ impl OrchestratorRuntime {
         let running = sig_running
             || (cli_output.is_none() && match kind {
                 AgentKind::Lyra => state.lyra.is_running(thread_id),
-                AgentKind::Antigravity => state.antigravity.is_running(thread_id),
                 _ => false,
             });
         let inspected = inspect_thread_turn(&self.app, thread_id, start_item_id, cli_output);
@@ -3630,7 +3609,6 @@ async fn cancel_thread_by_kind(state: &AppState, thread_id: &str, kind: &AgentKi
     }
     match kind {
         AgentKind::Lyra => state.lyra.cancel(thread_id).await,
-        AgentKind::Antigravity => state.antigravity.cancel(thread_id).await,
         _ => {}
     }
 }
@@ -3713,9 +3691,9 @@ pub fn extract_model_choices_from_options(options_val: &Value) -> Vec<ModelChoic
 pub fn parse_delegate_agent_kind(raw: &str) -> Result<AgentKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "lyra" | "alkaid" => Ok(AgentKind::Lyra),
-        "antigravity" | "antigravity_acp" | "agy" => Ok(AgentKind::Antigravity),
+        "antigravity" | "antigravity_acp" | "agy" => Ok(AgentKind::Antigravity), // 保留来源解析，非终端执行随后硬拒绝
         other => Err(format!(
-            "不支持的 agent_kind：{other}（可选 lyra / antigravity）"
+            "不支持的 agent_kind：{other}（可选 lyra）"
         )),
     }
 }

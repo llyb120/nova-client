@@ -585,6 +585,10 @@ async fn execute_launch(
     // 2. Pre-flight backend availability check (scheduled tasks always launch directly
     //    with the selected model in `build` mode; never `plan` or auto-scene routing).
     let state = app.state::<AppState>();
+    if AgentKind::from_str(&task.session.agent_kind).is_some_and(|kind| kind.is_retired_agy_chat()) {
+        return finish_run(app, rt, &record.id, &task.id, &task.name, None,
+            ScheduleRunStatus::Failed, Some("旧 Antigravity ACP 已停用，请修改该日程的模型".into()));
+    }
     let simple_mode = state.settings.lock().unwrap().simple_mode;
     let (resolved_kind, resolved_model, resolved_effort) = if simple_mode {
         match state.scene_model(Scene::Lightweight) {

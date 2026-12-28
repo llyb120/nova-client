@@ -1,0 +1,439 @@
+//! In-process loopback MCP registration for one provider session, not an API proxy.
+//! An admitted tool invocation is an event for the existing Nova turn loop.
+//! This module never executes the caller's tools or touches their workspaces.
+use crate::lyra::tools::Tool;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::{Bytes, Incoming}, service::service_fn, Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Map, Value};
+use std::{collections::{BTreeMap,HashSet}, net::Ipv4Addr, sync::{Arc,Mutex}};
+use tokio::{net::TcpListener, sync::{mpsc, oneshot, watch, Semaphore}, task::JoinHandle};
+use uuid::Uuid;
+
+const SCHEMA_BUDGET: usize = 32*1024;
+const DIRECT_MAX: usize = 32;
+const DISPATCH: &str = "call_nova_tool";
+const LOOKUP: &str = "list_nova_tools";
+const MAX_REQUEST: usize = 1024*1024;
+const MAX_PROMPT_CALL_IDS: usize = 512;
+const MAX_CONNECTION_CALL_IDS: usize = 4096;
+const MAX_REQUEST_ID_BYTES: usize = 512;
+
+#[derive(Clone)]
+pub(super) struct Catalog {
+    entries: BTreeMap<String, Value>,
+    direct: BTreeMap<String, String>,
+    tools: Vec<Value>,
+}
+impl Catalog {
+    pub(super) fn new(tools: &[Tool]) -> Self {
+        let mut entries = BTreeMap::new();
+        let mut direct = BTreeMap::new();
+        let lookup=json!({"name":LOOKUP,"description":"Look up exact enabled Nova tool schemas by name. With no name, list enabled tool names.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}}}});
+        let dispatch=json!({"name":DISPATCH,"description":"Invoke one exact tool from the current Nova tool catalog. Use list_nova_tools for its schema if needed. The Nova caller approves and executes it.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"]}});
+        let mut wire=vec![lookup,dispatch];
+        let mut used=serde_json::to_vec(&wire).map_or(0,|v|v.len());
+        for tool in tools {
+            let value=json!({"name":tool.name,"description":tool.description,"inputSchema":tool.parameters});
+            entries.insert(tool.name.to_owned(),value.clone());
+            let valid=!tool.name.is_empty() && tool.name.len()<=64 && tool.name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
+            let len=serde_json::to_vec(&value).map_or(SCHEMA_BUDGET,|v|v.len()+1);
+            if valid && !matches!(tool.name,LOOKUP|DISPATCH) && !direct.contains_key(tool.name)
+                && wire.len()<DIRECT_MAX && used+len<=SCHEMA_BUDGET {
+                direct.insert(tool.name.into(),tool.name.into());
+                wire.push(value);used+=len;
+            }
+        }
+        Self {entries,direct,tools:wire}
+    }
+    pub(super) fn wire_names(&self) -> impl Iterator<Item=&str> {
+        self.tools.iter().filter_map(|v|v["name"].as_str())
+    }
+    fn allows_wire(&self,name:&str)->bool { matches!(name,LOOKUP|DISPATCH) || self.direct.contains_key(name) }
+    pub(super) fn permission_allowed(&self, server:&str, tool:&Value) -> bool {
+        // Standard ACP ToolCall may contain only its title. With an explicit
+        // name, a human-readable title is presentation, not a second identity.
+        // Reject malformed names and any title encoding a *different* machine ID.
+        let name=match tool.get("name"){
+            Some(value)=>{
+                let Some(name)=value.as_str().filter(|s|!s.trim().is_empty()) else{return false};
+                if let Some(title)=tool.get("title"){
+                    let Some(title)=title.as_str().filter(|s|!s.trim().is_empty()) else{return false};
+                    if protocol_tool_identity(title)&&title!=name{return false;}
+                }
+                name
+            }
+            None=>match tool["title"].as_str(){Some(title)=>title,None=>return false},
+        };
+        if name=="call_mcp_tool" {
+            // The two AGY wire shapes are interchangeable only when every
+            // explicit identity agrees, including both rawInput and args.
+            let target=match (tool.get("rawInput"),tool.get("args")) {
+                (Some(a),Some(b))=>match (mcp_target(a),mcp_target(b)) {
+                    (Some(x),Some(y)) if x==y=>Some(x),
+                    _=>None,
+                },
+                (Some(a),None)|(None,Some(a))=>mcp_target(a),
+                (None,None)=>None,
+            };
+            return target.is_some_and(|(srv,wire)|srv==server&&self.allows_wire(wire));
+        }
+        // Only the exact session-owned MCP name, not a display substring.
+        name.strip_prefix(&format!("mcp_{server}_")).is_some_and(|n|self.allows_wire(n))
+    }
+    fn lookup(&self,args:&Value)->Value {
+        match args["name"].as_str() {
+            Some(n)=>match self.entries.get(n) {Some(v)=>result_text(v.to_string(),false),None=>result_text("Tool is not enabled in this Nova turn.",true)},
+            None=>result_text(self.entries.keys().map(String::as_str).collect::<Vec<_>>().join("\n"),false)
+        }
+    }
+    fn resolve(&self,name:&str,args:Value)->Result<(String,Value),String> {
+        let (canonical,arguments)=if name==DISPATCH {
+            let n=args["name"].as_str().ok_or("Missing exact Nova tool name")?.to_owned();
+            let a=args.get("arguments").cloned().unwrap_or_else(||json!({}));
+            (n,a)
+        } else {
+            (self.direct.get(name).cloned().ok_or("Tool not enabled")?,args)
+        };
+        if !self.entries.contains_key(&canonical) || !arguments.is_object() {
+            return Err("Tool or arguments not allowed in current Nova catalog".into());
+        }
+        Ok((canonical,arguments))
+    }
+}
+fn protocol_tool_identity(value:&str)->bool {
+    value=="call_mcp_tool" || matches!(value,"command"|"read_file"|"write_file"|"execute_url")
+        || value.starts_with("mcp_")&&value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
+}
+/// Neither spelling can mask another explicitly supplied value. In particular
+/// JSON null, numbers, objects and empty/whitespace-only IDs are not absent.
+fn agreed_string<'a>(value:&'a Value, first:&str, second:&str)->Option<&'a str>{
+    match (value.get(first),value.get(second)) {
+        (Some(a),Some(b))=>{
+            let a=a.as_str().filter(|s|!s.trim().is_empty())?;
+            let b=b.as_str().filter(|s|!s.trim().is_empty())?;
+            (a==b).then_some(a)
+        }
+        (Some(a),None)|(None,Some(a))=>a.as_str().filter(|s|!s.trim().is_empty()),
+        (None,None)=>None,
+    }
+}
+fn mcp_target(raw:&Value)->Option<(&str,&str)>{
+    Some((agreed_string(raw,"ServerName","serverName")?,agreed_string(raw,"ToolName","toolName")?))
+}
+
+pub(super) struct Invocation {
+    pub id:String,
+    pub name:String,
+    pub arguments:Value,
+    pub reply:oneshot::Sender<Value>,
+    pub generation:u64,
+}
+impl Invocation {
+    pub(super) fn as_part(&self)->Value {json!({"type":"toolCall","id":self.id,"name":self.name,"arguments":self.arguments})}
+}
+fn result_text(text:impl Into<String>,error:bool)->Value {json!({"content":[{"type":"text","text":text.into()}],"isError":error})}
+/// MCP content is copied from the *real Nova receipt*, not a model-supplied
+/// simulated transcript. Unknown content types fail closed rather than become success.
+pub(super) fn receipt(value:&Value)->Result<Value,String> {
+    if value["role"]!="toolResult" || value["toolCallId"].as_str().is_none() { return Err("不是 Nova 工具回执".into()); }
+    let error=value["isError"].as_bool().ok_or("工具回执缺少真实 isError 状态")?;
+    let content=value["content"].as_array().ok_or("Nova 工具回执缺少 content")?;
+    let mut out=Vec::new();
+    for item in content {
+        match item["type"].as_str() {
+            Some("text")=>out.push(json!({"type":"text","text":item["text"].as_str().ok_or("工具回执正文格式不正确")?})),
+            Some("image")=>{
+                let data=item["data"].as_str().or_else(||item["base64"].as_str()).ok_or("工具图像缺少数据")?;
+                let mime=item["mimeType"].as_str().ok_or("工具图像缺少类型")?;
+                out.push(json!({"type":"image","data":data,"mimeType":mime}));
+            }
+            _=>return Err("AGY ACP 暂不支持该工具回执内容类型".into()),
+        }
+    }
+    Ok(json!({"content":out,"isError":error}))
+}
+#[derive(Default)]
+struct Gate{active:bool,generation:u64,seen:HashSet<String>,prompt_calls:usize}
+impl Gate{
+    fn admits(&self,generation:u64,id:&str)->bool {
+        self.active && self.generation==generation && self.prompt_calls<MAX_PROMPT_CALL_IDS
+            && self.seen.len()<MAX_CONNECTION_CALL_IDS && !self.seen.contains(id)
+    }
+}
+struct State {
+    token:String,
+    catalog:Catalog,
+    gate:Mutex<Gate>,
+    calls:mpsc::Sender<Invocation>,
+    stop:watch::Receiver<bool>,
+    #[cfg(test)]
+    ingress_count:std::sync::atomic::AtomicUsize,
+}
+pub(super) struct Bridge {
+    pub catalog:Catalog,
+    pub server_name:String,
+    url:String,
+    pub incoming:mpsc::Receiver<Invocation>,
+    state:Arc<State>,
+    stop:watch::Sender<bool>,
+    task:JoinHandle<()>,
+}
+impl Bridge {
+    pub(super) async fn bind(catalog:Catalog)->Result<Self,String> {
+        let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await.map_err(|_|"AGY ACP 工具桥无法监听本机回环端口")?;
+        let port=listener.local_addr().map_err(|_|"AGY ACP 工具桥未知地址")?.port();
+        let token=Uuid::new_v4().simple().to_string();
+        let server_name=format!("nova_{}", &token[..8]);
+        let url=format!("http://127.0.0.1:{port}/mcp/{token}");
+        let (tx,incoming)=mpsc::channel(32);
+        let (stop,mut shutdown)=watch::channel(false);
+        let state=Arc::new(State{token,catalog:catalog.clone(),gate:Mutex::new(Gate::default()),calls:tx,stop:shutdown.clone(),#[cfg(test)] ingress_count:std::sync::atomic::AtomicUsize::new(0)});
+        let owned=state.clone();let permits=Arc::new(Semaphore::new(32));
+        let task=tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _=shutdown.changed()=>break,
+                    accept=listener.accept()=>{
+                        let Ok((stream,_))=accept else {break};
+                        let Ok(permit)=permits.clone().try_acquire_owned() else {drop(stream);continue};
+                        let st=owned.clone();let mut stopped=st.stop.clone();
+                        tokio::spawn(async move{
+                            let _permit=permit;
+                            let service=service_fn(move |req| handle(st.clone(),req));
+                            let builder=hyper::server::conn::http1::Builder::new();
+                            tokio::select! {
+                                _=stopped.changed()=>{},
+                                _=builder.serve_connection(TokioIo::new(stream),service)=>{}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Ok(Self{catalog,server_name,url,incoming,state,stop,task})
+    }
+    pub(super) fn spec(&self)->Value { json!({"name":self.server_name,"type":"http","url":self.url,"headers":[]}) }
+    pub(super) fn set_active(&self,v:bool) {
+        let mut g=self.state.gate.lock().unwrap_or_else(|e|e.into_inner());
+        if v&&!g.active {
+            g.generation=g.generation.wrapping_add(1);
+            // Connection-wide request IDs survive every prompt. Never make
+            // a previously executed ID eligible again by clearing on turn end.
+            g.prompt_calls=0;
+        }
+        g.active=v;
+    }
+    pub(super) fn can_start_prompt(&self)->bool {
+        // Replace only an idle connection before the next *new* prompt if
+        // another full prompt could exhaust the bounded connection ID fence.
+        let g=self.state.gate.lock().unwrap_or_else(|e|e.into_inner());
+        g.seen.len()<=MAX_CONNECTION_CALL_IDS-MAX_PROMPT_CALL_IDS
+    }
+    pub(super) fn current(&self,call:&Invocation)->bool{
+        let g=self.state.gate.lock().unwrap_or_else(|e|e.into_inner());g.active&&call.generation==g.generation
+    }
+}
+impl Drop for Bridge {
+    fn drop(&mut self) { self.set_active(false);let _=self.stop.send(true);self.task.abort(); }
+}
+fn http(status:StatusCode,body:Option<Value>)->Response<Full<Bytes>> {
+    let data=body.map_or(Vec::new(),|v|serde_json::to_vec(&v).unwrap_or_default());
+    Response::builder().status(status).header("content-type","application/json").body(Full::new(Bytes::from(data))).unwrap()
+}
+fn rpc(id:&Value,v:Value)->Response<Full<Bytes>> { http(StatusCode::OK,Some(json!({"jsonrpc":"2.0","id":id,"result":v}))) }
+fn error(id:&Value,code:i64,message:&str)->Response<Full<Bytes>> {http(StatusCode::OK,Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})))}
+async fn handle(st:Arc<State>,request:Request<Incoming>)->Result<Response<Full<Bytes>>,std::convert::Infallible> {
+    let reject=|status|Ok(http(status,None));
+    // No API exposed on public interfaces; token is session-scoped and not logged.
+    if request.uri().path()!=format!("/mcp/{}",st.token) || request.uri().query().is_some() {return reject(StatusCode::NOT_FOUND);}
+    if request.method()!=Method::POST {return reject(StatusCode::METHOD_NOT_ALLOWED);}
+    if request.headers().contains_key("origin"){return reject(StatusCode::FORBIDDEN);}
+    // Capture the ingress epoch before waiting on even a single body byte.
+    // A delayed HTTP request cannot acquire authority from a later prompt.
+    let ingress={
+        let gate=st.gate.lock().unwrap_or_else(|e|e.into_inner());
+        gate.active.then_some(gate.generation)
+    };
+    #[cfg(test)]
+    st.ingress_count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+    let Ok(body)=Limited::new(request.into_body(),MAX_REQUEST).collect().await else {return reject(StatusCode::PAYLOAD_TOO_LARGE);};
+    let Ok(msg)=serde_json::from_slice::<Value>(&body.to_bytes()) else {return reject(StatusCode::BAD_REQUEST);};
+    let Some(method)=msg["method"].as_str() else {return reject(StatusCode::BAD_REQUEST);};
+    if msg["jsonrpc"]!="2.0" {return reject(StatusCode::BAD_REQUEST);}
+    let Some(id)=msg.get("id") else {return reject(StatusCode::ACCEPTED);};
+    let result=match method {
+        "initialize"=>{
+            let version=msg["params"]["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).unwrap_or("2025-03-26");
+            rpc(id,json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"nova-agy-provider","version":env!("CARGO_PKG_VERSION")}}))
+        }
+        "ping"=>rpc(id,json!({})),
+        "tools/list"=>rpc(id,json!({"tools":st.catalog.tools})),
+        "tools/call"=>{
+            let Some(generation)=ingress else{return Ok(rpc(id,result_text("No active Nova turn at request ingress.",true)))};
+            {
+                let gate=st.gate.lock().unwrap_or_else(|e|e.into_inner());
+                if !gate.active||gate.generation!=generation{return Ok(rpc(id,result_text("Originating Nova turn ended.",true)));}
+            }
+            let Some(name)=msg["params"]["name"].as_str() else {return Ok(error(id,-32602,"Invalid parameters"));};
+            let args=msg["params"].get("arguments").cloned().unwrap_or_else(||json!({}));
+            if name==LOOKUP {return Ok(rpc(id,st.catalog.lookup(&args)));}
+            let (name,arguments)=match st.catalog.resolve(name,args) {
+                Ok(x)=>x,Err(e)=>return Ok(rpc(id,result_text(e,true)))
+            };
+            // JSON-RPC IDs are bounded and connection-wide. A duplicate is
+            // refused before waiting for a queue slot and again at dispatch.
+            let key=match id {
+                Value::String(v) if !v.is_empty() && v.len()<=MAX_REQUEST_ID_BYTES=>id.to_string(),
+                Value::Number(v) if v.is_i64()||v.is_u64()=>id.to_string(),
+                _=>return Ok(rpc(id,result_text("Invalid MCP request ID; not executed.",true))),
+            };
+            {
+                let g=st.gate.lock().unwrap_or_else(|e|e.into_inner());
+                if !g.admits(generation,&key){return Ok(rpc(id,result_text("Inactive, duplicate or exhausted MCP request; not executed.",true)));}
+            }
+            let mut stop=st.stop.clone();
+            let permit=tokio::select!{
+                _=stop.changed()=>return Ok(rpc(id,result_text("Nova turn closed.",true))),
+                r=st.calls.reserve()=>match r{Ok(p)=>p,Err(_)=>return Ok(rpc(id,result_text("Nova turn closed.",true)))},
+            };
+            let (tx,rx)=oneshot::channel();
+            {
+                let mut g=st.gate.lock().unwrap_or_else(|e|e.into_inner());
+                if !g.admits(generation,&key){return Ok(rpc(id,result_text("Originating Nova turn ended or request already executed.",true)));}
+                g.seen.insert(key);
+                g.prompt_calls+=1;
+                // Insertion and dispatch occur under the same epoch lock. No
+                // awaited queue send can leak this invocation into a new turn.
+                permit.send(Invocation{id:format!("agycall_{}",Uuid::new_v4().simple()),name,arguments,reply:tx,generation});
+            }
+            tokio::select!{
+                _=stop.changed()=>rpc(id,result_text("Nova turn cancelled.",true)),
+                r=rx=>rpc(id,r.unwrap_or_else(|_|result_text("Nova tool call cancelled.",true)))
+            }
+        }
+        _=>error(id,-32601,"Method not found")
+    };
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tool(name:&'static str)->Tool { Tool{name,description:"fixture".into(),parameters:json!({"type":"object"})} }
+    #[test]
+    fn permission_identity_aliases_require_all_present_fields_to_agree(){
+        let c=Catalog::new(&[tool("read"),tool("write")]);
+        let server="nova_fixture";
+        let exact=format!("mcp_{server}_read");
+        let other=format!("mcp_{server}_write");
+        for positive in [
+            json!({"title":exact}),
+            json!({"name":exact}),
+            json!({"name":exact,"title":exact}),
+            json!({"name":exact,"title":"Read the selected file"}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":server,"ToolName":"read"}}),
+            json!({"title":"call_mcp_tool","args":{"serverName":server,"toolName":"read"}}),
+            json!({"name":"call_mcp_tool","title":"call_mcp_tool","rawInput":{"ServerName":server,"serverName":server,"ToolName":"read","toolName":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":server,"ToolName":"read"},"args":{"serverName":server,"toolName":"read"}}),
+        ] {
+            assert!(c.permission_allowed(server,&positive),"valid permission identity rejected: {positive}");
+        }
+        for negative in [
+            json!({"name":null,"title":exact}),
+            json!({"name":42,"title":exact}),
+            json!({"name":[],"title":exact}),
+            json!({"name":"","title":exact}),
+            json!({"name":exact,"title":null}),
+            json!({"name":exact,"title":other}),
+            json!({"name":exact,"title":"command"}),
+            json!({"name":"command","title":exact}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":server,"serverName":"foreign","ToolName":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":"foreign","serverName":server,"ToolName":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"serverName":server,"ToolName":"read","toolName":"write"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"serverName":server,"ToolName":"write","toolName":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":server,"serverName":null,"ToolName":"read"}}),
+            json!({"title":"call_mcp_tool","args":{"ServerName":[],"serverName":server,"toolName":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":server,"ToolName":23,"toolName":"read"}}),
+            json!({"title":"call_mcp_tool","args":{"ServerName":server,"ToolName":"read","toolName":""}}),
+            json!({"title":"call_mcp_tool","rawInput":null,"args":{"ServerName":server,"ToolName":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":server,"ToolName":"read"},"args":false}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":server,"ToolName":"read"},"args":{"serverName":server,"toolName":"write"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":"foreign","ToolName":"read"},"args":{"serverName":server,"toolName":"read"}}),
+        ] {
+            assert!(!c.permission_allowed(server,&negative),"conflicting permission identity accepted: {negative}");
+        }
+    }
+    #[tokio::test]
+    async fn delayed_http_body_cannot_cross_prompt_epoch(){
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let mut b=Bridge::bind(Catalog::new(&[tool("read")])).await.unwrap();
+        let url=reqwest::Url::parse(b.spec()["url"].as_str().unwrap()).unwrap();
+        b.set_active(true);
+        let mut tcp=tokio::net::TcpStream::connect(("127.0.0.1",url.port().unwrap())).await.unwrap();
+        let request=json!({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"read","arguments":{"path":"late"}}}).to_string();
+        let headers=format!("POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",url.path(),request.len());
+        tcp.write_all(headers.as_bytes()).await.unwrap();
+        tcp.write_all(&request.as_bytes()[..1]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2),async {
+            while b.state.ingress_count.load(std::sync::atomic::Ordering::SeqCst)==0 {tokio::task::yield_now().await;}
+        }).await.unwrap();
+        b.set_active(false); b.set_active(true);
+        tcp.write_all(&request.as_bytes()[1..]).await.unwrap();
+        let mut response=Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2),tcp.read_to_end(&mut response)).await.unwrap().unwrap();
+        let response=String::from_utf8(response).unwrap();
+        assert!(response.contains("Originating Nova turn ended"));
+        assert!(response.contains("\"isError\":true"));
+        assert!(b.incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn connection_id_fence_is_bounded_without_resetting_old_ids(){
+        let mut g=Gate::default();g.active=true;g.generation=1;
+        for i in 0..MAX_CONNECTION_CALL_IDS{g.seen.insert(i.to_string());}
+        g.generation=2;g.prompt_calls=0;
+        assert!(!g.admits(2,"0"));assert!(!g.admits(2,"new"));
+        assert_eq!(g.seen.len(),MAX_CONNECTION_CALL_IDS);
+    }
+    #[tokio::test]
+    async fn real_loopback_mcp_parks_only_admitted_calls_and_returns_actual_receipt() {
+        let mut b=Bridge::bind(Catalog::new(&[tool("read")])).await.unwrap();
+        let h=reqwest::Client::builder().no_proxy().build().unwrap();
+        let url=b.spec()["url"].as_str().unwrap().to_owned();
+        let ask=|id,method:&str,params:Value|json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let blocked=h.post(&url).json(&ask(1,"tools/call",json!({"name":"read"}))).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(blocked["result"]["isError"],true);
+        b.set_active(true);
+        let bad=h.post(&url).json(&ask(2,"tools/call",json!({"name":"bash"}))).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(bad["result"]["isError"],true);assert!(b.incoming.try_recv().is_err());
+        let other=h.post(url.replace("/mcp/","/wrong/")).json(&ask(3,"tools/list",json!({}))).send().await.unwrap();assert_eq!(other.status(),404);
+        let pending=tokio::spawn(async move {h.post(url).json(&ask(4,"tools/call",json!({"name":"read","arguments":{"path":"a"}}))).send().await.unwrap().json::<Value>().await.unwrap()});
+        let call=tokio::time::timeout(std::time::Duration::from_secs(2),b.incoming.recv()).await.unwrap().unwrap();
+        assert_eq!(call.name,"read");assert_eq!(call.arguments["path"],"a");assert!(!pending.is_finished());
+        call.reply.send(receipt(&json!({"role":"toolResult","toolCallId":call.id,"content":[{"type":"text","text":"1729"}],"isError":false})).unwrap()).unwrap();
+        assert_eq!(pending.await.unwrap()["result"]["content"][0]["text"],"1729");
+        // The *same* live MCP connection has a second prompt: an old ID
+        // cannot enqueue, whereas a genuinely new request remains admitted.
+        b.set_active(false); b.set_active(true);
+        let h=reqwest::Client::builder().no_proxy().build().unwrap();
+        let url=b.spec()["url"].as_str().unwrap().to_owned();
+        let replay=h.post(&url).json(&ask(4,"tools/call",json!({"name":"read","arguments":{"path":"a"}}))).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(replay["result"]["isError"],true);assert!(b.incoming.try_recv().is_err());
+        let second=tokio::spawn(async move{h.post(url).json(&ask(5,"tools/call",json!({"name":"read","arguments":{"path":"b"}}))).send().await.unwrap().json::<Value>().await.unwrap()});
+        let new_call=tokio::time::timeout(std::time::Duration::from_secs(2),b.incoming.recv()).await.unwrap().unwrap();
+        assert_eq!(new_call.arguments["path"],"b");assert!(b.current(&new_call));
+        new_call.reply.send(result_text("second actual receipt",false)).unwrap();
+        assert_eq!(second.await.unwrap()["result"]["isError"],false);
+
+        assert!(!b.catalog.permission_allowed(&b.server_name,&json!({"name":"command"})));
+        let exact=format!("mcp_{}_read",b.server_name);
+        assert!(b.catalog.permission_allowed(&b.server_name,&json!({"name":exact})));
+        assert!(b.catalog.permission_allowed(&b.server_name,&json!({"title":exact})));
+        assert!(!b.catalog.permission_allowed(&b.server_name,&json!({"title":format!("Run {exact}")})));
+        assert!(!b.catalog.permission_allowed(&b.server_name,&json!({"name":"command","title":exact,"rawInput":{"name":exact}})));
+        assert!(!b.catalog.permission_allowed(&b.server_name,&json!({"rawInput":{"name":exact}})));
+        assert!(b.catalog.permission_allowed(&b.server_name,&json!({"title":"call_mcp_tool","rawInput":{"serverName":b.server_name,"toolName":"read"}})));
+        assert!(!b.catalog.permission_allowed(&b.server_name,&json!({"title":"call_mcp_tool","rawInput":{"serverName":b.server_name,"toolName":"read"},"args":{"serverName":"foreign","toolName":"read"}})));
+    }
+}

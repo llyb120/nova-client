@@ -46,7 +46,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["h
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "native-tls", "blocking", "system-proxy", "socks", "stream", "multipart"] }
 hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system", "tokio"] }
 # agy 监控拦截代理：上游侧走 h2。h2 PING 是长静默 SSE 上唯一的端到端保活，HTTP/1.1 没有。
-hyper = { version = "1", features = ["client", "http2"] }
+hyper = { version = "1", features = ["client", "http2", "server", "http1"] }
 http-body-util = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 nova-delta = { path = "../crates/nova-delta" }

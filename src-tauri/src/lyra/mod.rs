@@ -11,6 +11,7 @@
 //! 隔离。`nova lyra` 子命令保留作命令行调试入口，stdio JSONL 协议与 alkaid-bridge
 //! 完全兼容，两种载体的事件流完全一致。
 
+pub(crate) mod agy_acp_provider;
 mod attachments;
 mod builtin_skill;
 pub(crate) mod bridge;

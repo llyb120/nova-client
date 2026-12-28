@@ -20,6 +20,9 @@ import {
   hasVariants,
   importMcpServersFromJson,
   isLocalPreset,
+  agyProviderOptions,
+  isAgyProvider,
+  validateAgyOptions,
   mcpDraftFromForm,
   mcpFormFromDraft,
   mcpServerDrafts,
@@ -43,6 +46,7 @@ import {
   type ProviderDraft,
 } from "../lyraConfig";
 import { effortRank } from "../modelEfforts";
+import { AgyProviderSettings } from "./AgyProviderSettings";
 
 const LOGIN_PRESETS = new Set(["codebuddy"]);
 /** 可在 Nova 里网页登录的预设。 */
@@ -1482,9 +1486,23 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
     const result = fetched[p.id.trim()];
     return result?.key === connectionViewKey(p) ? result : undefined;
   };
+  const invalidateAgyCatalogs = (account: string) => {
+    viewRevision++;
+    for (const p of draft.providers) {
+      if (isAgyProvider(p) && agyProviderOptions(p).agyAccount === account) {
+        const id = p.id.trim();
+        generations.set(id, ++fetchSerial);
+        setFetched(s => { delete s[id]; });
+      }
+    }
+  };
   const fetchModels = async (p: ProviderDraft) => {
     const id = p.id.trim(), key = connectionViewKey(p);
     if (!id) return setFetched(s => { s[""] = { key, error: "请先填写 Provider ID" }; });
+    if (isAgyProvider(p)) {
+      const invalid = validateAgyOptions(p);
+      if (invalid) return setFetched(s => { s[id] = { key, error: invalid }; });
+    }
     viewRevision++;
     const gen = ++fetchSerial;
     generations.set(id, gen);
@@ -1547,7 +1565,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
         <Show when={!draft.providers.length}>
           <div class="lyra-empty">
             <span class="field-label">添加第一个模型服务商</span>
-            <span class="field-hint">server support 使用团队中转和 token；CodeBuddy 在 Nova 登录并原生直连服务器；本地 Codex / Claude Code 自动读取本机认证，其他预设填写 API Key。</span>
+            <span class="field-hint">server support 使用团队中转和 token；AGY ACP 使用本机隔离账号；CodeBuddy 在 Nova 登录；本地 Codex / Claude Code 自动读取本机认证，其他预设填写 API Key。</span>
           </div>
         </Show>
         {/* For 按对象跟踪：头部插入时各项的展开状态不会错位。 */}
@@ -1558,13 +1576,16 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
             const setP = (fn: (p: ProviderDraft) => void) => edit((d) => fn(d.providers[index()]));
             const preset = () => presets().find((x) => x.id === p().preset);
             const local = () => isLocalPreset(p().preset);
+            const agy = () => isAgyProvider(p());
             const advancedInitiallyOpen = !p().id;
             const initiallyOpen = pi === 0 || !Object.hasOwn(raw.provider ?? {}, p().id);
             const setPreset = (id: string) =>
               setP((x) => {
+                const wasAgy = isAgyProvider(x);
                 x.preset = id;
-                // 预设按模型自动识别协议；ID 未填时用预设名，方便一步配好。
-                if (id) x.api = "";
+                // 预设按模型自动识别；AGY 是独立且固定的本机协议。
+                if (id === "agy-acp") x.api = "agy-acp";
+                else if (id || wasAgy) x.api = "";
                 if (id && !x.id.trim() && id !== "openai-compatible") x.id = id;
               });
             return (
@@ -1572,8 +1593,8 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                 <summary>
                   <span class="lyra-provider-title">{p().name || p().id || preset()?.name || "未命名服务商"}</span>
                   <span class="lyra-provider-meta">{preset()?.name || "手动配置"}</span>
-                  <span class="lyra-count">{fetched[p().id.trim()]?.models || p().models.length
-                    ? `${new Set([...Object.keys(fetched[p().id.trim()]?.models ?? {}), ...p().models.map((m) => m.id)]).size} 个模型`
+                  <span class="lyra-count">{resultFor(p())?.models || (!agy() && p().models.length)
+                    ? `${new Set([...Object.keys(resultFor(p())?.models ?? {}), ...(!agy() ? p().models.map((m) => m.id) : [])]).size} 个模型`
                     : p().preset ? "自动获取模型" : "待添加模型"}</span>
                   <button
                     type="button"
@@ -1591,12 +1612,12 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                   <div class="backend-fields">
                     <label class="backend-field">
                       <span class="field-label" title="选择 Provider 自动获取模型；server support 使用团队 token，CodeBuddy 在 Nova 登录，其它本地预设沿用本机认证">类型</span>
-                      <select class="field-input" onChange={(e) => setPreset(e.currentTarget.value)}>
+                      <select class="field-input" disabled={agy()} onChange={(e) => setPreset(e.currentTarget.value)}>
                         <option value="" selected={!p().preset}>手动配置</option>
                         <Show when={p().preset && presets().length && !preset()}>
                           <option value={p().preset} selected>{p().preset}（不支持）</option>
                         </Show>
-                        <For each={presets()}>{(x) => <option value={x.id} selected={x.id === p().preset}>{x.name}</option>}</For>
+                        <For each={presets().filter(x => x.id !== "agy-acp" || agy())}>{(x) => <option value={x.id} selected={x.id === p().preset}>{x.name}</option>}</For>
                       </select>
                     </label>
                     <label class="backend-field">
@@ -1604,6 +1625,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                       <input class="field-input" placeholder={preset()?.name} value={p().name} onInput={(e) => setP((x) => (x.name = e.currentTarget.value))} />
                     </label>
                   </div>
+                  <Show when={!agy()}>
                   <div class="backend-fields">
                     <Show when={p().preset !== "server-support"}><label class="backend-field">
                       <span class="field-label">Base URL</span>
@@ -1616,6 +1638,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                       </label>
                     </Show>
                   </div>
+                  </Show>
                   <Show when={!local()}>
                     <div>
                       <label class="backend-switch"><input type="checkbox" checked={p().autoRoute} onChange={(e) => setP((x) => (x.autoRoute = e.currentTarget.checked))} /><span>自动选择最优线路</span></label>
@@ -1623,6 +1646,10 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                     </div>
                   </Show>
 
+                  <Show when={agy()}>
+                    <AgyProviderSettings provider={p()} onChange={setP} onLoginStarting={invalidateAgyCatalogs}
+                      onLoggedIn={() => void fetchModels(p())} />
+                  </Show>
                   <Show when={LOGIN_PRESETS.has(p().preset)}>
                     <LocalLogin
                       preset={p().preset}
@@ -1637,9 +1664,13 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                   <section class="lyra-models">
                     <div class="lyra-section-head">
                       <h4>模型</h4>
-                      <button type="button" class="btn secondary" onClick={() => setP((x) => void x.models.push(modelDraft("", {})))}>
-                        添加模型
-                      </button>
+                      <Show when={agy()} fallback={<button type="button" class="btn secondary" onClick={() => setP((x) => void x.models.push(modelDraft("", {})))}>添加模型</button>}>
+                        <select class="field-input" aria-label="AGY 模型覆盖项" value="" disabled={!Object.keys(resultFor(p())?.models ?? {}).some(id => !p().models.some(m => m.id === id))}
+                          onChange={e => { const id = e.currentTarget.value; if (id && resultFor(p())?.models?.[id] && !p().models.some(m => m.id === id)) setP(x => void x.models.push(modelDraft(id, {}))); e.currentTarget.value = ""; }}>
+                          <option value="">设置模型覆盖项</option>
+                          <For each={Object.keys(resultFor(p())?.models ?? {}).filter(id => !p().models.some(m => m.id === id))}>{id => <option value={id}>{id}</option>}</For>
+                        </select>
+                      </Show>
                     </div>
                     <Show when={preset() || p().models.some(m => m.id.trim())}>
                       {(() => {
@@ -1654,7 +1685,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                         };
                         return (
                           <div class="lyra-fetch">
-                            <span class="field-hint">{p().preset === "server-support" ? "使用已保存的团队中转地址和 token，无需填写 Key。" : p().preset === "codebuddy" ? "使用 Nova 登录并原生直连，无需 CLI 或 Key。" : local() ? "沿用本机认证，无需填写 Key。" : p().preset ? "填写 API Key 后获取可用模型。" : "按已配置的模型 ID 查询 models.dev。"}获取后自动更新；手动修改的字段单独保留。</span>
+                            <span class="field-hint">{p().preset === "server-support" ? "使用已保存的团队中转地址和 token，无需填写 Key。" : p().preset === "codebuddy" ? "使用 Nova 登录并原生直连，无需 CLI 或 Key。" : agy() ? "从当前 AGY 账号的 ACP 目录直接获取模型，无需 Base URL 或 Key。" : local() ? "沿用本机认证，无需填写 Key。" : p().preset ? "填写 API Key 后获取可用模型。" : "按已配置的模型 ID 查询 models.dev。"}获取后自动更新；手动修改的字段单独保留。</span>
                             <button type="button" class="btn secondary" disabled={result()?.busy} onClick={() => void fetchModels(p())}>
                               {result()?.busy ? "获取中…" : "获取模型"}
                             </button>
@@ -1669,8 +1700,8 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                               <details class="lyra-model-catalog">
                                 <summary>查看模型列表</summary>
                                 <div class="lyra-model-names"><For each={Object.entries(result()?.models ?? {})}>{([id, model]) => (
-                                  <span>{overrideName(id) || model?.name || id}
-                                    <small class="field-hint" style={{ display: "block" }}>models.dev：上下文 {model?.limit?.context?.toLocaleString() ?? "未知"}{model?.catalogStaleFields?.context ? "（上次目录）" : ""} · 输出 {model?.limit?.output?.toLocaleString() ?? "未知"}{model?.catalogStaleFields?.output ? "（上次目录）" : ""}</small>
+                                  <span>{(agy() ? overrides().get(id)?.name : overrideName(id)) || model?.name || id}
+                                    <small class="field-hint" style={{ display: "block" }}>{agy() ? "AGY ACP 原生目录" : "models.dev"}：上下文 {(agy() ? (model?.providerContextCap ?? model?.limit?.context) : model?.limit?.context)?.toLocaleString() ?? "未知"}{model?.catalogStaleFields?.context ? "（上次目录）" : ""} · 输出 {(agy() ? (model?.providerOutputCap ?? model?.limit?.output) : model?.limit?.output)?.toLocaleString() ?? "未知"}{model?.catalogStaleFields?.output ? "（上次目录）" : ""}</small>
                                     <small class="field-hint" style={{ display: "block" }}>生效上下文 {contextPreview(p(), id, model?.name, model?.limit?.context, model?.providerContextCap, model?.nativeSubscription, names(), savedEndpointCaps(p(), id, savedEndpoints()).context)}</small>
                                     <small class="field-hint" style={{ display: "block" }}>生效输出 {outputPreview(p(), id, model, names(), savedEndpointCaps(p(), id, savedEndpoints()).output)}</small>
                                   </span>
@@ -1696,7 +1727,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                           <details class="lyra-model" open={initiallyOpen}>
                             <summary>
                               <span class="lyra-provider-title">{m().name || found()?.name || m().id || "未命名模型"}</span>
-                              <span class="field-hint">手动配置</span>
+                              <span class="field-hint">{agy() ? (found() ? "目录覆盖项" : "当前目录未提供，暂不生效") : "手动配置"}</span>
                               <button
                                 type="button"
                                 class="link-btn lyra-del"
@@ -1712,7 +1743,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                               <div class="backend-fields">
                                 <label class="backend-field">
                                   <span class="field-label">模型 ID</span>
-                                  <input class="field-input" placeholder="如 gpt-5" value={m().id} onInput={(e) => setM((x) => (x.id = e.currentTarget.value))} />
+                                  <input class="field-input" readonly={agy()} placeholder="如 gpt-5" value={m().id} onInput={(e) => setM((x) => (x.id = e.currentTarget.value))} />
                                 </label>
                                 <label class="backend-field">
                                   <span class="field-label">显示名称</span>
@@ -1732,6 +1763,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                                   {resetField("output")}
                                 </label>
                               </div>
+                              <Show when={!agy()}>
                               <div class="backend-card-head">
                                 <label>
                                   <input type="checkbox" checked={m().reasoning} onChange={(e) => setM((x) => (x.reasoning = e.currentTarget.checked))} /> 支持思考
@@ -1743,6 +1775,8 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                                   <span class="field-hint">思考强度：{[...Object.keys(m().raw.variants)].sort((a, b) => effortRank(a) - effortRank(b)).join(" / ")}</span>
                                 </Show>
                               </div>
+                              </Show>
+                              <Show when={!agy()}>
                               <details class="lyra-advanced">
                                 <summary>高级参数<span class="field-hint">{m().headers.length + m().fields.length} 项自定义配置</span></summary>
                                 <div class="lyra-detail-body">
@@ -1750,6 +1784,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                                   <KvEditor title="自定义字段" hint={`覆盖 Provider 级同名字段。${ACCOUNTING_HINT}`} rows={m().fields} keyPlaceholder="字段名" valuePlaceholder="值" onChange={(fn) => setM((x) => fn(x.fields))} />
                                 </div>
                               </details>
+                              </Show>
                             </div>
                           </details>
                         );
@@ -1764,6 +1799,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                           <span class="field-label">ID</span>
                           <input class="field-input" placeholder="如 openai" value={p().id} onInput={(e) => setP((x) => (x.id = e.currentTarget.value))} />
                         </label>
+                        <Show when={!agy()}>
                         <label class="backend-field">
                           <span class="field-label">协议</span>
                           <select class="field-input" onChange={(e) => setP((x) => (x.api = e.currentTarget.value))}>
@@ -1782,6 +1818,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                             <For each={APIS}>{(a) => <option value={a} selected={a === p().api}>{a}</option>}</For>
                           </select>
                         </label>
+                        </Show>
                         <label class="backend-field">
                           <span class="field-label" title="仅在模型选择器中保留 ID 或名称包含这些关键词的模型；多个用逗号分隔，不分大小写">模型关键词过滤</span>
                           <input class="field-input" placeholder="如 claude, gpt-5；留空不过滤" value={p().modelFilter} onInput={(e) => setP((x) => (x.modelFilter = e.currentTarget.value))} />
@@ -1814,8 +1851,10 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                         </div>
                         <button type="button" class="btn secondary" onClick={() => setP((x) => void x.contextRules.push({ keyword: "", context: "" }))}>添加规则</button>
                       </section>
+                      <Show when={!agy()}>
                       <KvEditor title="自定义请求头" hint={HEADER_HINT} rows={p().headers} keyPlaceholder="Header 名，如 X-Api-Version" valuePlaceholder="值" onChange={(fn) => setP((x) => fn(x.headers))} />
                       <KvEditor title="自定义字段" hint={`${FIELD_HINT} ${ACCOUNTING_HINT}`} rows={p().fields} keyPlaceholder="字段名，如 temperature" valuePlaceholder="值，如 0.7" onChange={(fn) => setP((x) => fn(x.fields))} />
+                      </Show>
                     </div>
                   </details>
                   <div class="lyra-provider-footer">

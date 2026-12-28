@@ -906,7 +906,8 @@ pub fn restore_checkpoint(
     // data_dir 即 AppState.config_dir。迁移失败必须在恢复工作区之前返回，
     // 不能先改文件，再发现旧来源或原模型无法解析。
     match &thread.agent_kind {
-        AgentKind::Lyra | AgentKind::Antigravity => {}
+        AgentKind::Lyra => {},
+        AgentKind::Antigravity => { thread.agent_kind.ensure_not_retired_agy_chat()?; }
         AgentKind::Legacy(_) => {
             // 与启动迁移一致：叠加设置中的自定义环境变量（data_dir 即 settings.json 所在目录）。
             let settings = crate::settings::Settings::load(&data_dir.to_path_buf());
@@ -1729,9 +1730,10 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_snapshot_backend_does_not_restore_files_or_change_timeline() {
+    fn agy_legacy_retirement_unresolved_snapshot_backend_does_not_restore_files_or_change_timeline() {
         for (kind, model, expected_error) in [
             (AgentKind::Unsupported, "model", "来源未知"),
+            (AgentKind::Antigravity, "old-model", "仅供查阅"),
             (AgentKind::Legacy("codex".into()), "__nova_auto_iq__", "缺少缓存的实际模型"),
             (AgentKind::Legacy("codex".into()), "__auto_value__", "缺少缓存的实际模型"),
             (AgentKind::Legacy("codex".into()), "__codex_auto_fast__", "缺少缓存的实际模型"),

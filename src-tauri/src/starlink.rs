@@ -2083,6 +2083,30 @@ enum InvokeReply {
     RawBinary { header: Value, bytes: Vec<u8> },
 }
 
+/// Local AGY account login and executable/connection changes are host settings,
+/// not a side effect of viewing the target from another device. Existing saved
+/// model selection and unrelated provider edits remain usable remotely.
+fn agy_provider_remote_forbidden(cmd: &str, payload: &Value, raw: bool, saved: Option<&Value>) -> bool {
+    if cmd.starts_with("nova_agy_provider_") { return true; }
+    if cmd == "fetch_lyra_models" {
+        return raw || crate::lyra::config::is_agy_provider(&payload["provider"]);
+    }
+    if cmd != "save_lyra_config" { return false; }
+    if raw { return true; }
+    let incoming = &payload["config"]["provider"];
+    let Some(s) = saved else { return true };
+    let native = |providers: &Value| -> Option<std::collections::BTreeMap<String, Value>> {
+        providers.as_object()?.iter()
+            .filter(|(_, p)| crate::lyra::config::is_agy_provider(p))
+            .map(|(id, p)| crate::lyra::config::agy_provider_options(p).ok().map(|options| (id.clone(), options)))
+            .collect()
+    };
+    match (native(incoming), native(&s["provider"])) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
 /// 在目标机上执行一条远端 invoke：换成合成 channel id 后交给本机命令表。
 async fn dispatch_invoke(
     host: Arc<StarlinkHost>,
@@ -2100,6 +2124,15 @@ async fn dispatch_invoke(
     }
     if cmd == "vega_action" {
         return fail_text("Vega 交接仅允许在本机桌面操作".into());
+    }
+    let raw = binary.is_some() || frame.get("rawBodyBase64").and_then(Value::as_str).is_some();
+    if cmd.starts_with("nova_agy_provider_") || matches!(cmd.as_str(), "fetch_lyra_models" | "save_lyra_config") {
+        let saved = if cmd == "save_lyra_config" {
+            crate::lyra::presets::saved_config(&crate::lyra::config::nova_root()).ok()
+        } else { None };
+        if agy_provider_remote_forbidden(&cmd, &frame["payload"], raw, saved.as_ref()) {
+            return fail_text("请在目标机本机 Nova 设置中管理 AGY ACP 账号和连接。".into());
+        }
     }
     if matches!(cmd.as_str(), "bot_drive_listing" | "personal_bot_store" | "personal_bot_lightweight" | "claim_bot_input" | "bot_work_status" | "bot_brain_turn" | "bot_inspect_session" | "bot_mark_brain_thread" | "bot_promote_brain_to_work" | "personal_bot_summarize")
         || !frame["payload"]["botLink"].is_null()
@@ -3248,6 +3281,25 @@ mod tests {
         assert!(req.validate(&snapshot).is_err());
         assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_claim_tab_edit"));
         assert!(LOCAL_ONLY_COMMANDS.contains(&"starlink_finish_tab_edit"));
+    }
+
+    #[test]
+    fn agy_provider_settings_cannot_launch_or_change_local_account_via_starlink() {
+        let saved=json!({"provider":{"agy":{"preset":"agy-acp","options":{"agyAccount":"work"}},"normal":{"api":"openai-responses"}}});
+        for cmd in ["nova_agy_provider_accounts","nova_agy_provider_create_account","nova_agy_provider_login","nova_agy_provider_auth_status"] {
+            assert!(agy_provider_remote_forbidden(cmd,&json!({}),false,None));
+        }
+        assert!(agy_provider_remote_forbidden("fetch_lyra_models",&json!({"provider":{"api":"agy-acp"}}),false,None));
+        assert!(!agy_provider_remote_forbidden("fetch_lyra_models",&json!({"provider":{"api":"openai-responses"}}),false,None));
+        assert!(agy_provider_remote_forbidden("fetch_lyra_models",&json!({}),true,None));
+        let preserved=json!({"config":{"provider":{"agy":{"preset":"agy-acp","options":{"agyAccount":"work"}},"normal":{"api":"anthropic-messages"}}}});
+        assert!(!agy_provider_remote_forbidden("save_lyra_config",&preserved,false,Some(&saved)));
+        let mut changed=preserved.clone();changed["config"]["provider"]["agy"]["options"]["agyBinary"]=json!("other-binary");
+        assert!(agy_provider_remote_forbidden("save_lyra_config",&changed,false,Some(&saved)));
+        changed=preserved.clone();changed["config"]["provider"]["agy"]["options"]["agyAccount"]=json!("other");
+        assert!(agy_provider_remote_forbidden("save_lyra_config",&changed,false,Some(&saved)));
+        assert!(agy_provider_remote_forbidden("save_lyra_config",&preserved,true,Some(&saved)));
+        assert!(!agy_provider_remote_forbidden("send_prompt",&json!({"model":"agy/m"}),false,None));
     }
 
     #[test]

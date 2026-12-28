@@ -594,7 +594,8 @@ function setModelOptions(agentKind: AgentKind, opts: ModelOptions | null) {
 }
 
 export async function ensureModelOptions(agentKind: AgentKind) {
-  if (!isSupportedAgentKind(agentKind)) return;
+  // Antigravity is still a terminal CLI directory, not an executable chat backend.
+  if (agentKind !== "antigravity" && !isSupportedAgentKind(agentKind)) return;
   // pending 是后端「还没拉到」的占位：缓存它会让填完 API Key 后永远停在空列表，
   // 所以只有拿到真实列表才算加载完成。
   const cached = state.modelOptions[agentKind];
@@ -618,7 +619,6 @@ export async function ensureModelOptions(agentKind: AgentKind) {
 /** 仅已支持的后端可启用；未知或未迁移的后端不能执行。 */
 function agentEnabled(s: Settings, k: AgentKind): boolean {
   if (k === "lyra") return s.lyraEnabled !== false;
-  if (k === "antigravity") return s.antigravityEnabled === true;
   return false;
 }
 
@@ -3138,6 +3138,9 @@ export async function pickThreadModel(agentKind: AgentKind, model: string) {
   if (state.settings?.simpleMode) return;
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const id = state.currentId;
+  if (id && !isSubagentThread(id) && state.agentKind === "antigravity") {
+    throw new Error("旧 Antigravity ACP 会话仅供查阅，请新建会话并选择新 AGY provider");
+  }
   if (id && !isSubagentThread(id) && !isSupportedAgentKind(state.agentKind)) {
     try {
       if (agentKind === "lyra") {
@@ -3342,6 +3345,7 @@ async function assertThreadBackend(threadId: string) {
     ? state.agentKind
     : state.threads.find((thread) => thread.id === threadId)?.agentKind ?? (await api.getThread(threadId)).agentKind;
   if (!isSupportedAgentKind(agentKind)) {
+    if (agentKind === "antigravity") throw new Error("旧 Antigravity ACP 会话仅供查阅，请新建会话并选择新 AGY provider");
     throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成，不能发送；请在模型选择器中选择 Lyra 模型改绑后继续`);
   }
 }
@@ -4660,7 +4664,7 @@ export async function initStore() {
   // 重验可能在其余监听串行注册期间完成，磁盘已更新但当前窗口仍停在旧列表。
   await listen<OptionsEvent>("acp:options", (e) => {
     const payload = e.payload;
-    if ("options" in payload && "agentKind" in payload && isSupportedAgentKind(payload.agentKind)) {
+    if ("options" in payload && "agentKind" in payload && (payload.agentKind === "antigravity" || isSupportedAgentKind(payload.agentKind))) {
       setModelOptions(payload.agentKind, payload.options);
       syncLyraConfigDefaultModel(payload.agentKind, payload.options);
       const model = lastUsed.model(payload.agentKind);

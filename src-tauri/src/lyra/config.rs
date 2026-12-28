@@ -35,16 +35,18 @@ pub fn nova_root() -> PathBuf {
 /// 一次 Lyra 运行的数据根：主运行时为全局 nova_root()，借用额度运行时为隔离根目录
 /// （凭证仅是该目录下的 alkaid/config.jsonc，进程内直接按根加载，无需子进程环境隔离）。
 #[derive(Debug, Clone)]
-pub struct Roots(PathBuf);
+pub struct Roots(PathBuf, bool);
 
 impl Roots {
     pub fn global() -> Self {
-        Roots(nova_root())
+        Roots(nova_root(), false)
     }
 
     pub fn borrowed(root: PathBuf) -> Self {
-        Roots(root)
+        Roots(root, true)
     }
+
+    pub(crate) fn is_borrowed(&self) -> bool { self.1 }
 
     pub fn nova(&self) -> &Path {
         &self.0
@@ -64,7 +66,18 @@ impl Roots {
 
     /// 从当前数据根加载本地 Lyra 配置。服务端同步已停用，保留参数仅兼容桥协议。
     pub fn load_config(&self, _server_config: Option<Value>) -> Result<Value, String> {
-        load_config(&self.0)
+        let mut config = load_config(&self.0)?;
+        if self.is_borrowed() {
+            // Borrowed quota data can never name the host's local AGY account, even
+            // if a supplied path coincides with the global root. Keep the provider
+            // marker so explicit selections fail rather than route elsewhere.
+            if let Some(providers) = config["provider"].as_object_mut() {
+                for provider in providers.values_mut().filter(|p| is_agy_provider(p)) {
+                    provider["models"] = json!({});
+                }
+            }
+        }
+        Ok(config)
     }
 }
 
@@ -399,6 +412,7 @@ fn deduped_model_entries(
         }
     }
 
+    if is_agy_provider(provider) { return exact; }
     let entry_score = |id: &str, model: &Value| -> (bool, bool, bool, bool, bool, bool, usize, u64) {
         let full = format!("{provider_id}/{id}");
         let is_selected = selected_base.is_some_and(|sel| sel == full);
@@ -519,6 +533,7 @@ pub fn model_options(config: &Value) -> Vec<Value> {
         .map(|s| s.split_once("/variant/").map_or(s, |(base, _)| base));
     let mut seen_values = std::collections::HashSet::new();
     for (provider_id, provider) in providers {
+        let agy = is_agy_provider(provider);
         let filter = model_filter(provider);
         for (model_id, model) in deduped_model_entries(provider_id, provider, selected_base) {
             if !filter.is_empty() && !filter.iter().any(|k| model_id.to_lowercase().contains(k) || model.get("name").and_then(Value::as_str).is_some_and(|n| n.to_lowercase().contains(k))) {
@@ -554,13 +569,13 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 .unwrap_or_default();
             variants.sort_by(|(a, _), (b, _)| effort_rank(a).cmp(&effort_rank(b)).then_with(|| a.cmp(b)));
             if variants.is_empty() {
-                if seen_values.insert(value.to_ascii_lowercase()) {
+                if seen_values.insert(if agy { value.clone() } else { value.to_ascii_lowercase() }) {
                     out.push(json!({ "value": value, "name": name, "_meta": meta }));
                 }
             } else {
                 let mut seen_efforts = std::collections::HashSet::new();
                 for (variant, variant_config) in variants {
-                    if is_deepseek_flash(&model_id) && boosted_effort(variant).is_some() { continue; }
+                    if !agy && is_deepseek_flash(&model_id) && boosted_effort(variant).is_some() { continue; }
                     if !seen_efforts.insert(variant.to_ascii_lowercase()) { continue; }
                     let label = variant_config
                         .get("name")
@@ -575,7 +590,7 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                         meta["nova.ai/botUnavailable"] = json!(true);
                     }
                     let option_value = format!("{value}/variant/{variant}");
-                    if seen_values.insert(option_value.to_ascii_lowercase()) {
+                    if seen_values.insert(if agy { option_value.clone() } else { option_value.to_ascii_lowercase() }) {
                         out.push(json!({
                             "value": option_value,
                             "name": format!("{name} · {label}"),
@@ -585,7 +600,7 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 }
             }
             // Epic / Legend = max 档 + 牛提示词（Legend 另外无条件开放并行分身），只在能落到 max 的 DeepSeek Flash 上出现。
-            if is_deepseek_flash(&model_id) {
+            if !agy && is_deepseek_flash(&model_id) {
                 for variant in ["niu-m", "legend"] {
                     let option_value = format!("{value}/variant/{variant}");
                     if seen_values.insert(option_value.to_ascii_lowercase()) {
@@ -615,6 +630,10 @@ pub fn default_model(config: &Value) -> Result<String, String> {
         .map(str::to_string);
     if let Some(current) = selection.clone() {
         if !has(&current) {
+            // An explicitly selected native account/model must not silently route work to an
+            // unrelated HTTP provider if its catalog is unavailable or changes after sign-in.
+            let native = current.split_once('/').and_then(|(id, _)| config["provider"].get(id)).is_some_and(is_agy_provider);
+            if native { return Err("当前 AGY ACP 模型不可用，请检查选中的账号、获取模型并重新选择。".into()); }
             // 兼容旧配置：model 无 variant 后缀时按 options.reasoningEffort 补全。
             let (provider_id, model_id) = current.split_once('/').unwrap_or((&current, ""));
             let effort = config
@@ -655,6 +674,48 @@ pub fn default_model(config: &Value) -> Result<String, String> {
     Ok(selection)
 }
 
+/// Agy ACP is an explicit local provider; never infer it from a model alias.
+pub(crate) fn is_agy_provider(provider: &Value) -> bool {
+    provider["preset"] == "agy-acp" || provider["api"] == "agy-acp"
+}
+
+/// Native connection options are owned by the provider, never by a model/variant.
+/// Exact types are checked before any catalog/worker operation, with no HTTP fallback.
+pub(crate) fn agy_provider_options(provider: &Value) -> Result<Value, String> {
+    if !is_agy_provider(provider)
+        || ["preset", "api"].iter().any(|key| provider.get(*key)
+            .is_some_and(|v| !matches!(v.as_str(), Some("" | "agy-acp")))) {
+        return Err("AGY ACP Provider 的接入类型和协议必须一致".into());
+    }
+    let options = provider.get("options");
+    if options.is_some_and(|v| !v.is_object()) { return Err("AGY ACP 连接选项必须为对象".into()); }
+    let mut native = Map::new();
+    for key in ["agyAccount", "agyProxy", "agyBinary"] {
+        if let Some(value) = options.and_then(|opts| opts.get(key)) {
+            let value = value.as_str().ok_or("AGY ACP 连接选项必须为字符串")?.trim();
+            if key == "agyAccount" {
+                if value.is_empty() || value.len() > 64 || !value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+                    return Err("AGY ACP 账号标识无效".into());
+                }
+            }
+            if !value.is_empty() { native.insert(key.into(), json!(value)); }
+        }
+    }
+    native.entry("agyAccount").or_insert_with(|| json!("default"));
+    Ok(Value::Object(native))
+}
+
+pub(crate) fn validate_agy_providers(config: &Value, root: &Path) -> Result<(), String> {
+    for provider in config["provider"].as_object().into_iter().flat_map(|p| p.values()) {
+        if !is_agy_provider(provider) { continue; }
+        let options = agy_provider_options(provider)?;
+        if super::agy_acp_provider::catalog_identity(root, &options).is_none() {
+            return Err("AGY ACP 账号或连接配置无效".into());
+        }
+    }
+    Ok(())
+}
+
 /// options 中被解析器消费、不应透传到请求体的内置键。
 const RESERVED_OPTION_KEYS: &[&str] = &[
     "model",
@@ -681,6 +742,7 @@ const RESERVED_OPTION_KEYS: &[&str] = &[
     "autoRoute",
     // 已废弃：Lyra 跟随系统代理；旧配置里的 proxy 忽略且不透传进请求体。
     "proxy",
+    "agyAccount", "agyProxy", "agyBinary",
     // 请求体的 tools 字段由实际启用的工具列表计算得出；放行会在无工具请求（如 Altair）时
     // 把 body["tools"] 覆盖成非数组值，被网关拒绝（"tools must be an array"）。
     "tools",
@@ -770,7 +832,8 @@ pub fn resolve_model(
         .ok_or_else(|| format!("Lyra provider 不存在：{provider_id}"))?;
     let model = model_by_id(provider, model_id)
         .ok_or_else(|| format!("Lyra model 不存在：{base_selection}"))?;
-    let boosted = variant.and_then(boosted_effort).is_some() && is_deepseek_flash(model_id);
+    let agy = is_agy_provider(provider);
+    let boosted = !agy && variant.and_then(boosted_effort).is_some() && is_deepseek_flash(model_id);
     if let Some(variant) = variant.filter(|_| !boosted) {
         if model
             .get("variants")
@@ -785,7 +848,7 @@ pub fn resolve_model(
         .cloned()
         .unwrap_or_else(|| json!({}));
     // 模型可指定自己的 baseURL（团队中转按号池路径分流），覆盖 provider 的。
-    let base_url = resolve_env_string(
+    let base_url = if agy { String::new() } else { resolve_env_string(
         model
             .pointer("/options/baseURL")
             .and_then(Value::as_str)
@@ -793,24 +856,24 @@ pub fn resolve_model(
             .or_else(|| options.get("baseURL").or_else(|| options.get("baseUrl")).and_then(Value::as_str))
             .unwrap_or_default(),
         env,
-    )?;
-    if base_url.is_empty() {
+    )? };
+    if !agy && base_url.is_empty() {
         return Err(format!("Lyra provider 缺少 options.baseURL：{provider_id}"));
     }
-    let api_key = resolve_env_string(
+    let api_key = if agy { String::new() } else { resolve_env_string(
         options
             .get("apiKey")
             .and_then(Value::as_str)
             .unwrap_or_default(),
         env,
-    )?;
+    )? };
     let api = model_api(model, provider)?;
     if !matches!(
         api.as_str(),
-        "openai-completions" | "openai-responses" | "anthropic-messages" | "codebuddy"
+        "openai-completions" | "openai-responses" | "anthropic-messages" | "codebuddy" | "agy-acp"
     ) {
         return Err(format!(
-            "Lyra 暂不支持协议 {api}（仅 openai-completions / openai-responses / anthropic-messages / codebuddy）"
+            "Lyra 暂不支持协议 {api}（仅 openai-completions / openai-responses / anthropic-messages / codebuddy / agy-acp）"
         ));
     }
     let variant_options = variant
@@ -871,7 +934,7 @@ pub fn resolve_model(
                 .map(|variants| !variants.is_empty())
                 .unwrap_or(false)
         });
-    let headers = resolve_headers(model, provider, env)?;
+    let headers = if agy { Map::new() } else { resolve_headers(model, provider, env)? };
     let url_lower = base_url.to_lowercase();
     let official_openai = url_lower.contains("api.openai.com");
     // 默认不注入会话亲和 header；仅 provider/model 显式声明时发送。
@@ -887,7 +950,7 @@ pub fn resolve_model(
     .unwrap_or(id_lower.contains("deepseek") || id_lower.contains("minimax"));
     let supports_long_cache_retention =
         compat_flag(model, provider, "supportsLongCacheRetention").unwrap_or(official_openai);
-    let auto_route = compat_flag(model, provider, "autoRoute").unwrap_or(false);
+    let auto_route = !agy && compat_flag(model, provider, "autoRoute").unwrap_or(false);
     let thinking_format = detect_thinking_format(provider_id, &base_url, model, provider);
     // deepseek / zai 在 thinking.type 之外同时发 reasoning_effort 控制思考深度
     // （GLM-5.2+ 已支持，可用 options.supportsReasoningEffort 显式关闭）。
@@ -914,6 +977,9 @@ pub fn resolve_model(
             }
         }
     }
+    if agy {
+        extra_options = agy_provider_options(provider)?.as_object().cloned().unwrap_or_default();
+    }
     // clear_thinking 清除先前轮次，不免除当前工具调用链的 reasoning_content 回传要求。
     let requires_reasoning_content = requires_reasoning_content || clear_thinking == Some(false);
     let relay_preset = model["relayPreset"].as_str().or_else(|| provider["relayPreset"].as_str());
@@ -923,8 +989,8 @@ pub fn resolve_model(
             command_code: matches!(provider["preset"].as_str(), Some("commandcode"))
                 || (provider["preset"] == "server-support"
                     && matches!(relay_preset, None | Some("" | "commandcode"))),
-            local_auth: provider["localAuth"].as_str().map(str::to_string),
-            id: if provider["localAuth"] == "claude-code" {
+            local_auth: if agy { None } else { provider["localAuth"].as_str().map(str::to_string) },
+            id: if agy { model_id.to_string() } else if provider["localAuth"] == "claude-code" {
                 model["localModel"].as_str().unwrap_or(model_id).to_string()
             } else {
                 model["relayModel"].as_str().unwrap_or(model_id).to_string()
@@ -1351,5 +1417,53 @@ mod tests {
         });
         assert!(resolve_model(&config, Some("relay/minimax-m4"), &HashMap::new()).unwrap().model.requires_reasoning_content);
         assert!(!resolve_model(&config, Some("relay/minimax-m4-plain"), &HashMap::new()).unwrap().model.requires_reasoning_content);
+    }
+}
+
+#[cfg(test)]
+mod agy_provider_config_tests {
+    use super::*;
+
+    #[test]
+    fn native_account_and_model_exactly_bound_no_http_fallback() {
+        let mut cfg=json!({"model":"native/model-one","provider":{
+            "native":{"preset":"agy-acp","api":"agy-acp","options":{"agyAccount":"account_a","agyProxy":"socks5://127.0.0.1:1080","agyBinary":"agy","baseURL":"{env:ABSENT}","apiKey":"{env:ABSENT}","headers":{"X-Test":"{env:ABSENT}"}},
+                "models":{"model-one":{"name":"One","api":"agy-acp","relayModel":"other","providerContextCap":64000,"providerOutputCap":8192,
+                    "options":{"agyAccount":"account_b","agyProxy":"other","baseURL":"{env:ABSENT}","autoRoute":true,"headers":{"X-Other":"{env:ABSENT}"}}}}},
+            "http":{"api":"openai-completions","options":{"baseURL":"https://example.invalid","agyAccount":"should-not-leak","agyProxy":"should-not-leak","agyBinary":"should-not-leak","temperature":0.5},
+                "models":{"model-one":{"name":"HTTP","options":{"agyAccount":"also-not-transmitted","custom":7}}}}
+        }});
+        let native=resolve_model(&cfg,None,&HashMap::new()).unwrap();
+        assert_eq!(native.model.api,"agy-acp");
+        assert_eq!(native.model.id,"model-one");
+        assert!(native.model.base_url.is_empty() && native.api_key.is_empty() && native.model.headers.is_empty() && !native.model.auto_route);
+        assert_eq!(native.model.extra_options,json!({"agyAccount":"account_a","agyProxy":"socks5://127.0.0.1:1080","agyBinary":"agy"}).as_object().unwrap().clone());
+        assert_eq!(native.model.context_window,64000);
+        assert_eq!(native.model.max_output_tokens,8192);
+        let http=resolve_model(&cfg,Some("http/model-one"),&HashMap::new()).unwrap();
+        assert_eq!(http.model.extra_options,json!({"custom":7}).as_object().unwrap().clone());
+        cfg["provider"]["native"]["models"]["model-one"]["api"]=json!("openai-responses");
+        assert!(resolve_model(&cfg,Some("native/model-one"),&HashMap::new()).is_err());
+        cfg["provider"]["http"]["models"]["model-one"]["api"]=json!("agy-acp");
+        assert!(resolve_model(&cfg,Some("http/model-one"),&HashMap::new()).is_err());
+        cfg["provider"]["native"]["models"]=json!({});
+        assert!(default_model(&cfg).is_err(),"native selection must not silently become HTTP");
+        assert!(agy_provider_options(&json!({"preset":"agy-acp","api":"openai-responses"})).is_err());
+        assert!(agy_provider_options(&json!({"api":"agy-acp","options":{"agyAccount":42}})).is_err());
+        assert!(agy_provider_options(&json!({"api":"agy-acp","options":{"agyAccount":"../other"}})).is_err());
+    }
+
+    #[test]
+    fn actual_native_model_ids_not_inferred_or_boosted() {
+        let cfg=json!({"model":"native/Gemini","provider":{"native":{"api":"agy-acp","models":{
+            "Gemini":{"name":"Gemini","api":"agy-acp"},
+            "gemini":{"name":"Gemini","api":"agy-acp"},
+            "deepseek-flash":{"name":"Native label","api":"agy-acp"}
+        }}}});
+        let options=model_options(&cfg);
+        let values:Vec<_>=options.iter().filter_map(|row|row["value"].as_str()).collect();
+        assert!(values.contains(&"native/Gemini") && values.contains(&"native/gemini") && values.contains(&"native/deepseek-flash"));
+        assert_eq!(values.len(),3);
+        assert!(resolve_model(&cfg,Some("native/deepseek-flash/variant/legend"),&Default::default()).is_err());
     }
 }

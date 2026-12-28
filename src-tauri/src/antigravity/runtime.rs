@@ -1,13 +1,8 @@
-//! Antigravity ACP 薄 Tauri 胶水层。
+//! Antigravity 终端 CLI 账号、模型目录和配额管理。
 //!
-//! 职责边界：
-//! - 通过 `SessionPool` 管理每会话独占的 `SessionBinding`（严格 1 活跃会话 = 1 独立 `agy acp` 子进程 + 1 独占 MCP 回环 IPC）；
-//! - 接入三级恢复链（`session/resume` → `session/load(抑制重放)` → `session/new + handoff`）、
-//!   启动 2s 瞬态 auth 重试、热切模型/思考强度（半切换态自动丢弃重建）、
-//!   stderr 429 重试风暴快速中止与双档 Prompt 看门狗；
-//! - 将 `core::mapper::MappedAction` 写入 `AppState.store` 并发射现有 `EV_UPDATE` / `EV_TURN` / `EV_OPTIONS` / `EV_LOG`；
-//! - 负责模型列表探测（23 模型）与 `~/.nova/model-options/antigravity.json` 缓存；
-//! - 取消时先发 `session/cancel`，宽限 1.5s 未收敛则强杀进程树并幂等收尾。
+//! 原 AGY 聊天 ACP 已退休：没有对话投递、预热或旧权限入口。
+//! 仍保留终端依赖的独立账号/凭据管理和一次性 ACP 目录探测（不发送 prompt 或恢复历史 CID）；
+//! 共用协议核心、终端工具和新 Lyra AGY provider 不在本次删除范围内。
 
 use super::accounts::{
     AccountManager, AntigravityAccountsExportResult, AntigravityAccountsImportResult,
@@ -60,8 +55,6 @@ use tokio::sync::{mpsc, oneshot, Notify};
 /// 客户端标识：按实测保持中性，避免触发服务端门控或指纹异常。
 const CLIENT_NAME: &str = "nova";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// 后台空闲热进程回收检查周期（s）。
-const IDLE_SWEEP_INTERVAL_SECS: u64 = 60;
 const QUOTA_CACHE_TTL_MS: i64 = 60_000;
 const QUOTA_DEDUP_MS: i64 = 3_000;
 const QUOTA_FETCH_TIMEOUT: Duration = Duration::from_secs(35);
@@ -324,65 +317,7 @@ impl AntigravityRuntime {
             next_elicitation_seq: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
         });
-        // 后台空闲回收协程：每 60s 清理超过 30 分钟未使用的空闲热进程（保留 acpSessionId 以便续聊）。
-        let weak = Arc::downgrade(&runtime);
-        tauri::async_runtime::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(IDLE_SWEEP_INTERVAL_SECS));
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                let Some(rt) = weak.upgrade() else {
-                    break;
-                };
-                if rt.shutting_down.load(Ordering::SeqCst) {
-                    break;
-                }
-                let evicted = rt
-                    .pool
-                    .lock()
-                    .unwrap()
-                    .evict_idle(tokio::time::Instant::now());
-                for (_, binding) in evicted {
-                    spawn_terminate_binding(binding, CANCEL_GRACE_MS);
-                }
-            }
-        });
         runtime
-    }
-
-    pub fn warm_draft(&self, directory: &std::path::Path) -> Result<(), String> {
-        let Ok(_account) = self.account_gate.try_read() else { return Ok(()); };
-        if !directory.is_absolute() || !directory.is_dir() { return Err("工作目录无效".into()); }
-        let (_, app_data_dir, token_expiry_ms) = self.accounts.active_account_context_with_expiry();
-        let cfg = self.launch_acp_config_with_dir(
-            PathBuf::from(canonical_cwd_string(directory)),
-            app_data_dir,
-        )?;
-        let now = now_ms();
-        let mut slot = self.draft_cli.lock().unwrap();
-        if !slot.as_ref().is_some_and(|(key, warm_expiry, claim)| {
-            key.same_environment(&cfg)
-                && !claim.is_closed()
-                && !should_recycle_binding_for_token_expiry(*warm_expiry, token_expiry_ms, now)
-        }) {
-            *slot = Some((
-                cfg.clone(),
-                token_expiry_ms,
-                warm_ticket(initialize_cli(cfg), Duration::from_secs(120)),
-            ));
-        }
-        Ok(())
-    }
-
-    /// 打开一个尚未持有常驻 `agy` 进程的 Antigravity 会话时后台预热 CLI，消除首轮冷启动等待。
-    pub fn warm_thread_if_cold(&self, thread_id: &str, directory: &std::path::Path) {
-        if self.shutting_down.load(Ordering::SeqCst) || self.is_running(thread_id) {
-            return;
-        }
-        if self.pool.lock().unwrap().contains(thread_id) {
-            return;
-        }
-        let _ = self.warm_draft(directory);
     }
 
     pub(super) fn tool_cancel_flag(&self, thread_id: &str) -> Option<Arc<AtomicBool>> {
@@ -1133,199 +1068,6 @@ impl AntigravityRuntime {
             EV_OPTIONS,
             json!({ "agentKind": "antigravity", "options": options }),
         );
-    }
-
-    /// 同步占位：在 `send_prompt` 返回前即登记为运行中，
-    /// 防止并发请求或紧随上轮结束的 `list_threads` 看到假空闲而重复派发/静默丢弃提示词。
-    pub fn try_reserve_run(&self, thread_id: &str) -> Option<u64> {
-        let mut running = self.running.lock().unwrap();
-        if !running.insert(thread_id.to_string()) {
-            return None;
-        }
-        let run_epoch = self.next_run_epoch.fetch_add(1, Ordering::Relaxed);
-        self.run_epochs
-            .lock()
-            .unwrap()
-            .insert(thread_id.to_string(), run_epoch);
-        self.turn_started
-            .lock()
-            .unwrap()
-            .insert(thread_id.to_string(), Instant::now());
-        Some(run_epoch)
-    }
-
-    fn release_reserved_run(&self, thread_id: &str, run_epoch: u64) {
-        let removed = {
-            let mut epochs = self.run_epochs.lock().unwrap();
-            if epochs.get(thread_id).copied() == Some(run_epoch) {
-                epochs.remove(thread_id);
-                true
-            } else {
-                false
-            }
-        };
-        if removed {
-            self.turn_started.lock().unwrap().remove(thread_id);
-            self.running.lock().unwrap().remove(thread_id);
-        }
-    }
-
-    pub async fn run_prompt(
-        self: Arc<Self>,
-        thread_id: String,
-        text: String,
-        images: Vec<PromptImage>,
-    ) {
-        let Some(run_epoch) = self.try_reserve_run(&thread_id) else {
-            return;
-        };
-        self.run_prompt_reserved(thread_id, run_epoch, text, images)
-            .await;
-    }
-
-    pub async fn run_prompt_reserved(
-        self: Arc<Self>,
-        thread_id: String,
-        run_epoch: u64,
-        text: String,
-        images: Vec<PromptImage>,
-    ) {
-        let account = self.account_gate.try_read();
-        let mut title_job: Option<(String, String)> = None;
-        let (cwd, model, reasoning_effort, saved_session_id, saved_account_id, initial_context, bot_work) = {
-            let state = self.app.state::<AppState>();
-            let mut store = state.store.lock().unwrap();
-            let Some(thread) = store.get_mut(&thread_id) else {
-                drop(store);
-                self.release_reserved_run(&thread_id, run_epoch);
-                return;
-            };
-            if thread.agent_kind != AgentKind::Antigravity {
-                drop(store);
-                self.release_reserved_run(&thread_id, run_epoch);
-                self.push_system(
-                    &thread_id,
-                    "该会话未绑定到 Antigravity 后端，未执行请求".into(),
-                    "error",
-                );
-                self.set_running(&thread_id, false, Some("error"));
-                return;
-            }
-            // Do not consume a staged handoff for a request rejected during account selection.
-            let context = if account.is_ok() { thread.take_prompt_context("Antigravity") } else { None };
-            let session_id = thread.acp_session_id.clone();
-            let account_id = thread.acp_account_id.clone();
-            let first=thread.items.len();
-            let item = thread.push_user(text.clone(), images.clone());
-            if thread.title == "新会话" {
-                let fallback = derive_title(&text, !images.is_empty());
-                thread.title = fallback.clone();
-                title_job = Some((text.clone(), fallback));
-                let _ = self.app.emit(EV_THREADS, json!({}));
-            }
-            let _ = self.emit_update(&thread_id, &item);
-            let values = (
-                thread.cwd.clone(),
-                thread.model.clone(),
-                thread.reasoning_effort.clone(),
-                session_id,
-                account_id,
-                context,
-                thread.bot_work.is_some(),
-            );
-            store.save_thread_from(&thread_id,first);
-            values
-        };
-
-        if let Some((prompt, fallback)) = title_job {
-            self.app.state::<AppState>().generate_title(
-                &AgentKind::Antigravity,
-                thread_id.clone(),
-                prompt,
-                fallback,
-            );
-        }
-
-        if !self.is_current_run(&thread_id, run_epoch) {
-            return;
-        }
-        self.set_running(&thread_id, true, None);
-
-        let mut injected_brief_rollback: Option<(Option<u64>, Option<u64>)> = None;
-        let result = match account {
-            Ok(_account) => {
-                self.execute_turn(
-                    &thread_id,
-                    run_epoch,
-                    &cwd,
-                    model.as_deref(),
-                    reasoning_effort.as_deref(),
-                    bot_work,
-                    saved_session_id.as_deref(),
-                    saved_account_id.as_deref(),
-                    initial_context,
-                    &text,
-                    &images,
-                    &mut injected_brief_rollback,
-                )
-                .await
-            }
-            Err(_) => Err(AcpError::spawn("正在切换 Antigravity 账号，本条请求未发送，请在登录完成后重试")),
-        };
-
-        self.active_turns.lock().unwrap().retain(|id, turn| {
-            if id == &thread_id && turn.run_epoch == run_epoch {
-                turn.cancelled.store(true, Ordering::SeqCst);
-                false
-            } else { true }
-        });
-
-        let should_rollback_brief = !self.is_current_run(&thread_id, run_epoch)
-            || matches!(&result, Err(_) | Ok(("cancelled" | "error", _, _)));
-        if should_rollback_brief {
-            if let Some((expected_applied_rev, prev_rev)) = injected_brief_rollback {
-                crate::orchestrator::acp_rollback_brief(
-                    &self.app,
-                    &thread_id,
-                    expected_applied_rev,
-                    prev_rev,
-                );
-            }
-        }
-
-        if !self.is_current_run(&thread_id, run_epoch) {
-            return;
-        }
-
-        match result {
-            Ok((stop_reason, usage, notice)) => {
-                if let Some((level, msg)) = notice {
-                    self.push_system(&thread_id, msg, level);
-                }
-                self.finish_turn_if_current(&thread_id, run_epoch, stop_reason, usage);
-                if stop_reason != "cancelled" {
-                    self.spawn_refresh_quota(true);
-                }
-            }
-            Err(err) => {
-                let stop_reason = if err.kind == AcpErrorKind::Aborted {
-                    "cancelled"
-                } else {
-                    let prefix = match err.kind {
-                        AcpErrorKind::Quota => "Antigravity 配额受限：",
-                        AcpErrorKind::Auth => "Antigravity 鉴权失败（请先在终端登录 agy）：",
-                        AcpErrorKind::Transport => "Antigravity 网络连接异常：",
-                        _ => "Antigravity 请求失败：",
-                    };
-                    self.push_system(&thread_id, format!("{prefix}{err}"), "error");
-                    "error"
-                };
-                self.finish_turn_if_current(&thread_id, run_epoch, stop_reason, None);
-                if stop_reason != "cancelled" {
-                    self.spawn_refresh_quota(true);
-                }
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2597,7 +2339,7 @@ impl AntigravityRuntime {
         Ok(true)
     }
 
-    pub async fn respond_permission(
+    async fn respond_permission(
         &self,
         request_key: &str,
         option_id: &str,

@@ -3,9 +3,8 @@
 export type AgentKind = string;
 
 /** 可执行后端的固定展示顺序；未知/已移除后端不能回退到其它后端。 */
-export const ALL_AGENT_KINDS: AgentKind[] = ["lyra", "antigravity"];
-export const isSupportedAgentKind = (kind: unknown): kind is "lyra" | "antigravity" =>
-  kind === "lyra" || kind === "antigravity";
+export const ALL_AGENT_KINDS: AgentKind[] = ["lyra"];
+export const isSupportedAgentKind = (kind: unknown): kind is "lyra" => kind === "lyra";
 
 export interface SlashCommand {
   name: string;

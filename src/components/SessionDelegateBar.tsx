@@ -39,7 +39,6 @@ import { setShortcutCaptureActive } from "../sessionShortcuts";
 import {
   ensureModelOptions,
   modelChoices,
-  refreshAntigravityAccounts,
   showToast,
   state,
 } from "../store";
@@ -142,11 +141,9 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   });
   const lyraModels = createMemo(() => modelChoices("lyra"));
   const agyModels = createMemo(() => modelChoices("antigravity"));
-  const agyAccounts = createMemo(() => state.antigravityAccounts?.accounts ?? []);
   const availableAgentKinds = createMemo<AgentKind[]>(() => {
     const kinds: AgentKind[] = [];
     if (state.settings?.lyraEnabled !== false) kinds.push("lyra");
-    if (state.settings?.antigravityEnabled) kinds.push("antigravity");
     return kinds.length > 0 ? kinds : ["lyra"];
   });
 
@@ -169,6 +166,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
       .filter(
         (t) =>
           t.id !== currentId &&
+          t.agentKind !== "antigravity" &&
           !t.terminalThread &&
           !t.subagent &&
           !t.experienceThread &&
@@ -228,12 +226,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const openModal = () => {
     if (!isDraft() && (!props.threadId || isPendingThread())) return;
     void ensureModelOptions("lyra");
-    if (state.settings?.antigravityEnabled) {
-      void ensureModelOptions("antigravity");
-      if (state.antigravityAccounts === null) {
-        void refreshAntigravityAccounts();
-      }
-    }
     const existing = config();
     setDraftState((s) => {
       if (existing && existing.targets.length > 0) {
@@ -369,9 +361,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
 
   const pickTargetModel = (target: DelegateTarget, kind: AgentKind, model: string) => {
     const runner = agentKindToRunner(kind);
-    if (runner === "antigravity_acp" && state.antigravityAccounts === null) {
-      void refreshAntigravityAccounts();
-    }
     const choices = modelChoices(kind);
     const patch: Partial<DelegateTarget> = {
       runner,
@@ -394,6 +383,10 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const patch: Partial<DelegateTarget> = { targetThreadId: threadId };
     if (found) {
       patch.name = found.title?.trim() || "已有会话";
+      if (target.runner === "antigravity_acp" && found.agentKind === "lyra") {
+        patch.runner = "lyra";
+        patch.agyAccountId = "";
+      }
     }
     updateTarget(target.id, patch);
   };
@@ -491,6 +484,10 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     targets: DelegateTarget[];
     stages: DelegateStage[];
   } | null => {
+    if (draftState.targets.some(t => t.runner === "antigravity_acp" && (t.mode === "model" || t.targetThreadId))) {
+      setError("旧 Antigravity ACP 委派已停用，请重新选择新 AGY provider 或终端 CLI");
+      return null;
+    }
     if (advising()) {
       if (state.settings?.simpleMode) {
         setError(advisorHint());
@@ -1058,31 +1055,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                     }
                                   />
                                 </div>
-
-                                <Show when={target.runner === "antigravity_acp" && (!advising() || target.model)}>
-                                  <div class="sdb-inline-field">
-                                    <span class="sdb-inline-label">反重力账号</span>
-                                    <select
-                                      class="sdb-select"
-                                      aria-label="反重力账号"
-                                      value={target.agyAccountId}
-                                      onChange={(e) =>
-                                        updateTarget(target.id, {
-                                          agyAccountId: e.currentTarget.value,
-                                        })
-                                      }
-                                    >
-                                      <option value="">跟随当前活跃账号</option>
-                                      <For each={agyAccounts()}>
-                                        {(acc) => (
-                                          <option value={acc.id}>
-                                            {acc.label || acc.email || acc.id}
-                                          </option>
-                                        )}
-                                      </For>
-                                    </select>
-                                  </div>
-                                </Show>
 
                                 <Show when={!advising()}>
                                   <div class="sdb-reuse-block">

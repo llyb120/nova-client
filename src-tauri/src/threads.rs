@@ -52,6 +52,7 @@ pub fn session_cleanup_is_expired(timestamp: i64, now: i64, hours: u32) -> bool 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AgentKind {
     Lyra,
+    /// 已退休的旧 AGY ACP 普通聊天；保留原序列化标识和历史，不自动改绑。
     Antigravity,
     /// 一次性迁移的来源标识，不可用于执行。
     Legacy(String),
@@ -100,9 +101,21 @@ impl AgentKind {
         }
     }
 
-    /// 是否为当前可执行后端（不含 Legacy 与 Unsupported）。
+    /// 是否为当前可执行的普通聊天后端；旧 AGY ACP 标识仅供本地历史展示。
+    /// 独立终端 CLI 使用 TerminalSessionConfig，新 AGY provider 走 Lyra，不受影响。
     pub fn is_supported(&self) -> bool {
-        matches!(self, AgentKind::Lyra | AgentKind::Antigravity)
+        matches!(self, AgentKind::Lyra)
+    }
+
+    pub fn is_retired_agy_chat(&self) -> bool {
+        matches!(self, AgentKind::Antigravity)
+    }
+
+    pub fn ensure_not_retired_agy_chat(&self) -> Result<(), String> {
+        if self.is_retired_agy_chat() {
+            return Err("旧 Antigravity ACP 会话仅供查阅；请新建会话并选择新 AGY provider".into());
+        }
+        Ok(())
     }
 
     /// 从字符串解析后端标识（大小写不敏感）；未知后端返回 None。
@@ -3036,6 +3049,7 @@ mod tests {
     fn only_lyra_is_an_executable_agent_kind() {
         for raw in ["lyra", " LYRA ", "alkaid"] {
             assert_eq!(AgentKind::from_str(raw), Some(AgentKind::Lyra));
+            assert!(AgentKind::Lyra.is_supported());
             assert_eq!(serde_json::from_value::<AgentKind>(serde_json::json!(raw)).unwrap(), AgentKind::Lyra);
         }
         assert_eq!(serde_json::to_value(AgentKind::Lyra).unwrap(), "lyra");
@@ -3045,6 +3059,7 @@ mod tests {
         }
         assert_eq!(serde_json::to_value(AgentKind::Antigravity).unwrap(), "antigravity");
         assert_eq!(AgentKind::Antigravity.label(), "Antigravity");
+        assert!(!AgentKind::Antigravity.is_supported());
         for raw in ["", "unknown-backend", "unsupported"] {
             assert_eq!(AgentKind::from_str(raw), None);
             let kind: AgentKind = serde_json::from_value(serde_json::json!(raw)).unwrap();
@@ -3052,6 +3067,37 @@ mod tests {
             assert_eq!(kind.as_str(), "unsupported");
             assert_eq!(kind.label(), "不支持的后端");
         }
+    }
+
+    #[test]
+    fn agy_legacy_retirement_archive_and_terminal_boundaries() {
+        for owner in [None, Some("old-account".to_string())] {
+            let mut thread = Thread::new(".".into(), AgentKind::Antigravity, Some("old-native-model".into()), None, Some("high".into()), false);
+            thread.acp_session_id = Some("old-remote-cid".into());
+            thread.acp_account_id = owner;
+            thread.push_user("saved original transcript".into(), Vec::new());
+            let raw = serde_json::to_value(&thread).unwrap();
+            let mut archive: Thread = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(archive.agent_kind, AgentKind::Antigravity);
+            assert!(archive.agent_kind.ensure_not_retired_agy_chat().is_err());
+            assert!(!archive.agent_kind.is_supported());
+            assert!(crate::backend_migration::bind_thread(&mut archive, "new-provider/model").is_err());
+            assert!(!archive.migrate_to_lyra(Some("new-provider/model".into())));
+            assert_eq!(serde_json::to_value(&archive).unwrap(), raw);
+        }
+        let mut terminal = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        terminal.terminal_thread = true;
+        terminal.terminal_config = Some(TerminalSessionConfig { mode: crate::settings::TerminalMenuMode::Antigravity,
+            agy_account_id: Some("terminal-account".into()), ..Default::default() });
+        terminal.agy_conversation_id = Some("terminal-cid".into());
+        let json = serde_json::to_value(&terminal).unwrap();
+        let terminal: Thread = serde_json::from_value(json.clone()).unwrap();
+        assert!(terminal.agent_kind.is_supported());
+        assert!(terminal.agent_kind.ensure_not_retired_agy_chat().is_ok());
+        assert_eq!(serde_json::to_value(&terminal).unwrap(), json);
+        assert_eq!(terminal.terminal_config.unwrap().agy_account_id.as_deref(), Some("terminal-account"));
+        assert_eq!(terminal.agy_conversation_id.as_deref(), Some("terminal-cid"));
+        assert!(AgentKind::Lyra.ensure_not_retired_agy_chat().is_ok());
     }
 
     #[test]

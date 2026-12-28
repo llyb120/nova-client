@@ -102,7 +102,8 @@ pub fn validate_and_normalize_input(
         AgentKind::Lyra
     } else {
         AgentKind::from_str(&raw_agent)
-            .ok_or_else(|| format!("不支持的后端「{}」，请选择 Lyra 或 Antigravity", input.session.agent_kind))?
+            .filter(AgentKind::is_supported)
+            .ok_or_else(|| format!("不支持的后端「{}」，请选择 Lyra", input.session.agent_kind))?
     };
     input.session.agent_kind = agent.as_str().to_string();
     input.session.mode = "build".into();
@@ -559,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn session_normalization_coerces_plan_and_auto_mode_to_build_direct_model() {
+    fn agy_legacy_retirement_schedule_normalization_preserves_old_selection() {
         let now = 1_765_000_000_000i64;
         let mut input = sample_input(
             ".",
@@ -575,10 +576,12 @@ mod tests {
         input.session.model = Some("  gemini-2.5-pro  ".into());
         input.session.reasoning_effort = Some(" high ".into());
 
+        assert!(validate_and_normalize_input(input.clone()).unwrap_err().contains("不支持的后端"));
+        input.session.agent_kind = "lyra".into();
         let normalized = validate_and_normalize_input(input.clone()).unwrap();
         assert!(!normalized.session.auto_mode);
         assert_eq!(normalized.session.mode, "build");
-        assert_eq!(normalized.session.agent_kind, "antigravity");
+        assert_eq!(normalized.session.agent_kind, "lyra");
         assert_eq!(normalized.session.model.as_deref(), Some("gemini-2.5-pro"));
         assert_eq!(normalized.session.reasoning_effort.as_deref(), Some("high"));
 
@@ -590,12 +593,14 @@ mod tests {
         let mut task = create_task_in_file(&mut file, input, now).unwrap();
         task.session.auto_mode = true;
         task.session.mode = "plan".into();
+        task.session.agent_kind = "antigravity".into(); // persisted old task; not a valid new input
         file.tasks[0] = task;
         save_file(&path, &file).unwrap();
 
         let reloaded = load_file(&path).unwrap();
         assert!(!reloaded.tasks[0].session.auto_mode);
         assert_eq!(reloaded.tasks[0].session.mode, "build");
+        assert_eq!(reloaded.tasks[0].session.agent_kind, "antigravity");
         let _ = fs::remove_dir_all(&dir);
     }
 }

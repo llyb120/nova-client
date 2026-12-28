@@ -148,7 +148,7 @@ impl AppState {
         let s = self.settings.lock().unwrap();
         match kind {
             AgentKind::Lyra => s.lyra_enabled,
-            AgentKind::Antigravity => !s.simple_mode && s.antigravity_enabled,
+            AgentKind::Antigravity => false, // 旧聊天后端不可重新启用；终端目录单独获取
             _ => false,
         }
     }
@@ -244,7 +244,6 @@ pub(crate) fn is_running(state: &AppState, thread: &Thread) -> bool {
     }
     match thread.agent_kind {
         AgentKind::Lyra => state.lyra.is_running(&thread.id),
-        AgentKind::Antigravity => state.antigravity.is_running(&thread.id),
         _ => false,
     }
 }
@@ -1041,13 +1040,9 @@ fn get_thread(state: State<'_, AppState>, thread_id: String) -> Result<Thread, S
 
 #[tauri::command]
 async fn get_thread_view(app:tauri::AppHandle,state:State<'_,AppState>,thread_id:String)->Result<Value,String>{
-    let (agent,cwd)={
+    {
         let store=state.store.lock().unwrap();
-        let row=store.get_metadata(&thread_id).filter(|t|!t.bot_brain).ok_or("会话不存在")?;
-        (row.agent_kind.clone(),row.cwd.clone())
-    };
-    if agent==AgentKind::Antigravity&&state.settings.lock().unwrap().antigravity_enabled{
-        state.antigravity.warm_thread_if_cold(&thread_id,Path::new(&cwd));
+        store.get_metadata(&thread_id).filter(|t|!t.bot_brain).ok_or("会话不存在")?;
     }
     let assets=state.config_dir.join("thread-assets");
     tauri::async_runtime::spawn_blocking(move||{
@@ -1708,14 +1703,6 @@ async fn delete_antigravity_account(
 }
 
 #[tauri::command]
-async fn warm_antigravity_draft(state: State<'_, AppState>, cwd: String) -> Result<(), String> {
-    if state.agent_enabled(&AgentKind::Antigravity) {
-        state.antigravity.warm_draft(std::path::Path::new(&cwd))?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
 async fn export_antigravity_accounts(
     webview: tauri::Webview,
     state: State<'_, AppState>,
@@ -1965,6 +1952,9 @@ async fn create_thread(
         let s = state.settings.lock().unwrap();
         s.default_mode.clone()
     };
+    if let Some(kind) = agent_kind.as_ref() {
+        kind.ensure_not_retired_agy_chat()?;
+    }
     let simple = state.settings.lock().unwrap().simple_mode;
     let (agent_kind, model, reasoning_effort) = if simple {
         let (kind, selected) = state.scene_model(settings::Scene::Lightweight)?;
@@ -2554,6 +2544,7 @@ async fn merge_worktree_thread(
             t.is_roaming_guest(),
         )
     };
+    agent_kind.ensure_not_retired_agy_chat()?;
     if is_guest || wt.path.is_empty() {
         return Err("漫游会话的 worktree 在对方机器上，无法在本机合并".into());
     }
@@ -2637,12 +2628,6 @@ async fn merge_worktree_thread(
             match agent_kind {
                 AgentKind::Lyra => {
                     let mgr = state.lyra.clone();
-                    tauri::async_runtime::spawn(async move {
-                        mgr.run_prompt(thread_id, prompt, vec![]).await;
-                    });
-                }
-                AgentKind::Antigravity => {
-                    let mgr = state.antigravity.clone();
                     tauri::async_runtime::spawn(async move {
                         mgr.run_prompt(thread_id, prompt, vec![]).await;
                     });
@@ -3816,6 +3801,7 @@ fn restore_time_machine_checkpoint(
     let current = {
         let store = state.store.lock().unwrap();
         let thread = store.get(&thread_id).ok_or("会话不存在")?;
+        thread.agent_kind.ensure_not_retired_agy_chat()?;
         if is_running(&state, thread) {
             return Err("请等待当前会话执行结束后再跳转".into());
         }
@@ -3865,6 +3851,7 @@ fn delete_time_machine_context(
         if current.is_roaming_guest() {
             return Err("漫游会话暂不支持手动删除上下文".into());
         }
+        current.agent_kind.ensure_not_retired_agy_chat()?;
         let mut edited = current.clone();
         if time_machine::remove_prompt_turns(&mut edited, &prompts) == 0 {
             return Err("所选上下文节点已不存在，请刷新世界线后重试".into());
@@ -3971,6 +3958,7 @@ fn set_thread_model(
     {
         let mut store = state.store.lock().unwrap();
         let thread = store.get_mut(&thread_id).ok_or("线程不存在")?;
+        thread.agent_kind.ensure_not_retired_agy_chat()?;
         // 运行中的 provider/bridge 仍在使用旧模型。此时只保存新选择，让它从
         // 下一轮请求生效；不能 forget 当前 session，否则会杀掉正在输出的进程。
         was_running = is_running(&state, thread);
@@ -4002,6 +3990,7 @@ fn set_thread_mode(
     {
         let mut store = state.store.lock().unwrap();
         let thread = store.get_mut(&thread_id).ok_or("线程不存在")?;
+        thread.agent_kind.ensure_not_retired_agy_chat()?;
         thread.mode = mode.filter(|s| !s.is_empty());
         is_guest = thread.is_roaming_guest();
         saved = thread.mode.clone();
@@ -4026,6 +4015,7 @@ fn set_thread_reasoning_effort(
     {
         let mut store = state.store.lock().unwrap();
         let thread = store.get_mut(&thread_id).ok_or("线程不存在")?;
+        thread.agent_kind.ensure_not_retired_agy_chat()?;
         thread.reasoning_effort = reasoning_effort.filter(|s| !s.is_empty());
         saved = thread.reasoning_effort.clone();
         store.save();
@@ -4090,7 +4080,7 @@ fn set_thread_agent(
 ) -> Result<(), String> {
     if state.settings.lock().unwrap().simple_mode { return Err("简易模式的模型由中转站管理".into()); }
     if !agent_kind.is_supported() {
-        return Err("该模型尚未迁移到可用后端，请选择 Lyra 或 Antigravity".into());
+        return Err("该模型尚未迁移到可用后端，请选择 Lyra".into());
     }
     // 同后端切模型允许在运行中进行：set_thread_model 会保留当前运行，
     // 新模型从下一轮生效。跨后端切换涉及运行路由迁移，仍需等待当前轮结束。
@@ -4117,6 +4107,7 @@ fn set_thread_agent(
         if thread.is_roaming_guest() {
             return Err("漫游会话暂不支持切换 agent".into());
         }
+        thread.agent_kind.ensure_not_retired_agy_chat()?;
         old_kind = thread.agent_kind.clone();
         changed = old_kind != agent_kind;
         let model = model.filter(|s| !s.is_empty());
@@ -4296,9 +4287,46 @@ async fn lyra_login_poll(state: State<'_, AppState>, preset: String, site: Strin
     Ok(done)
 }
 
+/// Native AGY Provider account controls, deliberately not the old ACP terminal account commands.
+fn ensure_agy_provider_settings(state: &AppState) -> Result<(), String> {
+    if state.settings.lock().unwrap().simple_mode {
+        return Err("简易模式下无法管理本机 AGY Provider".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn nova_agy_provider_accounts(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    ensure_agy_provider_settings(&state)?;
+    Ok(lyra::agy_acp_provider::accounts(&lyra::config::nova_root()))
+}
+
+#[tauri::command]
+fn nova_agy_provider_create_account(state: State<'_, AppState>, name: String) -> Result<Value, String> {
+    ensure_agy_provider_settings(&state)?;
+    lyra::agy_acp_provider::create_account(&lyra::config::nova_root(), &name)
+}
+
+#[tauri::command]
+async fn nova_agy_provider_login(state: State<'_, AppState>, options: Value) -> Result<(), String> {
+    ensure_agy_provider_settings(&state)?;
+    let options = lyra::config::agy_provider_options(&json!({"api":"agy-acp","options":options}))?;
+    lyra::agy_acp_provider::login(&lyra::config::nova_root(), &options).await?;
+    state.lyra.notify_config_changed();
+    Ok(())
+}
+
+#[tauri::command]
+async fn nova_agy_provider_auth_status(state: State<'_, AppState>, options: Value) -> Result<bool, String> {
+    ensure_agy_provider_settings(&state)?;
+    let options = lyra::config::agy_provider_options(&json!({"api":"agy-acp","options":options}))?;
+    lyra::agy_acp_provider::auth_status(&lyra::config::nova_root(), &options).await
+}
+
 /// 设置页「获取模型」：按编辑中的 provider（可未保存）立即拉取模型列表写入缓存并返回。
 #[tauri::command]
 async fn fetch_lyra_models(state: State<'_, AppState>, id: String, provider: Value) -> Result<Value, String> {
+    if lyra::config::is_agy_provider(&provider) { ensure_agy_provider_settings(&state)?; }
     let http = lyra::provider::http_client();
     let root = lyra::config::nova_root();
     let (persisted, models) = lyra::presets::fetch_for_settings(&http, &root, &id, &provider).await?;
@@ -4315,6 +4343,7 @@ fn save_lyra_config(app: tauri::AppHandle, state: State<'_, AppState>, mut confi
     }
     lyra::mcp::validate_config(&config)?;
     lyra::config::validate_context_rules(&config)?;
+    lyra::config::validate_agy_providers(&config, &lyra::config::nova_root())?;
     lyra::presets::preserve_saved_caps_on_save(&lyra::config::nova_root(),&mut config)?;
     let dir = lyra::config::nova_root().join("alkaid");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Lyra 配置目录失败：{e}"))?;
@@ -4612,6 +4641,7 @@ fn dispatch_scene_prompt(
         if t.terminal_thread {
             return Err("终端会话不支持发送 AI 消息".into());
         }
+        t.agent_kind.ensure_not_retired_agy_chat()?;
         if !t.agent_kind.is_supported() {
             return Err("此会话的后端已移除，请先切换到可用后端".into());
         }
@@ -4698,15 +4728,6 @@ fn dispatch_scene_prompt(
                 });
             }
         }
-        AgentKind::Antigravity => {
-            let mgr = state.antigravity.clone();
-            let Some(run_epoch) = mgr.try_reserve_run(&thread_id) else {
-                return Err("Antigravity 当前轮次仍在运行，请等待结束后再发送".into());
-            };
-            tauri::async_runtime::spawn(async move {
-                mgr.run_prompt_reserved(thread_id, run_epoch, text, images).await;
-            });
-        }
         _ => return Err("此会话的后端已移除，请先切换到可用后端".into()),
     }
     Ok(())
@@ -4732,6 +4753,7 @@ fn truncate_thread(
     let (is_guest, agent_kind) = {
         let mut store = state.store.lock().unwrap();
         let thread = store.get_mut(&thread_id).ok_or("线程不存在")?;
+        thread.agent_kind.ensure_not_retired_agy_chat()?;
         if !thread.agent_kind.is_supported() {
             return Err("此会话的后端已移除，请先切换到可用后端再编辑重发".into());
         }
@@ -4974,7 +4996,6 @@ async fn cancel_single_turn(
     let kind = agent_kind_for_thread(&state, &thread_id)?;
     match kind {
         AgentKind::Lyra => state.lyra.cancel(&thread_id).await,
-        AgentKind::Antigravity => state.antigravity.cancel(&thread_id).await,
         _ => {}
     }
     Ok(())
@@ -4986,15 +5007,15 @@ async fn respond_permission(
     request_key: String,
     option_id: String,
 ) -> Result<(), String> {
+    if request_key.starts_with("agy-elicit-") {
+        return Err("旧 Antigravity ACP 权限请求已失效".into());
+    }
     // 漫游 guest 的权限请求：回传给对端 host
     if state
         .relay
         .guest_respond_permission(&request_key, &option_id)
     {
         return Ok(());
-    }
-    if request_key.starts_with("agy-elicit-") {
-        return state.antigravity.respond_permission(&request_key, &option_id).await;
     }
     if state.lyra.has_pending_permission(&request_key) {
         return state.lyra.respond_permission(&request_key, &option_id).await;
@@ -5159,7 +5180,7 @@ async fn apply_runtime_settings(
         }
     }
     settings.session_auto_cleanup_hours = settings.session_auto_cleanup_hours.max(1);
-    // 暂时隐藏 Antigravity ACP 对话后端，默认关闭；保留 CLI 路径、账号切换、模型探测与用量查询能力。
+    // 旧 Antigravity ACP 对话已退休；兼容旧设置始终关闭。保留终端 CLI 路径、账号切换、模型探测与配额。
     settings.antigravity_enabled = false;
     if settings.automation_mcp_enabled && settings.automation_mcp_token.trim().is_empty() {
         settings.automation_mcp_token = uuid::Uuid::new_v4().to_string();
@@ -5251,9 +5272,6 @@ async fn apply_runtime_settings(
     }
     if restart_antigravity {
         state.antigravity.restart();
-        if state.agent_enabled(&AgentKind::Antigravity) {
-            state.antigravity.refresh_model_options_soon();
-        }
     }
     if antigravity_path_changed {
         spawn_backend_availability_check(app.clone());
@@ -5702,10 +5720,14 @@ pub fn maybe_run_agy_prompt_editor() -> bool {
     workspace_terminal::maybe_run_agy_prompt_editor()
 }
 
-/// Antigravity stdio MCP 工具桥子模式（`nova --antigravity-mcp-bridge --socket <path>`）：
-/// 命中则直接运行纯 Rust stdio MCP sidecar 并退出，绝不启动 GUI/WebView。
+/// 旧 AGY 聊天 ACP 工具桥入口已退休。识别过期参数并立即拒绝，避免误启动 GUI；
+/// 终端与其他 CLI 的通用 `--mcp-automation` 路径仍独立保留。
 pub fn maybe_run_antigravity_mcp_bridge() -> bool {
-    antigravity::bridge::maybe_run_antigravity_mcp_bridge()
+    if std::env::args().any(|arg| arg == antigravity::sidecar::MCP_BRIDGE_CLI_FLAG) {
+        eprintln!("旧 Antigravity ACP 工具桥已退休");
+        std::process::exit(2);
+    }
+    false
 }
 
 /// 外部自动化 stdio MCP 桥接子模式（`nova --mcp-automation`）：
@@ -5948,9 +5970,6 @@ pub fn run() {
                 // 避免首次打开模型选择器才生成 ~/.nova/model-options/lyra.json。
                 if state.agent_enabled(&AgentKind::Lyra) {
                     state.lyra.spawn_revalidate_model_options();
-                }
-                if state.agent_enabled(&AgentKind::Antigravity) {
-                    state.antigravity.spawn_revalidate_model_options();
                 }
             }
 
@@ -6198,7 +6217,6 @@ pub fn run() {
             take_restore_thread,
             take_restore_bots,
             signature_pending,
-            warm_antigravity_draft,
             reconnect_antigravity_account,
             list_antigravity_accounts,
             get_antigravity_quota,
@@ -6278,6 +6296,10 @@ pub fn run() {
             lyra_login_status,
             lyra_login_start,
             lyra_login_poll,
+            nova_agy_provider_accounts,
+            nova_agy_provider_create_account,
+            nova_agy_provider_login,
+            nova_agy_provider_auth_status,
             save_lyra_config,
             test_lyra_mcp_server,
             probe_lyra_mcp_servers,
