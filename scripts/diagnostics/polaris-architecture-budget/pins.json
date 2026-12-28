@@ -1,0 +1,380 @@
+{
+  "before": {
+    "commit": "f395e531f90ca2680d498bcc849d05b45938c325",
+    "tree": "d6ae1944da68e2c13e5940544e5ea2e1b6c3d2da",
+    "engine": [
+      {
+        "path": "src-tauri/src/nova_tools_native/context.rs",
+        "sha": "c7f90b22333ca9ac0cdc66900e819b6617dd938a",
+        "bytes": 334435,
+        "sha256": "acd4c987018943538027e2b831c20a99f7414d1e1f54bd39eb1a4b719663cb3b"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/catalog.rs",
+        "sha": "15af9db7ca9bdf538489c39fa2899ad67fd010c7",
+        "bytes": 17182,
+        "sha256": "80c641961ac3355c658f81fc086ea2d6f584416897320a1bb8c6796f0c52968b"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "sha": "d9e57acf6e6f79812bef3ca55f45b8a51ff2e0d7",
+        "bytes": 170811,
+        "sha256": "632483cc733ecd0ec370143f5904116779d8a4bf90e68ac34cba797a0370ae40"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/calls.rs",
+        "sha": "d94b4d64a896fc04b65aa5298b6359465e70c055",
+        "bytes": 11543,
+        "sha256": "a2f98e7ef10db1c44f7208e68b4c0e3e6e8eca0dddf3a2de4f2a67a71b0049d3"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/candidates.rs",
+        "sha": "b17a5643557ab444c3e5d4c2bf403ed85bb3ff5f",
+        "bytes": 28471,
+        "sha256": "d8b09a1040942ee83d3272be61c8d5ced3b01da29977cb725bc8131b9c0a10e2"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/compact.rs",
+        "sha": "fa8efcb9afd1d56ec5a344737a9cdc2bb6e1627c",
+        "bytes": 5464,
+        "sha256": "ee88af36e1dc196d8f7a5e0348f68651cf3e1ba29ee297bcc6cf8c1721641b83"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/shadow.rs",
+        "sha": "77f3719fe2cf373789b232bf946f4bf6744223bd",
+        "bytes": 10936,
+        "sha256": "d66eec09d62efe8be3698d9bc90a05945f278589ac7919f27bb54e6df7edfdd4"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/go.rs",
+        "sha": "e8be60652319f18f0a28538dd03c51551a27f018",
+        "bytes": 25016,
+        "sha256": "351cedab74ddd63e5a849bf75a4e64ce9d3653d278f412a5a6134dae4499e14f"
+      }
+    ],
+    "corpus": [
+      {
+        "path": "src-tauri/src/lyra/mod.rs",
+        "sha": "8f9b2f563741c13a1a3a47a1f6597b7a15a7af7b",
+        "bytes": 2457,
+        "sha256": "4b93b6f7236c19e01572c0fe59799f711175085b33c5527c1fc0c06c814e0ac7"
+      },
+      {
+        "path": "src-tauri/src/lyra/runtime.rs",
+        "sha": "6c63087274c4cd2aaa09e9e3640ae96d4699dd13",
+        "bytes": 109836,
+        "sha256": "34255d998e2f8715040913aa2d7ecda842dae4d75afdcd1e9045e4b1731607e6"
+      },
+      {
+        "path": "src-tauri/src/lyra/turn.rs",
+        "sha": "bbb89a6a480326c1dc26b02cd62a45f8eecd35a9",
+        "bytes": 400173,
+        "sha256": "f0896db625c8e9e6d595f6dc578046f341d101eac89f42fa5893313b3d296817"
+      },
+      {
+        "path": "src-tauri/src/lyra/session.rs",
+        "sha": "ede96a6d216a855a012c6dc23f9dece58a531762",
+        "bytes": 83044,
+        "sha256": "2f058e86c07d6a104a400c7cbb02a6916a15e671643a3fc0bab6e48f7ffaadfc"
+      },
+      {
+        "path": "src-tauri/src/lyra/config.rs",
+        "sha": "14e8d610ebb0ed4d9cfa4106205867d204ef28ff",
+        "bytes": 65613,
+        "sha256": "a31610966b2ac52f7cd4a494fba952053e495348b0535d9ecc9227711b474008"
+      },
+      {
+        "path": "src-tauri/src/lyra/provider.rs",
+        "sha": "7886b74a0472e92cc069d0b9f8f118b4ad4b0bbe",
+        "bytes": 349287,
+        "sha256": "37f5c4acb45ff8e4104da938fa3d40a1023f26169cd9fd70a2337cb63f61aaca"
+      },
+      {
+        "path": "src-tauri/src/lyra/tools.rs",
+        "sha": "d492413262210392215d67265d3d803aa41f117f",
+        "bytes": 262362,
+        "sha256": "0f53a1684d003c3f4f5fe19c2220604f621ab7f07af92d8a6a73150a5480ac66"
+      },
+      {
+        "path": "src-tauri/src/lyra/context.rs",
+        "sha": "9409439be176dc2ef3eeab3ca66d4861045b6da4",
+        "bytes": 141061,
+        "sha256": "bb95b1f8699e8e6f3f41693dfab5b5bdfdc5ce9f62c5bb6e95a5cb25ea32dd55"
+      },
+      {
+        "path": "src-tauri/src/lyra/history.rs",
+        "sha": "4fbbacf4527b405e1ec8931afbab3a7f7936b222",
+        "bytes": 30545,
+        "sha256": "2a72d2353ce99f75c8cea0a23731d3211467fc943b296fed8c82f28b031d0d83"
+      },
+      {
+        "path": "src-tauri/src/lyra/memory.rs",
+        "sha": "403fe490d43e265c2c6cc0657f64991d840de170",
+        "bytes": 125516,
+        "sha256": "791257c6a9873cb4a6541eea1e1ce514291d32f6c079c3338e237be2e931a3f1"
+      },
+      {
+        "path": "src-tauri/src/lyra/route.rs",
+        "sha": "b9e6d01c7b678900763cbf4ae08b94dafc994400",
+        "bytes": 7341,
+        "sha256": "375127d347288957760c56acaabdef81ad7e610dc769f24e03af6cb579d61233"
+      },
+      {
+        "path": "src-tauri/src/lyra/bridge.rs",
+        "sha": "29d707a4efdfc0c0559f9bba0ebc7711129d9e98",
+        "bytes": 106115,
+        "sha256": "0a4c417ea0b8c09068a8950381ec868b70a1f4810178a5453b2772830f3dc419"
+      },
+      {
+        "path": "src-tauri/src/lyra/mcp.rs",
+        "sha": "76aa2b6a314503c6def9c67a5613d5e6d5fa8f7f",
+        "bytes": 105923,
+        "sha256": "09e4d616dd2fbef9aef362da14cc35fefb3e6bcd7b88e70e37bc5e16d7357d81"
+      },
+      {
+        "path": "src-tauri/src/lyra/local_provider.rs",
+        "sha": "b03c428176a2a6e201593934dcb43adb3336d277",
+        "bytes": 15737,
+        "sha256": "8796af58bf5c3396c04082471bdd5dca5ac4b74338ff236caf173604a8bc7e2c"
+      },
+      {
+        "path": "src-tauri/src/lyra/codebuddy_provider.rs",
+        "sha": "4089978094bdb1f83deb116d560512f011960140",
+        "bytes": 35756,
+        "sha256": "0217aa1ada97750a6eaec12556a47050e7d68514c2bc9ac1541bfd7100e1f916"
+      }
+    ],
+    "originalTest": {
+      "path": "src-tauri/src/lyra/polaris_agent/retrieval_tests.rs",
+      "sha": "20b7320e9c15dd3218ff2f030dec6ce725c78baa",
+      "bytes": 69971,
+      "sha256": "d409d7380d2f9ab90ec907ac32ca68c78b7b1982100de57757832e8eb0a16bd8"
+    },
+    "gold": [
+      {
+        "file": "src/lyra/turn.rs",
+        "symbol": "run_turn_inner",
+        "start": 1672,
+        "end": 2604,
+        "sourceSha256": "3627f7dc8714a8cd890243f247c2550440c9c9b8c943ba1d2105063d6b384bd1"
+      },
+      {
+        "file": "src/lyra/turn.rs",
+        "symbol": "run_tools_with_speculative",
+        "start": 3502,
+        "end": 3866,
+        "sourceSha256": "7ee02b80a16b06f3eea39af1f979d9174027cd6bad8caca7b42da30967bbed08"
+      },
+      {
+        "file": "src/lyra/provider.rs",
+        "symbol": "stream_chat",
+        "start": 3597,
+        "end": 3693,
+        "sourceSha256": "1d8bb86c2a5cbeacac56add60ba109c0dc9aa36a030ed5a7934fc90a19efa737"
+      },
+      {
+        "file": "src/lyra/tools.rs",
+        "symbol": "execute_inner",
+        "start": 3914,
+        "end": 4179,
+        "sourceSha256": "b7b9f573d4c48be9eee58a9328b5561ceee6ec2fd0bd567e3027c9d789a73e85"
+      },
+      {
+        "file": "src/lyra/bridge.rs",
+        "symbol": "handle_prompt",
+        "start": 569,
+        "end": 1153,
+        "sourceSha256": "5fc2c302be4923bdcbf5fb6b99f19df6fd22fbcb3d324dbcdcc73ceb6f13217e"
+      }
+    ]
+  },
+  "planner": {
+    "commit": "c45b70bca53a1f89f196261bf90b05c967668b2a",
+    "tree": "cf977d30c4003bfaa045f17104b607734136f96d",
+    "engine": [
+      {
+        "path": "src-tauri/src/nova_tools_native/context.rs",
+        "sha": "c7f90b22333ca9ac0cdc66900e819b6617dd938a",
+        "bytes": 334435,
+        "sha256": "acd4c987018943538027e2b831c20a99f7414d1e1f54bd39eb1a4b719663cb3b"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/catalog.rs",
+        "sha": "15af9db7ca9bdf538489c39fa2899ad67fd010c7",
+        "bytes": 17182,
+        "sha256": "80c641961ac3355c658f81fc086ea2d6f584416897320a1bb8c6796f0c52968b"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "sha": "d9e57acf6e6f79812bef3ca55f45b8a51ff2e0d7",
+        "bytes": 170811,
+        "sha256": "632483cc733ecd0ec370143f5904116779d8a4bf90e68ac34cba797a0370ae40"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/calls.rs",
+        "sha": "d94b4d64a896fc04b65aa5298b6359465e70c055",
+        "bytes": 11543,
+        "sha256": "a2f98e7ef10db1c44f7208e68b4c0e3e6e8eca0dddf3a2de4f2a67a71b0049d3"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/candidates.rs",
+        "sha": "b17a5643557ab444c3e5d4c2bf403ed85bb3ff5f",
+        "bytes": 28471,
+        "sha256": "d8b09a1040942ee83d3272be61c8d5ced3b01da29977cb725bc8131b9c0a10e2"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/compact.rs",
+        "sha": "fa8efcb9afd1d56ec5a344737a9cdc2bb6e1627c",
+        "bytes": 5464,
+        "sha256": "ee88af36e1dc196d8f7a5e0348f68651cf3e1ba29ee297bcc6cf8c1721641b83"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/explore/shadow.rs",
+        "sha": "77f3719fe2cf373789b232bf946f4bf6744223bd",
+        "bytes": 10936,
+        "sha256": "d66eec09d62efe8be3698d9bc90a05945f278589ac7919f27bb54e6df7edfdd4"
+      },
+      {
+        "path": "src-tauri/src/nova_tools_native/context/go.rs",
+        "sha": "e8be60652319f18f0a28538dd03c51551a27f018",
+        "bytes": 25016,
+        "sha256": "351cedab74ddd63e5a849bf75a4e64ce9d3653d278f412a5a6134dae4499e14f"
+      }
+    ],
+    "corpus": [
+      {
+        "path": "src-tauri/src/lyra/mod.rs",
+        "sha": "8f9b2f563741c13a1a3a47a1f6597b7a15a7af7b",
+        "bytes": 2457,
+        "sha256": "4b93b6f7236c19e01572c0fe59799f711175085b33c5527c1fc0c06c814e0ac7"
+      },
+      {
+        "path": "src-tauri/src/lyra/runtime.rs",
+        "sha": "6c63087274c4cd2aaa09e9e3640ae96d4699dd13",
+        "bytes": 109836,
+        "sha256": "34255d998e2f8715040913aa2d7ecda842dae4d75afdcd1e9045e4b1731607e6"
+      },
+      {
+        "path": "src-tauri/src/lyra/turn.rs",
+        "sha": "69b80d8ad7debdda5f93421be0675d089bfe6f80",
+        "bytes": 408197,
+        "sha256": "0d60d64cf06be98173535abda5b1b5ed1624910edfc634345cced82e535fab8f"
+      },
+      {
+        "path": "src-tauri/src/lyra/session.rs",
+        "sha": "b4e3a225f2a1b37193f3f23d57fa30e0b5c7a6f4",
+        "bytes": 83281,
+        "sha256": "ec990f015ef3072fbb6375b953189365c8bae29bf674d3644653af0af2bbc581"
+      },
+      {
+        "path": "src-tauri/src/lyra/config.rs",
+        "sha": "14e8d610ebb0ed4d9cfa4106205867d204ef28ff",
+        "bytes": 65613,
+        "sha256": "a31610966b2ac52f7cd4a494fba952053e495348b0535d9ecc9227711b474008"
+      },
+      {
+        "path": "src-tauri/src/lyra/provider.rs",
+        "sha": "7886b74a0472e92cc069d0b9f8f118b4ad4b0bbe",
+        "bytes": 349287,
+        "sha256": "37f5c4acb45ff8e4104da938fa3d40a1023f26169cd9fd70a2337cb63f61aaca"
+      },
+      {
+        "path": "src-tauri/src/lyra/tools.rs",
+        "sha": "46ecfb9561767b5cbcd13492b33ed8897514eafc",
+        "bytes": 262835,
+        "sha256": "9e5767bea69f6efb9b4670bc67df688f9cfe934e2a53a13a5633de72f3fc91cd"
+      },
+      {
+        "path": "src-tauri/src/lyra/context.rs",
+        "sha": "8c490adbf3ffd4b41bece5ae382427ea743a2410",
+        "bytes": 144328,
+        "sha256": "d0aa9e414d8c1dc3085845271171c305010f45dd82c905ff11407a8b221cbcdc"
+      },
+      {
+        "path": "src-tauri/src/lyra/history.rs",
+        "sha": "5843059bdbbf65dfc1ee732a41b62132d0401e11",
+        "bytes": 32985,
+        "sha256": "ad64ed9f31514d8453d3686e203bbd6e95d962bfa836d98bb3238407d5bcd44c"
+      },
+      {
+        "path": "src-tauri/src/lyra/memory.rs",
+        "sha": "403fe490d43e265c2c6cc0657f64991d840de170",
+        "bytes": 125516,
+        "sha256": "791257c6a9873cb4a6541eea1e1ce514291d32f6c079c3338e237be2e931a3f1"
+      },
+      {
+        "path": "src-tauri/src/lyra/route.rs",
+        "sha": "b9e6d01c7b678900763cbf4ae08b94dafc994400",
+        "bytes": 7341,
+        "sha256": "375127d347288957760c56acaabdef81ad7e610dc769f24e03af6cb579d61233"
+      },
+      {
+        "path": "src-tauri/src/lyra/bridge.rs",
+        "sha": "76cfa3f4b0d4d6266aee3493aaef3b91c9d3ae4d",
+        "bytes": 107530,
+        "sha256": "6fc664cdd138f89dbc66c9b50e00d8a8870c2d261e79b251fab6c4de42e1dba2"
+      },
+      {
+        "path": "src-tauri/src/lyra/mcp.rs",
+        "sha": "76aa2b6a314503c6def9c67a5613d5e6d5fa8f7f",
+        "bytes": 105923,
+        "sha256": "09e4d616dd2fbef9aef362da14cc35fefb3e6bcd7b88e70e37bc5e16d7357d81"
+      },
+      {
+        "path": "src-tauri/src/lyra/local_provider.rs",
+        "sha": "b03c428176a2a6e201593934dcb43adb3336d277",
+        "bytes": 15737,
+        "sha256": "8796af58bf5c3396c04082471bdd5dca5ac4b74338ff236caf173604a8bc7e2c"
+      },
+      {
+        "path": "src-tauri/src/lyra/codebuddy_provider.rs",
+        "sha": "4089978094bdb1f83deb116d560512f011960140",
+        "bytes": 35756,
+        "sha256": "0217aa1ada97750a6eaec12556a47050e7d68514c2bc9ac1541bfd7100e1f916"
+      }
+    ],
+    "originalTest": {
+      "path": "src-tauri/src/lyra/polaris_agent/retrieval_tests.rs",
+      "sha": "20b7320e9c15dd3218ff2f030dec6ce725c78baa",
+      "bytes": 69971,
+      "sha256": "d409d7380d2f9ab90ec907ac32ca68c78b7b1982100de57757832e8eb0a16bd8"
+    },
+    "gold": [
+      {
+        "file": "src/lyra/turn.rs",
+        "symbol": "run_turn_inner",
+        "start": 1690,
+        "end": 2671,
+        "sourceSha256": "2a1e0bcd095fecb15dedd1b7a670f4a1b8e06bec6cdee4051e0da661791c67da"
+      },
+      {
+        "file": "src/lyra/turn.rs",
+        "symbol": "run_tools_with_speculative",
+        "start": 3589,
+        "end": 3970,
+        "sourceSha256": "1713821d12cb4a826ccc49090e31da19f90ccf9a243f62c61678b952dac959b1"
+      },
+      {
+        "file": "src/lyra/provider.rs",
+        "symbol": "stream_chat",
+        "start": 3597,
+        "end": 3693,
+        "sourceSha256": "1d8bb86c2a5cbeacac56add60ba109c0dc9aa36a030ed5a7934fc90a19efa737"
+      },
+      {
+        "file": "src/lyra/tools.rs",
+        "symbol": "execute_inner",
+        "start": 3923,
+        "end": 4188,
+        "sourceSha256": "b7b9f573d4c48be9eee58a9328b5561ceee6ec2fd0bd567e3027c9d789a73e85"
+      },
+      {
+        "file": "src/lyra/bridge.rs",
+        "symbol": "handle_prompt",
+        "start": 569,
+        "end": 1170,
+        "sourceSha256": "082e38224d652f45f196aabd7b7d94fbc3dbe335e8c8a1096d5859f8f7a37715"
+      }
+    ]
+  }
+}

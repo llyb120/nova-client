@@ -1,0 +1,53 @@
+# Diagnostic-only draft. Never merge this branch.
+name: Polaris Lyra architecture budget trace (never merge)
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/polaris-architecture-budget-diagnostic.yml'
+      - 'scripts/diagnostics/polaris-architecture-budget/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: polaris-architecture-budget-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trace-native-architecture:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dot/polaris-architecture-budget-diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Checkout diagnostic fixtures only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup standard Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify immutable diagnostic pins
+        run: python3 scripts/diagnostics/polaris-architecture-budget/run-diagnostic.py --validate-only
+
+      - name: Execute actual native architecture retrieval and trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/diagnostics/polaris-architecture-budget/run-diagnostic.py \
+            --work-root "$RUNNER_TEMP/polaris-architecture-budget-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+      - name: Retain exact native architecture evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-architecture-budget-trace
+          path: ${{ runner.temp }}/polaris-architecture-budget-${{ github.run_id }}-${{ github.run_attempt }}/output/
+          if-no-files-found: warn
+          retention-days: 7
