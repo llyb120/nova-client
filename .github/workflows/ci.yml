@@ -4,6 +4,12 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [develop, master]
+    # Never-merge diagnostic branch only: no redundant full platform matrix
+    # for an isolated source replay. Any ordinary changed source path still runs CI.
+    paths-ignore:
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/polaris-focus-strict-replay-diagnostic.yml'
+      - 'scripts/diagnostics/polaris-focus-strict-replay/**'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

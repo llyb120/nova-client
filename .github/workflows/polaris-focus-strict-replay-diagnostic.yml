@@ -1,0 +1,53 @@
+# Diagnostic-only draft. Do not merge or publish as product code.
+name: Polaris strict 158 focus-swap replay (never merge)
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/polaris-focus-strict-replay-diagnostic.yml'
+      - 'scripts/diagnostics/polaris-focus-strict-replay/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: polaris-focus-strict-replay-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  strict-native-replay:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dot/polaris-focus-strict-158-replay'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Checkout diagnostic fixtures only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup standard Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate frozen source and previous actual packet oracle declarations
+        run: python3 scripts/diagnostics/polaris-focus-strict-replay/run-replay.py --validate-only
+
+      - name: Run exact native source compatibility replay over public pinned corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/diagnostics/polaris-focus-strict-replay/run-replay.py \
+            --work-root "$RUNNER_TEMP/polaris-focus-strict-replay-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+      - name: Retain raw native packets, source composition and quality gate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-focus-strict-replay
+          path: ${{ runner.temp }}/polaris-focus-strict-replay-${{ github.run_id }}-${{ github.run_attempt }}/output/
+          if-no-files-found: warn
+          retention-days: 7

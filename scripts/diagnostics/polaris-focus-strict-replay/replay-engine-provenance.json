@@ -1,0 +1,131 @@
+{
+  "baseline": {
+    "commit": "7583125d8aeba46e059cb0ab05bc2df5e1bd0a25",
+    "files": [
+      {
+        "bytes": 334435,
+        "local": "context.rs",
+        "path": "src-tauri/src/nova_tools_native/context.rs",
+        "sha": "c7f90b22333ca9ac0cdc66900e819b6617dd938a",
+        "sha256": "acd4c987018943538027e2b831c20a99f7414d1e1f54bd39eb1a4b719663cb3b"
+      },
+      {
+        "bytes": 17182,
+        "local": "catalog.rs",
+        "path": "src-tauri/src/nova_tools_native/context/catalog.rs",
+        "sha": "15af9db7ca9bdf538489c39fa2899ad67fd010c7",
+        "sha256": "80c641961ac3355c658f81fc086ea2d6f584416897320a1bb8c6796f0c52968b"
+      },
+      {
+        "bytes": 176775,
+        "local": "explore.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "sha": "604cc294977324a5b176843680f65d9137ae21cc",
+        "sha256": "75d5ad192ba1bc34eed609b899a465e30cf91a4f9f67eae478a502e2fef098e2"
+      },
+      {
+        "bytes": 11543,
+        "local": "calls.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/calls.rs",
+        "sha": "d94b4d64a896fc04b65aa5298b6359465e70c055",
+        "sha256": "a2f98e7ef10db1c44f7208e68b4c0e3e6e8eca0dddf3a2de4f2a67a71b0049d3"
+      },
+      {
+        "bytes": 28471,
+        "local": "candidates.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/candidates.rs",
+        "sha": "b17a5643557ab444c3e5d4c2bf403ed85bb3ff5f",
+        "sha256": "d8b09a1040942ee83d3272be61c8d5ced3b01da29977cb725bc8131b9c0a10e2"
+      },
+      {
+        "bytes": 5464,
+        "local": "compact.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/compact.rs",
+        "sha": "fa8efcb9afd1d56ec5a344737a9cdc2bb6e1627c",
+        "sha256": "ee88af36e1dc196d8f7a5e0348f68651cf3e1ba29ee297bcc6cf8c1721641b83"
+      },
+      {
+        "bytes": 16430,
+        "local": "shadow.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/shadow.rs",
+        "sha": "663d05ca91a555d36442cb7c4c0a93cae41e7910",
+        "sha256": "18a12a69ec037996e6416241a143d1d451aa619808460c652f89bcba4c2ec577"
+      },
+      {
+        "bytes": 25016,
+        "local": "go.rs",
+        "path": "src-tauri/src/nova_tools_native/context/go.rs",
+        "sha": "e8be60652319f18f0a28538dd03c51551a27f018",
+        "sha256": "351cedab74ddd63e5a849bf75a4e64ce9d3653d278f412a5a6134dae4499e14f"
+      }
+    ]
+  },
+  "preSameOwner": {
+    "commit": "c40b78dde81a70788cf53e97a6ea96a480eb422f",
+    "files": [
+      {
+        "sha": "c7f90b22333ca9ac0cdc66900e819b6617dd938a",
+        "bytes": 334435,
+        "local": "context.rs",
+        "path": "src-tauri/src/nova_tools_native/context.rs",
+        "sha256": "acd4c987018943538027e2b831c20a99f7414d1e1f54bd39eb1a4b719663cb3b"
+      },
+      {
+        "sha": "15af9db7ca9bdf538489c39fa2899ad67fd010c7",
+        "bytes": 17182,
+        "local": "catalog.rs",
+        "path": "src-tauri/src/nova_tools_native/context/catalog.rs",
+        "sha256": "80c641961ac3355c658f81fc086ea2d6f584416897320a1bb8c6796f0c52968b"
+      },
+      {
+        "sha": "d9e57acf6e6f79812bef3ca55f45b8a51ff2e0d7",
+        "bytes": 170811,
+        "local": "explore.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "sha256": "632483cc733ecd0ec370143f5904116779d8a4bf90e68ac34cba797a0370ae40"
+      },
+      {
+        "sha": "d94b4d64a896fc04b65aa5298b6359465e70c055",
+        "bytes": 11543,
+        "local": "calls.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/calls.rs",
+        "sha256": "a2f98e7ef10db1c44f7208e68b4c0e3e6e8eca0dddf3a2de4f2a67a71b0049d3"
+      },
+      {
+        "sha": "b17a5643557ab444c3e5d4c2bf403ed85bb3ff5f",
+        "bytes": 28471,
+        "local": "candidates.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/candidates.rs",
+        "sha256": "d8b09a1040942ee83d3272be61c8d5ced3b01da29977cb725bc8131b9c0a10e2"
+      },
+      {
+        "sha": "fa8efcb9afd1d56ec5a344737a9cdc2bb6e1627c",
+        "bytes": 5464,
+        "local": "compact.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/compact.rs",
+        "sha256": "ee88af36e1dc196d8f7a5e0348f68651cf3e1ba29ee297bcc6cf8c1721641b83"
+      },
+      {
+        "sha": "77f3719fe2cf373789b232bf946f4bf6744223bd",
+        "bytes": 10936,
+        "local": "shadow.rs",
+        "path": "src-tauri/src/nova_tools_native/context/explore/shadow.rs",
+        "sha256": "d66eec09d62efe8be3698d9bc90a05945f278589ac7919f27bb54e6df7edfdd4"
+      },
+      {
+        "sha": "e8be60652319f18f0a28538dd03c51551a27f018",
+        "bytes": 25016,
+        "local": "go.rs",
+        "path": "src-tauri/src/nova_tools_native/context/go.rs",
+        "sha256": "351cedab74ddd63e5a849bf75a4e64ce9d3653d278f412a5a6134dae4499e14f"
+      }
+    ]
+  },
+  "wrapper": {
+    "path": "src-tauri/src/lyra/polaris_agent.rs",
+    "sha": "c1d55060eba8812eb7a6df89cee9f0c3389ad446",
+    "bytes": 62966,
+    "sha256": "bdca54c506f02c7b87b90248ae3b38ba466ebc35b0ac090dcbff0a39398e6344"
+  },
+  "baselineTree": "8a034846f81d316fcf87fc958f5af2be43a333ca"
+}
