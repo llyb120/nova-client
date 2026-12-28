@@ -1726,7 +1726,7 @@ async function dispatchSingleTask(
     await bounded(opening, 15000, "原工作会话仍在启动，暂未追加。");
     checkStopped();
   }
-  const parent = opening ? bots().find(b => b.id === id)?.tasks.find(t => t.id === initial!.id) : initial;
+  let parent = opening ? bots().find(b => b.id === id)?.tasks.find(t => t.id === initial!.id) : initial;
   if (opening && (!parent || parent.phase === "cancelled" || parent.supersededBy)) throw Error("原工作已停止，未追加。");
   const source = target && (parent || (replyTo?.kind === "session" && replyTo.id === target))
     ? continuableSessions().find(t => t.id === target && (parent || !t.personalWork)) : undefined;
@@ -1735,8 +1735,8 @@ async function dispatchSingleTask(
   const hint = narrowing && !chosenExecutor ? undefined : decision.executorHint?.trim();
   const bareHint = !!hint && hint === (chosenExecutor ?? input);
   const sameCli = !override && parent?.terminal === "antigravity" && !decision.waitFor?.length;
-  const originalChoice = sameCli ? agyContinuation(buildInferenceContext(snapshot, input, cwd), parent, hint) : undefined;
-  const switchRequest = sameCli && chosenExecutor
+  const originalChoice = sameCli && parent ? agyContinuation(buildInferenceContext(snapshot, input, cwd), parent, hint) : undefined;
+  const switchRequest = sameCli && parent && chosenExecutor
     ? agyContinuation(buildInferenceContext(snapshot, chosenExecutor, cwd), parent) : originalChoice;
   const agy = switchRequest && "model" in switchRequest
     ? { model: switchRequest.model, only: originalChoice?.only ?? false } : undefined;
@@ -1785,7 +1785,7 @@ async function dispatchSingleTask(
   const profile = resolution.profile;
   const preset = terminalMenu(profile?.terminalMenuId);
   const background = narrowing && parent ? !!parent.background : decision.background === true;
-  const sameExecutor = parent && profile && !override && !profile.roam &&
+  const sameExecutor = () => parent && profile && !override && !profile.roam &&
     parent.menuId === profile.terminalMenuId && parent.target.agentKind === profile.agentKind &&
     parent.target.model === (preset?.model?.trim() || profile.model || "") &&
     (parent.target.reasoningEffort ?? "") === (profile.reasoningEffort ?? "") &&
@@ -1793,33 +1793,62 @@ async function dispatchSingleTask(
     (parent.projectReview?.request === parent.request || !parent.project || profile.cwd === parent.project);
   const restart = requestsDifferentModel(input) || /重跑|重做|重新跑|重来|从头|重启|换个会话|restart/i.test(input);
   const nextAccount = profile?.agyAccountId || preset?.agyAccountId;
-  const sameAgy = sameCli && (!!agy || (profile && !profile.roam &&
+  const sameAgy = sameCli && parent && (!!agy || (profile && !profile.roam &&
     preset?.mode === "antigravity" && parent.menuId === preset.id &&
     (!nextAccount || nextAccount === (source?.terminalConfig?.agyAccountId || parent.agyAccountId)) &&
     (!parent.project || normPath(profile.cwd) === normPath(parent.project))));
   if (agy && (parent?.projectReview || (decision.cwd && normPath(decision.cwd) !== normPath(source?.cwd || parent?.project)))) {
     throw Error("目标项目已变化，请先确认要继续的反重力会话。");
   }
+  // A normal same-profile native continuation can arrive before the first
+  // create_thread acknowledgement, not only a narrowing or terminal switch.
+  // Never turn that unlinked reservation into a replacement worker. Wait for
+  // the existing exact launch and recheck its current receipt/ownership; a
+  // cancelled, changed or unconfirmed launch does not authorize another one.
+  const ordinaryReservation = !opening && decision.action === "continue" && parent &&
+    parent.id === decision.threadId && parent.phase === "starting" && !parent.linked &&
+    parent.target.agentKind === "lyra" && !parent.terminal && !parent.adopted &&
+    !parent.approval && !parent.supersededBy && !parent.projectReview &&
+    !decision.waitFor?.length && !restart && allowAppend &&
+    (!decision.cwd || (!!parent.project && normPath(decision.cwd) === normPath(parent.project))) &&
+    background === !!parent.background && sameExecutor();
+  if (ordinaryReservation && parent) {
+    const reservedId = parent.id, reservedRequest = parent.request;
+    if (stoppingWorkers.has(reservedId)) throw Error("原工作正在停止，补充尚未发送，未另建工作会话。");
+    const completion = launches.get(reservedId);
+    if (completion) {
+      await bounded(completion, 15000, "原工作会话仍在启动，补充尚未发送。");
+    }
+    checkStopped();
+    parent = bots().find(b => b.id === id)?.tasks.find(t => t.id === reservedId);
+    if (!parent || parent.request !== reservedRequest || !parent.linked || parent.adopted ||
+        parent.approval || parent.supersededBy || parent.projectReview || stoppingWorkers.has(reservedId) ||
+        (parent.phase !== "running" && parent.phase !== "done") || !sameExecutor()) {
+      throw Error("原工作会话未确认可接收补充，已保留本次要求，未另建工作会话。");
+    }
+  }
   const resolvedFollowUpIds = [
     request,
     decision.resolvedRequest,
     ...(followUpOrigin?.resolvedIds ?? []),
   ];
-  if (parent && (sameExecutor || sameAgy) && parent.linked && !parent.adopted && !parent.approval && !parent.supersededBy &&
+  if (parent && (sameExecutor() || sameAgy) && parent.linked && !parent.adopted && !parent.approval && !parent.supersededBy &&
       !decision.waitFor?.length && (agy || (!restart && allowAppend)) &&
       (sameAgy || narrowing || background === !!parent.background) &&
       !launches.has(parent.id) && !stoppingWorkers.has(parent.id) &&
-      (parent.phase === "running" || (sameAgy && ["done", "interrupted", "syncing"].includes(parent.phase)) ||
+      (parent.phase === "running" || (ordinaryReservation && parent.phase === "done") ||
+        (sameAgy && ["done", "interrupted", "syncing"].includes(parent.phase)) ||
         (narrowing && ["done", "interrupted", "starting", "syncing", "corrected"].includes(parent.phase)))) {
     const append = appendWork(id, parent, request, input, images, decision.stepTitle, checkStopped, profile?.cwd ?? cwd, agy, resolvedFollowUpIds);
     launches.set(parent.id, append);
     try {
       if (await append) return true;
-      if (active(parent) || sameAgy) throw Error("暂时无法确认原工作会话可接收补充。原任务保留，未重复派发。");
+      if (active(parent) || sameAgy || ordinaryReservation) throw Error("暂时无法确认原工作会话可接收补充。原任务保留，未重复派发。");
     } finally {
       launches.delete(parent.id);
     }
   }
+  if (ordinaryReservation) throw Error("原工作会话状态已变化，补充尚未发送，未另建工作会话。");
   if (agy) throw Error("原反重力会话暂时无法切换模型，已保留原任务。");
   const context = await matterContext(snapshot, parent, source);
   checkStopped();
