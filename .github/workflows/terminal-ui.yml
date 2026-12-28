@@ -9,6 +9,8 @@ on:
       - 'src/starlink/**'
       - 'src/bots/**'
       - 'src/components/BotPanel*'
+      - 'scripts/bot-opening-followup.ui.test.mjs'
+      - 'scripts/bot-opening-recovery.ui.test.mjs'
       - 'src/components/AgyProviderSettings.tsx'
       - 'src/components/LyraConfigPanel.tsx'
       - 'src/lyraConfig.ts'
@@ -114,6 +116,10 @@ jobs:
           node --test scripts/bot-compound.test.mjs scripts/bot-natural-dispatch.test.mjs
           node scripts/bot-natural-dispatch.ui.test.mjs
           node scripts/bot-compound-context.ui.test.mjs
+          for scenario in normal fast failed denied independent; do
+            node scripts/bot-opening-followup.ui.test.mjs "$scenario"
+          done
+          node scripts/bot-opening-recovery.ui.test.mjs
       - run: node scripts/workspace-panel.test.mjs
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@v4
