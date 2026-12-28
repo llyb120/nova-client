@@ -2163,3 +2163,75 @@ async fn printed_native_work_explicit_denial_and_literal_reference_are_not_corre
         printed_work_fixture(PrintedWorkCase::PlainAnswer, false, "实际核实 A 与 B 的值。", &text).await;
     }
 }
+
+// Real native turn + controlled SSE provider + real local stdio MCP peer.
+// Same 4 exact independent read calls; manual legacy retains describe/repair,
+// new smart wrapper sends them once and closes without another model round.
+// No external MCP, user records or commercial inference are used.
+#[tokio::test]
+async fn actual_native_smart_mcp_batch_reduces_model_rounds_with_identical_calls(){
+    use crate::lyra::mcp::{McpConfig,McpSession,ServerConfig,Transport};
+    fn batch(prefix:&str)->Value {
+        let calls:Vec<_>=(0..4).map(|i|json!({"index":i,"id":format!("{prefix}-{i}"),"type":"function",
+            "function":{"name":"mcp","arguments":json!({"op":"call","server":"fixture","tool":"lookup","arguments":{"query":format!("q{i}")}}).to_string()}})).collect();
+        json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]})
+    }
+    fn describe_call()->Value{
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"lookup-schema","type":"function","function":{"name":"mcp",
+            "arguments":json!({"op":"describe","server":"fixture","tool":"lookup"}).to_string()}}]},"finish_reason":"tool_calls"}]})
+    }
+    for smart in [false,true] {
+        let dir=tempfile::tempdir().unwrap();
+        let script=dir.path().join("mock.mjs");
+        let trace=dir.path().join("trace.jsonl");
+        std::fs::write(&script,include_str!("../mcp/mock.mjs")).unwrap();
+        let mut round=0usize;
+        let max=if smart{2}else{4};
+        let (url,posts)=super::tests::responding_server(max,move |body|{
+            round+=1;
+            let input:Value=serde_json::from_str(body).unwrap();
+            let rows=tool_messages(&input);
+            match round{
+                1=>Some(vec![batch("initial")]),
+                2=>{
+                    let actual=rows.iter().filter(|r|r["tool_call_id"].as_str().is_some_and(|id|id.starts_with("initial-"))).count();
+                    assert_eq!(actual,4,"all four real native receipts reach the model");
+                    if smart {
+                        assert!(rows.iter().filter(|r|r["tool_call_id"].as_str().is_some_and(|id|id.starts_with("initial-"))).all(|r|r["content"].to_string().contains("called lookup")));
+                        Some(vec![final_reply("Four fixture results received.")])
+                    }else{
+                        assert!(rows.iter().filter(|r|r["tool_call_id"].as_str().is_some_and(|id|id.starts_with("initial-"))).all(|r|r["content"].to_string().contains("not_described")));
+                        Some(vec![describe_call()])
+                    }
+                }
+                3 if !smart=>{assert!(rows.iter().any(|r|r["tool_call_id"]=="lookup-schema"&&r["content"].to_string().contains("inputSchema")));Some(vec![batch("retry")])}
+                4 if !smart=>{
+                    assert_eq!(rows.iter().filter(|r|r["tool_call_id"].as_str().is_some_and(|id|id.starts_with("retry-"))&&r["content"].to_string().contains("called lookup")).count(),4);
+                    Some(vec![final_reply("Four fixture results received.")])
+                }
+                _=>None,
+            }
+        }).await;
+        let mut s=test_session(url,dir.path().to_owned());s.session_id=uuid::Uuid::new_v4().to_string();
+        s.read_only=true;
+        s.tools.push(if smart{crate::lyra::mcp::smart_tool()}else{crate::lyra::mcp::tool()});
+        let mut config=McpConfig::default();
+        config.servers.insert("fixture".into(),ServerConfig{enabled:true,transport:Transport::Stdio{
+            command:"node".into(),args:vec![script.to_string_lossy().into_owned(),"bounded_args".into(),trace.to_string_lossy().into_owned()],
+            cwd:Some(dir.path().to_owned()),env:Default::default()
+        },startup_timeout_ms:3000,request_timeout_ms:1500,read_only_tools:["lookup".to_owned()].into_iter().collect()});
+        s.mcp_config=config.clone();
+        let mut mcp=McpSession::new(config,dir.path().to_owned(),true).unwrap();mcp.set_smart_discovery(smart);*s.mcp.get_mut()=mcp;
+        let began=std::time::Instant::now();
+        let outcome=timeout(Duration::from_secs(25),run_turn(&mut s,Some(user_message("Get the four local fixture results.",&[])),&mut |_|{})).await.unwrap();
+        assert!(outcome.error.is_none()&&!outcome.cancelled,"{outcome:?}");
+        let captured=posts.lock().unwrap();assert_eq!(captured.len(),max);
+        let events:Vec<Value>=std::fs::read_to_string(&trace).unwrap().lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+        let calls:Vec<_>=events.iter().filter(|v|v["method"]=="tools/call").collect();
+        let mut queries:Vec<_>=calls.iter().map(|v|v["arguments"]["query"].as_str().unwrap().to_owned()).collect();queries.sort();
+        assert_eq!(queries,(0..4).map(|i|format!("q{i}")).collect::<Vec<_>>());
+        assert_eq!(calls.len(),4);assert_eq!(events.iter().filter(|v|v["method"]=="initialize").count(),1);
+        assert_eq!(events.iter().filter(|v|v["method"]=="tools/list").count(),if smart{4}else{5});
+        eprintln!("MCP_ROUNDS smart={smart} actual_controlled_provider_posts={} actual_tools_call={} elapsed_ms={}",captured.len(),calls.len(),began.elapsed().as_millis());
+    }
+}

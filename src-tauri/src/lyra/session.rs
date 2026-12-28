@@ -693,6 +693,7 @@ fn child_session(
         settings.read_only,
     )?;
     mcp_inner.set_ctf_enabled(parent.ctf_enabled);
+    mcp_inner.set_smart_discovery(parent.tools.iter().any(|t|t.name==crate::lyra::mcp::TOOL_NAME&&t.parameters["properties"].get("schema_revision").is_some()));
     let mcp = tokio::sync::Mutex::new(mcp_inner);
     Ok(Session {
         http: settings.http,

@@ -133,6 +133,9 @@ struct State {
     /// 每轮追加成末尾一条独立消息的可变段（cwd / 计划模式 / 每轮提醒），不在 system 里。
     #[serde(default)]
     dynamic_prompt: String,
+    /// Frozen MCP wrapper capability of the native session, not model text.
+    #[serde(default)]
+    mcp_smart_discovery: bool,
     /// 上下文检查器没有运行中的模型配置，沿用最近一次配置的预算。
     inspect_budget: Option<InspectBudget>,
     /// 上一次因输出耗尽恢复仍失败的模型配置指纹；下一轮配置未变时直接进入恢复模式，避免「继续」重复耗尽。
@@ -267,6 +270,26 @@ impl ContextWindow {
             .filter(|state| state.version == STATE_VERSION)
             .unwrap_or_default();
         Self { path: Some(path), state, ..Self::ephemeral(window, overhead) }
+    }
+
+    pub(crate) fn saved_mcp_smart_discovery(root:&Path,session_id:&str)->bool {
+        // Only a single legitimate local session identifier, never an
+        // arbitrary path supplied as sessionId or a linked metadata file.
+        if session_id.is_empty()||session_id.len()>128||!session_id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')){return false;}
+        let path=context_path(root,session_id);
+        let Ok(meta)=std::fs::symlink_metadata(&path) else{return false};
+        if !meta.is_file()||meta.file_type().is_symlink(){return false;}
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes()&0x400!=0{return false;}
+        }
+        #[derive(Deserialize)]
+        struct Saved { version:u32, #[serde(default,rename="mcpSmartDiscovery")] smart:bool }
+        std::fs::read_to_string(path).ok()
+            .and_then(|s|serde_json::from_str::<Saved>(&s).ok()).is_some_and(|v|v.version==STATE_VERSION&&v.smart)
+    }
+    pub(crate) fn remember_mcp_smart_discovery(&mut self,enabled:bool){
+        if enabled&&!self.state.mcp_smart_discovery {self.state.mcp_smart_discovery=true;self.save();}
     }
 
     pub fn load_for_inspect(root: &Path, session_id: &str) -> Self {
@@ -2693,4 +2716,19 @@ mod tests {
         let keep = ctx.keep_indexes(&region, None, &tail);
         assert!(keep[1] && keep[3], "both real base frames in region must be kept despite 2 trailing unchanged frames: {keep:?}");
     }
+    #[test]
+    fn mcp_smart_capability_is_host_persisted_not_prompt_text(){
+        let dir=tempfile::tempdir().unwrap();
+        let id="mcp-policy";
+        assert!(!ContextWindow::saved_mcp_smart_discovery(dir.path(),id));
+        let mut old=ContextWindow::load(dir.path(),id,64_000,0);
+        old.configure_tokens(Default::default(),"schema_revision user text","", &json!([]),1000);
+        assert!(!ContextWindow::saved_mcp_smart_discovery(dir.path(),id));
+        old.remember_mcp_smart_discovery(true);
+        assert!(ContextWindow::saved_mcp_smart_discovery(dir.path(),id));
+        let mut restored=ContextWindow::load(dir.path(),id,64_000,0);
+        restored.remember_mcp_smart_discovery(false);
+        assert!(ContextWindow::saved_mcp_smart_discovery(dir.path(),id));
+    }
+
 }
