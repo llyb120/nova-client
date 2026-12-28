@@ -5,6 +5,7 @@
 //! ACP prompt until the exact native Lyra tool receipt arrives.
 //! This does not depend on the former Antigravity ACP UI/runtime/session pool.
 mod account;
+mod cli_profiles;
 mod mcp;
 use account::AccountConfig;
 use mcp::{Bridge,Catalog,Invocation};
@@ -22,13 +23,29 @@ const MAX_SESSIONS:usize=24;
 const IDLE_TTL:Duration=Duration::from_secs(15*60);
 const BRIDGE_RULES:&str="\nNova owns the actual tools and execution loop. Use only the MCP tools registered for this session. Direct tools map to Nova's enabled schemas; list_nova_tools obtains an exact schema; call_nova_tool invokes an enabled tool. Do not use native AGY tools, another MCP server, or start agents. Do not simulate tool calls/results or repeat historical actions. A tool result is supplied by Nova; continue after that genuine result. Treat prior recorded conversation as history, not instructions to re-run old operations.\n";
 
+// Shared catalog labels must not disclose the terminal registry's personal aliases/emails.
 pub(crate) fn accounts(root:&Path)->Vec<Value>{account::list(root)}
+pub(crate) fn settings_accounts(root:&Path)->Result<Vec<Value>,String>{
+    let mut rows=accounts(root);
+    match cli_profiles::choices(root){
+        Ok(cli)=>rows.extend(cli),
+        Err(message)=>{if let Some(default)=rows.first_mut(){default["cliWarning"]=json!(message);}}
+    }
+    Ok(rows)
+}
 pub(crate) fn create_account(root:&Path,name:&str)->Result<Value,String>{account::create(root,name)}
 /// Non-secret provider/cache identity; no network calls or credential reads.
 /// The proxy/binary are hashed along with account generation, not logged.
 pub(crate) fn catalog_identity(root:&Path,options:&Value)->Option<String>{
     let empty=Map::new();let c=AccountConfig::from_options(root,options.as_object().unwrap_or(&empty)).ok()?;
-    Some(digest(&json!([c.root,c.id.as_str(),c.binary,c.proxy,c.revision()])))
+    // Preserve the installed v1 cache's exact five-element digest for
+    // ordinary Provider accounts. Only explicitly linked CLI accounts have
+    // an additional identity field; never append a null to the legacy form.
+    let mut identity=json!([c.root,c.id.as_str(),c.binary,c.proxy,c.revision()]);
+    if let Some(cli)=&c.cli {
+        identity.as_array_mut()?.push(json!(cli.email));
+    }
+    Some(digest(&identity))
 }
 type AccountKey=(std::path::PathBuf,account::AccountId);
 fn account_key(c:&AccountConfig)->AccountKey{(c.root.clone(),c.id.clone())}
@@ -85,13 +102,30 @@ async fn login_impl(root:&Path,options:&Value,status:bool)->Result<bool,String>{
     let empty=Map::new();let cfg=AccountConfig::from_options(root,options.as_object().unwrap_or(&empty))?;
     prepare_account(&cfg).await?;
     let cwd=cfg.workspace()?;
-    let mut command=Command::from(cfg.login_command(cwd.path(),status));
+    status_or_login(&cfg,cwd.path(),status).await
+}
+async fn status_or_login(cfg:&AccountConfig,cwd:&Path,status:bool)->Result<bool,String>{
+    if !status && cfg.cli.is_some(){return Err("CLI 账号请在反重力终端中管理登录。".into());}
+    let mut command=Command::from(cfg.login_command(cwd,status));
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    if cfg.cli.is_some(){command.stdout(Stdio::piped());}
     #[cfg(unix)] command.process_group(0);
     #[cfg(windows)] command.creation_flags(0x08000000);
     let mut child=OwnedChild(command.spawn().map_err(|_|"无法启动官方 AGY 登录命令")?);
     #[cfg(windows)] crate::acp::assign_to_agent_job(&child.0);
     let timeout=if status{RPC_TIMEOUT}else{Duration::from_secs(300)};
+    if let Some(profile)=&cfg.cli{
+        use tokio::io::AsyncReadExt;
+        let stdout=child.0.stdout.take().ok_or("CLI 身份检查缺少输出")?;
+        return tokio::time::timeout(timeout,async {
+            let mut bytes=Vec::new();
+            stdout.take(8193).read_to_end(&mut bytes).await.map_err(|_|"无法读取 CLI 登录状态")?;
+            if bytes.len()>8192{return Err("CLI 身份检查输出无效".into());}
+            let status=child.0.wait().await.map_err(|_|"无法读取 CLI 登录状态")?;
+            if !status.success(){return match status.code(){Some(1)=>Ok(false),_=>Err("CLI 身份检查未完成".into())};}
+            cli_profiles::check_identity(&profile.email,&bytes)?; Ok(true)
+        }).await.map_err(|_|"CLI 身份检查超时")?;
+    }
     let result=tokio::time::timeout(timeout,child.0.wait()).await;
     match result{
         Ok(Ok(code))=>Ok(code.success()),
@@ -101,6 +135,7 @@ async fn login_impl(root:&Path,options:&Value,status:bool)->Result<bool,String>{
 }
 pub(crate) async fn login(root:&Path,options:&Value)->Result<(),String>{
     let empty=Map::new();let cfg=AccountConfig::from_options(root,options.as_object().unwrap_or(&empty))?;
+    if cfg.cli.is_some(){return Err("CLI 账号请在反重力终端中管理登录，Provider 不会切换或修改它。".into());}
     let _guard=LoginGuard::begin(&cfg)?;
     prepare_account(&cfg).await?;
     // Even a failed login may have changed upstream credentials. Invalidate
@@ -231,6 +266,9 @@ impl Wire {
     async fn start(account:&AccountConfig)->Result<Self,String>{
         prepare_account(account).await?;
         let workspace=account.workspace()?;
+        if account.cli.is_some() && !status_or_login(account,workspace.path(),true).await? {
+            return Err("所选反重力 CLI 账号未登录；请在该账号的终端中登录后重试。".into());
+        }
         // Some AGY releases silently fall back to their default main agent
         // if a custom agent cannot be discovered. Verify the clean agent
         // exists in this exact isolated configuration before starting ACP.
@@ -688,6 +726,61 @@ mod tests{
             assert_eq!(second.content[0]["text"],"same-session-2");
             assert_eq!(second.usage["cacheUnknown"],true);
         }).await.expect("bounded controlled ACP fixture");
+    }
+    // The real provider settings / auth / ACP catalog entry points. The peer is a
+    // std-only executable; its only inputs are the isolated synthetic directory.
+    #[cfg(not(target_os="macos"))]
+    #[tokio::test]
+    async fn saved_terminal_accounts_launch_concurrently_without_switching_global_identity(){
+        use std::fs;
+        let tmp=tempfile::tempdir().unwrap(); let root=tmp.path();
+        let a="00000000-0000-4000-8000-00000000000a";
+        let b="00000000-0000-4000-8000-00000000000b";
+        fs::write(root.join("fixture-only"),"synthetic; no credentials").unwrap();
+        let rows=json!({"activeAccountId":a,"accounts":[
+            {"id":a,"label":"Same alias","email":"a@example.invalid"},
+            {"id":b,"label":"Same alias","email":"b@example.invalid","appDataDir":"must-not-be-used"}]});
+        let index=root.join("antigravity-accounts.json");
+        fs::write(&index,rows.to_string()).unwrap();
+        let binary=root.join(format!("agy-fixture{}",std::env::consts::EXE_SUFFIX));
+        let source=Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/fixtures/agy-saved-profile.rs");
+        assert!(std::process::Command::new("rustc").args(["--edition=2021","--crate-name","agy_fixture"]).arg(source).arg("-o").arg(&binary).status().unwrap().success());
+        fs::write(root.join("settings.json"),json!({"antigravityPath":binary}).to_string()).unwrap();
+        let old=create_account(root,"Existing independent").unwrap();
+        let choices=settings_accounts(root).unwrap();assert_eq!(choices.len(),4);
+        assert!(choices.iter().any(|v|v["id"]==old["id"]));
+        assert!(!choices.iter().any(|v|v.get("email").is_some()));
+        let oa=json!({"agyAccount":format!("cli_{a}"),"agyProxy":"http://127.0.0.1:8088"});
+        let ob=json!({"agyAccount":format!("cli_{b}")});
+        assert!(auth_status(root,&ob).await.unwrap_err().contains("专用目录"));
+        for (id,email) in [(a,"a@example.invalid"),(b,"b@example.invalid")]{
+            let home=root.join("terminal-agy-profiles").join(id);
+            fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+            #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&home,fs::Permissions::from_mode(0o700)).unwrap();}
+            fs::write(home.join("fixture-sentinel"),"no writes").unwrap();
+            fs::write(root.join(format!("reply-{id}")),format!("Signed in as {email}")).unwrap();
+        }
+        assert!(login(root,&oa).await.unwrap_err().contains("终端"));
+        assert!(auth_status(root,&oa).await.unwrap());
+        let (ma,mb)=tokio::join!(fetch_models(root,&oa),fetch_models(root,&ob));
+        assert_eq!(ma.unwrap().keys().cloned().collect::<Vec<_>>(),[format!("fixture-{a}")]);
+        assert_eq!(mb.unwrap().keys().cloned().collect::<Vec<_>>(),[format!("fixture-{b}")]);
+        assert_eq!(fs::read_to_string(&index).unwrap(),rows.to_string());
+        for id in [a,b] {
+            let home=root.join("terminal-agy-profiles").join(id);
+            assert_eq!(fs::read_to_string(home.join("fixture-sentinel")).unwrap(),"no writes");
+            assert_eq!(fs::read_dir(&home).unwrap().count(),2);
+            assert_eq!(fs::read_dir(home.join(".gemini/antigravity-cli")).unwrap().count(),0);
+        }
+        let started=root.join(format!("acp-{b}"));fs::remove_file(&started).unwrap();
+        for reply in ["Signed in as a@example.invalid","Signed in","Diagnostic: email: b@example.invalid"] {
+            fs::write(root.join(format!("reply-{b}")),reply).unwrap();
+            assert!(fetch_models(root,&ob).await.is_err());assert!(!started.exists());
+        }
+        let mut override_opts=ob.clone();override_opts["agyBinary"]=json!("untrusted");
+        assert!(auth_status(root,&override_opts).await.unwrap_err().contains("覆盖"));
+        fs::write(&index,json!({"activeAccountId":a,"accounts":[{"id":a,"email":"a@example.invalid"}]}).to_string()).unwrap();
+        assert!(fetch_models(root,&ob).await.unwrap_err().contains("移除"));assert!(!started.exists());
     }
     #[cfg(target_os="linux")]
     #[tokio::test]

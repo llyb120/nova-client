@@ -1,5 +1,7 @@
 //! Dedicated account/config boundary for the AGY ACP *provider*.
-//! Never read/migrate the old Antigravity UI runtime's logins, tokens or sessions.
+//! Independent accounts and explicitly selected, already-initialized CLI homes.
+//! Never inspect or transfer a credential or change the terminal's active account.
+use super::cli_profiles;
 use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, process::Command};
 use uuid::Uuid;
@@ -26,6 +28,7 @@ pub(super) struct AccountConfig {
     pub id: AccountId,
     pub binary: String,
     pub proxy: Option<String>,
+    pub cli: Option<cli_profiles::Profile>,
 }
 impl std::fmt::Debug for AccountConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,7 +39,12 @@ impl std::fmt::Debug for AccountConfig {
 impl AccountConfig {
     pub(super) fn from_options(root: &Path, options: &serde_json::Map<String, Value>) -> Result<Self, String> {
         let id = AccountId::parse(options.get("agyAccount").and_then(Value::as_str).unwrap_or("default"))?;
-        let binary = options.get("agyBinary").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).unwrap_or("agy").to_owned();
+        let cli=id.as_str().strip_prefix(cli_profiles::PREFIX).map(|raw|cli_profiles::resolve(root,raw)).transpose()?;
+        let configured = options.get("agyBinary").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).unwrap_or("");
+        let binary=if cli.is_some(){
+            if !configured.is_empty(){return Err("CLI 账号使用终端设置中的官方可执行文件，不能由 Provider 覆盖。".into());}
+            cli_profiles::binary(root)?
+        }else if configured.is_empty(){"agy".to_owned()}else{configured.to_owned()};
         // A local, explicitly configured executable only. Never a shell command or remote URL.
         if binary.contains('\0') || binary.contains('\r') || binary.contains('\n') || binary.contains("://") {
             return Err("AGY ACP CLI 路径无效".into());
@@ -50,7 +58,7 @@ impl AccountConfig {
                 return Err("AGY ACP 代理须为 HTTP(S) 或 SOCKS 地址".into());
             }
         }
-        let cfg=Self { root: root.to_owned(), id, binary, proxy };
+        let cfg=Self { root: root.to_owned(), id, binary, proxy, cli };
         // Existing provider directories must never be followed through links,
         // including the implicit default account. Missing default is allowed.
         for part in [cfg.root.join("agy-provider"),cfg.root.join("agy-provider/accounts"),cfg.directory()]{
@@ -60,7 +68,7 @@ impl AccountConfig {
                 _=>return Err("AGY ACP 独立账号目录不安全".into())
             }
         }
-        if cfg.id.as_str()!="default" {
+        if cfg.id.as_str()!="default" && cfg.cli.is_none() {
             let directory=cfg.directory();
             if !directory_chain_is_owned(&cfg) || !std::fs::symlink_metadata(directory.join("account.json"))
                 .is_ok_and(|m|m.is_file()&&!Self::is_link(&m)&&m.len()<8192) {
@@ -103,7 +111,7 @@ impl AccountConfig {
         }
         Ok(())
     }
-    fn is_link(meta:&std::fs::Metadata)->bool {
+    pub(super) fn is_link(meta:&std::fs::Metadata)->bool {
         if meta.file_type().is_symlink(){return true;}
         #[cfg(windows)] {
             use std::os::windows::fs::MetadataExt;
@@ -126,6 +134,7 @@ impl AccountConfig {
         Ok(())
     }
     pub(super) fn prepare(&self) -> Result<(), String> {
+        if let Some(cli)=&self.cli{ cli.ensure_ready(&self.root)?; }
         self.prepare_files()?;
         #[cfg(target_os="macos")]
         self.verify_isolated_keychain()?;
@@ -164,7 +173,10 @@ impl AccountConfig {
             if let Some(v) = std::env::var_os(k) { command.env(k, v); }
         }
         let h = self.home();
-        command.env("HOME", &h).env("USERPROFILE", &h)
+        // Only HOME/USERPROFILE designate the official terminal account. All
+        // customization, scratch, cache and workspace paths stay Provider-local.
+        let auth_home=self.cli.as_ref().map_or(h.as_path(),|cli|cli.home.as_path());
+        command.env("HOME", auth_home).env("USERPROFILE", auth_home)
             .env("XDG_CONFIG_HOME", h.join("config")).env("XDG_DATA_HOME", h.join("data"))
             .env("XDG_CACHE_HOME", h.join("cache")).env("TMPDIR", h.join("tmp"))
             .env("TEMP", h.join("tmp")).env("TMP", h.join("tmp"))
@@ -175,6 +187,7 @@ impl AccountConfig {
         // The official CLI fallback storage flag is needed on Windows because
         // USERPROFILE alone does not isolate Windows Credential Manager.
         #[cfg(windows)] command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        if self.cli.is_some(){command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE","true");}
         if let Some(p) = &self.proxy {
             for k in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"] { command.env(k, p); }
         }
@@ -268,7 +281,7 @@ pub(crate) fn list(root: &Path) -> Vec<Value> {
     for entry in entries.flatten() {
         let Ok(id) = entry.file_name().into_string() else { continue };
         let Ok(id) = AccountId::parse(&id) else { continue };
-        if id.as_str()=="default" || !std::fs::symlink_metadata(entry.path()).is_ok_and(|m|m.is_dir()&&!AccountConfig::is_link(&m)) { continue; }
+        if id.as_str()=="default" || id.as_str().starts_with(cli_profiles::PREFIX) || !std::fs::symlink_metadata(entry.path()).is_ok_and(|m|m.is_dir()&&!AccountConfig::is_link(&m)) { continue; }
         let path=entry.path().join("account.json");
         let val=std::fs::symlink_metadata(&path).ok().filter(|m|m.is_file()&&!AccountConfig::is_link(m)&&m.len()<8192)
             .and_then(|_|std::fs::read(&path).ok()).and_then(|v|serde_json::from_slice::<Value>(&v).ok());
@@ -281,7 +294,7 @@ pub(crate) fn list(root: &Path) -> Vec<Value> {
 pub(crate) fn create(root: &Path, name: &str) -> Result<Value,String> {
     let name=name.trim(); if name.is_empty() || name.len()>160 { return Err("账号名称长度无效".into()); }
     let id=format!("agy-{}",Uuid::new_v4().simple());
-    let c=AccountConfig{root:root.to_owned(),id:AccountId::parse(&id)?,binary:"agy".into(),proxy:None};
+    let c=AccountConfig{root:root.to_owned(),id:AccountId::parse(&id)?,binary:"agy".into(),proxy:None,cli:None};
     c.prepare_files()?;
     AccountConfig::write_owned(&c.directory().join("account.json"),json!({"name":name}).to_string().as_bytes())?;
     Ok(json!({"id":id,"name":name}))
