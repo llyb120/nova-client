@@ -84,7 +84,7 @@ impl Catalog {
     fn lookup(&self,args:&Value)->Value {
         match args["name"].as_str() {
             Some(n)=>match self.entries.get(n) {Some(v)=>result_text(v.to_string(),false),None=>result_text("Tool is not enabled in this Nova turn.",true)},
-            None=>result_text(self.entries.keys().collect::<Vec<_>>().join("\n"),false)
+            None=>result_text(self.entries.keys().map(String::as_str).collect::<Vec<_>>().join("\n"),false)
         }
     }
     fn resolve(&self,name:&str,args:Value)->Result<(String,Value),String> {
