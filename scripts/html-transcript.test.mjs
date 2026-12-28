@@ -714,6 +714,60 @@ async function run(browser, port, report, browserPath) {
       }
       await page.setViewportSize({width:1280,height:800});
     });
+    await check('printed-tool-presentation-protocol-envelope-v2', async () => {
+      const group=[
+        '[Called tool read with {"path":"a.txt"}]',
+        '[Called tool mcp with {"op":"call","server":"fixture","tool":"lookup","arguments":{}}]',
+        '[Called tool bash with {"command":"echo ENVELOPE_RAW_FIXTURE"}]',
+      ].join('\n');
+      const thought='<thinking>nested <thinking>ENVELOPE_RAW_FIXTURE</thinking> done</thinking>';
+      const make=(text,end,count,thinking,recoveryRequested=false)=>({type:'assistant',id:911,ts:0,text,
+        printedTool:{version:2,suffixStartUtf16:0,sourceUtf16Len:text.length,endUtf16:end,recordCount:count,thinking,
+          sourceSha256:createHash('sha256').update(text).digest('hex'),recoveryRequested}});
+      for(const width of [390,1280]){
+        await page.setViewportSize({width,height:800});
+        const marked=make(group,group.length,3,false);
+        // New provider boundary sends only an atomic verified snapshot, not
+        // a stream of unmarked tool prose. Exercise that exact UI contract.
+        await page.evaluate(item=>window.test.printedTool([item],true),marked);
+        const row=page.locator('[data-item-id="911"]');
+        await row.locator('.ht-printed-tool-toggle').waitFor();
+        await settle();await page.waitForTimeout(300);
+        assert.equal((await row.innerText()).includes('ENVELOPE_RAW_FIXTURE'),false);
+        await page.evaluate(item=>window.test.printedUpsert(item),make(group,group.length,3,false,true));
+        assert.equal(await row.locator('.ht-printed-tool-toggle').count(),1);
+        await row.locator('.ht-printed-tool-toggle').click();
+        assert.equal(await row.locator('.ht-printed-tool-raw').textContent(),group);
+        assert.ok(await row.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await row.locator('.ht-printed-tool-toggle').click();
+        const answer=thought+'\nNATURAL_ANSWER_FIXTURE';
+        const thoughtItem=make(answer,thought.length,0,true);
+        await page.evaluate(()=>window.test.printedTool([{type:'assistant',id:911,ts:0,text:'\nNATURAL_ANSWER_FIXTURE'}],true));
+        await waitText('NATURAL_ANSWER_FIXTURE');
+        assert.equal(await row.locator('.ht-printed-tool').count(),0,'ordinary suffix streams before final attestation');
+        await page.evaluate(item=>window.test.printedUpsert(item),thoughtItem);
+        await row.locator('.ht-printed-tool-toggle').waitFor();
+        await waitText('NATURAL_ANSWER_FIXTURE');
+        assert.equal((await row.innerText()).includes('ENVELOPE_RAW_FIXTURE'),false);
+        await row.locator('.ht-printed-tool-toggle').click();
+        assert.equal(await row.locator('.ht-printed-tool-raw').textContent(),thought);
+        assert.ok((await row.innerText()).includes('NATURAL_ANSWER_FIXTURE'));
+        await row.locator('.ht-printed-tool-toggle').click();
+        // Persisted presentation remains exact; stale and fabricated markers
+        // must never hide ordinary user-visible source or create a tool card.
+        for(const invalid of [
+          {...marked,printedTool:undefined},
+          {...marked,printedTool:{...marked.printedTool,endUtf16:4}},
+          {...marked,printedTool:{...marked.printedTool,sourceSha256:'0'.repeat(64)}},
+          {...marked,text:group+' ordinary appended text'},
+        ]){
+          await page.evaluate(item=>window.test.printedTool([item]),invalid);
+          await waitText('ENVELOPE_RAW_FIXTURE');
+          assert.equal(await row.locator('.ht-printed-tool').count(),0);
+        }
+      }
+      await page.setViewportSize({width:1280,height:800});
+    });
     await check('printed-tool-stream-lifecycle', async () => {
       const prefix='已记录 A。😀\n接下来还需要读取 B：\n';
       const raw='[Called tool bash with {"command":"cat STREAM_RAW_FIXTURE","timeout":12}]\n';

@@ -349,11 +349,14 @@ export interface UserItem {
 
 /** Host-origin display metadata only; never a tool call, result, or model message. */
 export interface PrintedToolPresentation {
-  version: 1;
+  version: 1 | 2;
   suffixStartUtf16: number;
   sourceUtf16Len: number;
   sourceSha256: string;
   recoveryRequested: boolean;
+  endUtf16?: number;
+  recordCount?: number;
+  thinking?: boolean;
 }
 
 export interface AssistantItem {

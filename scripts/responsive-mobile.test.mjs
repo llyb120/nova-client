@@ -2832,7 +2832,34 @@ try {
       await row.locator(".ht-printed-thought button").click();
     }
     assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
-    console.log("PASS real Starlink relay split stream + running reload with no exposed frame, exact raw retained, marked reload folds and unverified/cancelled history restores");
+    // New provider-layer envelope is emitted atomically with an exact v2
+    // marker. Starlink must never reveal a raw command on live paint/reload.
+    const v2raw=[
+      '[Called tool read with {"path":"a.txt"}]',
+      '[Called tool mcp with {"op":"call","server":"fixture","tool":"lookup","arguments":{}}]',
+      '[Called tool bash with {"command":"echo STARLINK_ENVELOPE_FIXTURE"}]',
+    ].join("\n");
+    const v2mark={version:2,suffixStartUtf16:0,endUtf16:v2raw.length,sourceUtf16Len:v2raw.length,
+      sourceSha256:crypto.createHash("sha256").update(v2raw).digest("hex"),recordCount:3,thinking:false,recoveryRequested:false};
+    live.running=true;items.splice(1,items.length-1);
+    await page.setViewportSize({width:390,height:844});await page.reload({waitUntil:"commit"});
+    await page.locator(".chat-foot .composer").waitFor();
+    upsert({type:"assistant",id:2,ts:0,text:v2raw,printedTool:v2mark});
+    await row.locator(".ht-printed-tool-toggle").waitFor();await waitFrames();await page.waitForTimeout(250);
+    assert.deepEqual(await collectLeaks(),[],"atomic provider marker must not flash a raw command");
+    upsert({...items[1],printedTool:{...v2mark,recoveryRequested:true}});
+    for(const width of [390,1280]){
+      await page.setViewportSize({width,height:844});await page.reload({waitUntil:"commit"});
+      await row.locator(".ht-printed-tool-toggle").waitFor();await waitFrames();await page.waitForTimeout(250);
+      assert.deepEqual(await collectLeaks(),[],"v2 exact replay should never expose raw in any frame");
+      assert.equal((await row.innerText()).includes("STARLINK_ENVELOPE_FIXTURE"),false);
+      await row.locator(".ht-printed-tool-toggle").click();
+      assert.equal(await row.locator("pre").textContent(),v2raw);
+      await row.locator(".ht-printed-tool-toggle").click();
+    }
+    assert.equal(items[1].text,v2raw);
+    assert.deepEqual(pageErrors.filter(msg=>!msg.startsWith("[console.error]")),[]);
+    console.log("PASS real Starlink relay split stream + running reload with no exposed frame, exact raw retained, marked reload folds and unverified/cancelled history restores; v2 atomic envelope");
   } else if (process.argv.includes("--resume-only")) {
     page.setDefaultTimeout(12000);
     await page.goto(baseUrl + "/starlink/#token=" + pairingCode, { waitUntil: "commit" });

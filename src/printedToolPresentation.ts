@@ -7,15 +7,30 @@ import type { Item } from "./types";
  * tool operations in ordinary text. Old/partial/mismatched snapshots remain
  * wholly visible. The source Item and original text stay unchanged.
  */
-export function printedToolProjection(item: Item): { prefix: string; raw: string; recoveryRequested: boolean } | undefined {
+export function printedToolProjection(item: Item): { prefix: string; raw: string; recoveryRequested: boolean; recordCount?: number; thinking?: boolean } | undefined {
   if (item.type !== "assistant" || item.deferred || !item.printedTool) return;
   const meta = item.printedTool;
   const text = item.text;
   const start = meta.suffixStartUtf16;
-  if (meta.version !== 1 || typeof meta.recoveryRequested !== "boolean"
-    || !Number.isSafeInteger(start) || start < 1 || start >= text.length
-    || meta.sourceUtf16Len !== text.length || text[start - 1] !== "\n"
+  if (typeof meta.recoveryRequested !== "boolean" || meta.sourceUtf16Len !== text.length
     || typeof meta.sourceSha256 !== "string" || !/^[0-9a-f]{64}$/.test(meta.sourceSha256)) return;
+  if (meta.version === 2) {
+    const end = meta.endUtf16;
+    const count = meta.recordCount;
+    if (start !== 0 || typeof end !== "number" || !Number.isSafeInteger(end) || end <= 0 || end > text.length
+      || typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > 16
+      || typeof meta.thinking !== "boolean" || (!meta.thinking && count < 2)
+      || end > 64 * 1024 || (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]))
+      || (meta.recoveryRequested && end !== text.length)) return;
+    const raw = text.slice(0, end);
+    const encoder=new TextEncoder();
+    if (encoder.encode(raw).length>64*1024 || bytesToHex(sha256(encoder.encode(text)))!==meta.sourceSha256) return;
+    if (meta.thinking ? !raw.startsWith("<thinking>") || !raw.includes("</thinking>") : !raw.startsWith("[Called tool ")) return;
+    if (count > 0 && (end !== text.length || !raw.trimEnd().endsWith("]"))) return;
+    return { prefix: text.slice(end), raw, recoveryRequested: meta.recoveryRequested, recordCount:count, thinking:meta.thinking };
+  }
+  if (meta.version !== 1 || !Number.isSafeInteger(start) || start < 1 || start >= text.length
+    || text[start - 1] !== "\n") return;
   const raw = text.slice(start);
   const record = raw.trimEnd();
   if (!record.startsWith("[Called tool ") || !record.endsWith("]") || /[\r\n]/.test(record)) return;

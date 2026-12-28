@@ -3720,6 +3720,20 @@ mod tests {
     }
 
     #[test]
+    fn printed_tool_protocol_envelope_roaming_atomic_upsert_keeps_exact_original(){
+        let mut thread=Thread::new("/synthetic".into(),AgentKind::Lyra,None,None,None,false);
+        let source="[Called tool read with {\"path\":\"a.txt\"}]\n[Called tool read with {\"path\":\"b.txt\"}]";
+        let mark=crate::threads::PrintedToolPresentation::verified_envelope(source,0,source.len(),2,false,false).unwrap();
+        let item=json!({"type":"assistant","id":21,"ts":1,"text":source,"printedTool":mark});
+        apply_op_to_thread(&mut thread,&json!({"t":"upsert","item":item}));
+        let transcript=build_transcript(&thread.items);assert_eq!(thread.items.len(),1);
+        let mut upgraded=item.clone();upgraded["printedTool"]["recoveryRequested"]=json!(true);
+        apply_op_to_thread(&mut thread,&json!({"t":"upsert","item":upgraded}));
+        assert_eq!(thread.items.len(),1);assert_eq!(build_transcript(&thread.items),transcript);
+        assert_eq!(serde_json::to_value(&thread.items[0]).unwrap(),upgraded);
+    }
+
+    #[test]
     fn coalesce_merges_adjacent_deltas_only() {
         let m = |op: Value| ("p".to_string(), "roaming.update".to_string(), json!({"guestThreadId": "g", "op": op}));
         let out = coalesce_outbound(vec![

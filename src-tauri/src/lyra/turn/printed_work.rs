@@ -17,19 +17,22 @@ pub(super) struct Recovery {
     // A corrective request alone is not work. Keep this until a genuine
     // authorized native operation actually runs (or starts a real job), or the user steers.
     awaiting_real_receipt: bool,
+    // A balanced text-only thought with no answer may be repaired by
+    // a substantive ordinary answer; never require an unnecessary tool.
+    awaiting_answer:bool,
     display_record_digest: Option<[u8; 32]>,
 }
 
 impl Recovery {
     pub(super) fn new(input: Option<&Value>, start: usize) -> Self {
         let user_start = input.filter(|m| m["role"] == "user").map(|_| start);
-        Self { user_start, used: false, awaiting_real_receipt: false, display_record_digest: None }
+        Self { user_start, used: false, awaiting_real_receipt: false, awaiting_answer:false,display_record_digest: None }
     }
 
     // Normal answers do not need another job-registry check or history walk.
     // Do the cheap last-line match before the engine's idle/scope checks.
     pub(super) fn may_need_attention(&self, last: Option<&Value>, had_tool_round: bool) -> bool {
-        self.user_start.is_some() && (self.awaiting_real_receipt || had_tool_round
+        self.user_start.is_some() && (self.awaiting_real_receipt || self.awaiting_answer || had_tool_round
             && last.filter(|m| m["role"] == "assistant")
                 .and_then(|m| m["content"].as_array())
                 .and_then(|parts| parts.iter().rev().find(|p| p["type"] == "text"))
@@ -43,6 +46,7 @@ impl Recovery {
         // tied to the older input or take a second correction in this turn.
         self.user_start = None;
         self.awaiting_real_receipt = false;
+        self.awaiting_answer=false;
         self.display_record_digest = None;
     }
 
@@ -67,20 +71,82 @@ impl Recovery {
         Some(text.to_owned())
     }
 
+
+    pub(super) fn allows_provider_envelope(&self,session:&Session)->bool{
+        self.user_start.and_then(|i|session.history.items().get(i))
+            .filter(|m|m["role"]=="user")
+            .map(|m|crate::lyra::history::text_content(&m["content"]))
+            .is_some_and(|text|!text.trim().is_empty()&&!example_intent(&text)&&!literal_thinking_intent(&text)&&!literal_envelope_intent(&text))
+    }
+
+    pub(super) fn decide_envelope(&self,session:&Session,observation:&crate::lyra::protocol_text::Observation,allow_new:bool)->Decision{
+        if self.awaiting_real_receipt||self.awaiting_answer{return Decision::Incomplete;}
+        if !observation.needs_correction||!self.allows_provider_envelope(session){return Decision::Normal;}
+        if !allow_new{return Decision::Incomplete;}
+        if self.used{return Decision::Incomplete;}
+        let Some(start)=self.user_start else{return Decision::Normal;};
+        // Printed operations are never dispatched. If any corresponding real
+        // call was already attempted (even failed/uncertain), don't invite a
+        // repeated side effect by asking the provider to replay the group.
+        for record in &observation.records{
+            if record.name=="bash"&&(session.read_only||session.shell.is_none()){return Decision::Incomplete;}
+            if !harmless_call(&record.name,&record.args)&&previous_call(session,&record.name,&record.args,start){
+                return Decision::Incomplete;
+            }
+        }
+        Decision::Correct
+    }
+
+    pub(super) fn repeated_effect_during_correction(&self,session:&Session,calls:&[(String,String,Value)])->bool{
+        // Repairing the formal protocol with one genuine receipt does
+        // not authorize replaying an earlier side effect in a later model
+        // round. Protect the whole current correction episode. Steering
+        // invalidates user_start and a separate user turn creates a fresh
+        // Recovery, so genuinely new authorization does not inherit this.
+        let Some(start)=self.user_start else{return false;};
+        self.used&&calls.iter().enumerate().any(|(i,(_,name,args))|{
+            !harmless_call(name,args)&&(previous_call(session,name,args,start)
+                || calls[..i].iter().any(|(_,n,a)|n==name&&same_operation(name,a,args)))
+        })
+    }
     pub(super) fn start_correction(&mut self) {
         self.used = true;
         self.awaiting_real_receipt = true;
+    }
+
+    pub(super) fn start_envelope_correction(&mut self,observation:&crate::lyra::protocol_text::Observation)->&'static str{
+        if !observation.records.is_empty(){self.start_correction();HINT}
+        else{
+            self.used=true;self.awaiting_answer=true;
+            "[Protocol correction] The last response contained only a textual thinking wrapper, not an answer. Continue the user's original request. If actual work requires tools, use the formal authorized interface and do not repeat attempted operations; otherwise give a substantive answer. Do not print tool protocol or thinking tags."
+        }
+    }
+
+    pub(super) fn settle_repaired_answer(&mut self,session:&Session,allow:bool,visible:Option<&str>)->Option<Decision>{
+        if !self.awaiting_answer{return None;}
+        let last=session.history.items().last().filter(|m|m["role"]=="assistant");
+        let ordinary=visible.map(str::to_owned).or_else(||last.map(|m|crate::lyra::history::text_content(&m["content"])));
+        let meaningful=ordinary.as_deref().map(str::trim).is_some_and(|text|!text.is_empty()
+            && !text.starts_with("[Called tool ")&&!text.starts_with("<thinking>")&&pending_record(text).is_none());
+        if allow&&meaningful{self.awaiting_answer=false;Some(Decision::Normal)}
+        else{Some(Decision::Incomplete)}
     }
 
     pub(super) fn observe_actual_batch(
         &mut self, calls: &[(String, String, Value)], results: &[Value],
     ) {
         if self.awaiting_real_receipt && results.iter().any(|r| {
-            calls.iter().any(|(id, name, _)| exact_native_receipt(r, id, name)
+            calls.iter().any(|(id, name, args)| exact_native_receipt(r, id, name)
                 && match name.as_str() {
                     // A genuine read (including a deliberate range) repairs
                     // the *protocol*, not the overall task's evidence.
                     "read" => r["content"].as_array().is_some_and(|p| !p.is_empty()),
+                    "mcp" => r["content"].as_array().is_some_and(|p|!p.is_empty())
+                        && match args["op"].as_str(){
+                            Some("call")=>r.pointer("/details/mcpTrace/callSent")==Some(&Value::Bool(true)),
+                            Some("list"|"describe")=>true,
+                            _=>false,
+                        },
                     // The scheduler has actually executed this structured
                     // native Bash. A genuine jobId is only a launch receipt:
                     // the normal background lifecycle still handles waiting,
@@ -191,7 +257,7 @@ impl Recovery {
 // True host receipt for the exact ordinary structured native call, not merely
 // isError=false (which also describes an unexecuted guarded skip).
 fn exact_native_receipt(result: &Value, id: &str, name: &str) -> bool {
-    matches!(name, "read" | "bash") && !id.is_empty()
+    matches!(name, "read" | "bash" | "mcp") && !id.is_empty()
         && result["role"] == "toolResult"
         && result["toolCallId"].as_str() == Some(id)
         && result["toolName"].as_str() == Some(name)
@@ -222,6 +288,92 @@ fn complete_plain_read(result: &Value, args: &Value) -> bool {
     !text.is_empty() && !text.contains('\u{fffd}')
         && text.split('\n').enumerate().all(|(n, line)| line.split_once('|')
             .is_some_and(|(prefix, _)| prefix.parse::<usize>().ok() == Some(n + 1)))
+}
+
+
+fn harmless_call(name:&str,args:&Value)->bool{
+    super::is_speculative_readonly(name,args)
+        || name=="mcp"&&matches!(args["op"].as_str(),Some("list"|"describe"))
+}
+fn same_operation(name:&str,prior:&Value,args:&Value)->bool{
+    normalized_call_signature(name,prior)==normalized_call_signature(name,args)
+        || name=="bash"&&prior["command"]==args["command"]
+        || name=="mcp"&&prior["op"]=="call"&&args["op"]=="call"
+        && prior["server"]==args["server"]&&prior["tool"]==args["tool"]
+        && prior.get("arguments").cloned().unwrap_or_else(||serde_json::json!({}))
+            ==args.get("arguments").cloned().unwrap_or_else(||serde_json::json!({}))
+}
+fn proven_unsent_schema_receipt(result:&Value,id:&str)->bool{
+    !id.is_empty()&&result["role"]=="toolResult"&&result["toolCallId"].as_str()==Some(id)
+        && result["toolName"]=="mcp"&&result["isError"]==true
+        && result.pointer("/details/mcpTrace/callSent")==Some(&Value::Bool(false))
+        && matches!(extract_tool_payload(result).pointer("/error/code").and_then(Value::as_str),
+            Some("tool_changed"|"not_described"|"invalid_tool_arguments"))
+}
+fn previous_call(session:&Session,name:&str,args:&Value,start:usize)->bool{
+    // The current user's real intent defines the repair episode. Last
+    // message is the current assistant; only earlier structured calls in
+    // this episode establish an attempt. Provider IDs can be reused, so
+    // compare operation identity, not a bare ID or prose.
+    let messages=session.history.items();
+    messages.iter().enumerate().take(messages.len().saturating_sub(1)).skip(start.saturating_add(1)).filter(|(_,m)|m["role"]=="assistant")
+        .flat_map(|(i,m)|m["content"].as_array().into_iter().flatten().map(move|p|(i,p)))
+        .any(|(i,part)|{
+            if part["type"]!="toolCall"||part["name"].as_str()!=Some(name)
+                ||!same_operation(name,&part["arguments"],args){return false;}
+            // The only safe exception is an exact, adjacent, host-confirmed
+            // MCP schema preflight rejection proving tools/call never went
+            // onto the wire. Permission denials, missing/ambiguous receipts,
+            // successful or uncertain sends remain non-repeatable.
+            if name=="mcp"&&args["op"]=="call"{
+                if let Some(id)=part["id"].as_str(){
+                    let mut receipts=messages[i+1..].iter().take_while(|m|m["role"]=="toolResult")
+                        .filter(|m|m["toolCallId"].as_str()==Some(id)&&m["toolName"]=="mcp");
+                    if receipts.next().is_some_and(|r|proven_unsent_schema_receipt(r,id))&&receipts.next().is_none(){return false;}
+                }
+            }
+            true
+        })
+}
+#[cfg(test)]
+mod protocol_receipt_tests{
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn protocol_mcp_repair_uses_only_exact_host_wire_receipt_or_real_discovery(){
+        let input=json!({"role":"user","content":[{"type":"text","text":"fixture"}]});
+        let mut recovery=Recovery::new(Some(&input),0);recovery.start_correction();
+        let calls=[("id".into(),"mcp".into(),json!({"op":"call","server":"fixture","tool":"lookup"}))];
+        let mut result=json!({"role":"toolResult","toolCallId":"id","toolName":"mcp","isError":false,
+            "content":[{"type":"text","text":"{\"content\":[{\"type\":\"text\",\"text\":\"result\"}]}"}],
+            "details":{"mcpTrace":{"callSent":false}}});
+        recovery.observe_actual_batch(&calls,&[result.clone()]);assert!(recovery.awaiting_real_receipt);
+        result["details"]["mcpTrace"]["callSent"]=json!(true);
+        recovery.observe_actual_batch(&calls,&[result.clone()]);assert!(!recovery.awaiting_real_receipt);
+        result["isError"]=json!(true);result["details"]["mcpTrace"]["callSent"]=json!(false);
+        result["content"][0]["text"]=json!("{\"error\":{\"code\":\"tool_changed\"}}");
+        assert!(proven_unsent_schema_receipt(&result,"id"));assert!(!proven_unsent_schema_receipt(&result,"other"));
+        result["content"][0]["text"]=json!("{\"error\":{\"code\":\"permission_denied\"}}");
+        assert!(!proven_unsent_schema_receipt(&result,"id"));
+        result["content"][0]["text"]=json!("{\"error\":{\"code\":\"not_described\"}}");
+        result["details"]["mcpTrace"]["callSent"]=json!(true);
+        assert!(!proven_unsent_schema_receipt(&result,"id"));
+    }
+}
+fn literal_envelope_intent(text:&str)->bool{
+    let lower=text.to_ascii_lowercase();
+    // Explicit requests for the original/literal text take priority even
+    // when the user does not name the protocol being quoted.
+    ["原样","原文","逐字","照抄","原封不动","转录","引用原始","verbatim","exact text",
+        "copy exactly","quote the","transcribe","show the original"].iter().any(|v|lower.contains(*v))
+        || (["compare","comparison","对比","比较"].iter().any(|v|lower.contains(*v))
+            &&["tool","protocol","log","工具","协议","日志"].iter().any(|v|lower.contains(*v)))
+}
+fn literal_thinking_intent(text:&str)->bool{
+    let lower=text.to_ascii_lowercase();
+    lower.contains("<thinking>")||lower.contains("</thinking>")||
+        (["示例","样例","例如","比如","原文","原样","引用","逐字","字面","展示","解释","格式","example","literal","verbatim","quote","sample","show","explain","format"].iter().any(|v|lower.contains(*v))
+        && ["thinking","思考标签","标签","协议","markup","xml","html","tag","called tool"].iter().any(|v|lower.contains(*v)))
 }
 
 fn example_intent(text: &str) -> bool {

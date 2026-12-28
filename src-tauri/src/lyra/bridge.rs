@@ -391,6 +391,35 @@ fn turn_event_sink_with_permissions<'a>(
                 }
             }
         }
+        TurnEvent::ProtocolText{source,start,end,records,thinking,recovery_requested,replace_visible}=>{
+            // Verify the exact cumulative source against the same visible row.
+            // A normal answer after a balanced provisional wrapper has already
+            // streamed without the wrapper; its suffix must match byte for byte.
+            let exact=if replace_visible{source.get(end..)==Some(current_text.as_str())}
+                else{current_text.is_empty()||current_text==source};
+            if exact{
+                if let Some(display)=crate::threads::PrintedToolPresentation::verified_envelope(&source,start,end,records,thinking,recovery_requested){
+                    current_text=source;
+                    emit(&json!({"type":"item","item":{"id":format!("agent_message-{agent_message_index}"),
+                        "type":"agent_message","text":current_text.as_str(),"printedTool":display,"protocolTextVerified":true,
+                        "protocolTextReplacesVisible":replace_visible}}));
+                    return;
+                }
+            }
+            // Never swallow unverified source. On a final/stream mismatch
+            // restore the genuinely observed prefix plus the existing suffix.
+            if replace_visible{
+                if let Some(prefix)=source.get(..end){current_text.insert_str(0,prefix);}
+            }else if current_text.is_empty(){current_text=source;}
+            else{return;}
+            emit(&json!({"type":"item","item":{"id":format!("agent_message-{agent_message_index}"),
+                "type":"agent_message","text":current_text.as_str()}}));
+        }
+        TurnEvent::ProtocolRestore{prefix}=>{
+            current_text.insert_str(0,&prefix);
+            emit(&json!({"type":"item","item":{"id":format!("agent_message-{agent_message_index}"),
+                "type":"agent_message","text":current_text.as_str()}}));
+        }
         TurnEvent::ThinkingDelta(delta) => {
             current_thinking.push_str(&delta);
             emit(&json!({
@@ -1429,6 +1458,86 @@ mod tests {
         assert!(marker.matches_source(&source));
         assert_eq!(marker.suffix_start_utf16, lead.encode_utf16().count());
         assert!(!rows.iter().any(|e| e["item"]["type"] == "mcp_tool_call"));
+    }
+
+    #[test]
+    fn protocol_envelope_bridge_never_emits_unmarked_raw_and_keeps_real_tool_events(){
+        use super::*;
+        let events=Arc::new(Mutex::new(Vec::<Value>::new()));let captured=events.clone();
+        let emit:Emit=Arc::new(move|event|captured.lock().unwrap().push(event.clone()));
+        let usage=Mutex::new(json!({}));let mut sink=turn_event_sink(&emit,"protocol-v2",&usage);
+        let source="[Called tool read with {\"path\":\"a.txt\"}]\n[Called tool read with {\"path\":\"b.txt\"}]";
+        sink(TurnEvent::MessageStart{model:"fixture".into(),effort_only:false});
+        sink(TurnEvent::ProtocolText{source:source.into(),start:0,end:source.len(),records:2,thinking:false,recovery_requested:false,replace_visible:false});
+        sink(TurnEvent::ProtocolText{source:source.into(),start:0,end:source.len(),records:2,thinking:false,recovery_requested:true,replace_visible:false});
+        sink(TurnEvent::MessageStart{model:"fixture".into(),effort_only:false});
+        sink(TurnEvent::ToolStart{id:"genuine".into(),name:"read".into(),args:json!({"path":"a.txt"})});
+        drop(sink);
+        let events=events.lock().unwrap();let messages:Vec<_>=events.iter().filter(|e|e["item"]["type"]=="agent_message").collect();
+        assert_eq!(messages.len(),2);assert_eq!(messages[0]["item"]["id"],messages[1]["item"]["id"]);
+        for message in &messages{
+            assert_eq!(message["item"]["protocolTextVerified"],true);
+            assert_eq!(message["item"]["text"],source);
+            let marker:crate::threads::PrintedToolPresentation=serde_json::from_value(message["item"]["printedTool"].clone()).unwrap();
+            assert_eq!(marker.version,2);assert!(marker.matches_source(source));
+        }
+        assert_eq!(messages[0]["item"]["printedTool"]["recoveryRequested"],false);
+        assert_eq!(messages[1]["item"]["printedTool"]["recoveryRequested"],true);
+        assert!(events.iter().any(|e|e["item"]["id"]=="genuine"));
+    }
+
+    #[test]
+    fn protocol_wrapper_thought_only_trailing_whitespace_gets_real_recovery_upgrade(){
+        use super::*;
+        let events=Arc::new(Mutex::new(Vec::<Value>::new()));let captured=events.clone();
+        let emit:Emit=Arc::new(move|event|captured.lock().unwrap().push(event.clone()));
+        let usage=Mutex::new(json!({}));let mut sink=turn_event_sink(&emit,"protocol-thought-only",&usage);
+        let source="<thinking>raw fixture</thinking>\n \r\n";
+        sink(TurnEvent::MessageStart{model:"fixture".into(),effort_only:false});
+        for recovery_requested in [false,true]{
+            sink(TurnEvent::ProtocolText{source:source.into(),start:0,end:source.len(),records:0,thinking:true,recovery_requested,replace_visible:false});
+        }
+        drop(sink);
+        let events=events.lock().unwrap();
+        let rows:Vec<_>=events.iter().filter(|e|e["item"]["type"]=="agent_message").collect();
+        assert_eq!(rows.len(),2);assert_eq!(rows[0]["item"]["id"],rows[1]["item"]["id"]);
+        assert_eq!(rows[1]["item"]["text"],source);
+        assert_eq!(rows[1]["item"]["printedTool"]["recoveryRequested"],true);
+        assert_eq!(rows[1]["item"]["printedTool"]["endUtf16"],source.encode_utf16().count());
+    }
+
+    #[test]
+    fn protocol_wrapper_releases_natural_suffix_then_attests_or_restores_original(){
+        use super::*;
+        let events=Arc::new(Mutex::new(Vec::<Value>::new()));let captured=events.clone();
+        let emit:Emit=Arc::new(move|event|captured.lock().unwrap().push(event.clone()));
+        let usage=Mutex::new(json!({}));let mut sink=turn_event_sink(&emit,"protocol-wrapper",&usage);
+        let prefix="<thinking>raw fixture</thinking>";
+        let visible="\nNatural response";
+        let text=format!("{prefix}{visible}");
+        // Valid final, interrupted final, and canonical mismatch each
+        // preserve the exact original observed bytes.
+        for mode in 0..3{
+            sink(TurnEvent::MessageStart{model:"fixture".into(),effort_only:false});
+            sink(TurnEvent::TextDelta(visible.into()));
+            match mode{
+                0=>sink(TurnEvent::ProtocolText{source:text.clone(),start:0,end:prefix.len(),records:0,thinking:true,recovery_requested:false,replace_visible:true}),
+                1=>sink(TurnEvent::ProtocolRestore{prefix:prefix.into()}),
+                _=>sink(TurnEvent::ProtocolText{source:format!("{prefix}different canonical tail"),start:0,end:prefix.len(),records:0,thinking:true,recovery_requested:false,replace_visible:true}),
+            }
+        }
+        drop(sink);
+        let events=events.lock().unwrap();let messages:Vec<_>=events.iter().filter(|e|e["item"]["type"]=="agent_message").collect();
+        assert_eq!(messages.len(),6);
+        for pair in messages.chunks(2){
+            assert_eq!(pair[0]["item"]["id"],pair[1]["item"]["id"]);
+            assert_eq!(pair[0]["item"]["text"],visible);
+            assert!(pair[0]["item"].get("printedTool").is_none());
+            assert_eq!(pair[1]["item"]["text"],text);
+        }
+        assert_eq!(messages[1]["item"]["protocolTextReplacesVisible"],true);
+        assert_eq!(messages[1]["item"]["printedTool"]["version"],2);
+        assert!(messages[3]["item"].get("printedTool").is_none()&&messages[5]["item"].get("printedTool").is_none());
     }
 
     #[test]

@@ -427,7 +427,9 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean; autoOpenTh
               <button type="button" class="ht-fold ht-printed-tool-toggle" aria-expanded={printedOpen() ? "true" : "false"}
                 onClick={() => { props.onBrowseDetail?.(); toggleExpanded(printedKey(), !printedOpen(), props.threadId); }}>
                 <IconChevron size={12} open={printedOpen()} />
-                <span>模型生成的调用文字 · 未执行</span>
+                <span>{projection().recordCount === 0 && projection().thinking ? "上游思考格式 · 原文"
+                  : projection().recordCount ? projection().recordCount + " 条模型打印的调用文本 · 未执行"
+                    : "模型生成的调用文字 · 未执行"}</span>
                 <Show when={projection().recoveryRequested}><small>已请求恢复</small></Show>
                 <span class="ht-printed-tool-action">{printedOpen() ? "收起原文" : "查看原文"}</span>
               </button>

@@ -1860,17 +1860,40 @@ enum TextSnapshotChange<'a> {
 // create a row, replace an expanding stream, or rewrite an existing timestamp.
 pub(crate) fn assistant_snapshot(id: u64, text: &str, value: &Value, previous: Option<&Item>) -> Option<Item> {
     if let Some(meta) = value.get("printedTool") {
+        let marker=serde_json::from_value::<PrintedToolPresentation>(meta.clone()).ok()?;
+        if !marker.matches_source(text){return None;}
+        let atomic=marker.version==2&&value["protocolTextVerified"]==true;
+        // Only the typed local provider boundary may publish a leading
+        // envelope atomically. The old suffix event may never create a row.
+        if marker.version==2&&!atomic{return None;}
+        if atomic&&previous.is_none(){
+            return Some(Item::Assistant{id,text:text.into(),ts:now_ms(),printed_tool:Some(marker)});
+        }
         let Item::Assistant { id: old_id, text: old_text, ts, printed_tool } = previous? else {
             return None;
         };
-        if *old_id != id || old_text.as_str() != text { return None; }
-        let marker = serde_json::from_value::<PrintedToolPresentation>(meta.clone()).ok()?;
-        if !marker.matches_source(old_text) { return None; }
-        // This is an add-only presentation event. A repeat is idempotent,
-        // while a contradictory late annotation cannot replace the first one.
-        if let Some(first) = printed_tool {
-            return if first == &marker { previous.cloned() } else { None };
+        if *old_id!=id{return None;}
+        if atomic&&value["protocolTextReplacesVisible"]==true&&printed_tool.is_none(){
+            // The host already streamed a natural suffix, and the exact
+            // canonical wrapper has now been attested. No unrelated or
+            // expanding plain row can be overwritten.
+            if marker.visible_suffix(text)==Some(old_text.as_str()){
+                return Some(Item::Assistant{id,text:text.into(),ts:*ts,printed_tool:Some(marker)});
+            }
+            return None;
         }
+        if old_text.as_str()!=text{return None;}
+        // Repeat is idempotent. Only an exact v2 false->true recovery flag
+        // upgrade is allowed; neither raw source nor timestamp can change.
+        if let Some(first) = printed_tool {
+            if first==&marker{return previous.cloned();}
+            if atomic&&first.version==2&&!first.recovery_requested&&marker.recovery_requested{
+                let mut upgraded=first.clone();upgraded.recovery_requested=true;
+                if upgraded==marker{return Some(Item::Assistant{id,text:old_text.clone(),ts:*ts,printed_tool:Some(marker)});}
+            }
+            return None;
+        }
+        if atomic{return None;} // v2 cannot overwrite a prior unmarked row
         return Some(Item::Assistant { id, text: old_text.clone(), ts: *ts, printed_tool: Some(marker) });
     }
     if let Some(Item::Assistant { id: old_id, text: old_text, printed_tool: Some(marker), .. }) = previous {
@@ -1909,7 +1932,7 @@ fn text_snapshot_change<'a>(previous: &Item, next: &'a Item) -> TextSnapshotChan
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_pending_tools, derive_title, display_working_directory, normalize_title,
+        assistant_snapshot, complete_pending_tools, derive_title, display_working_directory, normalize_title,
         text_snapshot_change, write_control, TextSnapshotChange,
     };
     use super::{map_tool_call, normalize_usage, prompt_parts};
@@ -2433,6 +2456,49 @@ mod tests {
         }
         let first_plain = super::assistant_snapshot(19, text, &json!({}), None).unwrap();
         assert_eq!(serde_json::to_value(first_plain).unwrap()["text"], text);
+    }
+
+    #[test]
+    fn protocol_envelope_atomic_snapshot_is_exact_and_recovery_upgrade_monotonic(){
+        let text="[Called tool read with {\"path\":\"a.txt\"}]\n[Called tool read with {\"path\":\"b.txt\"}]";
+        let display=crate::threads::PrintedToolPresentation::verified_envelope(text,0,text.len(),2,false,false).unwrap();
+        let update=json!({"type":"agent_message","text":text,"printedTool":display,"protocolTextVerified":true});
+        let first=assistant_snapshot(17,text,&update,None).unwrap();
+        let original=serde_json::to_value(&first).unwrap();assert_eq!(original["text"],text);
+        let mut untrusted=update.clone();untrusted["protocolTextVerified"]=json!(false);
+        assert!(assistant_snapshot(17,text,&untrusted,None).is_none());
+        let mut invalid=update.clone();invalid["printedTool"]["endUtf16"]=json!(2);
+        assert!(assistant_snapshot(17,text,&invalid,None).is_none());
+        let plain=assistant_snapshot(17,text,&json!({}),None).unwrap();
+        assert!(assistant_snapshot(17,text,&update,Some(&plain)).is_none());
+        let mut upgraded=update.clone();upgraded["printedTool"]["recoveryRequested"]=json!(true);
+        let second=assistant_snapshot(17,text,&upgraded,Some(&first)).unwrap();
+        let value=serde_json::to_value(&second).unwrap();assert_eq!(value["ts"],original["ts"]);
+        assert_eq!(value["text"],text);assert_eq!(value["printedTool"]["recoveryRequested"],true);
+        assert!(assistant_snapshot(17,text,&update,Some(&second)).is_none());
+        let replay:Item=serde_json::from_value(value.clone()).unwrap();assert_eq!(serde_json::to_value(replay).unwrap(),value);
+        let later=format!("{text} ordinary");
+        let changed=assistant_snapshot(17,&later,&json!({}),Some(&second)).unwrap();
+        assert!(serde_json::to_value(&changed).unwrap().get("printedTool").is_none());
+        assert!(assistant_snapshot(17,text,&upgraded,Some(&changed)).is_none());
+    }
+
+    #[test]
+    fn protocol_wrapper_replaces_only_exact_provisional_suffix_without_rewriting_timestamp(){
+        let prefix="<thinking>raw fixture</thinking>";
+        let visible="\nNatural response";
+        let source=format!("{prefix}{visible}");
+        let marker=crate::threads::PrintedToolPresentation::verified_envelope(&source,0,prefix.len(),0,true,false).unwrap();
+        let previous=Item::Assistant{id:21,ts:123456,text:visible.into(),printed_tool:None};
+        let value=json!({"type":"agent_message","text":source,"printedTool":marker,"protocolTextVerified":true,"protocolTextReplacesVisible":true});
+        let result=assistant_snapshot(21,&source,&value,Some(&previous)).unwrap();
+        let row=serde_json::to_value(&result).unwrap();
+        assert_eq!(row["ts"],123456);assert_eq!(row["text"],source);
+        let wrong=Item::Assistant{id:21,ts:123456,text:"changed answer".into(),printed_tool:None};
+        assert!(assistant_snapshot(21,&source,&value,Some(&wrong)).is_none());
+        let mut untrusted=value.clone();untrusted["protocolTextReplacesVisible"]=json!(false);
+        assert!(assistant_snapshot(21,&source,&untrusted,Some(&previous)).is_none());
+        assert_eq!(serde_json::to_value(assistant_snapshot(21,&source,&value,Some(&result)).unwrap()).unwrap(),row);
     }
 
     #[test]
