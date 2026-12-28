@@ -393,6 +393,26 @@ mod tests {
     }
 
     #[test]
+    fn raw_provider_private_directory_is_not_in_ordinary_session_zip(){
+        let dir=tempfile::tempdir().unwrap();
+        let sessions=dir.path().join("alkaid/sessions");
+        let private=dir.path().join("alkaid/provider-raw-v1");
+        fs::create_dir_all(&sessions).unwrap();fs::create_dir_all(&private).unwrap();
+        fs::write(sessions.join("lyra-test.jsonl"),"{\"role\":\"user\",\"content\":\"ordinary\"}\n").unwrap();
+        fs::write(private.join("e599c54d-579b-47d3-8635-539c5ca9cc0f.json"),
+            "{\"meta\":{\"sessionId\":\"lyra-test\"},\"rawBase64\":\"unexported-private-sentinel\"}").unwrap();
+        let mut thread=Thread::new(".".into(),crate::AgentKind::Lyra,None,None,None,false);
+        thread.acp_session_id=Some("lyra-test".into());
+        let mut zip=zip::ZipArchive::new(Cursor::new(bundle_for_thread(dir.path(),&thread,"test").unwrap())).unwrap();
+        let names:Vec<_>=zip.file_names().map(|n|n.unwrap().into_owned()).collect();
+        assert_eq!(names.len(),3);assert!(names.contains(&"sessions/lyra-test.jsonl".into()));
+        for i in 0..zip.len(){
+            let mut text=String::new();zip.by_index(i).unwrap().read_to_string(&mut text).unwrap();
+            assert!(!text.contains("unexported-private-sentinel"));assert!(!text.contains("provider-raw-v1"));
+        }
+    }
+
+    #[test]
     fn configured_mcp_secrets_are_masked_in_all_export_copies_only() {
         let config = crate::lyra::mcp::config_from_root(&json!({"mcpServers":{"off":{"enabled":false,
             "url":"https://example.invalid/mcp", "headers":{"Authorization":"Bearer literal-http-secret"}}}})).unwrap();

@@ -1987,9 +1987,12 @@ async fn post_stream(
     let response = send_request(request, cancel).await?;
     let status = response.status();
     if !status.is_success() {
+        let mut raw=super::raw_provider::Capture::begin(model,api_key,session_id,"http_error",status.as_u16());
+        raw.http_error();
         if model.api == "codebuddy" { return Err(format!("CodeBuddy upstream HTTP {}", status.as_u16())); }
         if let Some(source) = &model.local_auth { return Err(local_auth_error(source, status)); }
-        let text = response.text().await.unwrap_or_default();
+        let bytes = read_http_error_body(response,&mut raw).await;
+        let text = String::from_utf8_lossy(&bytes);
         let message = text.trim();
         return Err(if message.is_empty() {
             format!("HTTP {status}")
@@ -2001,6 +2004,19 @@ async fn post_stream(
         });
     }
     Ok(response)
+}
+
+// Preserve the previous all-or-empty HTTP error display behavior. Tap
+// every body chunk actually received, including a prefix before transport failure.
+async fn read_http_error_body(mut response:reqwest::Response,raw:&mut super::raw_provider::Capture)->Vec<u8>{
+    let mut bytes=Vec::new();
+    loop{
+        match response.chunk().await{
+            Ok(Some(chunk))=>{raw.observe(&chunk);bytes.extend_from_slice(&chunk);}
+            Ok(None)=>{raw.eof();return bytes;}
+            Err(_)=>return Vec::new(),
+        }
+    }
 }
 
 enum SseProgress {
@@ -2015,6 +2031,7 @@ async fn read_sse(
     response: &mut reqwest::Response,
     cancel: &Arc<AtomicBool>,
     require_done: bool,
+    raw: &mut super::raw_provider::Capture,
     mut on_data: impl FnMut(&str) -> Result<SseProgress, String>,
 ) -> Result<bool, String> {
     let mut decoder = SseDecoder::new();
@@ -2034,6 +2051,9 @@ async fn read_sse(
             }
             _ = wait_cancelled(cancel) => return Ok(true),
         };
+        // Tap exactly the bytes received before SSE decoding. Do not drain
+        // after a terminal event just for diagnostics.
+        if let Some(bytes)=&chunk {raw.observe(bytes);}else{raw.eof();}
         // 空负载仅为内部网络活动通知；SSE 解码仍按原协议进行。
         if chunk.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
             total += chunk.as_ref().unwrap().len();
@@ -2056,11 +2076,12 @@ async fn read_sse(
         };
         for data in events {
             if data == "[DONE]" {
+                raw.terminal();
                 return Ok(cancel.load(Ordering::SeqCst));
             }
             match on_data(&data)? {
-                SseProgress::Done => return Ok(cancel.load(Ordering::SeqCst)),
-                SseProgress::Recoverable => recoverable = true,
+                SseProgress::Done => {raw.terminal();return Ok(cancel.load(Ordering::SeqCst));},
+                SseProgress::Recoverable => {raw.finish_candidate();recoverable = true;},
                 SseProgress::Continue => { if !data.is_empty() { recoverable = false; } }
             }
         }
@@ -2683,6 +2704,7 @@ pub(super) async fn stream_completions(
     let strict = model.api == "codebuddy";
     let supplied_tools = body["tools"].as_array().cloned().unwrap_or_default();
     let mut response = post_stream(http, &url, model, api_key, session_id, body, cancel).await?;
+    let mut raw=begin_raw_response(&response,model,api_key,session_id);
     if strict && !response.headers().get("content-type").and_then(|h| h.to_str().ok()).is_some_and(|h| h.starts_with("text/event-stream")) {
         return Err("CodeBuddy 响应不是 SSE".into());
     }
@@ -2693,7 +2715,7 @@ pub(super) async fn stream_completions(
     let mut finish_reason: Option<String> = None;
     let mut emitted_tool_done: usize = 0;
     let mut reasoning_details = Vec::new();
-    let cancelled = read_sse(&mut response, cancel, strict, |data| {
+    let cancelled = read_sse(&mut response, cancel, strict, &mut raw, |data| {
         if data.is_empty() { on_event(StreamEvent::Activity); return Ok(SseProgress::Continue); }
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             if strict { return Err("CodeBuddy 流 JSON 无效".into()); }
@@ -2844,8 +2866,10 @@ pub(super) async fn stream_completions(
     }
     if cancelled {
         result.stop_reason = "aborted".into();
+        raw.finish(&result.stop_reason,&result.content);
         return Ok(result);
     }
+    raw.provider_finish(finish_reason.as_deref());
     recover_dsml_tool_calls(
         &mut result,
         &mut calls,
@@ -2887,6 +2911,7 @@ pub(super) async fn stream_completions(
     let (stop, error) = map_finish_reason(finish_reason.as_deref(), has_tool_calls, has_content);
     result.stop_reason = stop;
     result.error_message = error;
+    raw.finish(&result.stop_reason,&result.content);
     Ok(result)
 }
 
@@ -3054,13 +3079,15 @@ async fn stream_responses_once(
             && response_reference_rejected(&error);
         error
     })?;
+    let mut raw=begin_raw_response(&response,model,api_key,session_id);
     let mut result = StreamResult::empty();
     let mut calls: Vec<ToolCallAccum> = Vec::new();
     let mut call_indices = HashMap::new();
     let mut terminal = false;
+    let mut provider_finish=None;
     let mut authoritative_output = false;
     let mut completed_items = std::collections::BTreeMap::new();
-    let cancelled = read_responses_data(&mut response, cancel, |data| {
+    let received = read_responses_data(&mut response, cancel, &mut raw, |data| {
         if data.is_empty() { on_event(StreamEvent::Activity); return Ok(SseProgress::Continue); }
         let value: Value = serde_json::from_str(data).map_err(|_| "provider stream error: invalid Responses JSON")?;
         if let Some(actual) = value.pointer("/response/model").or_else(|| value.get("model")).and_then(Value::as_str) {
@@ -3166,6 +3193,7 @@ async fn stream_responses_once(
                 completed_items.insert(value.get("output_index").and_then(Value::as_u64).unwrap_or(0), item);
             }
             "response.completed" | "response.incomplete" => {
+                provider_finish=Some(if kind=="response.completed"{"completed"}else{"incomplete"});
                 terminal = true;
                 if kind == "response.completed" {
                     if value.pointer("/response/status").and_then(Value::as_str).is_some_and(|s| s != "completed") {
@@ -3189,6 +3217,7 @@ async fn stream_responses_once(
                 }
             }
             "response.failed" | "error" => {
+                provider_finish=Some("failed");
                 if let Some(usage) = value.pointer("/response/usage").filter(|usage| usage.is_object()) {
                     on_event(StreamEvent::Usage(responses_usage(usage)));
                 }
@@ -3205,6 +3234,7 @@ async fn stream_responses_once(
                 // 非流式整包回退
                 if value.get("output").is_some() || value.get("output_text").is_some() {
                     terminal = true;
+                    provider_finish=Some(match value["status"].as_str(){Some("completed")=>"completed",Some("incomplete")=>"incomplete",Some("failed")=>"failed",Some("cancelled")=>"cancelled",_=>"other"});
                     meta.generated = true;
                     if value["status"] == "completed" {
                         if value["store"] != false { meta.id = response_id(&value); }
@@ -3219,10 +3249,13 @@ async fn stream_responses_once(
         }
         Ok(if terminal { SseProgress::Done } else { SseProgress::Continue })
     })
-    .await?;
+    .await;
+    raw.provider_finish(provider_finish);
+    let cancelled=received?;
     if cancelled || cancel.load(Ordering::SeqCst) {
         result.content.retain(|p| p["type"] != "toolCall");
         result.stop_reason = "aborted".into();
+        raw.finish(&result.stop_reason,&result.content);
         return Ok(result);
     }
     if !terminal {
@@ -3261,17 +3294,25 @@ async fn stream_responses_once(
     if result.stop_reason.is_empty() {
         result.stop_reason = if seen.is_empty() { "stop" } else { "toolUse" }.into();
     }
+    raw.finish(&result.stop_reason,&result.content);
     Ok(result)
+}
+
+fn begin_raw_response(response:&reqwest::Response,model:&ResolvedModel,key:&str,session:Option<&str>) -> super::raw_provider::Capture {
+    let kind=if response.headers().get("content-type").and_then(|h|h.to_str().ok())
+        .is_some_and(|h|h.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json")){"json"}else{"sse"};
+    super::raw_provider::Capture::begin(model,key,session,kind,response.status().as_u16())
 }
 
 async fn read_responses_data(
     response: &mut reqwest::Response,
     cancel: &Arc<AtomicBool>,
+    raw: &mut super::raw_provider::Capture,
     mut on_data: impl FnMut(&str) -> Result<SseProgress, String>,
 ) -> Result<bool, String> {
     if !response.headers().get("content-type").and_then(|h| h.to_str().ok())
         .is_some_and(|h| h.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json")) {
-        return read_sse(response, cancel, false, on_data).await;
+        return read_sse(response, cancel, false, raw, on_data).await;
     }
     let mut bytes = Vec::new();
     loop {
@@ -3280,12 +3321,17 @@ async fn read_responses_data(
             chunk = tokio::time::timeout(SSE_IDLE_TIMEOUT, response.chunk()) =>
                 chunk.map_err(|_| "provider Responses JSON timeout")?.map_err(|_| "provider Responses JSON read error")?,
         };
-        let Some(chunk) = chunk else { break; };
+        let Some(chunk) = chunk else { raw.eof();break; };
+        raw.observe(&chunk);
         on_data("")?;
         if bytes.len() + chunk.len() > 32 * 1024 * 1024 { return Err("provider Responses JSON exceeds 32 MiB".into()); }
         bytes.extend_from_slice(&chunk);
     }
-    on_data(std::str::from_utf8(&bytes).map_err(|_| "provider Responses JSON invalid UTF-8")?)?;
+    match on_data(std::str::from_utf8(&bytes).map_err(|_| "provider Responses JSON invalid UTF-8")?)? {
+        SseProgress::Done=>raw.terminal(),
+        SseProgress::Recoverable=>raw.finish_candidate(),
+        SseProgress::Continue=>{},
+    }
     Ok(cancel.load(Ordering::SeqCst))
 }
 
@@ -4219,9 +4265,12 @@ async fn stream_anthropic(
     request = apply_opencode_session_header(request, model, session_id);
     let mut response = send_request(request, cancel).await?;
     let status = response.status();
+    let mut raw=begin_raw_response(&response,model,api_key,session_id);
     if !status.is_success() {
+        raw.http_error();
         if let Some(source) = &model.local_auth { return Err(local_auth_error(source, status)); }
-        let text = response.text().await.unwrap_or_default();
+        let bytes = read_http_error_body(response,&mut raw).await;
+        let text = String::from_utf8_lossy(&bytes);
         let message = text.trim();
         return Err(if message.is_empty() {
             format!("HTTP {status}")
@@ -4240,7 +4289,7 @@ async fn stream_anthropic(
     let mut content_indices: HashMap<u64, usize> = HashMap::new();
     let mut initial_inputs: HashMap<u64, Value> = HashMap::new();
     let mut stop_reason: Option<String> = None;
-    let cancelled = read_sse(&mut response, cancel, false, |data| {
+    let cancelled = read_sse(&mut response, cancel, false, &mut raw, |data| {
         if data.is_empty() { on_event(StreamEvent::Activity); return Ok(SseProgress::Continue); }
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return Ok(SseProgress::Continue);
@@ -4385,6 +4434,7 @@ async fn stream_anthropic(
 
     if cancelled {
         result.stop_reason = "aborted".into();
+        raw.finish(&result.stop_reason,&result.content);
         return Ok(result);
     }
     // 流意外结束时仍落盘未闭合的 tool_use
@@ -4411,9 +4461,11 @@ async fn stream_anthropic(
         .content
         .iter()
         .any(|part| part.get("type").and_then(Value::as_str) == Some("text"));
+    raw.provider_finish(stop_reason.as_deref());
     let (stop, error) = map_anthropic_stop(stop_reason.as_deref(), has_tool_calls, has_content);
     result.stop_reason = stop;
     result.error_message = error;
+    raw.finish(&result.stop_reason,&result.content);
     Ok(result)
 }
 
@@ -5432,6 +5484,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_received_body_precedes_sse_and_json_decoding() {
+        use std::io::{Read,Write};
+        for (content_type,source) in [
+            ("text/event-stream",": heartbeat\r\ndata: {\"marker\":\"你好🙂\"}\r\n\r\ndata: [DONE]\r\n\r\n"),
+            ("application/json","{\"marker\":\"你好🙂\"}")
+        ] {
+            let temp=tempfile::tempdir().unwrap();
+            let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address=listener.local_addr().unwrap();
+            let server=std::thread::spawn(move||{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                socket.read(&mut [0;8192]).unwrap();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",source.len()).unwrap();
+                for chunk in source.as_bytes().chunks(3) {socket.write_all(chunk).unwrap();}
+            });
+            let mut response=reqwest::Client::builder().no_proxy().build().unwrap()
+                .get(format!("http://{address}")).send().await.unwrap();
+            let (mut capture,id)=crate::lyra::raw_provider::Capture::fixture(temp.path());
+            let mut observed=Vec::new();
+            read_responses_data(&mut response,&Arc::new(AtomicBool::new(false)),&mut capture,|data|{
+                if !data.is_empty(){observed.push(serde_json::from_str::<Value>(data).unwrap());}
+                Ok(SseProgress::Continue)
+            }).await.unwrap();
+            assert_eq!(observed,vec![json!({"marker":"你好🙂"})]);
+            capture.finish("stop",&[json!({"type":"text","text":"你好🙂"})]);drop(capture);
+            server.join().unwrap();
+            let start=std::time::Instant::now();
+            let actual=loop{
+                if let Ok(value)=crate::lyra::raw_provider::read_exact(temp.path(),"lyra-raw-fixture",&id){break value;}
+                assert!(start.elapsed()<std::time::Duration::from_secs(5),"raw diagnostic writer did not publish");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            let raw=base64::engine::general_purpose::STANDARD.decode(actual["rawBase64"].as_str().unwrap()).unwrap();
+            assert_eq!(raw,source.as_bytes(),"raw bytes must equal actual received body before parser");
+            assert_eq!(actual["meta"]["textParts"],1);
+            assert_eq!(actual["meta"]["formalTools"],0);
+        }
+    }
+
+    async fn raw_fixture_record(root:&std::path::Path,id:&str)->Value{
+        let start=std::time::Instant::now();
+        loop{
+            if let Ok(value)=crate::lyra::raw_provider::read_exact(root,"lyra-raw-fixture",id){return value;}
+            assert!(start.elapsed()<std::time::Duration::from_secs(5),"raw writer fixture did not publish");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_http_first_delta_and_final_precede_stalled_writer_release(){
+        use std::io::{Read,Write};
+        const FIRST:&str="data: {\"delta\":\"first\"}\r\n\r\n";
+        const LAST:&str="data: {\"delta\":\" second\"}\r\n\r\ndata: [DONE]\r\n\r\n";
+        let mut baseline=None;
+        for enabled in [false,true]{
+            let temp=tempfile::tempdir().unwrap();
+            let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address=listener.local_addr().unwrap();
+            let (continue_tx,continue_rx)=std::sync::mpsc::channel();
+            let server=std::thread::spawn(move||{
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                socket.read(&mut [0;8192]).unwrap();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{FIRST}",FIRST.len()+LAST.len()).unwrap();
+                socket.flush().unwrap();
+                continue_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                socket.write_all(LAST.as_bytes()).unwrap();
+            });
+            let mut response=reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{address}")).send().await.unwrap();
+            let (mut capture,mut stalled)=if enabled{
+                let (capture,id,latch)=crate::lyra::raw_provider::Capture::fixture_stalled(temp.path());
+                (capture,Some((id,latch)))
+            }else{(crate::lyra::raw_provider::Capture::disabled(),None)};
+            let (first_tx,first_rx)=tokio::sync::oneshot::channel();
+            let task=tokio::spawn(async move{
+                let mut first_tx=Some(first_tx);
+                let mut result=StreamResult::empty();
+                let mut deltas=Vec::new();
+                read_sse(&mut response,&Arc::new(AtomicBool::new(false)),false,&mut capture,|data|{
+                    if !data.is_empty(){
+                        let v:Value=serde_json::from_str(data).unwrap();
+                        push_delta(&mut result,"text",v["delta"].as_str().unwrap(),&mut |event|{
+                            if let StreamEvent::TextDelta(delta)=event{
+                                if let Some(tx)=first_tx.take(){let _=tx.send(delta.clone());}
+                                deltas.push(delta);
+                            }
+                        });
+                    }
+                    Ok(SseProgress::Continue)
+                }).await.unwrap();
+                capture.finish("stop",&result.content);drop(capture);
+                (result.content,deltas)
+            });
+            // The HTTP server cannot emit the final chunk until a real parser
+            // text-delta event is received; the writer is still blocked.
+            let first=tokio::time::timeout(std::time::Duration::from_secs(5),first_rx).await.unwrap().unwrap();
+            assert_eq!(first,"first");continue_tx.send(()).unwrap();
+            let final_result=tokio::time::timeout(std::time::Duration::from_secs(5),task).await.unwrap().unwrap();
+            assert_eq!(final_result.0,[json!({"type":"text","text":"first second"})]);
+            assert_eq!(final_result.1,["first"," second"]);
+            server.join().unwrap();
+            if let Some((id,latch))=stalled.as_mut(){
+                assert_eq!(baseline.as_ref(),Some(&final_result));
+                assert!(!temp.path().join("alkaid/provider-raw-v1").exists(),"no file I/O before writer release");
+                latch.saturate();latch.release();
+                let record=raw_fixture_record(temp.path(),id).await;
+                assert_eq!(base64::engine::general_purpose::STANDARD.decode(record["rawBase64"].as_str().unwrap()).unwrap(),format!("{FIRST}{LAST}").as_bytes());
+                assert_eq!(record["meta"]["protocolTerminal"],true);assert_eq!(record["meta"]["formalTools"],0);
+                assert_eq!(record["meta"]["loss"]["busy"],1);
+            }else{baseline=Some(final_result);}
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_recoverable_candidate_then_more_content_and_disconnect_is_partial(){
+        use std::io::{Read,Write};
+        const SOURCE:&str="data: {\"finish\":\"candidate\"}\n\ndata: {\"delta\":\"later\"}\n\n";
+        let temp=tempfile::tempdir().unwrap();
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+        let (read_tx,read_rx)=std::sync::mpsc::channel();
+        let server=std::thread::spawn(move||{
+            let (mut socket,_)=listener.accept().unwrap();socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            socket.read(&mut [0;8192]).unwrap();
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SOURCE}",SOURCE.len()+100).unwrap();
+            socket.flush().unwrap();read_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        });
+        let mut response=reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{address}")).send().await.unwrap();
+        let (mut cap,id)=crate::lyra::raw_provider::Capture::fixture(temp.path());
+        let mut later=false;
+        assert!(read_sse(&mut response,&Arc::new(AtomicBool::new(false)),false,&mut cap,|data|{
+            if data.contains("candidate"){Ok(SseProgress::Recoverable)}
+            else{
+                if data.contains("later"){later=true;read_tx.send(()).unwrap();}
+                Ok(SseProgress::Continue)
+            }
+        }).await.is_err());
+        assert!(later);drop(cap);server.join().unwrap();
+        let record=raw_fixture_record(temp.path(),&id).await;
+        assert_eq!(record["meta"]["providerFinishCandidateSeen"],true);
+        assert_eq!(record["meta"]["protocolTerminal"],false);
+        assert_eq!(record["meta"]["transportEof"],false);
+        assert_eq!(record["meta"]["rawState"],"partial_observed");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(record["rawBase64"].as_str().unwrap()).unwrap(),SOURCE.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn raw_http_decoded_credential_deltas_are_dropped_without_changing_real_text(){
+        use std::io::{Read,Write};
+        let known=vec![b"isolated-cookie-one".to_vec()];
+        for sensitive in [true,false]{
+            let (a,b,c,expected)=if sensitive{("isolated-","\\u0063ookie-","one","isolated-cookie-one")}
+                else{("ordinary ","\\u0061nswer ","here","ordinary answer here")};
+            let source=format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{a}\"}}}}]}}\r\n\r\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{b}\"}}}}]}}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{c}\"}}}}]}}\n\ndata: [DONE]\n\n");
+            let temp=tempfile::tempdir().unwrap();
+            let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+            let body=source.clone();
+            let server=std::thread::spawn(move||{
+                let (mut socket,_)=listener.accept().unwrap();socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                socket.read(&mut [0;8192]).unwrap();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                for part in body.as_bytes().chunks(7){socket.write_all(part).unwrap();}
+            });
+            let mut response=reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{address}")).send().await.unwrap();
+            let (mut cap,id)=crate::lyra::raw_provider::Capture::fixture_secrets(temp.path(),"sse",200,known.clone());
+            let mut result=StreamResult::empty();let mut parsed=String::new();
+            read_sse(&mut response,&Arc::new(AtomicBool::new(false)),false,&mut cap,|data|{
+                if !data.is_empty(){
+                    let v:Value=serde_json::from_str(data).unwrap();
+                    let text=v.pointer("/choices/0/delta/content").unwrap().as_str().unwrap();
+                    push_delta(&mut result,"text",text,&mut |event|if let StreamEvent::TextDelta(delta)=event{parsed.push_str(&delta)});
+                }
+                Ok(SseProgress::Continue)
+            }).await.unwrap();
+            assert_eq!(parsed,expected);assert_eq!(result.content[0]["text"],expected);
+            cap.finish("stop",&result.content);drop(cap);server.join().unwrap();
+            let record=raw_fixture_record(temp.path(),&id).await;
+            assert_eq!(record["meta"]["observedBytes"],source.len());assert_eq!(record["meta"]["protocolTerminal"],true);
+            if sensitive{
+                assert_eq!(record["meta"]["rawState"],"credential_like_response_discarded");
+                assert!(record["rawBase64"].is_null());
+                assert!(!std::fs::read_to_string(temp.path().join("alkaid/provider-raw-v1").join(format!("{id}.json"))).unwrap().contains(expected));
+            }else{
+                assert_eq!(record["meta"]["rawState"],"observed_protocol_terminal");
+                assert_eq!(base64::engine::general_purpose::STANDARD.decode(record["rawBase64"].as_str().unwrap()).unwrap(),source.as_bytes());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_http_error_prefix_survives_read_failure_without_changing_error_text(){
+        use std::io::{Read,Write};
+        const SOURCE:&str="{\"error\":\"fixture-error-body\"}";
+        for complete in [true,false]{
+            let temp=tempfile::tempdir().unwrap();
+            let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+            let server=std::thread::spawn(move||{
+                let (mut socket,_)=listener.accept().unwrap();socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                socket.read(&mut [0;8192]).unwrap();
+                write!(socket,"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{SOURCE}\r\n",SOURCE.len()).unwrap();
+                socket.flush().unwrap();
+                if complete{socket.write_all(b"0\r\n\r\n").unwrap();}
+                else{std::thread::sleep(std::time::Duration::from_millis(100));}
+            });
+            let response=reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{address}")).send().await.unwrap();
+            assert_eq!(response.status().as_u16(),503);
+            let (mut cap,id)=crate::lyra::raw_provider::Capture::fixture_status(temp.path(),"http_error",503);cap.http_error();
+            let display=read_http_error_body(response,&mut cap).await;drop(cap);server.join().unwrap();
+            assert_eq!(display,if complete{SOURCE.as_bytes()}else{b""});
+            let record=raw_fixture_record(temp.path(),&id).await;
+            assert_eq!(record["meta"]["httpStatus"],503);assert_eq!(record["meta"]["outcome"],"http_error");
+            assert_eq!(record["meta"]["transportEof"],complete);
+            assert_eq!(record["meta"]["rawState"],if complete{"observed_eof"}else{"partial_observed"});
+            assert_eq!(base64::engine::general_purpose::STANDARD.decode(record["rawBase64"].as_str().unwrap()).unwrap(),SOURCE.as_bytes());
+        }
+    }
+
+    #[tokio::test]
     async fn sse_comment_heartbeat_reports_activity() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5446,7 +5716,7 @@ mod tests {
         let mut response = reqwest::Client::builder().no_proxy().build().unwrap()
             .get(format!("http://{address}")).send().await.unwrap();
         let mut activity = 0;
-        read_sse(&mut response, &Arc::new(AtomicBool::new(false)), false, |data| {
+        read_sse(&mut response, &Arc::new(AtomicBool::new(false)), false, &mut crate::lyra::raw_provider::Capture::disabled(), |data| {
             assert!(data.is_empty(), "注释心跳不能变成模型内容");
             activity += 1;
             Ok(SseProgress::Continue)

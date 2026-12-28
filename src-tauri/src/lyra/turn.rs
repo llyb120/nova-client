@@ -1653,7 +1653,7 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
         let mut guard = Restore { session: s, completed: false, keep_agents: false, was_cancelled: false };
         let diagnostic_scope = guard.session.sessions_root.clone().map(|root| (root, guard.session.session_id.clone()));
         let s = &mut *guard.session;
-        let outcome = crate::session_diagnostics::SESSION.scope(diagnostic_scope, run_turn_inner(s, input, on_event)).await;
+        let outcome = crate::session_diagnostics::SESSION.scope(diagnostic_scope, super::raw_provider::TURN.scope(super::raw_provider::TurnScope::new(), run_turn_inner(s, input, on_event))).await;
         guard.completed = true;
         guard.was_cancelled = outcome.cancelled;
         if outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none() {

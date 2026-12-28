@@ -64,6 +64,7 @@ const RECONNECT_DELAYS_SECS: [u64; 4] = [1, 2, 5, 10];
 /// 只能在 A 本机执行的命令：窗口/剪贴板/本机文件，以及 Starlink 自身的控制面。
 /// `starlink_browse_dir` 是例外——它必须在目标机上跑。
 const LOCAL_ONLY_COMMANDS: &[&str] = &[
+    "nova_recent_provider_responses",
     "starlink_status",
     "starlink_connect",
     "starlink_disconnect",
@@ -2121,6 +2122,9 @@ async fn dispatch_invoke(
     let fail_text = |error: String| fail(Value::String(error));
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
+    }
+    if cmd == "nova_recent_provider_responses" {
+        return fail_text("原始 Provider 响应仅允许在本机诊断".into());
     }
     if cmd == "vega_action" {
         return fail_text("Vega 交接仅允许在本机桌面操作".into());
