@@ -183,9 +183,10 @@ pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
     }
 }
 
-/// Early framed reads are acquired through a workspace directory capability,
-/// not through the normal tool's ambient pathname/filename fallback logic.
-pub(crate) async fn read_interleaved_workspace(cwd: &Path, args: &Value, ctf_enabled: bool) -> ToolOutcome {
+/// Bounded reads through a workspace directory capability, not the normal
+/// tool's ambient pathname/filename fallback logic. Also used by ACP receipt fixtures.
+#[cfg(test)]
+pub(crate) async fn read_bounded_workspace(cwd: &Path, args: &Value, ctf_enabled: bool) -> ToolOutcome {
     let Some(path) = args.get("path").and_then(Value::as_str) else {
         return ToolOutcome::error("read 缺少 path");
     };
@@ -198,10 +199,10 @@ pub(crate) async fn read_interleaved_workspace(cwd: &Path, args: &Value, ctf_ena
     let line = |key| args.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
     let (offset, limit) = (line("offset"), line("limit"));
     let (cwd, path) = (cwd.to_path_buf(), path.to_owned());
-    match tokio::task::spawn_blocking(move || native_read::read_interleaved(&cwd, &path, offset, limit, ranges.as_deref())).await {
+    match tokio::task::spawn_blocking(move || native_read::read_bounded_workspace(&cwd, &path, offset, limit, ranges.as_deref())).await {
         Ok(Ok(content)) => ToolOutcome { content,details:None,is_error:false },
         Ok(Err(error)) => ToolOutcome::error(error),
-        Err(error) => ToolOutcome::error(format!("交错读取未完成：{error}")),
+        Err(error) => ToolOutcome::error(format!("受限工作区读取未完成：{error}")),
     }
 }
 
@@ -1058,10 +1059,6 @@ fn captured_bash_output(output: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
 
 /// 前台等待多久后把命令交给后台（等价 Codex 的 yield_time_ms）。
 const BASH_YIELD_SECS: u64 = 10;
-tokio::task_local! {
-    /// Set only for an independent command in an eligible experimental turn.
-    pub(super) static EARLY_BASH_YIELD: ();
-}
 /// 过了 timeout 之后后台记录再留一会儿，供最后一次 poll 取回输出。
 const BASH_JOB_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -1466,18 +1463,17 @@ async fn bash_or_background(
 ) -> Result<BashDone, String> {
     let mut run = spawn_bash(root, shell, command, timeout_secs, session, detach)?;
     let hard = std::time::Duration::from_secs(run.timeout_secs);
-    let yield_secs = if !detach && EARLY_BASH_YIELD.try_with(|_| ()).is_ok() { 2 } else { BASH_YIELD_SECS };
     let dependent = !detach && super::turn::bash_dependency::await_exit();
     // A dependent needs the actual child exit and drained pipes. Independent calls
     // remain in FuturesUnordered; do not extend the user's timeout or poll the model.
-    let yield_at = if dependent { hard } else { hard.min(std::time::Duration::from_secs(yield_secs)) };
+    let yield_at = if dependent { hard } else { hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS)) };
     let wait = run.wait_until(yield_at, hard, dependent, cancelled, progress).await;
     match wait {
         Wait::Yielded => {
             let timeout_secs = run.timeout_secs;
             let (_, tail) = run.progress_tail();
             let id = detach_bash(run, cancelled.cloned(), !detach);
-            let reason = if dependent { "收到新要求；前置命令尚未结束".into() } else { format!("命令超过 {yield_secs}s 仍未结束") };
+            let reason = if dependent { "收到新要求；前置命令尚未结束".into() } else { format!("命令超过 {BASH_YIELD_SECS}s 仍未结束") };
             let mut text = format!(
                 "{reason}，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
                 if detach {

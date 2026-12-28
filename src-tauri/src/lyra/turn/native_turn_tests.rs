@@ -44,38 +44,6 @@ async fn request(listener: &TcpListener) -> (TcpStream, Value) {
     (stream, body)
 }
 
-fn marker_from(request: &Value) -> &str {
-    let marker = request["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|message| {
-            if let Some(text) = message["content"].as_str() {
-                return marker_in_text(text);
-            }
-            message["content"]
-                .as_array()?
-                .iter()
-                .find_map(|part| marker_in_text(part["text"].as_str()?))
-        });
-    marker.expect("request-specific marker framing hint")
-}
-
-fn marker_in_text(text: &str) -> Option<&str> {
-    let offset = text.find("@nova/")?;
-    let rest = &text[offset + "@nova/".len()..];
-    let key = rest.split_once(':')?.0;
-    uuid::Uuid::parse_str(key).ok()?;
-    Some(&text[offset..offset + "@nova/".len() + key.len() + 1])
-}
-
-fn frame(prefix: &str, seq: u64, name: &str, arguments: Value) -> String {
-    format!(
-        "{prefix}{}\n",
-        json!({"seq":seq, "name":name, "arguments":arguments})
-    )
-}
-
 fn reason(reasoning: &str) -> Value {
     json!({"choices":[{"index":0,"delta":{"reasoning_content":reasoning},"finish_reason":null}]})
 }
@@ -94,18 +62,16 @@ async fn stream(socket: &mut TcpStream, events: &[Value], close: bool) {
         body.push_str("data: [DONE]\n\n");
         body.len()
     } else {
-        // Intentionally keep A open without [DONE]; the real next request can
-        // arrive only if the turn's dispatcher cuts this stream while it waits.
+        // Intentionally hold a fixture stream open without [DONE].
         body.len() + 20_000
     };
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}").as_bytes())
         .await.unwrap();
 }
 
-fn session(url: String, cwd: &Path, enabled: bool) -> super::Session {
+fn session(url: String, cwd: &Path) -> super::Session {
     let mut s = test_session(url, cwd.to_owned());
     s.session_id = uuid::Uuid::new_v4().to_string();
-    s.interleaved_tools_enabled = enabled;
     s.model.model.reasoning = true;
     s.tools
         .extend(crate::lyra::tools::tool_set(false, true, false));
@@ -124,512 +90,57 @@ fn tool_messages(body: &Value) -> Vec<&Value> {
 }
 
 #[tokio::test]
-async fn held_sse_accepts_chunked_reads_and_approved_write_then_restarts_one_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("first.txt"), "first fixture").unwrap();
-    std::fs::write(dir.path().join("second.txt"), "second fixture").unwrap();
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    s.history.record(user_message("existing context", &[]));
-    let server = async {
-        let (mut a, first) = request(&listener).await;
-        let prefix = marker_from(&first);
-        let read = frame(prefix, 1, "read", json!({"path":"first.txt"}));
-        let write = frame(
-            prefix,
-            2,
-            "write",
-            json!({"path":"made.txt","content":"approved"}),
-        );
-        stream(
-            &mut a,
-            &[
-                reason("reasoning unrelated to any tool\n"),
-                reason(&read[..5]),
-                reason(&format!("{}{}", &read[5..], write)),
-            ],
-            false,
-        )
-        .await;
-        let (mut b, next) = request(&listener).await;
-        let results = tool_messages(&next);
-        assert_eq!(results.len(), 2);
-        assert!(results[0]["content"].to_string().contains("first fixture"));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("made.txt")).unwrap(),
-            "approved"
-        );
-        assert_eq!(next["tools"], first["tools"]);
-        let old = first["messages"].as_array().unwrap();
-        let new = next["messages"].as_array().unwrap();
-        assert_eq!(
-            &new[..old.len()],
-            &old[..],
-            "exact previously sent message prefix"
-        );
-        assert!(!next.to_string().contains("reasoning unrelated to any tool"));
-        // Exercise a second independent rollover rather than a second model lane.
-        let prefix = marker_from(&next);
-        stream(
-            &mut b,
-            &[reason(&frame(
-                prefix,
-                3,
-                "read",
-                json!({"path":"second.txt"}),
-            ))],
-            false,
-        )
-        .await;
-        let (mut c, last) = request(&listener).await;
-        let results = tool_messages(&last);
-        assert_eq!(results.len(), 3);
-        assert!(results[2]["content"].to_string().contains("second fixture"));
-        assert_eq!(last["tools"], first["tools"]);
-        stream(&mut c, &[final_reply("done")], true).await;
-        drop((a, b));
-    };
-    let mut ended = Vec::new();
-    let mut approvals = 0;
-    let mut delayed_reply: Option<tokio::sync::oneshot::Sender<String>> = None;
-    let mut sink = |event| match event {
-        TurnEvent::PermissionRequest {
-            metadata, reply, ..
-        } => {
-            assert_eq!(metadata["interleavedOneShot"], true);
-            assert_eq!(metadata["tool"], "write");
-            assert_eq!(
-                metadata["arguments"],
-                json!({"path":"made.txt","content":"approved"})
-            );
-            assert!(
-                !dir.path().join("made.txt").exists(),
-                "write occurred before consent"
-            );
-            approvals += 1;
-            if ended.is_empty() {
-                // The preceding read must finish even though we have not
-                // approved the subsequent write and the original SSE is open.
-                delayed_reply = Some(reply);
-            } else {
-                reply.send("once".into()).unwrap();
-            }
-        }
-        TurnEvent::ToolEnd { outcome, .. } => {
-            assert_eq!(outcome["isError"], false, "{outcome}");
-            if ended.is_empty() {
-                assert_eq!(outcome["toolName"], "read");
-                if let Some(reply) = delayed_reply.take() {
-                    reply.send("once".into()).unwrap();
-                }
-            }
-            ended.push(outcome["toolName"].as_str().unwrap().to_owned());
-        }
-        _ => {}
-    };
-    timeout(DEADLINE, async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("go", &[])), &mut sink)
-        )
-    })
-    .await
-    .map(|((), outcome)| {
-        assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
-    })
-    .expect("tools and rollover must finish while old SSE remains open");
-    assert_eq!(ended.len(), 3);
-    assert_eq!(ended[2], "read");
-    assert_eq!(
-        ended[..2]
-            .iter()
-            .filter(|name| name.as_str() == "write")
-            .count(),
-        1
-    );
-    assert_eq!(
-        ended[..2]
-            .iter()
-            .filter(|name| name.as_str() == "read")
-            .count(),
-        1
-    );
-    assert_eq!(approvals, 1);
-    assert_eq!(
-        s.history
-            .items()
-            .iter()
-            .filter(|m| m["role"] == "toolResult")
-            .count(),
-        3
-    );
-}
-
-#[tokio::test]
-async fn rejects_marker_write_without_effect_or_extra_approval() {
-    let dir = tempfile::tempdir().unwrap();
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    let server = async {
-        let (mut a, first) = request(&listener).await;
-        let line = frame(
-            marker_from(&first),
-            1,
-            "write",
-            json!({"path":"forbidden.txt","content":"NO"}),
-        );
-        // A replay of the exact frame cannot result in a second attempt.
-        stream(&mut a, &[reason(&format!("{line}{line}"))], false).await;
-        assert!(
-            timeout(Duration::from_millis(450), listener.accept())
-                .await
-                .is_err(),
-            "a denied marked operation must not re-prompt the model or retry"
-        );
-        assert!(!dir.path().join("forbidden.txt").exists());
-        drop(a);
-    };
-    let mut approvals = 0;
-    let mut executed = 0;
-    let mut sink = |event| match event {
-        TurnEvent::PermissionRequest {
-            metadata, reply, ..
-        } => {
-            assert_eq!(metadata["interleavedOneShot"], true);
-            approvals += 1;
-            reply.send("reject".into()).unwrap();
-        }
-        TurnEvent::ToolStart { .. } => executed += 1,
-        _ => {}
-    };
-    let ((), outcome) = timeout(DEADLINE, async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("go", &[])), &mut sink)
-        )
-    })
-    .await
-    .expect("denied request must not leave the turn hanging");
-    assert!(outcome.error.is_some() && !outcome.cancelled, "{outcome:?}");
-    assert_eq!((approvals, executed), (1, 0));
-    assert!(!dir.path().join("forbidden.txt").exists());
-}
-
-#[tokio::test]
-async fn off_ignores_even_valid_frames_and_same_tools_and_old_wire_prefix_remain_when_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut captures = Vec::new();
-    for enabled in [false, true] {
+async fn retired_framed_protocol_is_inert_and_formal_native_calls_still_work() {
+    for ctf in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "actual-native-receipt-1729").unwrap();
         let (listener, url) = fixture().await;
-        let mut s = session(url, dir.path(), enabled);
-        s.history.record(user_message("previous question", &[]));
-        s.history.record(
-            json!({"role":"assistant","content":[{"type":"text","text":"previous answer"}]}),
-        );
+        let mut s = session(url, dir.path());
+        s.model.model.requires_reasoning_content = true;
+        s.ctf_enabled = ctf;
+        if ctf { crate::lyra::tools::upgrade_tools_for_ctf(&mut s.tools); }
+        let prior = user_message("previous task", &[]);
+        s.history.record(prior);
+        s.history.record(json!({"role":"assistant","content":[{"type":"text","text":"previous answer"}]}));
+        let marker = "@nova/64ce180c-e5ff-43e7-a72d-7c7451ad7aff:";
+        let pseudo = format!("{marker}{}\n", json!({"seq":1,"name":"write","arguments":{"path":"never.txt","content":"must not exist"}}));
         let server = async {
-            let (mut socket, body) = request(&listener).await;
-            let other = "@nova/64ce180c-e5ff-43e7-a72d-7c7451ad7aff:";
-            let wrong = frame(
-                other,
-                1,
-                "write",
-                json!({"path":"never.txt","content":"NO"}),
-            );
-            let actual = marker_from_if_enabled(&body, enabled).unwrap_or(other);
-            let possible = frame(
-                actual,
-                1,
-                "write",
-                json!({"path":"never.txt","content":"NO"}),
-            );
-            stream(
-                &mut socket,
-                &[
-                    reason(&format!("inline {possible}")),
-                    reason(&format!("\x60\x60\x60json\n{possible}\x60\x60\x60\n")),
-                    reason(&frame(actual, 1, "unavailable_tool", json!({}))),
-                    reason(&wrong),
-                    reason(possible.trim_end()), // no newline: incomplete request
-                    final_reply("plain finish"),
-                ],
-                true,
-            )
-            .await;
-            body
+            let (mut a, first) = request(&listener).await;
+            assert!(!first.to_string().contains("Nova 可选的工具请求协议"));
+            assert!(!first.to_string().contains(marker));
+            let messages = first["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["content"], "sys");
+            stream(&mut a, &[reason(&pseudo), native_call("read",json!({"path":"real.txt"}))], true).await;
+            let (mut b, next) = request(&listener).await;
+            assert_eq!(first["tools"], next["tools"]);
+            let replay = next["messages"].as_array().unwrap();
+            assert_eq!(&replay[..messages.len()], &messages[..]);
+            assert!(replay.iter().any(|m| m["reasoning_content"] == pseudo));
+            let results = tool_messages(&next);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["tool_call_id"], "native-1");
+            assert!(results[0]["content"].to_string().contains("actual-native-receipt-1729"));
+            stream(&mut b, &[final_reply("done")], true).await;
         };
+        let mut starts = 0;
+        let mut ends = 0;
+        let mut thought = String::new();
         let mut sink = |event| match event {
-            TurnEvent::ToolStart { .. } | TurnEvent::PermissionRequest { .. } => {
-                panic!("ordinary or invalid marker must not invoke tools")
-            }
+            TurnEvent::ToolStart {name, ..} => { assert_eq!(name, "read"); starts+=1; }
+            TurnEvent::ToolEnd {outcome,..} => { assert_eq!(outcome["isError"], false); ends+=1; }
+            TurnEvent::ThinkingDelta(text) => thought.push_str(&text),
+            TurnEvent::PermissionRequest {..} => panic!("pseudo text must never request approval"),
             _ => {}
         };
-        let (body, outcome) = timeout(DEADLINE, async {
-            tokio::join!(
-                server,
-                run_turn(
-                    &mut s,
-                    Some(user_message("current question", &[])),
-                    &mut sink
-                )
-            )
-        })
-        .await
-        .unwrap();
+        let (_, outcome) = timeout(DEADLINE, async {
+            tokio::join!(server, run_turn(&mut s, Some(user_message("read actual fixture",&[])), &mut sink))
+        }).await.expect("two ordinary formal requests; no text protocol restart");
+        drop(sink);
         assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
-        captures.push(body);
+        assert_eq!((starts,ends),(1,1));
+        assert!(thought.contains(&pseudo));
         assert!(!dir.path().join("never.txt").exists());
     }
-    assert_eq!(captures[0]["tools"], captures[1]["tools"]);
-    let old = captures[0]["messages"].as_array().unwrap();
-    let new = captures[1]["messages"].as_array().unwrap();
-    assert_eq!(&old[..], &new[..old.len()]);
-    assert_eq!(old[0]["content"], "sys");
-}
-
-fn marker_from_if_enabled(body: &Value, enabled: bool) -> Option<&str> {
-    if enabled {
-        Some(marker_from(body))
-    } else {
-        assert!(!body.to_string().contains("@nova/"));
-        None
-    }
-}
-
-#[tokio::test]
-async fn reissued_native_write_does_not_repeat_a_completed_marker() {
-    let dir = tempfile::tempdir().unwrap();
-    let destination = dir.path().join("echo.txt");
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    let destination_for_server = &destination;
-    let server = async {
-        let (mut a, first) = request(&listener).await;
-        let arguments = json!({"path":"echo.txt","content":"first write"});
-        // Interleave a native echo after the marker inside the same network
-        // delivery, and then deliberately reissue it in the next response.
-        let echo = json!({"choices":[{"index":0,"delta":{"tool_calls":[
-            {"index":0,"id":"echo1","type":"function","function":{"name":"write","arguments":arguments.to_string()}}
-        ]},"finish_reason":null}]});
-        let native_done = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
-        stream(
-            &mut a,
-            &[
-                reason(&frame(marker_from(&first), 1, "write", arguments)),
-                echo.clone(),
-            ],
-            false,
-        )
-        .await;
-        let (mut b, next) = request(&listener).await;
-        assert_eq!(tool_messages(&next).len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(destination_for_server).unwrap(),
-            "first write"
-        );
-        std::fs::write(destination_for_server, "sentinel against second write").unwrap();
-        stream(&mut b, &[echo, native_done], true).await;
-        // Implementations may fail closed or supply the model with a receipt
-        // about its rejected replay. Neither path may execute the second write.
-        if let Ok((mut c, _)) = timeout(Duration::from_millis(900), request(&listener)).await {
-            stream(&mut c, &[final_reply("finished")], true).await;
-        }
-        drop(a);
-    };
-    let mut approvals = 0;
-    let mut writes = 0;
-    let mut sink = |event| match event {
-        TurnEvent::PermissionRequest { reply, .. } => {
-            approvals += 1;
-            reply.send("once".into()).unwrap();
-        }
-        TurnEvent::ToolEnd { outcome, .. }
-            if outcome["toolName"] == "write" && outcome["isError"] == false =>
-        {
-            writes += 1
-        }
-        _ => {}
-    };
-    let ((), outcome) = timeout(DEADLINE, async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("go", &[])), &mut sink)
-        )
-    })
-    .await
-    .expect("the model must not loop on a duplicate write");
-    assert!(!outcome.cancelled, "{outcome:?}");
-    assert_eq!((approvals, writes), (1, 1));
-    assert_eq!(
-        std::fs::read_to_string(destination).unwrap(),
-        "sentinel against second write"
-    );
-}
-
-#[tokio::test]
-async fn eos_before_approval_waits_for_the_existing_ticket_then_resumes() {
-    let dir = tempfile::tempdir().unwrap();
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    let (ticket_tx, ticket_rx) = tokio::sync::oneshot::channel();
-    let mut ticket_tx = Some(ticket_tx);
-    let mut sink = |event| {
-        if let TurnEvent::PermissionRequest { reply, .. } = event {
-            ticket_tx
-                .take()
-                .expect("only one permission request")
-                .send(reply)
-                .unwrap();
-        }
-    };
-    let server = async {
-        let (mut a, first) = request(&listener).await;
-        let write = frame(
-            marker_from(&first),
-            1,
-            "write",
-            json!({"path":"late.txt","content":"approved after EOS"}),
-        );
-        stream(&mut a, &[reason(&write), final_reply("old ending")], true).await;
-        drop(a);
-        let approval = ticket_rx.await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(80), listener.accept())
-                .await
-                .is_err(),
-            "the old EOS must not cause a second model request while a ticket is unanswered"
-        );
-        assert!(!dir.path().join("late.txt").exists());
-        approval.send("once".into()).unwrap();
-        let (mut b, next) = request(&listener).await;
-        assert_eq!(tool_messages(&next).len(), 1);
-        assert!(!next.to_string().contains("old ending"));
-        stream(&mut b, &[final_reply("after approval")], true).await;
-    };
-    let ((), outcome) = timeout(DEADLINE, async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("go", &[])), &mut sink)
-        )
-    })
-    .await
-    .expect("pending approval should outlive EOS, then resume");
-    assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("late.txt")).unwrap(),
-        "approved after EOS"
-    );
-}
-
-#[tokio::test]
-async fn cancelled_ticket_clears_the_permission_and_late_reply_cannot_write() {
-    let dir = tempfile::tempdir().unwrap();
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    let cancel = s.cancelled.clone();
-    let (ticket_tx, ticket_rx) = tokio::sync::oneshot::channel();
-    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
-    let mut ticket_tx = Some(ticket_tx);
-    let mut closed_tx = Some(closed_tx);
-    let mut sink = |event| match event {
-        TurnEvent::PermissionRequest { id, reply, .. } => {
-            ticket_tx
-                .take()
-                .expect("only one permission request")
-                .send((id, reply))
-                .unwrap();
-        }
-        TurnEvent::PermissionResolved { id } => {
-            closed_tx
-                .take()
-                .expect("only one cleanup for this request")
-                .send(id)
-                .unwrap();
-        }
-        TurnEvent::ToolStart { .. } => panic!("cancelled ticket must not execute"),
-        _ => {}
-    };
-    let server = async {
-        let (mut a, first) = request(&listener).await;
-        let write = frame(
-            marker_from(&first),
-            1,
-            "write",
-            json!({"path":"cancelled.txt","content":"NO"}),
-        );
-        stream(&mut a, &[reason(&write)], false).await;
-        let (id, approval) = ticket_rx.await.unwrap();
-        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(closed_rx.await.unwrap(), id);
-        assert!(
-            approval.send("once".into()).is_err(),
-            "late reply must not reopen ticket"
-        );
-        assert!(!dir.path().join("cancelled.txt").exists());
-        drop(a);
-    };
-    let ((), outcome) = timeout(DEADLINE, async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("go", &[])), &mut sink)
-        )
-    })
-    .await
-    .expect("cancelled request must clean up its visible permission");
-    assert!(outcome.cancelled, "{outcome:?}");
-    assert!(!dir.path().join("cancelled.txt").exists());
-}
-
-#[tokio::test]
-async fn one_stream_admits_at_most_eight_frames_and_ignores_oversized_records() {
-    let dir = tempfile::tempdir().unwrap();
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    let server = async {
-        let (mut a, first) = request(&listener).await;
-        let prefix = marker_from(&first);
-        let notes: String = (0..2048).map(|n| format!("{n:04x} ")).collect();
-        let oversized = frame(
-            prefix,
-            1,
-            "write",
-            json!({"path":"oversized.txt","content":notes}),
-        );
-        let mut wire = oversized;
-        for n in 1..=9 {
-            let name = format!("number-{n}.txt");
-            std::fs::write(dir.path().join(&name), format!("fixture no. {n}")).unwrap();
-            wire.push_str(&frame(prefix, n, "read", json!({"path":name})));
-        }
-        stream(&mut a, &[reason(&wire)], false).await;
-        let (mut b, next) = request(&listener).await;
-        let receipts = tool_messages(&next);
-        assert_eq!(receipts.len(), 8);
-        for (n, item) in receipts.iter().enumerate() {
-            assert!(item["content"]
-                .to_string()
-                .contains(&format!("fixture no. {}", n + 1)));
-        }
-        assert!(!dir.path().join("oversized.txt").exists());
-        stream(&mut b, &[final_reply("finished")], true).await;
-        drop(a);
-    };
-    let mut granted = 0;
-    let mut sink = |event| {
-        if let TurnEvent::PermissionRequest { reply, .. } = event {
-            granted += 1;
-            let _ = reply.send("reject".into());
-        }
-    };
-    let ((), outcome) = timeout(DEADLINE, async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("go", &[])), &mut sink)
-        )
-    })
-    .await
-    .expect("bounded batches must progress");
-    assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
-    assert_eq!(granted, 0);
 }
 
 fn native_call(name: &str, args: Value) -> Value {
@@ -639,7 +150,7 @@ fn native_call(name: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
-async fn ordinary_native_calls_reuse_chunked_path_predictions_in_either_scheduler() {
+async fn ordinary_native_reads_preserve_reasoning_and_line_selection_in_either_scheduler() {
     for ctf in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
@@ -649,7 +160,7 @@ async fn ordinary_native_calls_reuse_chunked_path_predictions_in_either_schedule
         )
         .unwrap();
         let (listener, url) = fixture().await;
-        let mut s = session(url, dir.path(), true);
+        let mut s = session(url, dir.path());
         s.model.model.requires_reasoning_content = true;
         s.ctf_enabled = ctf;
         if ctf {
@@ -690,11 +201,13 @@ async fn ordinary_native_calls_reuse_chunked_path_predictions_in_either_schedule
             assert_eq!(first["tools"], next["tools"]);
             stream(&mut b, &[final_reply("done")], true).await;
         };
-        let mut stats = Value::Null;
-        let mut sink = |event| {
-            if let TurnEvent::Interleaved(report) = event {
-                stats = report;
-            }
+        let mut starts = 0;
+        let mut ends = 0;
+        let mut sink = |event| match event {
+            TurnEvent::ToolStart { name, .. } => { assert_eq!(name, "read"); starts += 1; }
+            TurnEvent::ToolEnd { outcome, .. } => { assert_eq!(outcome["isError"], false); ends += 1; }
+            TurnEvent::PermissionRequest { .. } => panic!("ordinary read unexpectedly required permission"),
+            _ => {}
         };
         let (_, result) = timeout(DEADLINE, async {
             tokio::join!(
@@ -705,216 +218,9 @@ async fn ordinary_native_calls_reuse_chunked_path_predictions_in_either_schedule
         .await
         .unwrap();
         assert!(result.error.is_none(), "{result:?}");
-        assert_eq!(stats["predictions"], 1);
-        assert_eq!(stats["hits"], 1);
-        assert_eq!(stats["native"], 1);
-        assert_eq!(stats["frames"], 0);
-    }
-}
-
-#[tokio::test]
-async fn prediction_cannot_execute_or_reuse_an_outdated_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::create_dir(root.join("src")).unwrap();
-    let path = root.join("src/old.rs");
-    std::fs::write(&path, "stale").unwrap();
-    let mut paths = super::predict::Paths::default();
-    let meter = super::overlap::Meter::default();
-    paths.observe("outside /foo/secret.rs ../secret.rs .env src/../x.rs C:\\foo\\secret.rs https://x/private.rs src/old.rs:42 ",root,&meter);
-    for bad in [
-        "/foo/secret.rs",
-        "../secret.rs",
-        "src/../x.rs",
-        "foo/secret.rs",
-        "x/private.rs",
-        ".env",
-    ] {
-        assert!(paths.take(&json!({"path":bad})).is_none());
-    }
-    let job = paths.take(&json!({"path":"src/old.rs"})).unwrap();
-    timeout(DEADLINE, async {
-        while !job.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    std::fs::write(&path, "changed since prediction").unwrap();
-    assert!(
-        super::predict::reuse(job, root, &json!({"path":"src/old.rs"}), false)
-            .await
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn bash_completion_interrupts_only_uncommitted_thinking_and_delivers_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    let command = if cfg!(windows) {
-        "while (!(Test-Path ready.flag)) { Start-Sleep -Milliseconds 50 }; Write-Output 'diagnostic-42'; exit 1"
-    } else {
-        "while [ ! -f ready.flag ]; do sleep 0.05; done; echo diagnostic-42; exit 1"
-    };
-    let server = async {
-        let (mut a, _) = request(&listener).await;
-        stream(
-            &mut a,
-            &[native_call("bash", json!({"command":command,"timeout":12}))],
-            true,
-        )
-        .await;
-        let (mut b, second) = request(&listener).await;
-        assert!(tool_messages(&second)[0]["content"]
-            .to_string()
-            .contains("job_id="));
-        stream(&mut b, &[reason("uncommitted-segment\n")], false).await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        std::fs::write(dir.path().join("ready.flag"), "ok").unwrap();
-        // Holding B open rules out delivery at normal end of generation.
-        let (mut c, next) = request(&listener).await;
-        let old = second["messages"].as_array().unwrap();
-        let all = next["messages"].as_array().unwrap();
-        assert_eq!(&all[..old.len()], old);
-        assert!(!next.to_string().contains("uncommitted-segment"));
-        assert_eq!(tool_messages(&next).len(), 1);
-        assert_eq!(all.len(), old.len() + 1);
-        let report = all.last().unwrap().to_string();
-        assert!(
-            report.contains("diagnostic-42") && report.contains("后台命令交付"),
-            "{report}"
-        );
-        stream(&mut c, &[final_reply("done")], true).await;
-    };
-    let mut stats = Value::Null;
-    let mut sink = |event| {
-        if let TurnEvent::Interleaved(report) = event {
-            stats = report;
-        }
-    };
-    let (_, result) = timeout(Duration::from_secs(20), async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("build", &[])), &mut sink)
-        )
-    })
-    .await
-    .unwrap();
-    assert!(result.error.is_none(), "{result:?}");
-    assert_eq!(stats["resumes"], 1);
-    assert_eq!(stats["background"], 1);
-    assert!(stats["discardedTokensEstimate"].as_u64().unwrap() > 0);
-    assert!(stats["overlapMs"].as_u64().unwrap() > 0);
-}
-
-#[tokio::test]
-async fn slow_polaris_delivers_after_ack_without_cutting_off_an_answer() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("entry.rs"),
-        "pub fn polaris_same_entry() -> i32 { 42 }\n",
-    )
-    .unwrap();
-    let (listener, url) = fixture().await;
-    let mut s = session(url, dir.path(), true);
-    let server = async {
-        let (mut a, _) = request(&listener).await;
-        stream(&mut a,&[native_call("polaris",json!({"task":"分析同模型 polaris_same_entry 实现与调用","keywords":["polaris_same_entry"],"files":["entry.rs"]}))],true).await;
-        let (mut selector, query) = request(&listener).await;
-        assert!(query["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("你是 Polaris"));
-        let (mut b, second) = request(&listener).await;
-        assert!(tool_messages(&second)[0]["content"]
-            .to_string()
-            .contains("正在检索"));
-        let draft =
-            json!({"choices":[{"index":0,"delta":{"content":"working"},"finish_reason":null}]});
-        stream(&mut b, &[draft], false).await;
-        tokio::time::sleep(Duration::from_millis(90)).await;
-        stream(
-            &mut selector,
-            &[final_reply(
-                r#"{"select":[{"file":"entry.rs","symbols":["polaris_same_entry"]}],"done":true}"#,
-            )],
-            true,
-        )
-        .await;
-        assert!(
-            timeout(Duration::from_millis(420), listener.accept())
-                .await
-                .is_err(),
-            "a visible answer must not be cut off"
-        );
-        let tail = format!("data: {}\n\ndata: [DONE]\n\n", final_reply("..."));
-        b.write_all(tail.as_bytes()).await.unwrap();
-        let (mut c, next) = request(&listener).await;
-        assert_eq!(tool_messages(&next).len(), 1);
-        let history = next["messages"].to_string();
-        assert!(
-            history.contains("working...")
-                && history.contains("后台 Polaris 交付")
-                && history.contains("-> i32 { 42 }"),
-            "{history}"
-        );
-        stream(&mut c, &[final_reply("done")], true).await;
-    };
-    let mut stats = Value::Null;
-    let mut sink = |event| {
-        if let TurnEvent::Interleaved(report) = event {
-            stats = report;
-        }
-    };
-    let (_, result) = timeout(Duration::from_secs(20), async {
-        tokio::join!(
-            server,
-            run_turn(&mut s, Some(user_message("inspect", &[])), &mut sink)
-        )
-    })
-    .await
-    .unwrap();
-    assert!(result.error.is_none(), "{result:?}");
-    assert_eq!(stats["resumes"], 0);
-    assert_eq!(stats["background"], 1);
-}
-
-#[test]
-fn restart_budget_limits_frequent_or_expensive_interruptions() {
-    let meter = super::overlap::Meter::default();
-    assert!(!meter.may_resume(300, false, 2));
-    assert!(meter.may_resume(300, false, 1));
-    meter.latency(Duration::from_secs(4));
-    assert!(!meter.may_resume(300, false, 1));
-    assert!(meter.may_resume(300, true, 1));
-    meter.interrupted(1000);
-    meter.interrupted(1000);
-    assert!(!meter.may_resume(49, true, 1));
-    meter.interrupted(1);
-    assert!(!meter.may_resume(1, true, 1));
-}
-
-#[test]
-fn search_receipts_cannot_satisfy_dependencies_or_authorize_writes() {
-    use super::background::Jobs;
-    let lookup = (
-        "p".to_owned(),
-        "polaris".to_owned(),
-        json!({"query":"test"}),
-    );
-    for (name, args, allowed) in [
-        ("read", json!({"path":"src/file.rs"}), true),
-        ("read", json!({"_after":["p"]}), false),
-        ("read", json!({"_final_if":"ok"}), false),
-        ("write", json!({}), false),
-        ("polaris", json!({}), false),
-    ] {
-        assert_eq!(
-            Jobs::independent(&[lookup.clone(), ("q".into(), name.into(), args)]),
-            allowed
-        );
+        drop(sink);
+        assert!(!result.cancelled);
+        assert_eq!((starts, ends), (1, 1));
     }
 }
 
@@ -922,103 +228,94 @@ fn search_receipts_cannot_satisfy_dependencies_or_authorize_writes() {
 // proof that the earlier A has finished sending its arguments. Use real
 // loopback SSE and the normal turn executor, never a fabricated tool result.
 #[tokio::test]
-async fn native_speculative_reads_wait_for_complete_interleaved_arguments() {
-    for interleaved in [false, true] {
-        for ctf in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("a.txt"), "actual-A-unique-content").unwrap();
-            std::fs::write(dir.path().join("b.txt"), "actual-B-unique-content").unwrap();
-            let (listener, url) = fixture().await;
-            let mut s = test_session(url, dir.path().to_owned());
-            s.session_id = uuid::Uuid::new_v4().to_string();
-            s.model.model.reasoning = true;
-            s.interleaved_tools_enabled = interleaved;
-            s.ctf_enabled = ctf;
-            s.tools.extend(crate::lyra::tools::tool_set(true, false, false));
-            if ctf {
-                crate::lyra::tools::upgrade_tools_for_ctf(&mut s.tools);
-            }
-            assert!(s.read_only);
-            let server = async {
-                let (mut first_socket, first) = request(&listener).await;
-                stream(
-                    &mut first_socket,
-                    &[
-                        json!({"choices":[{"index":0,"delta":{"tool_calls":[
-                            {"index":0,"id":"slot-a","type":"function","function":{"name":"read","arguments":"{\"path\":"}}
-                        ]},"finish_reason":null}]}),
-                        json!({"choices":[{"index":0,"delta":{"tool_calls":[
-                            {"index":1,"id":"slot-b","type":"function","function":{"name":"read","arguments":"{\"path\":\"b.txt\"}"}}
-                        ]},"finish_reason":null}]}),
-                        json!({"choices":[{"index":0,"delta":{"tool_calls":[
-                            {"index":0,"function":{"arguments":"\"a.txt\"}"}}
-                        ]},"finish_reason":null}]}),
-                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
-                            "usage":{"prompt_tokens":23,"completion_tokens":9,"total_tokens":32}}),
-                    ],
-                    true,
-                )
-                .await;
-                let (mut next_socket, next) = request(&listener).await;
-                let results = tool_messages(&next);
-                assert_eq!(results.len(), 2, "exactly one formal receipt per native call");
-                for (id, expected, forbidden) in [
-                    ("slot-a", "actual-A-unique-content", "actual-B-unique-content"),
-                    ("slot-b", "actual-B-unique-content", "actual-A-unique-content"),
-                ] {
-                    let matched: Vec<_> = results.iter().filter(|m| m["tool_call_id"] == id).collect();
-                    assert_eq!(matched.len(), 1, "{id}: {results:?}");
-                    let text = matched[0]["content"].to_string();
-                    assert!(text.contains(expected) && !text.contains(forbidden), "{id}: {text}");
-                    assert!(!text.contains("missing path") && !text.contains("__invalidJson"), "{text}");
-                }
-                assert_eq!(first["tools"], next["tools"], "the fast path must not rewrite tool definitions");
-                let initial = first["messages"].as_array().unwrap();
-                let replay = next["messages"].as_array().unwrap();
-                assert_eq!(&replay[..initial.len()], &initial[..], "initial system and message cache prefix changed");
-                stream(&mut next_socket, &[final_reply("done")], true).await;
-            };
-            let mut starts = Vec::new();
-            let mut ends = Vec::new();
-            let mut stats = Value::Null;
-            let mut sink = |event| match event {
-                TurnEvent::ToolStart { id, name, args } => {
-                    assert_eq!(name, "read");
-                    assert_eq!(args["path"], if id == "slot-a" { "a.txt" } else { "b.txt" });
-                    starts.push(id);
-                }
-                TurnEvent::ToolEnd { id, outcome } => {
-                    assert_eq!(outcome["isError"], false, "{id}: {outcome}");
-                    ends.push(id);
-                }
-                TurnEvent::Interleaved(report) => stats = report,
-                TurnEvent::PermissionRequest { .. } => panic!("ordinary read required an unexpected permission"),
-                _ => {}
-            };
-            let (_, result) = timeout(DEADLINE, async {
-                tokio::join!(
-                    server,
-                    run_turn(&mut s, Some(user_message("Read a.txt and b.txt.", &[])), &mut sink)
-                )
-            }).await.expect("two native reads must complete without a corrective model round");
-            drop(sink);
-            assert!(result.error.is_none() && !result.cancelled, "{result:?}");
-            starts.sort();
-            ends.sort();
-            assert_eq!(starts, vec!["slot-a".to_owned(), "slot-b".to_owned()]);
-            assert_eq!(ends, vec!["slot-a".to_owned(), "slot-b".to_owned()]);
-            if interleaved {
-                assert!(stats["native"].as_u64().is_some_and(|n| (1..=2).contains(&n)), "at least the complete independent read should reuse prefetch: {stats}");
-            }
+async fn native_speculative_reads_wait_for_complete_parallel_arguments() {
+    for ctf in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "actual-A-unique-content").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "actual-B-unique-content").unwrap();
+        let (listener, url) = fixture().await;
+        let mut s = test_session(url, dir.path().to_owned());
+        s.session_id = uuid::Uuid::new_v4().to_string();
+        s.model.model.reasoning = true;
+        s.ctf_enabled = ctf;
+        s.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+        if ctf {
+            crate::lyra::tools::upgrade_tools_for_ctf(&mut s.tools);
         }
+        assert!(s.read_only);
+        let server = async {
+            let (mut first_socket, first) = request(&listener).await;
+            stream(
+                &mut first_socket,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                        {"index":0,"id":"slot-a","type":"function","function":{"name":"read","arguments":"{\"path\":"}}
+                    ]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                        {"index":1,"id":"slot-b","type":"function","function":{"name":"read","arguments":"{\"path\":\"b.txt\"}"}}
+                    ]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                        {"index":0,"function":{"arguments":"\"a.txt\"}"}}
+                    ]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+                        "usage":{"prompt_tokens":23,"completion_tokens":9,"total_tokens":32}}),
+                ],
+                true,
+            )
+            .await;
+            let (mut next_socket, next) = request(&listener).await;
+            let results = tool_messages(&next);
+            assert_eq!(results.len(), 2, "exactly one formal receipt per native call");
+            for (id, expected, forbidden) in [
+                ("slot-a", "actual-A-unique-content", "actual-B-unique-content"),
+                ("slot-b", "actual-B-unique-content", "actual-A-unique-content"),
+            ] {
+                let matched: Vec<_> = results.iter().filter(|m| m["tool_call_id"] == id).collect();
+                assert_eq!(matched.len(), 1, "{id}: {results:?}");
+                let text = matched[0]["content"].to_string();
+                assert!(text.contains(expected) && !text.contains(forbidden), "{id}: {text}");
+                assert!(!text.contains("missing path") && !text.contains("__invalidJson"), "{text}");
+            }
+            assert_eq!(first["tools"], next["tools"], "the fast path must not rewrite tool definitions");
+            let initial = first["messages"].as_array().unwrap();
+            let replay = next["messages"].as_array().unwrap();
+            assert_eq!(&replay[..initial.len()], &initial[..], "initial system and message cache prefix changed");
+            stream(&mut next_socket, &[final_reply("done")], true).await;
+        };
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        let mut sink = |event| match event {
+            TurnEvent::ToolStart { id, name, args } => {
+                assert_eq!(name, "read");
+                assert_eq!(args["path"], if id == "slot-a" { "a.txt" } else { "b.txt" });
+                starts.push(id);
+            }
+            TurnEvent::ToolEnd { id, outcome } => {
+                assert_eq!(outcome["isError"], false, "{id}: {outcome}");
+                ends.push(id);
+            }
+            TurnEvent::PermissionRequest { .. } => panic!("ordinary read required an unexpected permission"),
+            _ => {}
+        };
+        let (_, result) = timeout(DEADLINE, async {
+            tokio::join!(
+                server,
+                run_turn(&mut s, Some(user_message("Read a.txt and b.txt.", &[])), &mut sink)
+            )
+        }).await.expect("two native reads must complete without a corrective model round");
+        drop(sink);
+        assert!(result.error.is_none() && !result.cancelled, "{result:?}");
+        starts.sort();
+        ends.sort();
+        assert_eq!(starts, vec!["slot-a".to_owned(), "slot-b".to_owned()]);
+        assert_eq!(ends, vec!["slot-a".to_owned(), "slot-b".to_owned()]);
     }
 }
 
 async fn native_read_pool(s: &super::Session, id: &str, args: Value) -> super::SpeculativePool {
     let mut pool = super::SpeculativePool::default();
-    let mut paths = super::predict::Paths::default();
-    let mut start = super::early::starter(s, s.http(), true, None);
-    start(id.to_owned(), "read".to_owned(), args, &mut pool, &mut paths);
+    let mut start = super::early::starter(s, s.http(), true);
+    start(id.to_owned(), "read".to_owned(), args, &mut pool);
     pool
 }
 
@@ -1057,7 +354,7 @@ async fn native_speculative_reads_reconcile_canonical_final_calls() {
         stale.reconcile(&final_call);
         assert!(!stale.runs.contains_key("same"), "a completed A read cannot satisfy final B arguments");
         let (receipts, paused) =
-            super::run_test_scheduler(&mut s, &final_call, &mut stale, &mut |_| {}, None).await;
+            super::run_test_scheduler(&mut s, &final_call, &mut stale, &mut |_| {}).await;
         assert!(paused.is_none());
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0]["isError"], false, "{receipts:?}");
@@ -1071,7 +368,7 @@ async fn native_speculative_reads_reconcile_canonical_final_calls() {
         reuse.reconcile(&exact);
         assert!(reuse.runs.contains_key("reuse"), "equivalent complete arguments should be reused");
         let (receipts, paused) =
-            super::run_test_scheduler(&mut s, &exact, &mut reuse, &mut |_| {}, None).await;
+            super::run_test_scheduler(&mut s, &exact, &mut reuse, &mut |_| {}).await;
         assert!(paused.is_none());
         assert_eq!(receipts.len(), 1);
         assert!(receipts[0]["content"].to_string().contains("original-A-fixture-content"));
@@ -1103,7 +400,6 @@ async fn native_speculative_reads_reconcile_canonical_final_calls() {
         let (receipts, paused) = super::run_test_scheduler(
             &mut s, &chain, &mut dependent,
             &mut |event| if let TurnEvent::ToolEnd { id, .. } = event { finished.push(id) },
-            None,
         ).await;
         assert!(paused.is_none());
         assert_eq!(finished, vec!["first".to_owned(), "dependent".to_owned()]);
@@ -1136,10 +432,9 @@ async fn native_speculative_reads_do_not_reuse_across_final_directory_barrier() 
         }
         let args = json!({"path":"value.txt"});
         let mut pool = super::SpeculativePool::default();
-        let mut paths = super::predict::Paths::default();
-        let mut start = super::early::starter(&s, s.http(), true, None);
-        start("before".to_owned(), "read".to_owned(), args.clone(), &mut pool, &mut paths);
-        start("after".to_owned(), "read".to_owned(), args.clone(), &mut pool, &mut paths);
+        let mut start = super::early::starter(&s, s.http(), true);
+        start("before".to_owned(), "read".to_owned(), args.clone(), &mut pool);
+        start("after".to_owned(), "read".to_owned(), args.clone(), &mut pool);
         wait_for_native_read(&pool, "before").await;
         wait_for_native_read(&pool, "after").await;
         let calls = vec![
@@ -1152,7 +447,6 @@ async fn native_speculative_reads_do_not_reuse_across_final_directory_barrier() 
         let (receipts, paused) = super::run_test_scheduler(
             &mut s, &calls, &mut pool,
             &mut |event| if let TurnEvent::ToolEnd { id, .. } = event { ended.push(id) },
-            None,
         ).await;
         assert!(paused.is_none());
         assert_eq!(ended, vec!["before".to_owned(), "switch".to_owned(), "after".to_owned()]);

@@ -39,6 +39,8 @@ function approvalJson(value: unknown): string {
 
 export function PermissionCard(props: { req: PermissionRequest }) {
   const metadata = () => props.req.toolCall?.rawInput as Record<string, unknown> | undefined;
+  // Old remote hosts may still send a one-time approval; enforce their
+  // narrower grant without exposing or enabling the retired feature.
   const oneShot = () => metadata()?.interleavedOneShot === true;
   const preview = () => oneShot()
     ? approvalJson({ tool: metadata()?.tool, arguments: metadata()?.arguments })
@@ -91,7 +93,7 @@ export function PermissionCard(props: { req: PermissionRequest }) {
         <span class="perm-icon">{toolIcon(props.req.toolCall?.kind ?? "other")}</span>
         <span class="perm-title">
           {agent()} {props.req.questions ? "需要确认" : "请求权限"}：
-          {oneShot() ? "交错推理工具（仅本次）" : (props.req.toolCall?.title ?? "执行工具")}
+          {oneShot() ? "工具调用（仅本次）" : (props.req.toolCall?.title ?? "执行工具")}
         </span>
       </div>
       <Show

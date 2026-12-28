@@ -91,6 +91,19 @@ jobs:
       - name: Cargo check tests (cross-platform gate)
         run: cargo check --manifest-path src-tauri/Cargo.toml --tests
 
+      - name: Retired Lyra setting migration (cross-platform)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib settings::tests::retired_interleaved_setting_is_ignored_and_dropped_on_save
+
+      - name: Native Lyra retirement and ordinary dispatch (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::turn::native_turn_tests
+          cargo test --manifest-path src-tauri/Cargo.toml --lib retired_host_hint_is_not_replayed
+          cargo test --manifest-path src-tauri/Cargo.toml --lib retired_experiment_usage_is_ignored
+          cargo test --manifest-path src-tauri/Cargo.toml --lib retired_experiment_history_survives_full_legacy_and_sqlite_saves
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::read::tests::bounded_workspace_read
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::agy_acp_provider::tests::native_stdio_mock_and_real_nova_read_suspend_and_resume_same_prompt
+
       - name: Rust automation unit tests
         if: runner.os == 'Windows' || runner.os == 'Linux'
         shell: bash

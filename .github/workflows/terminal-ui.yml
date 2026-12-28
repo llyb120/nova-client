@@ -21,6 +21,9 @@ on:
       - 'scripts/starlink-*.mjs'
       - 'scripts/responsive-mobile.test.mjs'
       - 'scripts/session-switch.test.mjs'
+      - 'scripts/lyra-settings-ui.test.mjs'
+      - 'src/components/SettingsModal.tsx'
+      - 'src/components/PermissionCard.tsx'
       - 'scripts/vega-handoff-ui.test.mjs'
       - 'src/vegaAvailability.ts'
       - 'src/components/VegaHandoff*'
@@ -79,6 +82,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run check
       - run: node --test scripts/session-switch.test.mjs
+      - run: node --test --test-name-pattern="Retired Lyra interleaving" scripts/lyra-settings-ui.test.mjs
       - run: node scripts/terminal-home-theme.test.mjs
       - run: node scripts/vega-handoff-ui.test.mjs
       - run: node --test scripts/agy-provider-settings.ui.test.mjs

@@ -352,12 +352,14 @@ test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", asyn
   }
 });
 
-test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens on a narrow viewport", async (t) => {
-  let chromium;
+test("Retired Lyra interleaving is ignored on old desktops and absent after saving on narrow screens", {timeout:60000}, async (t) => {
+  let chromium, createServer;
   try {
     await access("node_modules/vite/bin/vite.js");
     ({ chromium } = await import("playwright-core"));
-  } catch {
+    ({ createServer } = await import("vite"));
+  } catch (error) {
+    if (process.env.CI) throw new Error("The required Vite/Playwright fixture dependencies are unavailable in CI", {cause:error});
     t.skip("vite / playwright-core not installed");
     return;
   }
@@ -366,10 +368,12 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
     try { await access(path); executablePath = path; break; } catch {}
   }
   if (!executablePath) {
+    if (process.env.CI) throw new Error("The required CI Chromium executable is unavailable");
     t.skip("Set TEST_BROWSER to a Chromium executable");
     return;
   }
   const name = `lyra-interleaved-settings-${process.pid}`;
+  const cacheDir = `tmp/${name}-vite-cache`;
   let server, browser;
   try {
     await writeFile(`${name}.html`, `<meta name="viewport" content="width=device-width"><div id="root"></div><script type="module" src="/${name}.tsx"></script>`);
@@ -380,14 +384,13 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
       import { setState } from "./src/store";
       import { SettingsModal } from "./src/components/SettingsModal";
       import { PermissionCard } from "./src/components/PermissionCard";
-      import { InterleavedBadge } from "./src/components/InterleavedBadge";
       import "./src/app.css";
       // Use the actual form and save path; stub the settings backend at IPC.
       const saved = () => JSON.parse(localStorage.getItem("fixture-config") ?? JSON.stringify({
         sceneModels: { lightweight: [{agentKind:"lyra",model:"test/light"}],
           coding: [{agentKind:"lyra",model:"test/code"}],
           computer: [{agentKind:"lyra",model:"test/compute"}] },
-        lyraScheduler: "ctf", effortGovernorEnabled: true,
+        lyraScheduler: "ctf", effortGovernorEnabled: true, interleavedToolsEnabled: true,
       }));
       api.setSettings = async next => { localStorage.setItem("fixture-config", JSON.stringify(next)); };
       api.getAutomationMcpStatus = async () => null;
@@ -416,24 +419,24 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
         return <>
           <button onClick={() => setOpen(true)}>打开设置</button>
           <PermissionCard req={requested} /><PermissionCard req={ordinary} />
-          <span class="composer-run-stats"><InterleavedBadge running={false} cacheRate="82.4%"
-            stats={{predictions:3,hits:2,native:4,frames:0,background:1,resumes:1,overlapMs:1540,discardedTokensEstimate:21}} /></span>
           <Show when={open()}><SettingsModal onClose={() => setOpen(false)} /></Show>
         </>;
       }, document.getElementById("root")!);
     `);
-    const port = 18500 + process.pid % 1000;
-    server = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {stdio: ["ignore", "pipe", "pipe"]});
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(Error("Vite startup timed out")), 20000);
-      const ready = data => {
-        if (!String(data).includes(`127.0.0.1:${port}`)) return;
-        clearTimeout(timeout); resolve();
-      };
-      server.stdout.on("data", ready);
-      server.stderr.on("data", ready);
-      server.on("exit", code => { clearTimeout(timeout); reject(Error(`Vite exited (${code})`)); });
+    // Vite's CLI highlights the port with ANSI escape sequences on CI and
+    // Windows. Console text isn't a readiness protocol. Use the actual
+    // listener and OS-assigned port, just like the other real UI fixtures.
+    server = await createServer({
+      logLevel: "error",
+      cacheDir,
+      optimizeDeps: { entries: [`${name}.html`] },
+      server: { host: "127.0.0.1", port: 0, strictPort: false },
     });
+    await server.listen();
+    const address = server.httpServer?.address();
+    assert.ok(address && typeof address === "object" && address.address === "127.0.0.1" && address.port > 0,
+      "Vite must bind a real loopback HTTP listener");
+    const port = address.port;
     browser = await chromium.launch({ executablePath, headless: true, args: ["--no-sandbox"] });
     const page = await browser.newPage({ viewport: { width: 1120, height: 760 } });
     page.setDefaultTimeout(15000);
@@ -447,17 +450,7 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
     const open = page.getByRole("button", {name: "打开设置"});
     const config = () => page.evaluate(() => JSON.parse(localStorage.getItem("fixture-config")));
     await page.goto(`http://127.0.0.1:${port}/${name}.html`, {waitUntil: "domcontentloaded"});
-    const inspectStats = async () => {
-      const badge = page.getByRole("button", {name:"查看交错推理统计"});
-      assert.match(await badge.innerText(), /1[.]5 s/);
-      await badge.click();
-      const panel=page.getByRole("dialog", {name:"交错推理统计"});
-      assert.deepEqual(await panel.locator("dd").allTextContents(), ["2 / 3", "4 次", "0 次", "1 次", "1 次", "约 1.5 s", "约 21 tokens", "82.4%"]);
-      assert.ok(await panel.evaluate(el=>el.getBoundingClientRect().right<=innerWidth && el.scrollWidth<=el.clientWidth+1));
-      await panel.getByRole("button",{name:"关闭统计"}).click();
-    };
-    await inspectStats();
-    const marker = page.locator(".perm-card").filter({hasText:"交错推理工具（仅本次）"});
+    const marker = page.locator(".perm-card").filter({hasText:"工具调用（仅本次）"});
     const ordinary = page.locator(".perm-card").filter({hasText:"现有工具"});
     const rendered = await marker.locator("pre").textContent();
     assert.ok(rendered.includes("<img src=x>END"));
@@ -470,33 +463,34 @@ test("Advanced Lyra interleaving stays off on old desktops, saves, and reopens o
       requestKey:"marker", optionId:"once",
     });
     await openAdvanced();
-    assert.equal(await toggle.isChecked(), false);
-    await toggle.check();
-    await page.getByRole("button", {name: "取消", exact: true}).click();
-    await openAdvanced();
-    assert.equal(await toggle.isChecked(), false, "cancel did not change the setting");
-    await toggle.check();
+    assert.equal(await toggle.count(), 0, "retired experiment is not offered even with a previously enabled setting");
     await page.getByRole("button", {name: "保存", exact: true}).click();
-    await toggle.waitFor({state:"detached"});
-    assert.equal((await config()).interleavedToolsEnabled, true);
+    await page.locator(".settings-modal").waitFor({state:"detached"});
+    assert.equal((await config()).interleavedToolsEnabled, undefined);
     assert.equal((await config()).lyraScheduler, "ctf");
     assert.equal((await config()).effortGovernorEnabled, true);
     await page.setViewportSize({width:390,height:844});
     await page.reload({waitUntil:"domcontentloaded"});
     await open.waitFor();
-    await inspectStats();
     await openAdvanced();
-    assert.equal(await toggle.isChecked(), true);
+    assert.equal(await toggle.count(), 0);
     const width = await page.locator(".settings-modal").evaluate(el => el.getBoundingClientRect().right);
     assert.ok(width <= 391, "modal remains within a 390px viewport");
-    await toggle.uncheck();
     await page.getByRole("button", {name: "保存", exact: true}).click();
-    await toggle.waitFor({state:"detached"});
-    assert.equal((await config()).interleavedToolsEnabled, false);
+    await page.locator(".settings-modal").waitFor({state:"detached"});
+    assert.equal((await config()).interleavedToolsEnabled, undefined);
+    assert.equal((await config()).lyraScheduler, "ctf");
+    assert.equal((await config()).effortGovernorEnabled, true);
     assert.deepEqual(errors, []);
   } finally {
-    await browser?.close();
-    server?.kill();
-    await Promise.all([rm(`${name}.html`, {force:true}), rm(`${name}.tsx`, {force:true})]);
+    try {
+      await browser?.close();
+    } finally {
+      try {
+        await server?.close();
+      } finally {
+        await Promise.all([rm(`${name}.html`, {force:true}), rm(`${name}.tsx`, {force:true}), rm(cacheDir, {recursive:true,force:true})]);
+      }
+    }
   }
 });

@@ -1,18 +1,14 @@
 //! Codex 式 turn 循环：规范历史 → 上下文视图 → 流式请求 → 工具派发 → 追加结果，直到模型不再调用工具
-//! 且没有待消化的 steer。工具由调度器统一交付，允许只读预取和实验性的交错请求，
+//! 且没有待消化的 steer。工具由调度器统一交付，允许原生工具参数完整时的只读预取，
 //! 同一文件的读写、会话状态和共享屏幕保留顺序。provider 失败最多重试 3 次（指数退避 +
 //! 抖动，总退避时长与原 5 次一致），上下文超限按出站预算有界恢复，只有实际腾出空间才继续。失败的 assistant 占位从不入史，重试无需回滚。
 
 pub(super) mod ctf;
-mod interleaved;
-mod overlap;
-mod predict;
 mod early;
-mod background;
 mod printed_work;
 pub(super) mod bash_dependency;
 #[cfg(test)]
-mod interleaved_tests;
+mod native_turn_tests;
 
 use crate::lyra::config::Resolved;
 use crate::lyra::context::{ContextWindow, Receipt, Trigger, SUMMARY_OUTPUT_MAX_TOKENS};
@@ -58,7 +54,6 @@ pub enum TurnEvent {
     /// Some 给出真实等待对象，None 清除同一条状态。
     Waiting(Option<&'static str>),
     MessageEnd { usage: Value },
-    Interleaved(Value),
     Retry { attempt: usize, error: String, context_recovery: bool },
     Compacted(Receipt),
     /// 高风险不可逆操作需要交互式确认（UI 弹确认卡片，经 `reply` 回传 `"once" | "session" | "reject"`）。
@@ -146,7 +141,6 @@ pub struct Session {
     pub confirm_policy: ConfirmPolicy,
     /// 仅在编译态事务流（CTF）模式下启用。
     pub ctf_enabled: bool,
-    pub interleaved_tools_enabled: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1652,27 +1646,7 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
         let mut guard = Restore { session: s, completed: false, keep_agents: false, was_cancelled: false };
         let diagnostic_scope = guard.session.sessions_root.clone().map(|root| (root, guard.session.session_id.clone()));
         let s = &mut *guard.session;
-        let outcome = crate::session_diagnostics::SESSION.scope(diagnostic_scope, async move {
-            if !interleaved::supported(s) || input.as_ref().is_none_or(|m| m["role"] != "user") {
-                return run_turn_inner(s,input,on_event,None).await;
-            }
-            // Keep permission cards responsive while the ordinary scheduler is
-            // busy. The inactive path does not allocate a channel or alter a prompt.
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let wire = tx.clone();
-            let mut emit = move |e| {let _ = tx.send(e);};
-            let run = run_turn_inner(s,input,&mut emit,Some(wire));
-            tokio::pin!(run);
-            loop {
-                tokio::select! {
-                    res = &mut run => {
-                        while let Ok(e) = rx.try_recv() {on_event(e);}
-                        return res;
-                    }
-                    Some(e) = rx.recv() => on_event(e),
-                }
-            }
-        }).await;
+        let outcome = crate::session_diagnostics::SESSION.scope(diagnostic_scope, run_turn_inner(s, input, on_event)).await;
         guard.completed = true;
         guard.was_cancelled = outcome.cancelled;
         if outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none() {
@@ -1682,14 +1656,8 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
     })
 }
 
-fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>,
-    ui: Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>) -> BoxFuture<'a, TurnOutcome> {
+fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
-        let mut interleave = ui.as_ref().map(|_|interleaved::Turn::new());
-        let searches = background::Jobs::default();
-        if let Some(protocol) = &interleave {
-            protocol.meter.publish(ui.as_ref().unwrap());
-        }
         let mut evidence_view = s.ctf_enabled.then(ctf::EvidenceView::default);
         let mut guide = None;
         let mut printed_work = printed_work::Recovery::new(input.as_ref(), s.history.items().len());
@@ -1702,10 +1670,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             if s.ctf_enabled {
                 guide = ctf::Guide::begin(s, &mut input).await;
-            }
-            if let Some(protocol) = &interleave {
-                let prior = input["dynamicPromptAfter"].as_str().unwrap_or("");
-                input["dynamicPromptAfter"] = json!(format!("{prior}\n{}", protocol.hint()));
             }
             s.history.record(input);
             if s.ctf_enabled {
@@ -1731,9 +1695,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             let steered: Vec<Value> = s.steer.lock().unwrap().drain(..).collect();
             if !steered.is_empty() {
-                // New user intent invalidates even an already-approved queued frame.
-                searches.cancel();
-                interleave = None;
                 printed_work.invalidate_after_steer();
             }
             for message in steered {
@@ -1919,7 +1880,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 record_agent_handoff(s, &report);
             }
             let _ = deliver_finished_bash(s, on_event).await;
-            if searches.ready() { searches.deliver(s, false).await; }
             let base_messages = if let Some(view) = evidence_view.as_mut() {
                 let fresh = s.history.items().get(published..).unwrap_or_default();
                 let mut messages = s.context.prompt_view(s.history.items());
@@ -1966,50 +1926,13 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     None => executed,
                 }));
             }
-            if interleave.as_ref().is_none_or(|p| p.active.is_none()) {
-                on_event(TurnEvent::MessageStart { model, effort_only });
-            }
+            on_event(TurnEvent::MessageStart { model, effort_only });
             let request_started = std::time::Instant::now();
             let mut speculative = SpeculativePool::default();
-            let mut marked = false;
-            let (result, recovery_timed_out) = if interleave.as_ref().is_some_and(|p| p.active.is_some() || p.remaining())
-                && output_recovery.is_none() && interleaved::supported(s)
-            {
-                let protocol = interleave.as_mut().unwrap();
-                if protocol.active.is_none() {
-                    protocol.start(s, wire_messages, effort.as_deref(), ui.as_ref().unwrap().clone(), searches.pending());
-                }
-                match protocol.active.as_mut().unwrap().next(s, &searches).await {
-                    interleaved::Next::Refresh => {
-                        if let Some(active) = protocol.active.take() { active.stop().await; }
-                        protocol.meter.publish(ui.as_ref().unwrap());
-                        continue;
-                    }
-                    interleaved::Next::Superseded => {
-                        if let Some(active)=protocol.active.take(){active.stop().await;}
-                        continue;
-                    }
-                    interleaved::Next::Marked(result, prefetch) => {
-                        if !s.steer.lock().unwrap().is_empty() { protocol.active=None; continue; }
-                        speculative = prefetch;
-                        marked = true;
-                        (Ok(result), false)
-                    }
-                    interleaved::Next::Native(result, early) => {
-                        protocol.active = None;
-                        speculative = early;
-                        (result,false)
-                    }
-                    interleaved::Next::Blocked(error) => {
-                        if s.cancelled.load(Ordering::SeqCst) {return s.cancel();}
-                        return TurnOutcome {error:Some(error), ..Default::default()};
-                    }
-                }
-            } else {
+            let (result, recovery_timed_out) = {
                 let http = s.http();
                 let model = output_recovery.as_ref().unwrap_or(&s.model);
-                let mut start_native = early::starter(s, http.clone(), !brain && output_recovery.is_none(), None);
-                let mut paths = predict::Paths::default();
+                let mut start_native = early::starter(s, http.clone(), !brain && output_recovery.is_none());
                 let actionable = Arc::new(AtomicBool::new(false));
                 let actionable_flag = actionable.clone();
                 let request = async { stream_chat(
@@ -2034,7 +1957,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         }
                         StreamEvent::ToolCallDone { id, name, arguments } => {
                             actionable_flag.store(true, Ordering::SeqCst);
-                            start_native(id, name, arguments, &mut speculative, &mut paths);
+                            start_native(id, name, arguments, &mut speculative);
                         }
                         _ => {}
                     },
@@ -2045,9 +1968,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     (request.await, false)
                 }
             };
-            if let Some(protocol) = &interleave {
-                protocol.meter.publish(ui.as_ref().unwrap());
-            }
             if let Ok(result) = &result {
                 if !result.usage.is_null() {
                     let mut usage = result.usage.clone();
@@ -2168,19 +2088,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     part.get("arguments").cloned().unwrap_or_else(|| json!({})),
                 ));
             }
-            // All provider families and both dispatch paths must reconcile
+            // All provider families must reconcile
             // prefetched native work against the fully assembled final calls.
             // An identical transport ID alone never authorizes reuse.
             let had_native_predictions = !speculative.runs.is_empty();
             speculative.reconcile(&calls);
-            if let Some(protocol) = interleave.as_mut() {
-                let mut this_batch = HashSet::new();
-                if calls.iter().any(|(_,name,args)| protocol.duplicate(name,args) ||
-                    (marked && !this_batch.insert(normalized_call_signature(name,args)))) {
-                    return TurnOutcome {error:Some("同一轮重复了已接受的交错工具操作，本批未再次执行。".into()),..Default::default()};
-                }
-                if marked { protocol.remember(&calls); }
-            }
             let aborted = result.stop_reason == "aborted";
             let truncated = result.stop_reason == "length";
             let normal_stop = result.stop_reason == "stop";
@@ -2233,15 +2145,14 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 // Keep the original assistant already recorded above. Do not
                 // emit a completed-answer boundary for a recovery request.
                 if printed_work.may_need_attention(s.history.items().last(), tool_rounds > 0)
-                    && !brain && s.scenes.is_none() && interleave.is_none()
-                    && !searches.pending() && !searches.ready()
+                    && !brain && s.scenes.is_none()
                     && crate::lyra::tools::pending_bash(&s.session_id).is_none()
                     && !s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
                     && !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty()
                 {
                     let decision = printed_work.decide(s, !stream_failed
                         && normal_stop && !was_output_recovery
-                        && !had_native_predictions && !marked && tool_rounds > 0);
+                        && !had_native_predictions && tool_rounds > 0);
                     if !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty() {
                         match decision {
                             printed_work::Decision::Correct => {
@@ -2265,12 +2176,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 }
                 on_event(TurnEvent::AnswerBoundary);
                 if !s.steer.lock().unwrap().is_empty() { continue; }
-                if searches.pending() {
-                    on_event(TurnEvent::Waiting(Some("等待 Polaris 检索")));
-                    searches.deliver(s, true).await;
-                    on_event(TurnEvent::Waiting(None));
-                    continue;
-                }
                 if await_task_results(s, on_event).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
                 if !stream_failed && text_chars > 0 {
@@ -2442,53 +2347,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let notice = if calls.iter().any(|(_, name, _)| {
                 name == crate::lyra::scene::TOOL || name == "compress"
             }) { None } else { s.context.budget_notice(s.history.items()) };
-            if marked && !s.steer.lock().unwrap().is_empty() {
-                s.history.close_pending_calls("新用户指令替代了旧的交错请求，未执行");
-                if let Some(active)=interleave.as_mut().and_then(|p|p.active.take()){active.stop().await;}
-                continue;
-            }
-            // A new write, duplicate lookup, or scope change cannot run on stale
-            // evidence while a yielded Polaris call is still outstanding.
-            if searches.pending() && calls.iter().any(|(_, name, _)| !matches!(name.as_str(), "read" | "context_budget")) {
-                speculative.abort_all();
-                for (id, name, args) in &calls {
-                    on_event(TurnEvent::ToolStart { id: id.clone(), name: name.clone(), args: args.clone() });
-                    let unavailable = text_outcome("仍有先前检索结果待处理，本批未执行。请结合交付结果重新决定。", true);
-                    s.history.record(finish(id, name, unavailable, on_event));
-                }
-                if let Some(active) = interleave.as_mut().and_then(|p| p.active.take()) {
-                    active.stop().await;
-                }
-                searches.deliver(s, true).await;
-                continue;
-            }
-            let meter = interleave.as_ref().filter(|_| !marked && interleaved::supported(s)).map(|p| &p.meter);
-            let early_yield = meter.is_some() && calls.len() == 1 && calls[0].1 == "bash" && calls[0].2["detach"] != true
-                && calls[0].2.as_object().is_some_and(|args| args.keys().all(|k| !k.starts_with('_')));
-            let run = run_tools_with_speculative(s, &calls, &mut speculative, on_event, meter.map(|m| (&searches, m)), !stream_failed);
-            let (mut results, pending_confirmation, terminal_proof) = if early_yield {
-                crate::lyra::tools::EARLY_BASH_YIELD.scope((), run).await
-            } else { run.await };
-            if let Some(m) = meter {
-                if early_yield && results.iter().any(|r| r["details"]["jobId"].is_number()) {
-                    m.background();
-                }
-                m.publish(ui.as_ref().unwrap());
-            }
+            let (mut results, pending_confirmation, terminal_proof) =
+                run_tools_with_speculative(s, &calls, &mut speculative, on_event, !stream_failed).await;
             speculative.abort_all();
-            if marked {
-                if let Some(protocol) = interleave.as_mut() {
-                    // When the last accepted tool settles, stop the old network
-                    // request before building the next request. A scope-changing
-                    // action or steering invalidates queued intents.
-                    let scope_changed = calls.iter().any(|(_,n,_)| tool_barrier(n))
-                        || !s.steer.lock().unwrap().is_empty() || pending_confirmation.is_some()
-                        || results.iter().any(desktop_taken_over);
-                    if scope_changed || protocol.active.as_mut().is_some_and(|a| a.seal_if_idle()) {
-                        if let Some(active)=protocol.active.take(){active.stop().await;}
-                    }
-                }
-            }
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
                 && result["isError"] == false && result["details"]["workingDirectory"].is_string()) {
                 // A user message cannot split the tool results belonging to one assistant call.
@@ -2557,7 +2418,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             if !stream_failed { printed_work.observe_actual_batch(&calls, &results); }
             let takeover = results.iter().any(desktop_taken_over);
             super::builtin_skill::attach(&s.tools, &base_messages, &mut results);
-            let final_commit_reply = if s.ctf_enabled && !searches.pending()
+            let final_commit_reply = if s.ctf_enabled
                 && !takeover
                 && pending_confirmation.is_none()
                 && trip_error.is_none()
@@ -2769,7 +2630,6 @@ fn idle_bash_poll(calls: &[(String, String, Value)], results: &[Value], pending:
 }
 
 struct SpeculativeRun {
-    scoped: bool,
     handle: tokio::task::JoinHandle<(ToolOutcome, u64)>,
     cancel: Arc<AtomicBool>,
 }
@@ -2783,14 +2643,8 @@ struct SpeculativePool {
 impl SpeculativePool {
     // A late delta can change parsed arguments. Never bind a completed
     // prediction to a different call merely because the transport reused an ID.
-    // Host-admitted scoped frame reads are transferred with their exact
-    // immutable ticket, not a provider-native estimate; never downgrade them
-    // to the unrestricted normal reader.
     fn reconcile(&mut self, calls: &[(String, String, Value)]) {
-        let stale: Vec<_> = self.runs.iter().filter_map(|(id, run)| {
-            if run.scoped {
-                return None;
-            }
+        let stale: Vec<_> = self.runs.keys().filter_map(|id| {
             let Some((name, args)) = self.identities.get(id) else {
                 return Some(id.clone());
             };
@@ -3221,7 +3075,7 @@ async fn run_tools(
     on_event: Sink<'_>,
 ) -> Vec<Value> {
     let mut empty = SpeculativePool::default();
-    run_test_scheduler(s, calls, &mut empty, on_event, None).await.0
+    run_test_scheduler(s, calls, &mut empty, on_event).await.0
 }
 
 // Shared leaf execution. This function has no scheduling, interpolation or
@@ -3404,16 +3258,13 @@ async fn call_with_progress(
 // This is intentionally not a second scheduler or a new final predicate.
 // Only an isolated, authorized native terminal contract can use the existing
 // dependency wait instead of yielding.
-fn terminal_session_idle(
-    s: &Session, experiment: Option<(&background::Jobs, &overlap::Meter)>,
-) -> bool {
+fn terminal_session_idle(s: &Session) -> bool {
     // Steering is checked by the *activated* plan, not exclusion here.
     s.ctf_enabled && !s.read_only && s.shell.is_some()
         && !s.cancelled.load(Ordering::SeqCst)
         && crate::lyra::tools::pending_bash(&s.session_id).is_none()
         && !s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
         && !crate::lyra::scene::has_pending_resume(s)
-        && !experiment.is_some_and(|(jobs, _)| jobs.pending())
 }
 
 fn positive_native_terminal_contract(
@@ -3442,9 +3293,9 @@ fn positive_native_terminal_contract(
 
 fn hold_native_terminal_contract(
     s: &Session, calls: &[(String, String, Value)], deps: &[Result<Vec<usize>, String>],
-    speculative: &SpeculativePool, experiment: Option<(&background::Jobs, &overlap::Meter)>,
+    speculative: &SpeculativePool,
 ) -> bool {
-    if !terminal_session_idle(s, experiment) || !speculative.runs.is_empty() { return false; }
+    if !terminal_session_idle(s) || !speculative.runs.is_empty() { return false; }
     let [(_, name, args)] = calls else { return false; };
     deps.first().is_some_and(|d| d.as_ref().is_ok_and(|d| d.is_empty()))
         && positive_native_terminal_contract(s, name, args, false)
@@ -3456,9 +3307,9 @@ fn hold_native_terminal_contract(
 // terminal contract. All other multi-call batches stay on the old path.
 fn closed_read_terminal(
     s: &Session, calls: &[(String, String, Value)], deps: &[Result<Vec<usize>, String>],
-    speculative: &SpeculativePool, experiment: Option<(&background::Jobs, &overlap::Meter)>,
+    speculative: &SpeculativePool,
 ) -> Option<usize> {
-    if !terminal_session_idle(s, experiment) || !s.tools.iter().any(|t| t.name == "read") {
+    if !terminal_session_idle(s) || !s.tools.iter().any(|t| t.name == "read") {
         return None;
     }
     let last = calls.len().checked_sub(1).filter(|&n| n > 0)?;
@@ -3494,9 +3345,9 @@ fn closed_read_terminal(
     }
     // Reuse ONLY the ordinary native read predictions that the existing
     // scheduler has reconciled with these very same calls. Never promote a
-    // scoped frame, foreign call or earlier result through this optimization.
-    if speculative.runs.iter().any(|(id, run)|
-        run.scoped || !speculative.identities.get(id).is_some_and(|(name, args)|
+    // foreign call or earlier result through this optimization.
+    if speculative.runs.keys().any(|id|
+        !speculative.identities.get(id).is_some_and(|(name, args)|
             calls[..last].iter().any(|(cid, n, a)| cid == id && n == name && a == args)))
     { return None; }
     Some(last)
@@ -3532,10 +3383,9 @@ fn closed_read_receipts_ready(
 fn arm_closed_read_terminal(
     s: &Session, candidate: Option<usize>, index: usize, calls: &[(String, String, Value)],
     results: &[Option<Value>], plan: &bash_dependency::Plan,
-    experiment: Option<(&background::Jobs, &overlap::Meter)>,
 ) {
     if candidate == Some(index) && closed_read_receipts_ready(calls, results, index)
-        && terminal_session_idle(s, experiment)
+        && terminal_session_idle(s)
     {
         plan.activate_terminal_contract(index);
     }
@@ -3547,10 +3397,9 @@ async fn run_test_scheduler(
     calls: &[(String, String, Value)],
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
-    experiment: Option<(&background::Jobs,&overlap::Meter)>,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>) {
     let (results, paused, _) =
-        run_tools_with_speculative(s, calls, speculative, on_event, experiment, true).await;
+        run_tools_with_speculative(s, calls, speculative, on_event, true).await;
     (results, paused)
 }
 
@@ -3561,11 +3410,8 @@ async fn run_tools_with_speculative(
     calls: &[(String, String, Value)],
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
-    experiment: Option<(&background::Jobs,&overlap::Meter)>,
     allow_terminal_hold: bool,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>) {
-    let search = experiment.filter(|_| background::Jobs::independent(calls)
-        && s.tools.iter().any(|t|t.name=="polaris"));
     let deps: Vec<_> = calls
         .iter()
         .enumerate()
@@ -3575,12 +3421,12 @@ async fn run_tools_with_speculative(
     // Truncated/failed model output may still contain legacy executable
     // calls, but cannot opt into the new terminal-contract waiting path.
     let closed_terminal = if allow_terminal_hold
-        && hold_native_terminal_contract(s, calls, &deps, speculative, experiment)
+        && hold_native_terminal_contract(s, calls, &deps, speculative)
     {
         bash_plan.hold_terminal_contract();
         None
     } else if allow_terminal_hold {
-        let candidate = closed_read_terminal(s, calls, &deps, speculative, experiment);
+        let candidate = closed_read_terminal(s, calls, &deps, speculative);
         if let Some(index) = candidate { bash_plan.prepare_terminal_contract(index); }
         candidate
     } else { None };
@@ -3590,7 +3436,7 @@ async fn run_tools_with_speculative(
     let mut start = 0;
     while start < calls.len() {
         if is_call_barrier(&calls[start], &s.confirm_policy) {
-            arm_closed_read_terminal(s, closed_terminal, start, calls, &results, &bash_plan, experiment);
+            arm_closed_read_terminal(s, closed_terminal, start, calls, &results, &bash_plan);
             let (id, name, raw_args) = &calls[start];
             on_event(TurnEvent::ToolStart {
                 id: id.clone(),
@@ -3658,9 +3504,7 @@ async fn run_tools_with_speculative(
                 && deps[i].as_ref().is_ok_and(|d| d.is_empty())
                 && is_speculative_readonly_for(&calls[i].1, &calls[i].2, shared.ctf_enabled)
                 && !(start..i).any(|j| tools_conflict_with_headless(&shared.cwd, &calls[j], &calls[i], browser_headless));
-            if can_use_spec || speculative.runs.get(&calls[i].0).is_some_and(|r| r.scoped) {
-                // A confined read is never downgraded to the ordinary path.
-                // The dependency and conflict scheduler still controls delivery.
+            if can_use_spec {
                 batch_speculative[i] = speculative.take(&calls[i].0);
             }
         }
@@ -3679,7 +3523,7 @@ async fn run_tools_with_speculative(
                 if launched[i] || results[i].is_some() {
                     continue;
                 }
-                arm_closed_read_terminal(shared, closed_terminal, i, calls, &results, &bash_plan, experiment);
+                arm_closed_read_terminal(shared, closed_terminal, i, calls, &results, &bash_plan);
                 let immediate_err = if shared.cancelled.load(Ordering::SeqCst) {
                     Some(CANCELLED_TEXT.to_string())
                 } else if let Some(why) = bash_plan.stale(i, &shared.steer) {
@@ -3819,7 +3663,6 @@ async fn run_tools_with_speculative(
                     Vec::new()
                 };
                 let spec_run = batch_speculative[i].take();
-                if let Some((_,m))=experiment.filter(|_|spec_run.is_some()) { m.native(); }
                 let tx = progress_tx.clone();
                 let terminal = origin.as_ref().and_then(bash_dependency::PollOrigin::terminal);
                 running.push(Box::pin(bash_plan.scope(i, &shared.steer, terminal, async move {
@@ -3832,9 +3675,7 @@ async fn run_tools_with_speculative(
                             spec.handle.abort();
                         }
                         text_outcome(CANCELLED_TEXT, true)
-                    } else if let Some((jobs,m)) = search.filter(|_| name=="polaris") {
-                        jobs.search(shared,id,&effective_args,spec_run,m).await
-                    } else if let Some(SpeculativeRun { mut handle, cancel, scoped }) = spec_run {
+                    } else if let Some(SpeculativeRun { mut handle, cancel }) = spec_run {
                         let joined = tokio::select! {
                             res = &mut handle => Some(res),
                             _ = crate::lyra::provider::wait_cancelled(&shared.cancelled) => {
@@ -3845,12 +3686,8 @@ async fn run_tools_with_speculative(
                         };
                         match joined {
                             Some(Ok((outcome, duration_ms))) => {
-                                let outcome=if scoped {crate::lyra::tools::govern(outcome,name,id,shared.archive_dir.as_deref())} else {outcome};
                                 record_tool_metric(name, duration_ms, 0, &outcome, true);
                                 outcome
-                            }
-                            Some(Err(_)) if scoped => {
-                                text_outcome("提前读取已中断，不使用更宽的路径规则重试",true)
                             }
                             Some(Err(_)) => {
                                 call_tool(shared, id, name, &effective_args, Some(&progress), &suffix).await
@@ -4396,7 +4233,6 @@ pub(crate) mod tests {
             stuck_loop_guard: false,
             confirm_policy: ConfirmPolicy::Off,
             ctf_enabled: false,
-            interleaved_tools_enabled: false,
         }
     }
 
@@ -6870,7 +6706,7 @@ pub(crate) mod tests {
         s.steer.lock().unwrap().push_back(user_message("模型回复期间的新要求", &[]));
         let calls = [(LONG_NATIVE_CALL.into(), "bash".into(), terminal_contract_args(terminal_contract_command(true)))];
         let (results, pause, proof) = run_tools_with_terminal_evidence(
-            &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, None, true
+            &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, true
         ).await;
         assert!(pause.is_none() && matches!(proof, Some(None)));
         assert_eq!(results[0]["isError"], true);
@@ -6956,7 +6792,7 @@ pub(crate) mod tests {
         let accepts = |session: &Session, args: Value| {
             let calls = vec![(LONG_NATIVE_CALL.into(), "bash".into(), args)];
             let deps = vec![tool_dependencies(&calls[0].2, 0)];
-            hold_native_terminal_contract(session, &calls, &deps, &SpeculativePool::default(), None)
+            hold_native_terminal_contract(session, &calls, &deps, &SpeculativePool::default())
         };
         assert!(accepts(&s, args.clone()));
         for (key, value) in [
@@ -7010,7 +6846,7 @@ pub(crate) mod tests {
         }
         let mut speculative = SpeculativePool::default();
         let (results, pause, proof) = tokio::time::timeout(Duration::from_secs(30),
-            run_tools_with_terminal_evidence(&mut s, &calls, &mut speculative, &mut |_| {}, None, true)
+            run_tools_with_terminal_evidence(&mut s, &calls, &mut speculative, &mut |_| {}, true)
         ).await.unwrap();
         // Clean up these deliberately incomplete real commands, including the
         // actual older job. The detached case might return before its first
@@ -7281,7 +7117,7 @@ pub(crate) mod tests {
         let calls = closed_guard_calls(terminal_contract_command(false));
         let accepts = |s: &Session, calls: &[(String, String, Value)]| {
             let deps: Vec<_> = calls.iter().enumerate().map(|(i, c)| tool_dependencies(&c.2, i)).collect();
-            closed_read_terminal(s, calls, &deps, &SpeculativePool::default(), None)
+            closed_read_terminal(s, calls, &deps, &SpeculativePool::default())
         };
         assert_eq!(accepts(&s, &calls), Some(2));
         // Dependency ordering is immaterial; coverage must be exact.
@@ -7338,7 +7174,7 @@ pub(crate) mod tests {
         }
         let mut spec = SpeculativePool::default();
         let (receipts, pause, proof) = tokio::time::timeout(Duration::from_secs(30),
-            run_tools_with_terminal_evidence(&mut s, &calls, &mut spec, &mut |_| {}, None, mode != "failed-stream")
+            run_tools_with_terminal_evidence(&mut s, &calls, &mut spec, &mut |_| {}, mode != "failed-stream")
         ).await.unwrap();
         crate::lyra::tools::cancel_bash(&s.session_id);
         assert!(pause.is_none() && proof.is_none(), "{mode} must not activate the new proof slot");
@@ -7389,7 +7225,7 @@ pub(crate) mod tests {
                             }
                         }
                     }
-                }, None, true
+                }, true
             ).await;
             assert!(pause.is_none());
             assert!(!matches!(proof, Some(Some(_))));
@@ -7410,7 +7246,7 @@ pub(crate) mod tests {
         s.tools.retain(|t| t.name != "read");
         let calls = closed_guard_calls(terminal_contract_command(true));
         let (receipts, pause, proof) = run_tools_with_terminal_evidence(
-            &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, None, true
+            &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, true
         ).await;
         assert!(pause.is_none() && proof.is_none());
         assert!(receipts.iter().all(|r| r["isError"] == true));

@@ -582,8 +582,10 @@ pub enum Item {
         memory_prefix_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory_prefix_cache_read: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        interleaved: Option<Value>,
+        /// Opaque historical archive data only. Never set by a new turn or used
+        /// for scheduling, accounting, display, or model requests.
+        #[serde(default, rename = "interleaved", skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_retired_interleaved")]
+        retired_interleaved: Option<Value>,
         /// 按本轮实际请求逐笔累加的估算；缺省表示旧轮次没有逐请求价格。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
@@ -596,6 +598,13 @@ pub enum Item {
         request_accounted: bool,
         stop_reason: String,
     },
+}
+
+// Missing stays None; an explicitly stored legacy value (including null) is
+// preserved as opaque JSON when a full history snapshot is rewritten.
+fn deserialize_retired_interleaved<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where D: serde::Deserializer<'de> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl Item {
@@ -1106,8 +1115,8 @@ impl Thread {
             memory_tokens: g(&["memoryTokens", "memory_tokens"]),
             memory_cache_read: g(&["memoryCacheRead", "memory_cache_read"]),
             memory_prefix_tokens: g(&["memoryPrefixTokens", "memory_prefix_tokens"]),
-            interleaved: usage.and_then(|u| u.get("interleaved")).filter(|v|v.is_object()).cloned(),
             memory_prefix_cache_read: g(&["memoryPrefixCacheRead", "memory_prefix_cache_read"]),
+            retired_interleaved: None,
             cost_usd: usage.and_then(|u| u["costUsd"].as_f64()).filter(|value| value.is_finite() && *value >= 0.0),
             unpriced_tokens: g(&["unpricedTokens"]),
             unknown_requests: g(&["unknownRequests"]),
@@ -2912,6 +2921,66 @@ mod tests {
     }
 
     #[test]
+    fn retired_experiment_history_survives_full_legacy_and_sqlite_saves() {
+        use serde_json::json;
+        for sqlite in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let mut row = Thread::new(root.to_string_lossy().into_owned(), AgentKind::Lyra, None, None, None, false);
+            let id = row.id.clone();
+            row.push_user("previous task".into(), vec![]);
+            let old = row.push_turn(1500, Some(&json!({"inputTokens":20,"outputTokens":3,"totalTokens":23})), "end_turn", true);
+            let old_id = old.id();
+            let null_id = row.push_turn(100, None, "end_turn", false).id();
+            // Seed an actual legacy aggregate with pre-retirement bytes, without
+            // allowing the new constructor to manufacture any experiment stats.
+            let mut legacy = serde_json::to_value(&row).unwrap();
+            let stats = json!({"resumes":1,"hits":2,"predictions":3,"legacyAdditional":{"exact":[true,"opaque",null,527]}});
+            legacy["items"][1]["interleaved"] = stats.clone();
+            legacy["items"][2]["interleaved"] = Value::Null;
+            let expected_old = legacy["items"][1].clone();
+            let expected_null = legacy["items"][2].clone();
+            fs::write(root.join("threads.json"), serde_json::to_vec(&json!({"threads":[legacy]})).unwrap()).unwrap();
+            let mut store = if sqlite {
+                let mut store = ThreadStore::load_runtime(root.to_path_buf()).unwrap();
+                let (at, inventory) = store.take_history_inventory().unwrap();
+                store.promote_history(inventory.run(&at).unwrap());
+                store
+            } else { ThreadStore::load(root.to_path_buf()) };
+            let row = store.get_mut(&id).unwrap();
+            assert_eq!(serde_json::to_value(&row.items[1]).unwrap(), expected_old);
+            assert_eq!(serde_json::to_value(&row.items[2]).unwrap(), expected_null);
+            // Even a supplied stale stats object cannot produce a new archive field.
+            let fresh = row.push_turn(200, Some(&json!({"inputTokens":6,"outputTokens":4,"totalTokens":10,"interleaved":stats})), "end_turn", true);
+            let new_id = fresh.id();
+            let expected_new = serde_json::to_value(&fresh).unwrap();
+            assert!(expected_new.get("interleaved").is_none());
+            row.title = "updated".into();
+            store.save_now(); // real full authoritative snapshot, not only a suffix append
+            drop(store);
+
+            let expected = vec![expected_old, expected_null, expected_new];
+            let from_disk: Vec<Value> = if sqlite {
+                let db = history_db::open(root).unwrap();
+                assert!(history_db::has_record(&db, &id).unwrap());
+                history_db::turns(&db, &id).unwrap().unwrap()
+            } else {
+                let path = root.join("threads").join(ThreadStore::thread_file_name(&id));
+                assert!(crate::thread_storage::is_chunked(&path));
+                let restored = crate::thread_storage::read(&path).unwrap();
+                restored.items.iter().filter(|item| matches!(item, Item::Turn { .. }))
+                    .map(|item| serde_json::to_value(item).unwrap()).collect()
+            };
+            assert_eq!(from_disk, expected, "full persisted history (sqlite={sqlite})");
+            let reopened = if sqlite { ThreadStore::load_runtime(root.to_path_buf()).unwrap() }
+                else { ThreadStore::load(root.to_path_buf()) };
+            let raw = reopened.history_items(&id, &[old_id, null_id, new_id]).unwrap();
+            assert_eq!(raw.iter().map(|item| serde_json::to_value(item).unwrap()).collect::<Vec<_>>(), expected);
+            assert_eq!(reopened.get(&id).unwrap().title, "updated");
+        }
+    }
+
+    #[test]
     fn fork_thread_copies_entire_stage_tree_without_changing_source() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = ThreadStore::load(dir.path().to_path_buf());
@@ -3422,7 +3491,7 @@ mod tests {
                 memory_cache_read: None,
                 memory_prefix_tokens: None,
                 memory_prefix_cache_read: None,
-                interleaved: None,
+                retired_interleaved: None,
                 cost_usd: None,
                 unpriced_tokens: None,
                 unknown_requests: None,

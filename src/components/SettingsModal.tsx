@@ -354,7 +354,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     s?.lyraScheduler === "ctf" ? "ctf" : "default",
   );
   const [effortGovernorEnabled, setEffortGovernorEnabled] = createSignal(s?.effortGovernorEnabled ?? false);
-  const [interleavedToolsEnabled, setInterleavedToolsEnabled] = createSignal(s?.interleavedToolsEnabled ?? false);
   const [checkpointEnabled, setCheckpointEnabled] = createSignal(
     s?.checkpointEnabled ?? false,
   );
@@ -1477,7 +1476,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     autoChangeProjectEnabled: autoChangeProjectEnabled(),
     lyraScheduler: lyraScheduler(),
     effortGovernorEnabled: effortGovernorEnabled(),
-    interleavedToolsEnabled: interleavedToolsEnabled(),
     checkpointEnabled: checkpointEnabled(),
     headlessBrowserEnabled: browserModeEnabled(),
     contextRetrievalMode: contextRetrievalMode(),
@@ -3248,21 +3246,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </label>
                 <span class="field-hint">
                   默认关闭。开启后，连续几轮只调工具、不解释却思考很久时自动降一档思考强度；出错、截断、收尾或收到新指令立刻回到原档。上下文压缩不影响它。保存后对新会话生效。
-                </span>
-              </div>
-              <div class="field">
-                <span class="field-label">交错推理（实验）</span>
-                <label class="backend-switch">
-                  <input
-                    type="checkbox"
-                    aria-label="交错推理（实验）"
-                    checked={interleavedToolsEnabled()}
-                    onChange={(e) => setInterleavedToolsEnabled(e.currentTarget.checked)}
-                  />
-                  <span>启用</span>
-                </label>
-                <span class="field-hint">
-                  默认关闭。保存后从下一轮普通 Lyra 推理会话生效，支持 Chat Completions。可在思考时预读工作区源码，慢速检索和独立命令可转到后台，关键结果到达时自动续推。思考流中的显式工具请求除受限读取和预算查询外均须单次确认。点击输入框旁的「交错」查看本轮统计。
                 </span>
               </div>
               <div class="field">

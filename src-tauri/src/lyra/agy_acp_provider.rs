@@ -668,7 +668,7 @@ mod tests{
             assert_eq!(events.iter().filter(|e|matches!(e,StreamEvent::ToolCallDone{..})).count(),1);
             let call=first.content.iter().find(|p|p["type"]=="toolCall").unwrap();
             assert_eq!(call["name"],"read");assert_eq!(call["arguments"]["path"],"a.txt");
-            let actual=super::super::tools::read_interleaved_workspace(fixture.path(),&call["arguments"],false).await;
+            let actual=super::super::tools::read_bounded_workspace(fixture.path(),&call["arguments"],false).await;
             assert!(!actual.is_error);
             let mut with_receipt=input;with_receipt.push(assistant(&first.content));
             with_receipt.push(json!({"role":"toolResult","toolCallId":call["id"],"toolName":"read","content":actual.content,"isError":actual.is_error}));
@@ -745,7 +745,7 @@ mod tests{
             assert!(blocked.contains("真实工具回执"));
             assert!(login(root.path(),&Value::Object(model.extra_options.clone())).await.is_err());
             let work=tempfile::tempdir().unwrap();std::fs::write(work.path().join("a.txt"),"1729").unwrap();
-            let outcome=super::super::tools::read_interleaved_workspace(work.path(),&call["arguments"],false).await;
+            let outcome=super::super::tools::read_bounded_workspace(work.path(),&call["arguments"],false).await;
             input.push(json!({"role":"toolResult","toolCallId":call["id"],"toolName":"read","content":outcome.content,"isError":outcome.is_error}));
             let last=stream_with_root(root.path(),&model,None,"sys",&input,&tools,Some(&id),&cancel,&mut |_|{}).await.unwrap();
             assert_eq!(last.content[0]["text"],"native-receipt:1729");

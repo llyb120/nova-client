@@ -1,4 +1,4 @@
-//! Shared native tool prefetch. Both stream paths enforce the same permissions,
+//! Formal native tool prefetch, enforcing the same permissions,
 //! ordering constraints, dependency rules and cancellation semantics.
 use super::*;
 
@@ -6,8 +6,7 @@ pub(super) fn starter(
     s: &Session,
     spec_http: reqwest::Client,
     enabled: bool,
-    meter: Option<overlap::Meter>,
-) -> impl FnMut(String, String, Value, &mut SpeculativePool, &mut predict::Paths) + Send + 'static {
+) -> impl FnMut(String, String, Value, &mut SpeculativePool) + Send + 'static {
     // Only copy the declared required-field names (not the full tool
     // definitions, and never modify the wire/cache prefix).
     let allowed_tools: HashMap<&'static str, Vec<String>> = s.tools.iter().map(|t| (
@@ -35,8 +34,7 @@ pub(super) fn starter(
     move |id: String,
           name: String,
           arguments: Value,
-          speculative: &mut SpeculativePool,
-          paths: &mut predict::Paths| {
+          speculative: &mut SpeculativePool| {
         if !speculative_open || id.is_empty() || spec_parent_cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -89,14 +87,7 @@ pub(super) fn starter(
                 return;
             }
         }
-        let predicted = if name == "read" {
-            paths.take(&arguments)
-        } else {
-            None
-        };
-        // Metering is optional; binding work to its exact call is not.
         speculative.identities.insert(id.clone(), (name.clone(), arguments.clone()));
-        let tracker = meter.clone();
         let call_cancel = Arc::new(AtomicBool::new(false));
         let run_cancel = call_cancel.clone();
         let cwd = spec_cwd.clone();
@@ -108,7 +99,6 @@ pub(super) fn starter(
         let id_clone = id.clone();
         let work = async move {
             let started = std::time::Instant::now();
-            let _work = tracker.as_ref().map(|m| m.work());
             let mut clean_args = arguments;
             if let Some(obj) = clean_args.as_object_mut() {
                 obj.remove("_after");
@@ -118,22 +108,6 @@ pub(super) fn starter(
                     obj.remove("_final_if");
                 }
                 obj.remove("_hostApprovedConfirmed");
-            }
-            if let Some(task) = predicted {
-                if let Some(outcome) = predict::reuse(task, &cwd, &clean_args, spec_ctf).await {
-                    if let Some(m) = tracker.as_ref() {
-                        m.hit();
-                    }
-                    return (
-                        crate::lyra::tools::govern(
-                            outcome,
-                            &name,
-                            &id_clone,
-                            archive_dir.as_deref(),
-                        ),
-                        started.elapsed().as_millis() as u64,
-                    );
-                }
             }
             let outcome = if spec_ctf && name == "polaris" {
                 let raw = match crate::lyra::polaris_agent::run(
@@ -171,17 +145,12 @@ pub(super) fn starter(
             };
             (outcome, started.elapsed().as_millis() as u64)
         };
-        let handle = if meter.is_some() {
-            overlap::spawn_metered(work)
-        } else {
-            tokio::spawn(work)
-        };
+        let handle = tokio::spawn(work);
         speculative.runs.insert(
             id,
             SpeculativeRun {
                 handle,
                 cancel: call_cancel,
-                scoped: false,
             },
         );
     }

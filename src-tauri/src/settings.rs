@@ -315,9 +315,6 @@ pub struct Settings {
     /// 出错/截断/收尾立即回原档。默认关闭。
     #[serde(default)]
     pub effort_governor_enabled: bool,
-    /// 实验性交错推理；只在支持协议的普通 Lyra 会话中识别结构化请求，不改变工具授权。
-    #[serde(default)]
-    pub interleaved_tools_enabled: bool,
     /// 未显式设置或配置值已废弃时使用原生调度。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyra_scheduler: Option<LyraScheduler>,
@@ -456,7 +453,6 @@ impl Default for Settings {
             powershell_utf8_enabled: true,
             auto_change_project_enabled: true,
             effort_governor_enabled: false,
-            interleaved_tools_enabled: false,
             lyra_scheduler: None,
             checkpoint_enabled: false,
             default_mode: String::new(),
@@ -796,22 +792,25 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_tools_requires_opt_in_and_round_trips() {
+    fn retired_interleaved_setting_is_ignored_and_dropped_on_save() {
+        use super::LyraScheduler;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let file = root.join("settings.json");
-        assert!(!Settings::default().interleaved_tools_enabled);
-        for config in [r#"{}"#, r#"{"effortGovernorEnabled":true}"#, r#"{"interleavedToolsEnabled":false}"#] {
+        for config in [
+            r#"{"interleavedToolsEnabled":true,"effortGovernorEnabled":true,"lyraScheduler":"ctf"}"#,
+            r#"{"interleavedToolsEnabled":false,"effortGovernorEnabled":true,"lyraScheduler":"ctf"}"#,
+        ] {
             fs::write(&file, config).unwrap();
-            assert!(!Settings::load(&root).interleaved_tools_enabled);
+            let settings = Settings::load(&root);
+            assert!(settings.effort_governor_enabled);
+            assert_eq!(settings.lyra_scheduler, Some(LyraScheduler::Ctf));
+            settings.save(&root);
+            let encoded: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            assert!(encoded.get("interleavedToolsEnabled").is_none());
+            assert_eq!(encoded["lyraScheduler"], "ctf");
+            assert_eq!(encoded["effortGovernorEnabled"], true);
         }
-        fs::write(&file, r#"{"interleavedToolsEnabled":true}"#).unwrap();
-        let settings = Settings::load(&root);
-        assert!(settings.interleaved_tools_enabled);
-        settings.save(&root);
-        let encoded: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
-        assert_eq!(encoded["interleavedToolsEnabled"], true);
-        assert!(Settings::load(&root).interleaved_tools_enabled);
     }
 
     #[test]
