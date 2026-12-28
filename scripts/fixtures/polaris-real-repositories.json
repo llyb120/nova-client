@@ -1,0 +1,467 @@
+[
+  {
+    "id": "nova_real_named_account",
+    "repo": "nova",
+    "kind": "offered",
+    "task": "查阅 src-tauri/src/lyra/agy_acp_provider/account.rs 中 `parse`、`as_str`、`from_options`、`directory`、`gemini_dir`、`home`、`revision`、`rotate_revision` 的完整定义",
+    "explicit": [
+      "src-tauri/src/lyra/agy_acp_provider/account.rs"
+    ],
+    "gold": [
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "parse",
+        "start": 13,
+        "end": 18,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(crate) fn parse(id: &str) -> Result<Self, String> {\n        if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {\n            return Err(\"AGY ACP 账号标识无效\".into());\n        }\n        Ok(Self(id.into()))\n    }",
+        "source_sha256": "3d1b6df7951aec15625ee87c6ede0226ea4a8cabd717316b314d303ff87f3f61"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "as_str",
+        "start": 19,
+        "end": 19,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(crate) fn as_str(&self) -> &str { &self.0 }",
+        "source_sha256": "eb720fb08d8a2a7dbe6dbe5fd69510ec9ad214d90a644ac2daa3ba851436a2ac"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "from_options",
+        "start": 37,
+        "end": 71,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn from_options(root: &Path, options: &serde_json::Map<String, Value>) -> Result<Self, String> {\n        let id = AccountId::parse(options.get(\"agyAccount\").and_then(Value::as_str).unwrap_or(\"default\"))?;\n        let binary = options.get(\"agyBinary\").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).unwrap_or(\"agy\").to_owned();\n        // A local, explicitly configured executable only. Never a shell command or remote URL.\n        if binary.contains('\\0') || binary.contains('\\r') || binary.contains('\\n') || binary.contains(\"://\") {\n            return Err(\"AGY ACP CLI 路径无效\".into());\n        }\n        let proxy = options.get(\"agyProxy\").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);\n        if let Some(p) = &proxy {\n            let u = reqwest::Url::parse(p).map_err(|_| \"AGY ACP 代理地址无效\")?;\n            if !matches!(u.scheme(), \"http\" | \"https\" | \"socks5\" | \"socks5h\" | \"socks4\")\n                || u.host_str().is_none() || u.fragment().is_some() || u.query().is_some()\n                || !matches!(u.path(), \"\" | \"/\") {\n                return Err(\"AGY ACP 代理须为 HTTP(S) 或 SOCKS 地址\".into());\n            }\n        }\n        let cfg=Self { root: root.to_owned(), id, binary, proxy };\n        // Existing provider directories must never be followed through links,\n        // including the implicit default account. Missing default is allowed.\n        for part in [cfg.root.join(\"agy-provider\"),cfg.root.join(\"agy-provider/accounts\"),cfg.directory()]{\n            match std::fs::symlink_metadata(&part){\n                Ok(m) if m.is_dir()&&!Self::is_link(&m)=>{},\n                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>break,\n                _=>return Err(\"AGY ACP 独立账号目录不安全\".into())\n            }\n        }\n        if cfg.id.as_str()!=\"default\" {\n            let directory=cfg.directory();\n            if !directory_chain_is_owned(&cfg) || !std::fs::symlink_metadata(directory.join(\"account.json\"))\n                .is_ok_and(|m|m.is_file()&&!Self::is_link(&m)&&m.len()<8192) {\n                return Err(\"请选择已创建的 AGY ACP 独立账号\".into());\n            }\n        }\n        Ok(cfg)\n    }",
+        "source_sha256": "75d63ee51dd32083f39fe776731d91b45e8201adef7872cb6a8008612d906e71"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "directory",
+        "start": 72,
+        "end": 72,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn directory(&self) -> PathBuf { self.root.join(\"agy-provider\").join(\"accounts\").join(self.id.as_str()) }",
+        "source_sha256": "a239bf04ad459cd5cb89f04c2ee032fbf3ac591bf122422d5f7bd1b5ba7c80b7"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "gemini_dir",
+        "start": 73,
+        "end": 73,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn gemini_dir(&self) -> PathBuf { self.directory().join(\"gemini\") }",
+        "source_sha256": "579fe5dc219c9b3d71766ca93b271ea278c0a88f5ca3d23dde85662a76fa00e4"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "home",
+        "start": 74,
+        "end": 74,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn home(&self) -> PathBuf { self.directory().join(\"home\") }",
+        "source_sha256": "aec1cde0a1ce8776f69817bfda4c5c802215d709cd668f49491fd420ae343ed6"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "revision",
+        "start": 77,
+        "end": 81,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn revision(&self)->String {\n        let p=self.directory().join(\"catalog-revision\");\n        std::fs::symlink_metadata(&p).ok().filter(|m|m.is_file()&&!Self::is_link(m)&&m.len()<=128)\n            .and_then(|_|std::fs::read_to_string(p).ok()).filter(|v|v.len()<=64 && v.bytes().all(|x|x.is_ascii_alphanumeric()||x==b'-')).unwrap_or_else(||\"unconfirmed\".into())\n    }",
+        "source_sha256": "0d631e8abe46131f0a42a8612e8892f219133c12932416167eabf330e1905704"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "rotate_revision",
+        "start": 82,
+        "end": 84,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn rotate_revision(&self)->Result<(),String>{\n        Self::write_owned(&self.directory().join(\"catalog-revision\"),Uuid::new_v4().simple().to_string().as_bytes())\n    }",
+        "source_sha256": "96be1903cbaa79d8ac01cbe7692f9d59a32d27151210381a8408e3aaca786c9b"
+      }
+    ],
+    "commit": "ef08c299f66acc961a2cadba69b499aa2e513477",
+    "tree": "6ccb3a40e5412119a15a8686d8e65d4da9aa658e"
+  },
+  {
+    "id": "nova_real_catalog_account",
+    "repo": "nova",
+    "kind": "fixed",
+    "task": "核对 AGY账户目录、连接选项和catalog身份的真实实现：`catalog_identity`、`from_options`、`revision`、`agy_provider_options`",
+    "explicit": [
+      "src-tauri/src/lyra/agy_acp_provider.rs",
+      "src-tauri/src/lyra/agy_acp_provider/account.rs",
+      "src-tauri/src/lyra/config.rs"
+    ],
+    "selection": [
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider.rs",
+        "symbols": [
+          "catalog_identity"
+        ]
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "start": 37,
+        "end": 37
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbols": [
+          "revision"
+        ]
+      },
+      {
+        "file": "src-tauri/src/lyra/config.rs",
+        "symbols": [
+          "agy_provider_options"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider.rs",
+        "symbol": "catalog_identity",
+        "start": 29,
+        "end": 32,
+        "blob": "b1813ca4636e6c8b1bc563e666c9f778daccaaff",
+        "source": "pub(crate) fn catalog_identity(root:&Path,options:&Value)->Option<String>{\n    let empty=Map::new();let c=AccountConfig::from_options(root,options.as_object().unwrap_or(&empty)).ok()?;\n    Some(digest(&json!([c.root,c.id.as_str(),c.binary,c.proxy,c.revision()])))\n}",
+        "source_sha256": "5f7a90e4c1af9d4daf56137408d4ff0103bb9ff06801079cf59a4c3bb4ac2e09"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider.rs",
+        "symbol": "digest",
+        "start": 119,
+        "end": 119,
+        "blob": "b1813ca4636e6c8b1bc563e666c9f778daccaaff",
+        "source": "fn digest(v:&Value)->String { format!(\"{:x}\",Sha256::digest(serde_json::to_vec(v).unwrap_or_default())) }",
+        "source_sha256": "81078262f5329f1b63943c4bd95abc0bb8bbc534f1108c35e0335fa69384ba9a"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "from_options",
+        "start": 37,
+        "end": 71,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn from_options(root: &Path, options: &serde_json::Map<String, Value>) -> Result<Self, String> {\n        let id = AccountId::parse(options.get(\"agyAccount\").and_then(Value::as_str).unwrap_or(\"default\"))?;\n        let binary = options.get(\"agyBinary\").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).unwrap_or(\"agy\").to_owned();\n        // A local, explicitly configured executable only. Never a shell command or remote URL.\n        if binary.contains('\\0') || binary.contains('\\r') || binary.contains('\\n') || binary.contains(\"://\") {\n            return Err(\"AGY ACP CLI 路径无效\".into());\n        }\n        let proxy = options.get(\"agyProxy\").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);\n        if let Some(p) = &proxy {\n            let u = reqwest::Url::parse(p).map_err(|_| \"AGY ACP 代理地址无效\")?;\n            if !matches!(u.scheme(), \"http\" | \"https\" | \"socks5\" | \"socks5h\" | \"socks4\")\n                || u.host_str().is_none() || u.fragment().is_some() || u.query().is_some()\n                || !matches!(u.path(), \"\" | \"/\") {\n                return Err(\"AGY ACP 代理须为 HTTP(S) 或 SOCKS 地址\".into());\n            }\n        }\n        let cfg=Self { root: root.to_owned(), id, binary, proxy };\n        // Existing provider directories must never be followed through links,\n        // including the implicit default account. Missing default is allowed.\n        for part in [cfg.root.join(\"agy-provider\"),cfg.root.join(\"agy-provider/accounts\"),cfg.directory()]{\n            match std::fs::symlink_metadata(&part){\n                Ok(m) if m.is_dir()&&!Self::is_link(&m)=>{},\n                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>break,\n                _=>return Err(\"AGY ACP 独立账号目录不安全\".into())\n            }\n        }\n        if cfg.id.as_str()!=\"default\" {\n            let directory=cfg.directory();\n            if !directory_chain_is_owned(&cfg) || !std::fs::symlink_metadata(directory.join(\"account.json\"))\n                .is_ok_and(|m|m.is_file()&&!Self::is_link(&m)&&m.len()<8192) {\n                return Err(\"请选择已创建的 AGY ACP 独立账号\".into());\n            }\n        }\n        Ok(cfg)\n    }",
+        "source_sha256": "75d63ee51dd32083f39fe776731d91b45e8201adef7872cb6a8008612d906e71"
+      },
+      {
+        "file": "src-tauri/src/lyra/agy_acp_provider/account.rs",
+        "symbol": "revision",
+        "start": 77,
+        "end": 81,
+        "blob": "99fba4457c1d078ded74d328ce113b906bb953cf",
+        "source": "    pub(super) fn revision(&self)->String {\n        let p=self.directory().join(\"catalog-revision\");\n        std::fs::symlink_metadata(&p).ok().filter(|m|m.is_file()&&!Self::is_link(m)&&m.len()<=128)\n            .and_then(|_|std::fs::read_to_string(p).ok()).filter(|v|v.len()<=64 && v.bytes().all(|x|x.is_ascii_alphanumeric()||x==b'-')).unwrap_or_else(||\"unconfirmed\".into())\n    }",
+        "source_sha256": "0d631e8abe46131f0a42a8612e8892f219133c12932416167eabf330e1905704"
+      },
+      {
+        "file": "src-tauri/src/lyra/config.rs",
+        "symbol": "agy_provider_options",
+        "start": 684,
+        "end": 706,
+        "blob": "14e8d610ebb0ed4d9cfa4106205867d204ef28ff",
+        "source": "pub(crate) fn agy_provider_options(provider: &Value) -> Result<Value, String> {\n    if !is_agy_provider(provider)\n        || [\"preset\", \"api\"].iter().any(|key| provider.get(*key)\n            .is_some_and(|v| !matches!(v.as_str(), Some(\"\" | \"agy-acp\")))) {\n        return Err(\"AGY ACP Provider 的接入类型和协议必须一致\".into());\n    }\n    let options = provider.get(\"options\");\n    if options.is_some_and(|v| !v.is_object()) { return Err(\"AGY ACP 连接选项必须为对象\".into()); }\n    let mut native = Map::new();\n    for key in [\"agyAccount\", \"agyProxy\", \"agyBinary\"] {\n        if let Some(value) = options.and_then(|opts| opts.get(key)) {\n            let value = value.as_str().ok_or(\"AGY ACP 连接选项必须为字符串\")?.trim();\n            if key == \"agyAccount\" {\n                if value.is_empty() || value.len() > 64 || !value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {\n                    return Err(\"AGY ACP 账号标识无效\".into());\n                }\n            }\n            if !value.is_empty() { native.insert(key.into(), json!(value)); }\n        }\n    }\n    native.entry(\"agyAccount\").or_insert_with(|| json!(\"default\"));\n    Ok(Value::Object(native))\n}",
+        "source_sha256": "9103382d4eb895622f6629a76a52dc4d143ce11bef9b7bdda69ed5440d9f71b6"
+      },
+      {
+        "file": "src-tauri/src/lyra/config.rs",
+        "symbol": "is_agy_provider",
+        "start": 678,
+        "end": 680,
+        "blob": "14e8d610ebb0ed4d9cfa4106205867d204ef28ff",
+        "source": "pub(crate) fn is_agy_provider(provider: &Value) -> bool {\n    provider[\"preset\"] == \"agy-acp\" || provider[\"api\"] == \"agy-acp\"\n}",
+        "source_sha256": "e5b7de76cef67b3b312d5eff106188e7df0390b53ef456596dd096e1c0ce2f2a"
+      }
+    ],
+    "commit": "ef08c299f66acc961a2cadba69b499aa2e513477",
+    "tree": "6ccb3a40e5412119a15a8686d8e65d4da9aa658e"
+  },
+  {
+    "id": "nova_real_polaris_paths",
+    "repo": "nova",
+    "kind": "offered",
+    "task": "梳理 Polaris 路径、关键词与分段检索：`parse_file_range_shorthand`、`extract_files`、`extract_keywords`、`normalize_input_path`、`add_range_seeds`、`compact_file_priority`，仅 src-tauri/src/lyra/polaris_agent.rs 和 src-tauri/src/nova_tools_native/context/explore.rs",
+    "explicit": [
+      "src-tauri/src/lyra/polaris_agent.rs",
+      "src-tauri/src/nova_tools_native/context/explore.rs"
+    ],
+    "gold": [
+      {
+        "file": "src-tauri/src/lyra/polaris_agent.rs",
+        "symbol": "parse_file_range_shorthand",
+        "start": 252,
+        "end": 269,
+        "blob": "c1d55060eba8812eb7a6df89cee9f0c3389ad446",
+        "source": "fn parse_file_range_shorthand(s: &str) -> (String, Option<usize>, Option<usize>) {\n    let trimmed = s.trim();\n    if let Some((path, rest)) = trimmed.rsplit_once(':') {\n        let r = rest.trim().trim_start_matches(['L', 'l']);\n        if let Some((a, b)) = r.split_once('-') {\n            if let (Ok(st), Ok(en)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {\n                if !path.is_empty() && st > 0 && en >= st {\n                    return (path.trim().to_string(), Some(st), Some(en));\n                }\n            }\n        } else if let Ok(ln) = r.parse::<usize>() {\n            if !path.is_empty() && ln > 0 {\n                return (path.trim().to_string(), Some(ln), Some(ln));\n            }\n        }\n    }\n    (trimmed.to_string(), None, None)\n}",
+        "source_sha256": "62b3efd30e5937078060fb48a9b462acdf8f02d47090bbfd1ce76784688ea484"
+      },
+      {
+        "file": "src-tauri/src/lyra/polaris_agent.rs",
+        "symbol": "extract_files",
+        "start": 509,
+        "end": 522,
+        "blob": "c1d55060eba8812eb7a6df89cee9f0c3389ad446",
+        "source": "fn extract_files(args: &Value) -> Result<Vec<String>, String> {\n    match args.get(\"files\") {\n        None | Some(Value::Null) => Ok(Vec::new()),\n        Some(Value::Array(arr)) => arr\n            .iter()\n            .map(|v| {\n                v.as_str()\n                    .map(str::to_string)\n                    .ok_or_else(|| \"polaris.files 必须是路径数组\".to_string())\n            })\n            .collect(),\n        _ => Err(\"polaris.files 必须是路径数组\".into()),\n    }\n}",
+        "source_sha256": "0b15321295beb54f1abc7ff372679141414bbef23d5b899bd347e2328c86acaf"
+      },
+      {
+        "file": "src-tauri/src/lyra/polaris_agent.rs",
+        "symbol": "extract_keywords",
+        "start": 496,
+        "end": 507,
+        "blob": "c1d55060eba8812eb7a6df89cee9f0c3389ad446",
+        "source": "fn extract_keywords(args: &Value) -> Vec<String> {\n    match args.get(\"keywords\") {\n        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],\n        Some(Value::Array(arr)) => arr\n            .iter()\n            .filter_map(Value::as_str)\n            .map(|s| s.trim().to_string())\n            .filter(|s| !s.is_empty())\n            .collect(),\n        _ => Vec::new(),\n    }\n}",
+        "source_sha256": "613d9edba1a0bc8378dd70d9e36621e20c1f91ae7587b312f7eaf8d107f27ee1"
+      },
+      {
+        "file": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "symbol": "normalize_input_path",
+        "start": 658,
+        "end": 683,
+        "blob": "0d539d94ec45114b0f958de989490524e8b7dddd",
+        "source": "    pub(crate) fn normalize_input_path(&self, raw: &str) -> Result<String, String> {\n        let trimmed = raw\n            .trim()\n            .trim_matches('`')\n            .trim_matches('\"')\n            .trim_matches('\\'');\n        if trimmed.is_empty() {\n            return Err(\"空路径\".into());\n        }\n        let p = Path::new(trimmed);\n        if p.is_absolute() {\n            let canon = dunce::canonicalize(p).map_err(|e| format!(\"无法访问 {trimmed}：{e}\"))?;\n            let rel = canon\n                .strip_prefix(&self.root)\n                .map_err(|_| format!(\"路径越出检索目录：{trimmed}\"))?;\n            return Ok(normalize_rel(&rel.to_string_lossy()));\n        }\n        let rel = normalize_rel(trimmed);\n        if Path::new(&rel)\n            .components()\n            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))\n        {\n            return Err(format!(\"路径越出检索目录：{trimmed}\"));\n        }\n        Ok(rel)\n    }",
+        "source_sha256": "351a95763d00af2722f465c522bd2403fe3afeff13aeb147b7c9ad1ed6772a43"
+      },
+      {
+        "file": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "symbol": "add_range_seeds",
+        "start": 3338,
+        "end": 3355,
+        "blob": "0d539d94ec45114b0f958de989490524e8b7dddd",
+        "source": "fn add_range_seeds(order: &[String], ranges: &HashMap<String, Vec<(usize, usize)>>,\n    entries: &HashMap<String, Arc<FileEntry>>, seeds: &mut Vec<(String, Symbol)>) {\n    for file in order {\n        let (Some(entry), Some(rs)) = (entries.get(file), ranges.get(file)) else { continue };\n        for (s, e) in merge_ranges(rs.clone()) {\n            if seeds.len() >= 16 { return; }\n            if seeds.iter().any(|(f, sym)| f == file && sym.ln <= e && sym.end >= s) { continue; }\n            if let Some(sym) = entry.syms.iter()\n                .filter(|sym| sym.ln <= e && sym.end >= s && matches!(sym.kind.as_str(), \"fn\" | \"method\" | \"const\"))\n                .max_by_key(|sym| sym.end.min(e) - sym.ln.max(s)) {\n                let mut seed = sym.clone();\n                seed.ln = seed.ln.max(s);\n                seed.end = seed.end.min(e);\n                seeds.push((file.clone(), seed));\n            }\n        }\n    }\n}",
+        "source_sha256": "51610f57b89ed3326f8796075ed9a41787fcf2ed7c7e44ba7748736dc31a158e"
+      },
+      {
+        "file": "src-tauri/src/nova_tools_native/context/explore.rs",
+        "symbol": "compact_file_priority",
+        "start": 3486,
+        "end": 3505,
+        "blob": "0d539d94ec45114b0f958de989490524e8b7dddd",
+        "source": "fn compact_file_priority(rel: &str, explicit: &[String]) -> u8 {\n    if explicit.iter().any(|e| e == rel) {\n        return 0;\n    }\n    if is_test_or_fixture_path(rel) {\n        return 4;\n    }\n    if rel.ends_with(\".md\") || rel.starts_with(\"docs/\") || rel.contains(\"/docs/\") {\n        return 2;\n    }\n    if rel.starts_with(\"scripts/\")\n        || rel.ends_with(\".json\")\n        || rel.ends_with(\".toml\")\n        || rel.ends_with(\".yaml\")\n        || rel.ends_with(\".yml\")\n    {\n        return 3;\n    }\n    1\n}",
+        "source_sha256": "a0ebbd8e10f150d75e5a286c20944e9de6b1dc5acc3400b6356dec728e51d74a"
+      }
+    ],
+    "commit": "ef08c299f66acc961a2cadba69b499aa2e513477",
+    "tree": "6ccb3a40e5412119a15a8686d8e65d4da9aa658e"
+  },
+  {
+    "id": "vega_real_named_user_config",
+    "repo": "vega",
+    "kind": "offered",
+    "task": "检查 shared/user-config.ts 中 `isAnthropicModel`、`resolveEffectiveProtocol`、`isSchedulerSceneKey`、`isUserScopedSelection`、`isAdminScopedSelection`、`stripUserPrefix`、`toUserScopedSelection`、`isPersonalBlockedPreset`、`isPersonalAllowedProtocol` 的完整实现",
+    "explicit": [
+      "shared/user-config.ts"
+    ],
+    "gold": [
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "isAnthropicModel",
+        "start": 42,
+        "end": 47,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function isAnthropicModel(modelId?: string | null, modelName?: string | null): boolean {\n  const id = String(modelId || \"\").trim();\n  if (id && ANTHROPIC_MODEL_ID_RE.test(id)) return true;\n  const name = String(modelName || \"\").trim();\n  return !!name && ANTHROPIC_MODEL_NAME_RE.test(name);\n}",
+        "source_sha256": "ba23d9c445a3d569d4a74ec8bd7f0ba7274d83b80d1d446fbd416d1bbb44cbe3"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "resolveEffectiveProtocol",
+        "start": 55,
+        "end": 67,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function resolveEffectiveProtocol(\n  rawApi?: string | null,\n  modelId?: string | null,\n  modelName?: string | null,\n): string {\n  if (rawApi === \"auto\") {\n    return isAnthropicModel(modelId, modelName) ? \"anthropic-messages\" : \"openai-completions\";\n  }\n  if (rawApi === \"manual\") {\n    return \"openai-completions\";\n  }\n  return rawApi || \"openai-completions\";\n}",
+        "source_sha256": "70c819ae8a9f97d8308cb0f348a27f1d4a75cd6c419f0b924d6486e0ec5316ef"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "isSchedulerSceneKey",
+        "start": 79,
+        "end": 81,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function isSchedulerSceneKey(key: string): key is SchedulerSceneKey {\n  return SCHEDULER_SCENE_KEY_SET.has(key);\n}",
+        "source_sha256": "81caec251404b3114f193bd65d0a9d005baa4848e0baa0701b34cbfb6943d213"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "isUserScopedSelection",
+        "start": 113,
+        "end": 115,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function isUserScopedSelection(sel?: string | null): boolean {\n  return typeof sel === \"string\" && sel.startsWith(USER_MODEL_PREFIX);\n}",
+        "source_sha256": "38f5888b68112957d578d2e7505d40f8d05075175b4f853e32a162b8c1dbb087"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "isAdminScopedSelection",
+        "start": 117,
+        "end": 126,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function isAdminScopedSelection(sel?: string | null): boolean {\n  return (\n    typeof sel === \"string\" &&\n    sel.length > 0 &&\n    !sel.startsWith(USER_MODEL_PREFIX) &&\n    !sel.startsWith(\"cli/\") &&\n    sel !== OPAQUE_ADMIN_MODEL_LABEL &&\n    sel !== OPAQUE_OTHER_USER_MODEL_LABEL\n  );\n}",
+        "source_sha256": "9f2df181cb34a0416859508961e6843ab15c7faf10de9b96825dde416fb40323"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "stripUserPrefix",
+        "start": 128,
+        "end": 130,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function stripUserPrefix(sel: string): string {\n  return sel.startsWith(USER_MODEL_PREFIX) ? sel.slice(USER_MODEL_PREFIX.length) : sel;\n}",
+        "source_sha256": "17d37cadafde0e0be454fc3403b9f4492b7e300773f81fd5f9c16acf47a557e0"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "toUserScopedSelection",
+        "start": 132,
+        "end": 139,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function toUserScopedSelection(\n  providerId: string,\n  modelId: string,\n  variant?: string,\n): string {\n  const cleanProvider = stripUserPrefix(providerId);\n  return `${USER_MODEL_PREFIX}${cleanProvider}/${modelId}${variant ? `/variant/${variant}` : \"\"}`;\n}",
+        "source_sha256": "2f4132f249b0319f0573b357a4f3d63e7fc1dbb5e17b0ac4172af57b60869bd7"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "isPersonalBlockedPreset",
+        "start": 141,
+        "end": 143,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function isPersonalBlockedPreset(preset?: string | null): boolean {\n  return typeof preset === \"string\" && BLOCKED_PRESET_SET.has(preset);\n}",
+        "source_sha256": "4c0c7371b37b67c9a487e578870b3f4b3525a2a1bc7d243b77c9d900a7bf4c9f"
+      },
+      {
+        "file": "shared/user-config.ts",
+        "symbol": "isPersonalAllowedProtocol",
+        "start": 145,
+        "end": 147,
+        "blob": "7d1042c5da61ab2cc1349e4a139c69af19c45585",
+        "source": "export function isPersonalAllowedProtocol(api?: string | null): boolean {\n  return typeof api === \"string\" && ALLOWED_PROTOCOL_SET.has(api);\n}",
+        "source_sha256": "29e0179417a22217bbfc1a5a92753ff1a46508bdcb70897d526d70eefb950904"
+      }
+    ],
+    "commit": "561fa6fd72ab8571d8ccaa17952ee46d8bd1e357",
+    "tree": "69fd67365ae9fdde41126c8ab85a5a77a84fc867"
+  },
+  {
+    "id": "vega_real_provider_usage",
+    "repo": "vega",
+    "kind": "fixed",
+    "task": "核查 `normalizeUsage` 到 `usageCounts`、`tokens` 的真实跨文件用量统计，不猜测请求值",
+    "explicit": [
+      "server/core/provider.ts",
+      "server/core/request-usage.ts"
+    ],
+    "selection": [
+      {
+        "file": "server/core/provider.ts",
+        "symbols": [
+          "normalizeUsage"
+        ]
+      },
+      {
+        "file": "server/core/request-usage.ts",
+        "start": 100,
+        "end": 101
+      },
+      {
+        "file": "server/core/request-usage.ts",
+        "start": 114,
+        "end": 114
+      }
+    ],
+    "gold": [
+      {
+        "file": "server/core/provider.ts",
+        "symbol": "normalizeUsage",
+        "start": 23,
+        "end": 26,
+        "blob": "10bc437365c565420c045e568ba5394dab60d9cb",
+        "source": "export function normalizeUsage(api: string, u: Obj) {\n  const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, total } = usageCounts(api, u);\n  return { input, output, cacheRead, cacheWrite, totalTokens: total ?? input + output + cacheRead + cacheWrite };\n}",
+        "source_sha256": "98dc18e2fcdecaeb98f24e6063b2f90208c68ad0a3e7baf9c22001c81ca73073"
+      },
+      {
+        "file": "server/core/request-usage.ts",
+        "symbol": "usageCounts",
+        "start": 100,
+        "end": 116,
+        "blob": "19e211e77833a37f84ec58f4f78b02f94a6ea851",
+        "source": "export function usageCounts(api: string, raw: Obj): UsageCounts {\n  const gross = tokens(raw.input, raw.input_tokens, raw.prompt_tokens), output = tokens(raw.output, raw.output_tokens, raw.completion_tokens);\n  const a = raw.input_tokens_details, b = raw.prompt_tokens_details;\n  const cacheRead = tokens(raw.cacheRead, raw.cache_read_input_tokens, a?.cached_tokens, b?.cached_tokens,\n    raw.prompt_cache_hit_tokens, raw.cached_tokens, raw.cache_read_tokens, raw.cached_content_token_count, raw.cachedContentTokenCount) ?? 0;\n  const cacheWrite = tokens(raw.cacheWrite, raw.cache_creation_input_tokens, a?.cache_write_tokens, b?.cache_write_tokens,\n    a?.cache_creation_input_tokens, b?.cache_creation_input_tokens, raw.cache_creation_tokens) ?? 0;\n  const hit = cacheRead + cacheWrite, total = tokens(raw.total_tokens, raw.totalTokens);\n  const anthropicFields = tokens(raw.cache_read_input_tokens, raw.cache_creation_input_tokens, a?.cache_creation_input_tokens, b?.cache_creation_input_tokens) !== undefined;\n  const additive = api === \"anthropic-messages\" || raw.input !== undefined || (gross !== undefined &&\n    ((output !== undefined && hit > 0 && gross + hit + output === total) || (gross < hit && anthropicFields)));\n  const input = gross === undefined || additive ? gross : hit <= gross ? gross - hit : undefined;\n  return { input, output, cacheRead, cacheWrite,\n    total: total ?? (input !== undefined && output !== undefined ? tokens(input + hit + output) : undefined),\n    reasoningTokens: tokens(raw.output_tokens_details?.reasoning_tokens, raw.completion_tokens_details?.reasoning_tokens),\n  };\n}",
+        "source_sha256": "81ad43ad4df4d30b83f9d328fa481d85771883491775a836ad9181c840bec7b0"
+      },
+      {
+        "file": "server/core/request-usage.ts",
+        "symbol": "tokens",
+        "start": 77,
+        "end": 84,
+        "blob": "19e211e77833a37f84ec58f4f78b02f94a6ea851",
+        "source": "function tokens(...values: unknown[]): number | undefined {\n  let zero: number | undefined;\n  for (const v of values) if (typeof v === \"number\" && Number.isSafeInteger(v) && v >= 0) {\n    if (v > 0) return v;\n    zero = 0;\n  }\n  return zero;\n}",
+        "source_sha256": "a326ae344fb4bbd5177e971a1361a282135bb88196b2cec58b03dfa52b18e716"
+      }
+    ],
+    "commit": "561fa6fd72ab8571d8ccaa17952ee46d8bd1e357",
+    "tree": "69fd67365ae9fdde41126c8ab85a5a77a84fc867"
+  },
+  {
+    "id": "vega_real_browser_scope",
+    "repo": "vega",
+    "kind": "fixed",
+    "task": "核对 `employeeLiveForChannel` 到 `employeeLive`，再核对浏览器 `ticket` 与 `authorize` 函数，确认实际用户范围和票据机制",
+    "explicit": [
+      "server/core/application.ts",
+      "server/core/browser-live.ts"
+    ],
+    "selection": [
+      {
+        "file": "server/core/application.ts",
+        "symbols": [
+          "employeeLiveForChannel"
+        ]
+      },
+      {
+        "file": "server/core/browser-live.ts",
+        "symbols": [
+          "ticket",
+          "authorize"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "server/core/application.ts",
+        "symbol": "employeeLiveForChannel",
+        "start": 299,
+        "end": 306,
+        "blob": "d6fd1231ffbf4910167a906cf794c1c3a5bacf21",
+        "source": "export async function employeeLiveForChannel(channelId: string, employeeId?: string) {\n  const application = app();\n  if (!employeeId) return application.browserLive;\n  for (const live of application.employeeLives.values()) {\n    if (live.channels.has(channelId) || live.sessions.has(channelId)) return live;\n  }\n  return await employeeLive(employeeId);\n}",
+        "source_sha256": "68c84a766bfff575912acd766d3242cae0a391f3e82a2d88ce662f6f3dd95afa"
+      },
+      {
+        "file": "server/core/application.ts",
+        "symbol": "employeeLive",
+        "start": 273,
+        "end": 297,
+        "blob": "d6fd1231ffbf4910167a906cf794c1c3a5bacf21",
+        "source": "export async function employeeLive(employeeId?: string) {\n  const application = app();\n  if (!employeeId) return application.browserLive;\n  const employee = await application.engine.employee.for(employeeId);\n  const ownerId = (await employee.profile()).ownerId;\n  const profileKey = application.engine.browserProfileKey(ownerId);\n  const chrome = application.engine.browsers.peek(profileKey);\n  if (!chrome) throw Error(\"热心市民的浏览器尚未启动\");\n  // One live session per owner profile; employees of the same user share it.\n  let live = application.employeeLives.get(profileKey);\n  if (live && live.chrome !== chrome) {\n    await live.close().catch(() => {});\n    application.employeeLives.delete(profileKey);\n    live = undefined;\n  }\n  if (!live) {\n    live = new BrowserLive(\n      chrome,\n      application.auth,\n      (principal) => principal.user.role !== \"viewer\" && principal.user.id === ownerId,\n    );\n    application.employeeLives.set(profileKey, live);\n  }\n  return live;\n}",
+        "source_sha256": "fc3d3bf099e079ff9a7f833525b30b7ebb72ada8f7019fc51df10e63803825dd"
+      },
+      {
+        "file": "server/core/browser-live.ts",
+        "symbol": "ticket",
+        "start": 95,
+        "end": 125,
+        "blob": "fd6f4a6b6b725a4fadf82fe87b9f6e1769f30460",
+        "source": "  async ticket(principal: Principal, tabTag: unknown, options?: LiveTicketOptions) {\n    const current = await this.auth.resolveHash(principal.hash);\n    const canUse = options?.canUse || this.canUse;\n    const canControl = options?.canControl || canUse;\n    assert(\n      current && await canUse(current),\n      \"无权查看此浏览器\",\n    );\n    const allowedControl = Boolean(await canControl(current));\n    const tab = await this.chrome\n      .tabGate(String(tabTag))\n      .run(async () => {\n        const tab = await browserTarget(this.chrome, tabTag);\n        if (options?.protectTab !== false && allowedControl) {\n          await this.chrome.protectTab?.(tab.tag);\n        }\n        return tab;\n      });\n    for (const [id, t] of this.tickets)\n      if (t.until < Date.now()) this.tickets.delete(id);\n    assert(this.tickets.size < 64, \"实时浏览器连接过多\");\n    const ticket = randomBytes(32).toString(\"base64url\");\n    this.tickets.set(ticket, {\n      hash: principal.hash,\n      tabTag: tab.tag,\n      until: Date.now() + 15000,\n      ...(options?.canUse ? { canUse: options.canUse } : {}),\n      ...(options?.canControl ? { canControl: options.canControl } : {}),\n    });\n    return { ticket, canControl: allowedControl };\n  }",
+        "source_sha256": "e6471738cbbd2302b83fe6bd1d4db181e6f4114c9c980ed44e8a532be9110d75"
+      },
+      {
+        "file": "server/core/browser-live.ts",
+        "symbol": "authorize",
+        "start": 165,
+        "end": 179,
+        "blob": "fd6f4a6b6b725a4fadf82fe87b9f6e1769f30460",
+        "source": "  async authorize(request: Request, consume = false) {\n    const principal = await this.authenticateRequest(request);\n    const id = new URL(request.url).searchParams.get(\"ticket\") || \"\",\n      ticket = this.tickets.get(id);\n    assert(\n      ticket &&\n        ticket.hash === principal.hash &&\n        ticket.until >= Date.now(),\n      \"连接已过期，请重新连接浏览器\",\n    );\n    const canUse = ticket.canUse || this.canUse;\n    assert(await canUse(principal), \"连接已过期，请重新连接浏览器\");\n    if (consume) this.tickets.delete(id);\n    return { principal, ticket };\n  }",
+        "source_sha256": "7f618abfdf70856e752bf9dddabec6d330ee19ba34bf3a8fc8d00b44a5b68a9c"
+      }
+    ],
+    "commit": "561fa6fd72ab8571d8ccaa17952ee46d8bd1e357",
+    "tree": "69fd67365ae9fdde41126c8ab85a5a77a84fc867"
+  }
+]

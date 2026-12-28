@@ -1433,3 +1433,6 @@ mod tests {
 
 #[cfg(test)]
 mod retrieval_tests;
+
+#[cfg(test)]
+mod retrieval_ts_rust_matrix;

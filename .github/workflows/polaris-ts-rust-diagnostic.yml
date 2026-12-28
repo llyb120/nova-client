@@ -1,0 +1,210 @@
+name: Polaris TS-Rust diagnostic
+
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - ".github/workflows/polaris-ts-rust-diagnostic.yml"
+      - "scripts/fixtures/polaris-ts-rust-matrix*"
+      - "scripts/fixtures/polaris-real-repositories.json"
+      - "src-tauri/src/lyra/polaris_agent/retrieval_ts_rust_matrix.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: polaris-ts-rust-diagnostic-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-comparison:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    name: Native Polaris (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: before-123
+            engine: a941f8080223ef4aa1e86d56d9e79d3c60a71d97
+            tree: b4e7f8f3c1c275989e1ea21c062e15f0146987ef
+          - name: actual-142
+            engine: bfa50fb62b370992abdce4b9c2c792b0962dcaa1
+            tree: 407a6a7ed29d3e661a16c8fabcf21448bf0809de
+    env:
+      NOVA_POLARIS_REAL_NOVA_ROOT: ${{ github.workspace }}/targets/nova
+      NOVA_POLARIS_REAL_VEGA_ROOT: ${{ github.workspace }}/targets/vega
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout diagnostic source from this PR
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - name: Checkout exact retrieval engine
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.engine }}
+          path: engine
+          persist-credentials: false
+      - name: Checkout complete unchanged Nova Rust target
+        uses: actions/checkout@v4
+        with:
+          ref: ef08c299f66acc961a2cadba69b499aa2e513477
+          path: targets/nova
+          persist-credentials: false
+      - name: Checkout complete unchanged Vega TypeScript target
+        uses: actions/checkout@v4
+        with:
+          repository: llyb120/vega
+          ref: 561fa6fd72ab8571d8ccaa17952ee46d8bd1e357
+          path: targets/vega
+          persist-credentials: false
+      - name: Prepare same diagnostic-only harness and verify all pinned sources
+        env:
+          EXPECTED_ENGINE: ${{ matrix.engine }}
+          EXPECTED_TREE: ${{ matrix.tree }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence engine/scripts/fixtures
+          test "$(git -C engine rev-parse HEAD)" = "$EXPECTED_ENGINE"
+          test "$(git -C engine rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          test -z "$(git -C engine status --porcelain)"
+          # Same exact fixture and test module on both revisions; no product changes.
+          cp diagnostic/scripts/fixtures/polaris-{ts-rust-matrix,real-repositories}.json engine/scripts/fixtures/
+          cp diagnostic/src-tauri/src/lyra/polaris_agent/retrieval_ts_rust_matrix.rs engine/src-tauri/src/lyra/polaris_agent/
+          test -z "$(git -C engine grep -n 'mod retrieval_ts_rust_matrix;' -- src-tauri/src/lyra/polaris_agent.rs || true)"
+          printf '\n#[cfg(test)]\nmod retrieval_ts_rust_matrix;\n' >> engine/src-tauri/src/lyra/polaris_agent.rs
+          git -C engine diff --check
+          test "$(git -C engine diff --name-only)" = src-tauri/src/lyra/polaris_agent.rs
+          git -C engine diff -- src-tauri/src/lyra/polaris_agent.rs > evidence/test-registration.patch
+          git -C diagnostic rev-parse HEAD > evidence/diagnostic-revision.txt
+          printf '%s\n%s\n' "$EXPECTED_ENGINE" "$EXPECTED_TREE" > evidence/engine-revision.txt
+          sha256sum engine/scripts/fixtures/polaris-{ts-rust-matrix,real-repositories}.json engine/src-tauri/src/lyra/polaris_agent/retrieval_ts_rust_matrix.rs > evidence/fixture-sha256.txt
+          python3 - <<'PY' | tee evidence/source-validation.log
+          import json, hashlib, subprocess
+          from pathlib import Path
+          def git(root, *args):
+              return subprocess.check_output(["git", "-C", str(root), *args]).decode().strip()
+          for name in ["polaris-ts-rust-matrix", "polaris-real-repositories"]:
+              cases = json.loads(Path(f"engine/scripts/fixtures/{name}.json").read_text())
+              totals = {"gold": 0, "forbidden": 0}
+              for case in cases:
+                  if "repo" in case:
+                      root = Path("targets") / case["repo"]
+                      assert git(root, "rev-parse", "HEAD") == case["commit"]
+                      assert git(root, "rev-parse", "HEAD^{tree}") == case["tree"]
+                      assert not git(root, "status", "--porcelain", "--untracked-files=normal")
+                  tracked = set()
+                  for kind in totals:
+                      for gold in case.get(kind, []):
+                          if "repo" in case:
+                              assert git(root, "rev-parse", f'{case["commit"]}:{gold["file"]}') == gold["blob"]
+                              raw = (root / gold["file"]).read_text()
+                          else:
+                              raw = case["files"][gold["file"]]
+                          exact = "\n".join(raw.splitlines()[gold["start"]-1:gold["end"]])
+                          assert exact == gold["source"], (case["id"], gold["file"], gold["start"])
+                          assert hashlib.sha256(exact.encode()).hexdigest() == gold["source_sha256"]
+                          for n in range(gold["start"], gold["end"]+1):
+                              key = gold["file"], n
+                              assert key not in tracked
+                              tracked.add(key)
+                              totals[kind] += 1
+              print(name, "cases", len(cases), "exact source rows", totals)
+          PY
+      - name: Setup native build dependencies using the repository CI prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libclang-dev
+          mkdir -p engine/.cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > engine/.cargo/config.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: engine/src-tauri -> target
+          key: polaris-diagnostic-${{ matrix.name }}
+      - name: Install engine frontend dependencies
+        working-directory: engine
+        run: npm ci
+      - name: Build exact native test executable once
+        id: native-build
+        shell: bash
+        working-directory: engine
+        run: |
+          set +e
+          rustc --version > ../evidence/rust-version.txt
+          cargo --version >> ../evidence/rust-version.txt
+          uname -a >> ../evidence/rust-version.txt
+          cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json > ../evidence/native-build.jsonl 2> ../evidence/native-build.stderr
+          code=$?
+          echo "$code" > ../evidence/native-build.exit
+          if [ -f src-tauri/Cargo.lock ]; then sha256sum src-tauri/Cargo.lock > ../evidence/cargo-lock-sha256.txt; fi
+          tail -n 35 ../evidence/native-build.stderr
+          if [ "$code" -ne 0 ]; then exit "$code"; fi
+          set -e
+          python3 - <<'PY' > ../evidence/native-test-executable.txt
+          import json
+          from pathlib import Path
+          binaries=set()
+          for line in Path("../evidence/native-build.jsonl").read_text().splitlines():
+              try: event=json.loads(line)
+              except ValueError: continue
+              if event.get("reason")=="compiler-artifact" and event.get("profile",{}).get("test") and event.get("target",{}).get("name")=="nova_lib" and event.get("executable"):
+                  binaries.add(event["executable"])
+          assert len(binaries)==1, binaries
+          executable=Path(binaries.pop()).resolve(strict=True)
+          assert executable.is_file()
+          print(executable)
+          PY
+      - name: Run exact-source controls and comparison diagnostic
+        shell: bash
+        working-directory: engine
+        run: |
+          set +e
+          set -uo pipefail
+          unset NOVA_AUTOMATION_MCP_URL NOVA_AUTOMATION_MCP_TOKEN
+          binary="$(cat ../evidence/native-test-executable.txt)"
+          "$binary" ts_rust_matrix --nocapture --test-threads=1 2>&1 | tee ../evidence/controls.log
+          controls=${PIPESTATUS[0]}
+          printf '%s\n' "$controls" > ../evidence/controls.exit
+          "$binary" ts_rust_matrix --ignored --nocapture --test-threads=1 2>&1 | tee ../evidence/comparison.log
+          diagnostics=${PIPESTATUS[0]}
+          printf '%s\n' "$diagnostics" > ../evidence/comparison.exit
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          records=[]
+          for line in Path("../evidence/comparison.log").read_text().splitlines():
+              loc=line.find("POLARIS_MATRIX ")
+              if loc>=0:
+                  records.append(json.loads(line[loc+len("POLARIS_MATRIX "):]))
+          Path("../evidence/measurement.json").write_text(json.dumps(records,indent=2))
+          # 20 synthetic + 6 real x2, and 3 synthetic + 3 real loopback x2.
+          assert len(records)==64, f"only {len(records)} of 64 planned native measurements recorded"
+          PY
+          summary=$?
+          printf '%s\n' "$summary" > ../evidence/measurement.exit
+          test "$controls" -eq 0 && test "$diagnostics" -eq 0 && test "$summary" -eq 0
+      - name: Upload exact native diagnostic evidence even on failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-ts-rust-${{ matrix.name }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14

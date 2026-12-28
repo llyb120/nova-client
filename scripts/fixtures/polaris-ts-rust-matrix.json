@@ -1,0 +1,1251 @@
+[
+  {
+    "id": "ts_named_eight",
+    "task": "精确查阅 src/handlers.ts `routeCase1`、`routeCase2`、`routeCase3`、`routeCase4`、`routeCase5`、`routeCase6`、`routeCase7`、`routeCase8` 的完整定义",
+    "files": {
+      "src/handlers.ts": "export function routeCase1(): number {\n  return 100;\n}\n\nexport function routeCase2(): number {\n  return 101;\n}\n\nexport function routeCase3(): number {\n  return 102;\n}\n\nexport function routeCase4(): number {\n  return 103;\n}\n\nexport function routeCase5(): number {\n  return 104;\n}\n\nexport function routeCase6(): number {\n  return 105;\n}\n\nexport function routeCase7(): number {\n  return 106;\n}\n\nexport function routeCase8(): number {\n  return 107;\n}\n\nexport function unrelatedNoise(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/handlers.ts"
+    ],
+    "selection": [],
+    "gold": [
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase1",
+        "start": 1,
+        "end": 3,
+        "source": "export function routeCase1(): number {\n  return 100;\n}",
+        "source_sha256": "8c7e58c0221530756ecb7df3a4a392d15ec552830020f7749b9a170b69e5066f"
+      },
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase2",
+        "start": 5,
+        "end": 7,
+        "source": "export function routeCase2(): number {\n  return 101;\n}",
+        "source_sha256": "32c49a36f93675177366cabfd2ac63c7ebd66d10f991aee8021892b4dc51fad9"
+      },
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase3",
+        "start": 9,
+        "end": 11,
+        "source": "export function routeCase3(): number {\n  return 102;\n}",
+        "source_sha256": "497f49cc1b1f5c9f5707c6cac68a87334e56778e28099ec300cef51852dba3ce"
+      },
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase4",
+        "start": 13,
+        "end": 15,
+        "source": "export function routeCase4(): number {\n  return 103;\n}",
+        "source_sha256": "53a3a32b82bc8880d9f7e140f14169e41369bf12f295620f8340a335bd7b293a"
+      },
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase5",
+        "start": 17,
+        "end": 19,
+        "source": "export function routeCase5(): number {\n  return 104;\n}",
+        "source_sha256": "2cd91866aaf6677bf93ab7d85a7e71cca0bd4eaefa761c5ad9036a215580910f"
+      },
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase6",
+        "start": 21,
+        "end": 23,
+        "source": "export function routeCase6(): number {\n  return 105;\n}",
+        "source_sha256": "d7ac52c2823453d3dd43f2b5eecd39255a6ace5db84d8c3c9951454a6b4a1590"
+      },
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase7",
+        "start": 25,
+        "end": 27,
+        "source": "export function routeCase7(): number {\n  return 106;\n}",
+        "source_sha256": "1218888e08abd4dcbaefb5ae6662162875a6bdaa4c6a8eb6d0221fb7d634bc97"
+      },
+      {
+        "file": "src/handlers.ts",
+        "symbol": "routeCase8",
+        "start": 29,
+        "end": 31,
+        "source": "export function routeCase8(): number {\n  return 107;\n}",
+        "source_sha256": "4ae55cac3454f5aeb3505aa74597cce5ecd0ab42072bf92bcba7fd0aaae87825"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/handlers.ts",
+        "symbol": "unrelatedNoise",
+        "start": 34,
+        "end": 34,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "offered"
+  },
+  {
+    "id": "tsx_named_eight",
+    "task": "精确查阅 src/handlers.tsx `routeCase1`、`routeCase2`、`routeCase3`、`routeCase4`、`routeCase5`、`routeCase6`、`routeCase7`、`routeCase8` 的完整定义",
+    "files": {
+      "src/handlers.tsx": "export function routeCase1() {\n  return <span>CASE_1</span>;\n}\n\nexport function routeCase2() {\n  return <span>CASE_2</span>;\n}\n\nexport function routeCase3() {\n  return <span>CASE_3</span>;\n}\n\nexport function routeCase4() {\n  return <span>CASE_4</span>;\n}\n\nexport function routeCase5() {\n  return <span>CASE_5</span>;\n}\n\nexport function routeCase6() {\n  return <span>CASE_6</span>;\n}\n\nexport function routeCase7() {\n  return <span>CASE_7</span>;\n}\n\nexport function routeCase8() {\n  return <span>CASE_8</span>;\n}\n\nexport function unrelatedNoise() {\n  return <span>UNRELATED_9999</span>;\n}\n"
+    },
+    "explicit": [
+      "src/handlers.tsx"
+    ],
+    "selection": [],
+    "gold": [
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase1",
+        "start": 1,
+        "end": 3,
+        "source": "export function routeCase1() {\n  return <span>CASE_1</span>;\n}",
+        "source_sha256": "f478420d2f5469eb44b53596afaac8aee7eeeeaa97a62d76cb92ad49bb8903a3"
+      },
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase2",
+        "start": 5,
+        "end": 7,
+        "source": "export function routeCase2() {\n  return <span>CASE_2</span>;\n}",
+        "source_sha256": "9f11aedced942e9c3d978787c2a4c5f4bbc02a30ff8c471505fb2d2966d067cc"
+      },
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase3",
+        "start": 9,
+        "end": 11,
+        "source": "export function routeCase3() {\n  return <span>CASE_3</span>;\n}",
+        "source_sha256": "b64051fce9d9d150d37c87469a6086788cb152ae79d55bfd7142a3b9b4281d45"
+      },
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase4",
+        "start": 13,
+        "end": 15,
+        "source": "export function routeCase4() {\n  return <span>CASE_4</span>;\n}",
+        "source_sha256": "f7a5be4ec0a5c3914fdf02383be2b3f8b6cc66304cb32c8cd36dab56a959950d"
+      },
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase5",
+        "start": 17,
+        "end": 19,
+        "source": "export function routeCase5() {\n  return <span>CASE_5</span>;\n}",
+        "source_sha256": "e4affed3177467af0d451dfb2f61fb0bdfa45a3c1c0538fddb604754f958a0ab"
+      },
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase6",
+        "start": 21,
+        "end": 23,
+        "source": "export function routeCase6() {\n  return <span>CASE_6</span>;\n}",
+        "source_sha256": "77ebbbd3c8246823dc6a6b641727385252087e55a5804ee1ac8d3d072f4326b8"
+      },
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase7",
+        "start": 25,
+        "end": 27,
+        "source": "export function routeCase7() {\n  return <span>CASE_7</span>;\n}",
+        "source_sha256": "b20c2c84df9d050fadca361b766de653e8cc556d2e2e422662b420a5346b0023"
+      },
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "routeCase8",
+        "start": 29,
+        "end": 31,
+        "source": "export function routeCase8() {\n  return <span>CASE_8</span>;\n}",
+        "source_sha256": "201963c6d80089553c4243a67bf9b95df1e60c992b48b28f79fcfb614161cb1a"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/handlers.tsx",
+        "symbol": "unrelatedNoise",
+        "start": 34,
+        "end": 34,
+        "source": "  return <span>UNRELATED_9999</span>;",
+        "source_sha256": "ecd4d9d636f38586e3e53137052c43df65f7eeaa2e470b8cf16302c59925940d"
+      }
+    ],
+    "kind": "offered"
+  },
+  {
+    "id": "rust_named_eight",
+    "task": "精确查阅 src/handlers.rs `route_case_1`、`route_case_2`、`route_case_3`、`route_case_4`、`route_case_5`、`route_case_6`、`route_case_7`、`route_case_8` 的完整定义",
+    "files": {
+      "src/handlers.rs": "pub fn route_case_1() -> u32 {\n    100\n}\n\npub fn route_case_2() -> u32 {\n    101\n}\n\npub fn route_case_3() -> u32 {\n    102\n}\n\npub fn route_case_4() -> u32 {\n    103\n}\n\npub fn route_case_5() -> u32 {\n    104\n}\n\npub fn route_case_6() -> u32 {\n    105\n}\n\npub fn route_case_7() -> u32 {\n    106\n}\n\npub fn route_case_8() -> u32 {\n    107\n}\n\npub fn unrelated_noise() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/handlers.rs"
+    ],
+    "selection": [],
+    "gold": [
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_1",
+        "start": 1,
+        "end": 3,
+        "source": "pub fn route_case_1() -> u32 {\n    100\n}",
+        "source_sha256": "33702ff491120ee663402be8e41b595d03ebc35a5d0fcc867aed8cc0dac156d0"
+      },
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_2",
+        "start": 5,
+        "end": 7,
+        "source": "pub fn route_case_2() -> u32 {\n    101\n}",
+        "source_sha256": "6f94057019843d202c6d9615bdb6e221aeb9ff0f45c339803ebb5c92c8c7ce6a"
+      },
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_3",
+        "start": 9,
+        "end": 11,
+        "source": "pub fn route_case_3() -> u32 {\n    102\n}",
+        "source_sha256": "8d19c1f7ffb1c20f6789de35f2089178c97f19f985e2b228c45ba205fc036562"
+      },
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_4",
+        "start": 13,
+        "end": 15,
+        "source": "pub fn route_case_4() -> u32 {\n    103\n}",
+        "source_sha256": "fe2044ba8a3d36c0d3964d57dec4f6fa5fe3ec50e0639a17e2158d9bf9b5577f"
+      },
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_5",
+        "start": 17,
+        "end": 19,
+        "source": "pub fn route_case_5() -> u32 {\n    104\n}",
+        "source_sha256": "b60d7283a133e52552097fa5c4eb04da954431cf0543a139602ed1ba09f4a821"
+      },
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_6",
+        "start": 21,
+        "end": 23,
+        "source": "pub fn route_case_6() -> u32 {\n    105\n}",
+        "source_sha256": "4f001ce5b36d026282b058c6d05026af43ed10837ce369c9c979a1b73692a976"
+      },
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_7",
+        "start": 25,
+        "end": 27,
+        "source": "pub fn route_case_7() -> u32 {\n    106\n}",
+        "source_sha256": "d8b1901edb2eaf63fa84aa1b01e9093d17e8c1c064c9bca3879a2f0bf1ace9a1"
+      },
+      {
+        "file": "src/handlers.rs",
+        "symbol": "route_case_8",
+        "start": 29,
+        "end": 31,
+        "source": "pub fn route_case_8() -> u32 {\n    107\n}",
+        "source_sha256": "f5fc139b7176c0014bf89c27b4f98925813e6e6b31f2fba94b7892e71328e93a"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/handlers.rs",
+        "symbol": "unrelatedNoise",
+        "start": 34,
+        "end": 34,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "offered"
+  },
+  {
+    "id": "ts_export_alias",
+    "task": "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码",
+    "files": {
+      "src/checkout.ts": "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  return loadAmount();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 3,
+        "end": 5,
+        "source": "export function checkoutTotal(): number {\n  return loadAmount();\n}",
+        "source_sha256": "0cf8745b15efd80fe50124907ee7644869d3b3d30179737d8e9b5b7f18c4b10a"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 4,
+        "source": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}",
+        "source_sha256": "fc24c5e71c88ee8ef16e52b0898c8bb240392578b28a7b4705676e89c8fbd830"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "ts_overlap_prefix",
+    "task": "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码",
+    "files": {
+      "src/checkout.ts": "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  return loadAmount();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts",
+      "src/dao.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      },
+      {
+        "file": "src/dao.ts",
+        "start": 1,
+        "end": 1
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 3,
+        "end": 5,
+        "source": "export function checkoutTotal(): number {\n  return loadAmount();\n}",
+        "source_sha256": "0cf8745b15efd80fe50124907ee7644869d3b3d30179737d8e9b5b7f18c4b10a"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 4,
+        "source": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}",
+        "source_sha256": "fc24c5e71c88ee8ef16e52b0898c8bb240392578b28a7b4705676e89c8fbd830"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "ts_overlap_middle",
+    "task": "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码",
+    "files": {
+      "src/checkout.ts": "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  return loadAmount();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts",
+      "src/dao.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      },
+      {
+        "file": "src/dao.ts",
+        "start": 2,
+        "end": 2
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 3,
+        "end": 5,
+        "source": "export function checkoutTotal(): number {\n  return loadAmount();\n}",
+        "source_sha256": "0cf8745b15efd80fe50124907ee7644869d3b3d30179737d8e9b5b7f18c4b10a"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 4,
+        "source": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}",
+        "source_sha256": "fc24c5e71c88ee8ef16e52b0898c8bb240392578b28a7b4705676e89c8fbd830"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "ts_overlap_suffix",
+    "task": "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码",
+    "files": {
+      "src/checkout.ts": "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  return loadAmount();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts",
+      "src/dao.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      },
+      {
+        "file": "src/dao.ts",
+        "start": 3,
+        "end": 4
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 3,
+        "end": 5,
+        "source": "export function checkoutTotal(): number {\n  return loadAmount();\n}",
+        "source_sha256": "0cf8745b15efd80fe50124907ee7644869d3b3d30179737d8e9b5b7f18c4b10a"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 4,
+        "source": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}",
+        "source_sha256": "fc24c5e71c88ee8ef16e52b0898c8bb240392578b28a7b4705676e89c8fbd830"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "ts_parameter_shadow",
+    "task": "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码",
+    "files": {
+      "src/checkout.ts": "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(loadAmount: () => number): number {\n  return loadAmount();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts",
+      "src/dao.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      },
+      {
+        "file": "src/dao.ts",
+        "start": 1,
+        "end": 1
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 3,
+        "end": 5,
+        "source": "export function checkoutTotal(loadAmount: () => number): number {\n  return loadAmount();\n}",
+        "source_sha256": "d8af7768fe71e3c3f2f4ac2bc8385dd051b51b9ba42b946b40252bd27f67ae11"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 1,
+        "source": "export function loadTotal(): number {",
+        "source_sha256": "c361a698ff49564d54986778d95626336830471c7d6d3b9ccc683327470f3b80"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 3,
+        "source": "  const base = 1729;\n  return base + 1;",
+        "source_sha256": "7b734830e78cdbbf939364c3b176381dc9fe75c5988bdde55fd92db690c9ff18"
+      },
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "ts_local_shadow",
+    "task": "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码",
+    "files": {
+      "src/checkout.ts": "import { loadTotal as loadAmount } from './dao';\n\nexport function checkoutTotal(): number {\n  const loadAmount = () => 3141;\n  return loadAmount();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts",
+      "src/dao.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      },
+      {
+        "file": "src/dao.ts",
+        "start": 1,
+        "end": 1
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 3,
+        "end": 6,
+        "source": "export function checkoutTotal(): number {\n  const loadAmount = () => 3141;\n  return loadAmount();\n}",
+        "source_sha256": "acd99b0961cbcd63acccf7423c79a0d9f9669364821dba5856a8fd042e85955e"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 1,
+        "source": "export function loadTotal(): number {",
+        "source_sha256": "c361a698ff49564d54986778d95626336830471c7d6d3b9ccc683327470f3b80"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 3,
+        "source": "  const base = 1729;\n  return base + 1;",
+        "source_sha256": "7b734830e78cdbbf939364c3b176381dc9fe75c5988bdde55fd92db690c9ff18"
+      },
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "ts_namespace_call",
+    "task": "追踪 src/checkout.ts 的 checkoutTotal 实际调用，返回入口及真正 loadTotal 代码",
+    "files": {
+      "src/checkout.ts": "import * as records from './dao';\n\nexport function checkoutTotal(): number {\n  return records.loadTotal();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 3,
+        "end": 5,
+        "source": "export function checkoutTotal(): number {\n  return records.loadTotal();\n}",
+        "source_sha256": "34fd55898084e7c0ac3a806b4d2880a657d9877c68549f04e94c5133eb899639"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 4,
+        "source": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}",
+        "source_sha256": "fc24c5e71c88ee8ef16e52b0898c8bb240392578b28a7b4705676e89c8fbd830"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "tsx_named_reexport",
+    "task": "追踪 Screen 真实渲染的 Card 组件，只返回实际导出链",
+    "files": {
+      "src/Screen.tsx": "import { ResultCard as DisplayCard } from './barrel';\n\nexport function Screen() {\n  return <DisplayCard />;\n}\n",
+      "src/barrel.ts": "export { Card as ResultCard } from './Card';\n",
+      "src/Card.tsx": "export function Card() {\n  return <section>ACTUAL_CARD_1729</section>;\n}\n",
+      "other/Card.tsx": "export function Card() {\n  return <section>WRONG_CARD_9999</section>;\n}\n"
+    },
+    "explicit": [
+      "src/Screen.tsx"
+    ],
+    "selection": [
+      {
+        "file": "src/Screen.tsx",
+        "symbols": [
+          "Screen"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/Screen.tsx",
+        "symbol": "Screen",
+        "start": 3,
+        "end": 5,
+        "source": "export function Screen() {\n  return <DisplayCard />;\n}",
+        "source_sha256": "e30e101e0f3b9ad2d3ee83560b2694dcd52a1fe264df0def2a26ba12ce12ad93"
+      },
+      {
+        "file": "src/Card.tsx",
+        "symbol": "Card",
+        "start": 1,
+        "end": 3,
+        "source": "export function Card() {\n  return <section>ACTUAL_CARD_1729</section>;\n}",
+        "source_sha256": "d4ceff44c5e02efd43b1679068da8057135dd246b0b7288b742d20fe4cef96e5"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "other/Card.tsx",
+        "symbol": "Card",
+        "start": 2,
+        "end": 2,
+        "source": "  return <section>WRONG_CARD_9999</section>;",
+        "source_sha256": "3ade327128ab9a1d988560b094254e6d6412e497c8aec33b6ef29dc7e1531a84"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_use_alias",
+    "task": "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod other;\n",
+      "src/checkout.rs": "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    load_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/checkout.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 3,
+        "end": 5,
+        "source": "pub fn checkout_total() -> u32 {\n    load_total()\n}",
+        "source_sha256": "83cc571565f88055d9295b29346450945781e04ae050d43413792ffbaec208b2"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 4,
+        "source": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}",
+        "source_sha256": "3dc5a5416cd89c5872e8c2d3a77f96b6fee3f6e7d2d73620429e3f9c694e1afa"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_overlap_prefix",
+    "task": "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod other;\n",
+      "src/checkout.rs": "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    load_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/checkout.rs",
+      "src/dao.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      },
+      {
+        "file": "src/dao.rs",
+        "start": 1,
+        "end": 1
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 3,
+        "end": 5,
+        "source": "pub fn checkout_total() -> u32 {\n    load_total()\n}",
+        "source_sha256": "83cc571565f88055d9295b29346450945781e04ae050d43413792ffbaec208b2"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 4,
+        "source": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}",
+        "source_sha256": "3dc5a5416cd89c5872e8c2d3a77f96b6fee3f6e7d2d73620429e3f9c694e1afa"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_overlap_middle",
+    "task": "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod other;\n",
+      "src/checkout.rs": "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    load_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/checkout.rs",
+      "src/dao.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      },
+      {
+        "file": "src/dao.rs",
+        "start": 2,
+        "end": 2
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 3,
+        "end": 5,
+        "source": "pub fn checkout_total() -> u32 {\n    load_total()\n}",
+        "source_sha256": "83cc571565f88055d9295b29346450945781e04ae050d43413792ffbaec208b2"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 4,
+        "source": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}",
+        "source_sha256": "3dc5a5416cd89c5872e8c2d3a77f96b6fee3f6e7d2d73620429e3f9c694e1afa"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_overlap_suffix",
+    "task": "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod other;\n",
+      "src/checkout.rs": "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total() -> u32 {\n    load_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/checkout.rs",
+      "src/dao.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      },
+      {
+        "file": "src/dao.rs",
+        "start": 3,
+        "end": 4
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 3,
+        "end": 5,
+        "source": "pub fn checkout_total() -> u32 {\n    load_total()\n}",
+        "source_sha256": "83cc571565f88055d9295b29346450945781e04ae050d43413792ffbaec208b2"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 4,
+        "source": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}",
+        "source_sha256": "3dc5a5416cd89c5872e8c2d3a77f96b6fee3f6e7d2d73620429e3f9c694e1afa"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_qualified_module",
+    "task": "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod other;\n",
+      "src/checkout.rs": "use crate::dao;\n\npub fn checkout_total() -> u32 {\n    dao::fetch_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/checkout.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 3,
+        "end": 5,
+        "source": "pub fn checkout_total() -> u32 {\n    dao::fetch_total()\n}",
+        "source_sha256": "dc5616d169d026a0cb621bce2c9afc117d552faac9c6b7b175f0977713e79742"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 4,
+        "source": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}",
+        "source_sha256": "3dc5a5416cd89c5872e8c2d3a77f96b6fee3f6e7d2d73620429e3f9c694e1afa"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_parameter_shadow",
+    "task": "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod other;\n",
+      "src/checkout.rs": "use crate::dao::fetch_total as load_total;\n\npub fn checkout_total(load_total: fn() -> u32) -> u32 {\n    load_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/checkout.rs",
+      "src/dao.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      },
+      {
+        "file": "src/dao.rs",
+        "start": 1,
+        "end": 1
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 3,
+        "end": 5,
+        "source": "pub fn checkout_total(load_total: fn() -> u32) -> u32 {\n    load_total()\n}",
+        "source_sha256": "2ae25efd174b6044cf05209ffeb02942a64652e3ed59df8c2b56cde1f4f7a2be"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 1,
+        "source": "pub fn fetch_total() -> u32 {",
+        "source_sha256": "74b0e0d92194338e9b55ba673d512b726a55a0e79b623445e430c3bd480dad22"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 3,
+        "source": "    let base = 1729;\n    base + 1",
+        "source_sha256": "5118424be24ace3842b2e8f67803c101376fa8e64645c61c35a82c6dd10008e9"
+      },
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_pub_use_reexport",
+    "task": "追踪 src/checkout.rs 的 checkout_total 实际调用，返回真正 fetch_total 定义",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod facade;\npub mod other;\n",
+      "src/checkout.rs": "use crate::facade::load_total;\n\npub fn checkout_total() -> u32 {\n    load_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n",
+      "src/facade.rs": "pub use crate::dao::fetch_total as load_total;\n"
+    },
+    "explicit": [
+      "src/checkout.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 3,
+        "end": 5,
+        "source": "pub fn checkout_total() -> u32 {\n    load_total()\n}",
+        "source_sha256": "83cc571565f88055d9295b29346450945781e04ae050d43413792ffbaec208b2"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 4,
+        "source": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}",
+        "source_sha256": "3dc5a5416cd89c5872e8c2d3a77f96b6fee3f6e7d2d73620429e3f9c694e1afa"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "ts_ambiguous_same_name",
+    "task": "核对 checkoutTotal 的形参调用，只有已选候选签名不能证明真实实现",
+    "files": {
+      "src/checkout.ts": "export function checkoutTotal(loadTotal: () => number): number {\n  return loadTotal();\n}\n",
+      "src/dao.ts": "export function loadTotal(): number {\n  const base = 1729;\n  return base + 1;\n}\n",
+      "other/dao.ts": "export function loadTotal(): number {\n  return 9999;\n}\n"
+    },
+    "explicit": [
+      "src/checkout.ts",
+      "src/dao.ts",
+      "other/dao.ts"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.ts",
+        "symbols": [
+          "checkoutTotal"
+        ]
+      },
+      {
+        "file": "src/dao.ts",
+        "start": 1,
+        "end": 1
+      },
+      {
+        "file": "other/dao.ts",
+        "start": 1,
+        "end": 1
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.ts",
+        "symbol": "checkoutTotal",
+        "start": 1,
+        "end": 3,
+        "source": "export function checkoutTotal(loadTotal: () => number): number {\n  return loadTotal();\n}",
+        "source_sha256": "14cd75e689b126661814922a1fcefa7c01deb54aada8d6d57e1af91d4dbd8fdb"
+      },
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 1,
+        "source": "export function loadTotal(): number {",
+        "source_sha256": "c361a698ff49564d54986778d95626336830471c7d6d3b9ccc683327470f3b80"
+      },
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 1,
+        "end": 1,
+        "source": "export function loadTotal(): number {",
+        "source_sha256": "c361a698ff49564d54986778d95626336830471c7d6d3b9ccc683327470f3b80"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 3,
+        "source": "  const base = 1729;\n  return base + 1;",
+        "source_sha256": "7b734830e78cdbbf939364c3b176381dc9fe75c5988bdde55fd92db690c9ff18"
+      },
+      {
+        "file": "other/dao.ts",
+        "symbol": "loadTotal",
+        "start": 2,
+        "end": 2,
+        "source": "  return 9999;",
+        "source_sha256": "b0290216bf99f8209985391ab3ad8b08e74e2e610b5222536fbe863090eebe93"
+      }
+    ],
+    "kind": "fixed"
+  },
+  {
+    "id": "rust_ambiguous_same_name",
+    "task": "核对 checkout_total 的形参调用，只有已选候选签名不能证明真实实现",
+    "files": {
+      "Cargo.toml": "[package]\nname = \"polaris_matrix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+      "src/lib.rs": "pub mod checkout;\npub mod dao;\npub mod other;\n",
+      "src/checkout.rs": "pub fn checkout_total(fetch_total: fn() -> u32) -> u32 {\n    fetch_total()\n}\n",
+      "src/dao.rs": "pub fn fetch_total() -> u32 {\n    let base = 1729;\n    base + 1\n}\n",
+      "src/other.rs": "pub fn fetch_total() -> u32 {\n    9999\n}\n"
+    },
+    "explicit": [
+      "src/checkout.rs",
+      "src/dao.rs",
+      "src/other.rs"
+    ],
+    "selection": [
+      {
+        "file": "src/checkout.rs",
+        "symbols": [
+          "checkout_total"
+        ]
+      },
+      {
+        "file": "src/dao.rs",
+        "start": 1,
+        "end": 1
+      },
+      {
+        "file": "src/other.rs",
+        "start": 1,
+        "end": 1
+      }
+    ],
+    "gold": [
+      {
+        "file": "src/checkout.rs",
+        "symbol": "checkout_total",
+        "start": 1,
+        "end": 3,
+        "source": "pub fn checkout_total(fetch_total: fn() -> u32) -> u32 {\n    fetch_total()\n}",
+        "source_sha256": "ce7a2465c14bfa60afce7c5c38652d736571958f1f1427d3fb76598b5efe428c"
+      },
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 1,
+        "source": "pub fn fetch_total() -> u32 {",
+        "source_sha256": "74b0e0d92194338e9b55ba673d512b726a55a0e79b623445e430c3bd480dad22"
+      },
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 1,
+        "end": 1,
+        "source": "pub fn fetch_total() -> u32 {",
+        "source_sha256": "74b0e0d92194338e9b55ba673d512b726a55a0e79b623445e430c3bd480dad22"
+      }
+    ],
+    "forbidden": [
+      {
+        "file": "src/dao.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 3,
+        "source": "    let base = 1729;\n    base + 1",
+        "source_sha256": "5118424be24ace3842b2e8f67803c101376fa8e64645c61c35a82c6dd10008e9"
+      },
+      {
+        "file": "src/other.rs",
+        "symbol": "fetch_total",
+        "start": 2,
+        "end": 2,
+        "source": "    9999",
+        "source_sha256": "f6c7ba84ccd8fab003d6b9819ef2914e7b1e63f1b538dec8d6e84825a4dc0633"
+      }
+    ],
+    "kind": "fixed"
+  }
+]
