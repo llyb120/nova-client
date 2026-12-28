@@ -14,10 +14,10 @@ crate-type = ["rlib"]
 tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
-tempfile = "3"
-# Typed CTF read feedback uses a held workspace directory capability.
+# Held no-follow workspace capability for typed CTF feedback and scoped advisor mutations.
 cap-std = "4"
 cap-fs-ext = "4"
+tempfile = "3"
 nova-history-store = { path = "../crates/nova-history-store" }
 nova-bot-store = { path = "../crates/nova-bot-store" }
 tauri = { version = "2.12", features = ["unstable", "protocol-asset"] }

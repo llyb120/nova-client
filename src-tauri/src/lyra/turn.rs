@@ -6,6 +6,7 @@
 pub(super) mod ctf;
 mod early;
 mod printed_work;
+pub(super) mod advisor_gate;
 pub(super) mod bash_dependency;
 #[cfg(test)]
 mod native_turn_tests;
@@ -111,6 +112,7 @@ pub struct Session {
     pub mcp_config: crate::lyra::mcp::McpConfig,
     pub mcp: tokio::sync::Mutex<crate::lyra::mcp::McpSession>,
     pub cwd: PathBuf,
+    pub(crate) advisor_selected_root: PathBuf,
     pub session_id: String,
     /// 绑定的 Nova 会话 ID（供编排器等宿主工具直接定位调用方线程；分身与单测为 None）。
     pub nova_thread_id: Option<String>,
@@ -147,6 +149,8 @@ pub struct Session {
     pub confirm_policy: ConfirmPolicy,
     /// 仅在编译态事务流（CTF）模式下启用。
     pub ctf_enabled: bool,
+    pub(crate) advisor_gate: advisor_gate::Gate,
+    pub(crate) advisor_guarded_child: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -424,6 +428,20 @@ fn tools_conflict(cwd: &Path, left: &(String, String, Value), right: &(String, S
     tools_conflict_with_headless(cwd, left, right, false)
 }
 
+// The ordinary scheduler's file identity lookup deliberately follows
+// aliases and may open ambient paths. In a protected task the authorization
+// decision must happen before filesystem access: conservatively serialize
+// only file pairs with a mutation, while read/read and non-file concurrency
+// keep their existing behavior.
+pub(crate) fn tools_conflict_for_workspace(
+    cwd:&Path,left:&(String,String,Value),right:&(String,String,Value),
+    browser_headless:bool,protected:bool,
+)->bool{
+    let file=|name:&str|matches!(name,"read"|"polaris"|"edit"|"write");
+    let mutation=|name:&str|matches!(name,"edit"|"write");
+    if protected&&file(&left.1)&&file(&right.1)&&(mutation(&left.1)||mutation(&right.1)){return true;}
+    tools_conflict_with_headless(cwd,left,right,browser_headless)
+}
 pub(crate) fn tools_conflict_with_headless(
     cwd: &Path,
     left: &(String, String, Value),
@@ -1677,6 +1695,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         // An existing transcript (including one from the legacy scheduler)
         // is never eligible for a new fold. Only newly appended receipts are.
         let mut published = s.history.items().len();
+        advisor_gate::begin(s,input.as_ref());
         if let Some(mut input) = input {
             if input["role"] == "user" && !s.dynamic_prompt.is_empty() {
                 input["dynamicPromptAfter"] = json!(s.dynamic_prompt);
@@ -1711,6 +1730,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 printed_work.invalidate_after_steer();
             }
             for message in steered {
+                advisor_gate::new_human(s,&message);
                 on_event(TurnEvent::Steer(message.clone()));
                 s.history.record(message);
                 // 新指令可能换方向：立刻回用户原档并重置死循环计数。
@@ -2214,10 +2234,32 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         }
                     }
                 }
-                on_event(TurnEvent::AnswerBoundary);
+                if !advisor_gate::active(s){on_event(TurnEvent::AnswerBoundary);}
                 if !s.steer.lock().unwrap().is_empty() { continue; }
                 if await_task_results(s, on_event).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
+                if let Some(error)=advisor_gate::configuration_error(s){return TurnOutcome{error:Some(error),..Default::default()};}
+                if advisor_gate::active(s)&&(stream_failed||!normal_stop||text_chars==0){
+                    return TurnOutcome{error:Some("编码事项尚无完整真实交付。".into()),..Default::default()};
+                }
+                let was_active=advisor_gate::active(s);
+                if was_active{
+                    match advisor_gate::success(s).await{
+                        Ok(true)=>on_event(TurnEvent::AnswerBoundary),
+                        Ok(false)=>{
+                            if !s.steer.lock().unwrap().is_empty(){continue;}
+                            if let Some(role)=advisor_gate::pending_phase(s){
+                                if let Err(error)=advisor_gate::auto(s,role,on_event).await{
+                                    if s.cancelled.load(Ordering::SeqCst){return s.cancel();}
+                                    if !s.steer.lock().unwrap().is_empty(){continue;}
+                                    return TurnOutcome{error:Some(error),..Default::default()};
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error)=>return TurnOutcome{error:Some(error),..Default::default()},
+                    }
+                }
                 if !stream_failed && text_chars > 0 {
                     if let Some(g) = guide.take() { g.commit(s).await; }
                 }
@@ -2396,6 +2438,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let notice = if calls.iter().any(|(_, name, _)| {
                 name == crate::lyra::scene::TOOL || name == "compress"
             }) { None } else { s.context.budget_notice(s.history.items()) };
+            if let Err(error)=advisor_gate::prepare(s,&calls){
+                speculative.abort_all();
+                s.history.close_pending_calls(&error);
+                return TurnOutcome{error:Some(error),..Default::default()};
+            }
             let (mut results, pending_confirmation, terminal_proof) =
                 run_tools_with_speculative(s, &calls, &mut speculative, on_event, !stream_failed).await;
             speculative.abort_all();
@@ -2467,7 +2514,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             if !stream_failed { printed_work.observe_actual_batch(&calls, &results); }
             let takeover = results.iter().any(desktop_taken_over);
             super::builtin_skill::attach(&s.tools, &base_messages, &mut results);
+            let needs_plan=advisor_gate::end_batch(s);
             let final_commit_reply = if s.ctf_enabled
+                && !advisor_gate::active(s)
                 && !takeover
                 && pending_confirmation.is_none()
                 && trip_error.is_none()
@@ -2546,6 +2595,24 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             if let Some(reason) = trip_error {
                 crate::lyra::provider::reset_response_state(&s.session_id);
                 return TurnOutcome { cancelled: false, error: Some(reason), pending_confirmation: None };
+            }
+            if advisor_gate::active(s)&&!s.cancelled.load(Ordering::SeqCst)&&s.steer.lock().unwrap().is_empty(){
+                if let Some(error)=advisor_gate::configuration_error(s){return TurnOutcome{error:Some(error),..Default::default()};}
+            }
+            if needs_plan && !s.cancelled.load(Ordering::SeqCst)&&s.steer.lock().unwrap().is_empty(){
+                if let Some(error)=advisor_gate::configuration_error(s){
+                    return TurnOutcome{error:Some(error),..Default::default()};
+                }
+                if advisor_gate::pending_phase(s)==Some(crate::orchestrator::types::AdvisorRole::Planner){
+                    if let Err(error)=advisor_gate::auto(s,crate::orchestrator::types::AdvisorRole::Planner,on_event).await{
+                        if s.cancelled.load(Ordering::SeqCst){return s.cancel();}
+                        if !s.steer.lock().unwrap().is_empty(){continue;}
+                        return TurnOutcome{error:Some(error),..Default::default()};
+                    }
+                    // The actual plan must reach the model. Never execute
+                    // a stale pre-plan effect or manufacture a provider call.
+                    continue;
+                }
             }
             if let Some(reply_text) = final_commit_reply {
                 let model_label = s
@@ -2681,6 +2748,14 @@ fn idle_bash_poll(calls: &[(String, String, Value)], results: &[Value], pending:
 struct SpeculativeRun {
     handle: tokio::task::JoinHandle<(ToolOutcome, u64, Option<crate::lyra::read::CtfJsonReadProof>)>,
     cancel: Arc<AtomicBool>,
+    scoped_identity: Option<crate::lyra::read::AdvisorRootIdentity>,
+}
+
+fn speculative_root_matches(s:&Session, identity:Option<crate::lyra::read::AdvisorRootIdentity>)->bool{
+    match advisor_gate::selected_root(s){
+        Ok(root)=>root.map(|root|root.identity())==identity,
+        Err(_)=>false,
+    }
 }
 
 #[derive(Default)]
@@ -3144,6 +3219,7 @@ async fn execute_checked(
     let mut outcome = if !s.tools.iter().any(|tool| tool.name == name) {
         text_outcome(format!("当前会话未授权工具：{name}"), true)
     } else {
+        if let Some(blocked)=advisor_gate::blocked(s,id,name,&effective_args){return blocked;}
         let high_risk = if !matches!(s.confirm_policy, ConfirmPolicy::Off) {
             crate::lyra::tools::detect_high_risk_action(name, &effective_args)
                 .or_else(|| crate::lyra::tools::detect_high_risk_action(name, raw_args))
@@ -3260,6 +3336,11 @@ async fn execute_checked(
         }
     };
     if name == "change_working_directory" && !outcome.is_error {
+        // Recheck after the tool future: a configuration change must not
+        // make an initially ordinary cwd request replace a newly held root.
+        if !matches!(advisor_gate::selected_root(s),Ok(None)){
+            return text_outcome("当前任务已有固定的已授权工作区；目录切换未应用。",true);
+        }
         if let Some(cwd) = outcome
             .details
             .as_ref()
@@ -3267,6 +3348,7 @@ async fn execute_checked(
             .and_then(Value::as_str)
         {
             s.cwd = PathBuf::from(cwd);
+            s.advisor_selected_root=s.cwd.clone();
             // 可变段不在缓存前缀里：切目录后立即换成新路径，父子会话都适用。
             let dynamic =
                 crate::lyra::prompt::replace_working_directory(&s.dynamic_prompt, &s.cwd);
@@ -3471,6 +3553,11 @@ fn ctf_json_bound_read(
     let (source,path)=parse_step_ref_expr(raw)?;
     if path!="readJson.path"{return None;}
     Some((|| {
+        // A protected advisor root must never consume an ambient typed CTF
+        // capability. Its native reads use the separately held advisor root.
+        if !matches!(advisor_gate::selected_root(s),Ok(None)){
+            return Err("Protected workspace: use an explicit relative native read".into());
+        }
         // A dynamic target could otherwise conflict with an unknown write in
         // the same batch. Keep the first contract entirely within native reads.
         if !s.ctf_enabled || !complete_native_stream || name!="read"
@@ -3587,6 +3674,7 @@ async fn run_tools_with_speculative(
             .find(|&i| is_call_barrier(&calls[i], &s.confirm_policy))
             .unwrap_or(calls.len());
         let shared: &Session = s;
+        let protected_workspace=!matches!(advisor_gate::selected_root(shared),Ok(None));
         let batch_owner = shared
             .archive_dir
             .as_ref()
@@ -3601,7 +3689,7 @@ async fn run_tools_with_speculative(
             let can_use_spec = start == 0
                 && deps[i].as_ref().is_ok_and(|d| d.is_empty())
                 && is_speculative_readonly_for(&calls[i].1, &calls[i].2, shared.ctf_enabled)
-                && !(start..i).any(|j| tools_conflict_with_headless(&shared.cwd, &calls[j], &calls[i], browser_headless));
+                && !(start..i).any(|j| tools_conflict_for_workspace(&shared.cwd, &calls[j], &calls[i], browser_headless,protected_workspace));
             if can_use_spec {
                 batch_speculative[i] = speculative.take(&calls[i].0);
             }
@@ -3643,11 +3731,12 @@ async fn run_tools_with_speculative(
                         .any(|&d| results[d].is_none())
                         || (start..i).any(|j| {
                             results[j].is_none()
-                                && tools_conflict_with_headless(
+                                && tools_conflict_for_workspace(
                                     &shared.cwd,
                                     &calls[j],
                                     &calls[i],
                                     browser_headless,
+                                    protected_workspace,
                                 )
                         }))
                 {
@@ -3772,7 +3861,7 @@ async fn run_tools_with_speculative(
                 } else {
                     Vec::new()
                 };
-                let capture_read=shared.ctf_enabled && allow_terminal_hold && name=="read"
+                let capture_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read"
                     && crate::lyra::read::ctf_json_source_candidate(raw_args);
                 if let Some(proof)=typed_target.as_ref(){typed_read_paths[i]=Some(json!({"path":proof.target()}));}
                 let spec_run = batch_speculative[i].take();
@@ -3798,29 +3887,51 @@ async fn run_tools_with_speculative(
                             (crate::lyra::read::with_ctf_json_target(proof,
                                 call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,None)
                         }
-                    } else if let Some(SpeculativeRun { mut handle, cancel }) = spec_run {
-                        let joined = tokio::select! {
-                            res = &mut handle => Some(res),
-                            _ = crate::lyra::provider::wait_cancelled(&shared.cancelled) => {
-                                cancel.store(true, Ordering::SeqCst);
-                                handle.abort();
-                                None
-                            }
-                        };
-                        match joined {
-                            Some(Ok((outcome, duration_ms, proof))) => {
-                                record_tool_metric(name, duration_ms, 0, &outcome, true);
-                                (outcome,proof)
-                            }
-                            Some(Err(_)) => {
-                                crate::lyra::read::capture_ctf_json(capture_read,
-                                    call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await
-                            }
-                            None => (text_outcome(CANCELLED_TEXT,true),None),
-                        }
                     } else {
-                        crate::lyra::read::capture_ctf_json(capture_read,
-                            call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await
+                        // A valid or terminal speculative receipt is reused. Every
+                        // unstarted/rejected prediction falls through to the same
+                        // native call, rather than reserving several copies of
+                        // its async construction and poll temporaries.
+                        let settled = if let Some(SpeculativeRun { mut handle, cancel, scoped_identity }) = spec_run {
+                            if advisor_gate::protected(shared){
+                                if let Some(blocked)=advisor_gate::blocked(shared,id,name,&effective_args){
+                                    cancel.store(true,Ordering::SeqCst);handle.abort();
+                                    return (i,blocked,origin,None);
+                                }
+                            }
+                            let joined = tokio::select! {
+                                res = &mut handle => Some(res),
+                                _ = crate::lyra::provider::wait_cancelled(&shared.cancelled) => {
+                                    cancel.store(true, Ordering::SeqCst);
+                                    handle.abort();
+                                    None
+                                }
+                            };
+                            match joined {
+                                Some(Ok((mut outcome, duration_ms, mut proof))) => {
+                                    if !speculative_root_matches(shared,scoped_identity){
+                                        // Discard the old root's outcome and proof.
+                                        None
+                                    }else{
+                                        if advisor_gate::protected(shared){
+                                            if let Some(blocked)=advisor_gate::blocked(shared,id,name,&effective_args){outcome=blocked;}
+                                            proof=None;
+                                        }
+                                        record_tool_metric(name, duration_ms, 0, &outcome, true);
+                                        Some((outcome,proof))
+                                    }
+                                }
+                                Some(Err(_)) => None,
+                                None => Some((text_outcome(CANCELLED_TEXT,true),None)),
+                            }
+                        } else {
+                            None
+                        };
+                        match settled {
+                            Some(receipt) => receipt,
+                            None => crate::lyra::read::capture_ctf_json(capture_read,
+                                call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,
+                        }
                     };
                     (i,outcome,origin,read_proof)
                 })));
@@ -3933,7 +4044,10 @@ fn append_table_guidance(s: &Session, name: &str, outcome: &mut ToolOutcome) {
 }
 
 fn note_project_hit(s: &Session, name: &str, args: &Value, outcome: &ToolOutcome) {
-    if outcome.is_error || !matches!(name, "read" | "edit" | "write") {
+    // The existing project memory index resolves ambient paths and
+    // discovers a repository root. It must not do those probes on behalf
+    // of a protected operation even after a valid capability-bound receipt.
+    if advisor_gate::protected(s) || outcome.is_error || !matches!(name, "read" | "edit" | "write") {
         return;
     }
     s.context.record_project_file_hit(&s.cwd, args);
@@ -3965,6 +4079,7 @@ async fn call_tool(
     if !s.tools.iter().any(|tool| tool.name == name) {
         return text_outcome(format!("当前会话未授权工具：{name}"), true);
     }
+    if let Some(blocked)=advisor_gate::blocked(s,id,name,args){return blocked;}
     if s.cancelled.load(Ordering::SeqCst) {
         return text_outcome(CANCELLED_TEXT, true);
     }
@@ -3981,6 +4096,20 @@ async fn call_tool(
         }
     }
     let args = &args;
+    let read_start=std::time::Instant::now();
+    if let Some(outcome)=advisor_gate::direct_read_or_artifact(s,name,args){
+        record_tool_metric(name,read_start.elapsed().as_millis() as u64,0,&outcome,false);
+        return super::tools::govern(outcome,name,id,s.archive_dir.as_deref());
+    }
+    if let Some(outcome)=advisor_gate::scoped_read(s,name,args).await{
+        record_tool_metric(name,read_start.elapsed().as_millis() as u64,0,&outcome,false);
+        return super::tools::govern(outcome,name,id,s.archive_dir.as_deref());
+    }
+
+    if let Some(outcome)=advisor_gate::scoped_mutation(s,name,args).await{
+        record_tool_metric(name,read_start.elapsed().as_millis() as u64,0,&outcome,false);
+        return super::tools::govern(outcome,name,id,s.archive_dir.as_deref());
+    }
     if name == "context_budget" {
         return text_outcome(s.context.budget_report(s.history.items()), false);
     }
@@ -3988,6 +4117,10 @@ async fn call_tool(
         return session::call_with(s, name, args, batch_suffix).await;
     }
     if name == crate::automation_mcp::DELEGATE_TOOL_NAME {
+        match advisor_gate::manual_role(s,args){
+            Ok(Some(role))=>return crate::lyra::tools::govern(advisor_gate::manual(s,role,args,progress).await,name,id,s.archive_dir.as_deref()),
+            Err(e)=>return text_outcome(e,true),Ok(None)=>{},
+        }
         let Some(thread_id) = s.nova_thread_id.as_deref() else {
             return text_outcome("当前会话未绑定 Nova 线程，无法调用 nova_delegate", true);
         };
@@ -4339,6 +4472,7 @@ pub(crate) mod tests {
             read_only: true,
             mcp_config: crate::lyra::mcp::McpConfig::default(),
             mcp: tokio::sync::Mutex::new(crate::lyra::mcp::McpSession::new(Default::default(), cwd.clone(), true).unwrap()),
+            advisor_selected_root:cwd.clone(),
             cwd,
             session_id: "t".into(),
             nova_thread_id: None,
@@ -4361,6 +4495,8 @@ pub(crate) mod tests {
             stuck_loop_guard: false,
             confirm_policy: ConfirmPolicy::Off,
             ctf_enabled: false,
+            advisor_gate: Default::default(),
+            advisor_guarded_child: false,
         }
     }
 
@@ -7898,3 +8034,6 @@ pub(crate) mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod advisor_gate_diagnostics;

@@ -260,6 +260,359 @@ pub(super) fn read_ctf_json_source(root:&Path,path:&str)->Result<(Vec<Value>,Opt
     Ok((content,proof))
 }
 
+// Advisor version/read-only contracts: only actual known relative paths
+// within the selected root. No shell evaluation or Git/config execution.
+fn advisor_path_allowed(input:&str)->bool{
+    !input.is_empty()&&input==input.trim()&&!input.contains(['\\',':','\0'])
+        &&!input.split('/').any(|p|{
+            let stem=p.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+            p.is_empty()||p=="."||p==".."||p.eq_ignore_ascii_case(".git")
+                ||p.ends_with(['.',' '])||p.chars().any(char::is_control)
+                ||matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")
+                ||stem.strip_prefix("COM").or_else(||stem.strip_prefix("LPT"))
+                    .is_some_and(|n|matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))
+        })
+}
+// A held root is selected once from the actual host cwd, never from a model
+// supplied canonical path. Rechecks open only that exact directory entry
+// with OS no-follow semantics, and never use the fresh handle to read data.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub(crate) struct AdvisorRootIdentity{device:u64,inode:u64}
+pub(crate) struct AdvisorRoot{
+    path:PathBuf,dir:cap_std::fs::Dir,identity:AdvisorRootIdentity,
+    invalid:std::sync::atomic::AtomicBool,
+}
+fn advisor_open_root_nofollow(path:&Path)->Result<cap_std::fs::Dir,String>{
+    if !path.is_absolute(){return Err("工作区根必须是宿主明确选择的绝对目录".into());}
+    let mut opts=std::fs::OpenOptions::new();opts.read(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+        // Open the directory entry itself, then reject every reparse point.
+        opts.custom_flags(0x02000000|0x00200000);
+    }
+    #[cfg(not(any(unix,windows)))]
+    return Err("当前平台无法提供工作区根无跟随身份校验".into());
+    let file=opts.open(path).map_err(|_|"无法无跟随打开明确选择的工作区根")?;
+    let m=file.metadata().map_err(|_|"无法核实已打开的工作区根")?;
+    if !m.is_dir()||m.file_type().is_symlink(){return Err("工作区根不是普通目录，拒绝别名".into());}
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT, including directory junctions,
+        // mount points and symlinks; do not follow target or inspect parents.
+        if m.file_attributes()&0x400!=0{return Err("工作区根为重解析点，拒绝别名".into());}
+    }
+    Ok(cap_std::fs::Dir::from_std_file(file))
+}
+fn advisor_dir_identity(dir:&cap_std::fs::Dir)->Result<AdvisorRootIdentity,String>{
+    use cap_fs_ext::MetadataExt;
+    let m=dir.dir_metadata().map_err(|_|"无法核实工作区根目录身份")?;
+    if !m.is_dir(){return Err("工作区根不是目录".into());}
+    let id=AdvisorRootIdentity{device:m.dev(),inode:m.ino()};
+    if id.inode==0{return Err("当前文件系统没有可确认的工作区目录身份".into());}
+    Ok(id)
+}
+impl AdvisorRoot{
+    pub(crate) fn select(path:&Path)->Result<Self,String>{
+        let dir=advisor_open_root_nofollow(path)?;
+        let identity=advisor_dir_identity(&dir)?;
+        let root=Self{path:path.to_path_buf(),dir,identity,invalid:std::sync::atomic::AtomicBool::new(false)};
+        root.check_current()?;Ok(root)
+    }
+    pub(crate) fn path(&self)->&Path{&self.path}
+    pub(crate) fn identity(&self)->AdvisorRootIdentity{self.identity}
+    pub(crate) fn check_current(&self)->Result<(),String>{
+        use std::sync::atomic::Ordering;
+        if self.invalid.load(Ordering::Acquire){return Err("原工作区根已失效，请重新明确选择工作区".into());}
+        let checked=advisor_dir_identity(&self.dir).and_then(|held|{
+            if held!=self.identity{return Err("原工作区根目录身份已变更".into());}
+            let current=advisor_open_root_nofollow(&self.path)?;
+            if advisor_dir_identity(&current)?!=self.identity{return Err("当前路径已替换原工作区根目录".into());}
+            Ok(())
+        });
+        if checked.is_err(){self.invalid.store(true,Ordering::Release);}
+        checked
+    }
+    fn checked_dir(&self)->Result<cap_std::fs::Dir,String>{
+        self.check_current()?;
+        self.dir.try_clone().map_err(|_|"无法复制已持有工作区目录能力".into())
+    }
+}
+
+fn advisor_stamp(m:&cap_std::fs::Metadata)->Result<(u64,u64,u64,std::time::SystemTime),String>{
+    use cap_fs_ext::MetadataExt;
+    Ok((m.dev(),m.ino(),m.len(),m.modified().map_err(|_|"无法取得真实文件版本时间")?.into_std()))
+}
+fn advisor_parent(root:&AdvisorRoot,input:&str)->Result<(cap_std::fs::Dir,String,u64),String>{
+    use cap_fs_ext::{DirExt,MetadataExt};
+    if !advisor_path_allowed(input){return Err("只读工作区能力不允许该路径。".into());}
+    let deny=|_|"无法安全打开明确工作区路径".to_string();
+    let mut dir=root.checked_dir()?;
+    let device=dir.dir_metadata().map_err(deny)?.dev();
+    let mut segments=input.rsplitn(2,'/');
+    let name=segments.next().unwrap().to_owned();
+    if let Some(parents)=segments.next(){
+        for parent in parents.split('/'){
+            dir=dir.open_dir_nofollow(parent).map_err(deny)?;
+            if dir.dir_metadata().map_err(deny)?.dev()!=device{return Err("不跟随跨设备挂载".into());}
+        }
+    }
+    Ok((dir,name,device))
+}
+fn advisor_regular(m:&cap_std::fs::Metadata,device:u64)->bool{
+    use cap_fs_ext::MetadataExt;
+    m.is_file()&&!m.file_type().is_symlink()&&m.nlink()==1&&m.dev()==device
+}
+pub(crate) fn advisor_effect_path(root:&AdvisorRoot,input:&str,allow_missing:bool)->Result<(),String>{
+    let (dir,name,device)=advisor_parent(root,input)?;
+    match dir.symlink_metadata(name){
+        Ok(m) if advisor_regular(&m,device)=>Ok(()),
+        Err(e) if allow_missing&&e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+        _=>Err("修改目标不是当前可核实工作区内普通文件，或其已存在父目录未获验证。".into())
+    }
+}
+// Read the exact directory entry through its already-open capability. Check
+// both opened file and directory entry after reading for rename/replacement.
+fn advisor_read_at(dir:&cap_std::fs::Dir,name:&str,device:u64,max:u64)->Result<Vec<u8>,String>{
+    #[cfg(unix)] use cap_fs_ext::OpenOptionsSyncExt as _;
+    use cap_fs_ext::{FollowSymlinks,MetadataExt,OpenOptionsFollowExt};
+    use std::io::Read;
+    let initial=dir.symlink_metadata(name).map_err(|_|"无法核实已登记文件身份")?;
+    if !advisor_regular(&initial,device){return Err("拒绝非普通文件、硬链接或跨设备路径".into());}
+    if initial.len()>max{return Err("实际文件超过有界读取范围".into());}
+    let stamp=advisor_stamp(&initial)?;
+    let mut opts=cap_std::fs::OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)] opts.nonblock(true);
+    let file=dir.open_with(name,&opts).map_err(|_|"无法安全读取已登记文件")?;
+    let before=file.metadata().map_err(|_|"无法读取文件身份")?;
+    if !advisor_regular(&before,device)||advisor_stamp(&before)?!=stamp{return Err("打开期间文件身份已变更".into());}
+    let mut bytes=Vec::new();
+    (&file).take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|_|"实际文件读取失败")?;
+    let after=file.metadata().map_err(|_|"无法复核文件版本")?;
+    let entry=dir.symlink_metadata(name).map_err(|_|"读取后文件路径已改变")?;
+    if bytes.len() as u64!=before.len()||!advisor_regular(&after,device)||!advisor_regular(&entry,device)
+        ||advisor_stamp(&after)?!=stamp||advisor_stamp(&entry)?!=stamp{
+        return Err("读取期间实际文件或路径已变更".into());
+    }
+    Ok(bytes)
+}
+pub(crate) fn advisor_read_bytes(root:&AdvisorRoot,input:&str,max:u64)->Result<Vec<u8>,String>{
+    let (dir,name,device)=advisor_parent(root,input)?;
+    let data=advisor_read_at(&dir,&name,device,max)?;
+    root.check_current()?;Ok(data)
+}
+pub(crate) fn advisor_file_digest(root:&AdvisorRoot,input:&str,max:u64)->Option<(u64,[u8;32])>{
+    use sha2::{Digest,Sha256};
+    let bytes=advisor_read_bytes(root,input,max).ok()?;
+    Some((bytes.len() as u64,Sha256::digest(bytes).into()))
+}
+pub(crate) fn advisor_path_missing(root:&AdvisorRoot,input:&str)->bool{
+    let Ok((dir,name,_))=advisor_parent(root,input)else{return false;};
+    matches!(dir.symlink_metadata(name),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+
+// Only for actual opaque local workspace effects. No Git invocation, index,
+// ignore rules, content filters, subprocess, or source disclosure. Includes
+// ignored/untracked files, empty folders and their exact names. Excludes only
+// root Git control metadata (not a source-content witness). Unknown type,
+// alias, unreadable/unstable entry, depth/count/bytes/time fail the entire proof.
+pub(crate) fn advisor_workspace_digest(root:&AdvisorRoot,entries:usize,max_bytes:u64)->Result<[u8;32],String>{
+    use cap_fs_ext::{DirExt,MetadataExt};
+    use cap_std::fs::Dir;
+    use sha2::{Digest,Sha256};
+    use std::time::{Duration,Instant};
+    const MAX_DEPTH:usize=32;
+    const MAX_NAME_BYTES:usize=65536;
+    struct Budget{entries:usize,bytes:u64,names:usize,start:Instant}
+    fn check(b:&Budget)->Result<(),String>{
+        if b.start.elapsed()>Duration::from_secs(3){return Err("有界工作区版本见证超时。".into());}
+        Ok(())
+    }
+    fn part(hash:&mut Sha256,tag:u8,name:&str){
+        hash.update([tag]);hash.update((name.len() as u64).to_le_bytes());hash.update(name.as_bytes());
+    }
+    fn visit(dir:&Dir,device:u64,depth:usize,b:&mut Budget,hash:&mut Sha256)->Result<(),String>{
+        check(b)?;
+        if depth>MAX_DEPTH{return Err("实际工作区目录深度超过版本见证上限。".into());}
+        let initial=dir.dir_metadata().map_err(|_|"无法核实实际目录")?;
+        if initial.dev()!=device{return Err("拒绝跨设备工作区版本见证".into());}
+        let dir_stamp=advisor_stamp(&initial)?;
+        let mut names=Vec::new();
+        for entry in dir.entries().map_err(|_|"无法枚举实际工作区目录")?{
+            check(b)?;
+            b.entries=b.entries.checked_sub(1).ok_or("实际工作区条目超过版本见证上限")?;
+            let name=entry.map_err(|_|"实际目录条目不可读取")?.file_name().into_string().map_err(|_|"工作区存在无法核实的非 UTF-8 路径")?;
+            b.names=b.names.checked_sub(name.len()).ok_or("实际工作区路径超过版本见证上限")?;
+            names.push(name);
+        }
+        names.sort();
+        for name in names{
+            check(b)?;
+            let meta=dir.symlink_metadata(&name).map_err(|_|"实际工作区条目版本不确定")?;
+            if meta.file_type().is_symlink()||meta.dev()!=device{return Err("工作区含符号链接或跨设备目录，不能完整见证任意命令效果。".into());}
+            if depth==0&&name==".git"{
+                if !meta.is_dir()&&!meta.is_file(){return Err("Git 控制标记类型不确定。".into());}
+                part(hash,if meta.is_dir(){b'G'}else{b'g'},&name);
+                continue;
+            }
+            if !advisor_path_allowed(&name){return Err("工作区存在不支持的目录名称或嵌套 Git 控制目录。".into());}
+            if meta.is_dir(){
+                let child=dir.open_dir_nofollow(&name).map_err(|_|"无法安全打开实际子目录")?;
+                let opened=child.dir_metadata().map_err(|_|"无法核实子目录身份")?;
+                let before=advisor_stamp(&meta)?;
+                if !opened.is_dir()||advisor_stamp(&opened)?!=before{return Err("实际子目录身份已变更".into());}
+                part(hash,b'D',&name);visit(&child,device,depth+1,b,hash)?;
+                let current=dir.symlink_metadata(&name).map_err(|_|"实际子目录已改变")?;
+                if current.file_type().is_symlink()||advisor_stamp(&current)?!=before{return Err("实际子目录路径已变更".into());}
+                hash.update([b'E']);
+            }else if meta.is_file(){
+                if meta.len()>b.bytes{return Err("实际工作区内容超过版本见证字节上限。".into());}
+                let data=advisor_read_at(dir,&name,device,b.bytes)?;
+                b.bytes=b.bytes.checked_sub(data.len() as u64).ok_or("实际工作区内容超过版本见证字节上限")?;
+                part(hash,b'F',&name);hash.update((data.len() as u64).to_le_bytes());hash.update(Sha256::digest(&data));
+            }else{return Err("实际工作区含无法核实的文件类型。".into());}
+        }
+        if advisor_stamp(&dir.dir_metadata().map_err(|_|"无法复核实际目录")?)?!=dir_stamp{return Err("工作区目录在读取期间已改变。".into());}
+        check(b)
+    }
+    let dir=root.checked_dir()?;
+    let stamp=advisor_stamp(&dir.dir_metadata().map_err(|_|"无法核实工作区根目录")?)?;
+    let mut b=Budget{entries,bytes:max_bytes,names:MAX_NAME_BYTES,start:Instant::now()};
+    let mut hash=Sha256::new();hash.update(b"nova-advisor-source-content-v1");
+    visit(&dir,stamp.0,0,&mut b,&mut hash)?;
+    root.check_current()?;let current=root.checked_dir()?;
+    if advisor_stamp(&current.dir_metadata().map_err(|_|"无法复核工作区根目录")?)?!=stamp{
+        return Err("明确选择的工作区根目录已改变。".into());
+    }
+    Ok(hash.finalize().into())
+}
+// Guarded coding mutation uses the same actual no-follow directory/file
+// capabilities as the witness. Never truncate on open: validate the exact
+// opened inode before writing, and recheck the selected path before and after.
+const ADVISOR_MUTATION_BYTES:u64=8*1024*1024;
+fn advisor_same_dir(a:&cap_std::fs::Dir,b:&cap_std::fs::Dir)->Result<bool,String>{
+    use cap_fs_ext::MetadataExt;
+    let a=a.dir_metadata().map_err(|_|"无法复核原父目录")?;
+    let b=b.dir_metadata().map_err(|_|"无法复核当前父目录")?;
+    Ok((a.dev(),a.ino())==(b.dev(),b.ino()))
+}
+fn advisor_path_still_open(root:&AdvisorRoot,input:&str,dir:&cap_std::fs::Dir,name:&str,device:u64,expected:&cap_std::fs::Metadata)->Result<(),String>{
+    let (current,current_name,current_device)=advisor_parent(root,input)?;
+    if !advisor_same_dir(dir,&current)?||current_name!=name||device!=current_device{return Err("实际目标父目录身份已改变".into());}
+    let actual=current.symlink_metadata(name).map_err(|_|"实际目标路径已改变")?;
+    if !advisor_regular(&actual,device)||advisor_stamp(&actual)?!=advisor_stamp(expected)?{
+        return Err("实际目标文件身份或版本已改变".into());
+    }
+    Ok(())
+}
+pub(crate) fn advisor_transform_existing<T>(
+    root:&AdvisorRoot,input:&str,transform:impl FnOnce(&[u8])->Result<(Vec<u8>,T),String>,
+)->Result<T,String>{
+    #[cfg(unix)] use cap_fs_ext::OpenOptionsSyncExt as _;
+    use cap_fs_ext::{FollowSymlinks,OpenOptionsFollowExt};
+    use std::io::{Read,Seek,SeekFrom,Write};
+    let (dir,name,device)=advisor_parent(root,input)?;
+    let initial=dir.symlink_metadata(&name).map_err(|_|"无法核实修改目标文件")?;
+    if !advisor_regular(&initial,device)||initial.len()>ADVISOR_MUTATION_BYTES{return Err("修改目标不是可核实的有界普通文件".into());}
+    let original_stamp=advisor_stamp(&initial)?;
+    let mut opts=cap_std::fs::OpenOptions::new();
+    opts.read(true).write(true).follow(FollowSymlinks::No);
+    #[cfg(unix)] opts.nonblock(true);
+    let mut file=dir.open_with(&name,&opts).map_err(|_|"无法安全打开修改目标")?;
+    let opened=file.metadata().map_err(|_|"无法核实打开的文件身份")?;
+    if !advisor_regular(&opened,device)||advisor_stamp(&opened)?!=original_stamp{return Err("打开期间修改目标已改变".into());}
+    let mut before=Vec::new();
+    (&file).take(ADVISOR_MUTATION_BYTES+1).read_to_end(&mut before).map_err(|_|"真实修改目标读取失败")?;
+    if before.len() as u64!=initial.len()||advisor_stamp(&file.metadata().map_err(|_|"无法复核修改目标")?)?!=original_stamp{return Err("读取修改目标期间文件已改变".into());}
+    advisor_path_still_open(root,input,&dir,&name,device,&initial)?;
+    let (after,result)=transform(&before)?;
+    if after.len() as u64>ADVISOR_MUTATION_BYTES{return Err("真实修改结果超出可核实字节范围".into());}
+    let current=file.metadata().map_err(|_|"无法复核即将写入的实际文件")?;
+    if !advisor_regular(&current,device)||advisor_stamp(&current)?!=original_stamp{return Err("写入前实际目标已改变".into());}
+    advisor_path_still_open(root,input,&dir,&name,device,&initial)?;
+    file.seek(SeekFrom::Start(0)).map_err(|_|"修改目标定位失败")?;
+    file.write_all(&after).map_err(|_|"真实写入未完成")?;
+    file.set_len(after.len() as u64).map_err(|_|"真实修改文件长度未完成")?;
+    file.flush().map_err(|_|"真实写入未完成")?;
+    let updated=file.metadata().map_err(|_|"修改后文件身份不可核实")?;
+    if !advisor_regular(&updated,device)||updated.len()!=after.len() as u64{return Err("实际修改结果身份或长度不匹配".into());}
+    advisor_path_still_open(root,input,&dir,&name,device,&updated)?;
+    if advisor_read_at(&dir,&name,device,ADVISOR_MUTATION_BYTES)?!=after{return Err("真实写入后的字节读回不同".into());}
+    root.check_current()?;Ok(result)
+}
+pub(crate) fn advisor_write_bytes(root:&AdvisorRoot,input:&str,content:&[u8],allow_create:bool)->Result<(),String>{
+    use cap_fs_ext::{FollowSymlinks,OpenOptionsFollowExt};
+    use std::io::Write;
+    if content.len() as u64>ADVISOR_MUTATION_BYTES{return Err("真实写入内容超出可核实字节范围".into());}
+    let (dir,name,device)=advisor_parent(root,input)?;
+    match dir.symlink_metadata(&name){
+        Ok(_)=>advisor_transform_existing(root,input,|_|Ok((content.to_vec(),()))),
+        Err(e) if allow_create&&e.kind()==std::io::ErrorKind::NotFound=>{
+            let (current,current_name,current_dev)=advisor_parent(root,input)?;
+            if !advisor_same_dir(&dir,&current)?||current_name!=name||current_dev!=device{return Err("新文件父目录身份已改变".into());}
+            let mut opts=cap_std::fs::OpenOptions::new();
+            opts.write(true).create_new(true).follow(FollowSymlinks::No);
+            let mut file=dir.open_with(&name,&opts).map_err(|_|"无法安全排他创建实际文件")?;
+            let identity=file.metadata().map_err(|_|"无法核实新建文件身份")?;
+            if !advisor_regular(&identity,device)||identity.len()!=0{return Err("新建文件身份不确定".into());}
+            advisor_path_still_open(root,input,&dir,&name,device,&identity)?;
+            file.write_all(content).map_err(|_|"真实新文件写入未完成")?;
+            file.flush().map_err(|_|"真实新文件写入未完成")?;
+            let written=file.metadata().map_err(|_|"无法核实新文件写入")?;
+            if !advisor_regular(&written,device)||written.len()!=content.len() as u64{return Err("新文件真实长度不匹配".into());}
+            advisor_path_still_open(root,input,&dir,&name,device,&written)?;
+            if advisor_read_at(&dir,&name,device,ADVISOR_MUTATION_BYTES)?.as_slice()!=content{return Err("新文件实际读回字节不匹配".into());}
+            root.check_current()
+        }
+        _=>Err("文件不存在或没有可核实的普通文件权限。".into())
+    }
+}
+pub(crate) fn advisor_literal_text(root:&AdvisorRoot,input:&str)->Result<String,String>{
+    let raw=advisor_read_bytes(root,input,1024*1024)?;
+    String::from_utf8(raw).map_err(|_|"实际文件不是可完整读取的 UTF-8 文本".into())
+}
+pub(crate) fn advisor_read_tool(root:&AdvisorRoot,input:&str,offset:Option<usize>,limit:Option<usize>,ranges:Option<&[(usize,usize)]>)->Result<Vec<Value>,String>{
+    let data=advisor_read_bytes(root,input,8*1024*1024)?;
+    let result=decode(Path::new(input),data,true,offset,limit,ranges)?;
+    root.check_current()?;Ok(result)
+}
+
+pub(crate) fn advisor_root_listing(root:&AdvisorRoot)->Result<String,String>{
+    let dir=root.checked_dir()?;
+    let mut names=Vec::new();let mut bytes=0usize;
+    for entry in dir.entries().map_err(|_|"无法读取当前目录条目")?{
+        let name=entry.map_err(|_|"无法读取实际目录条目")?.file_name().to_string_lossy().into_owned();
+        bytes=bytes.saturating_add(name.len()+1);
+        if names.len()>=2000||bytes>128*1024{return Err("当前目录条目超过只读列表上限，请使用明确路径检索。".into());}
+        names.push(name);
+    }
+    names.sort();root.check_current()?;Ok(names.join("\n"))
+}
+pub(crate) fn advisor_create_artifact(root:&AdvisorRoot,input:&str,text:&str)->Result<(),String>{
+    use cap_fs_ext::{FollowSymlinks,OpenOptionsFollowExt};
+    use std::io::Write;
+    if text.len()>1024*1024{return Err("明确产物超过有界创建上限".into());}
+    let (dir,name,device)=advisor_parent(root,input)?;
+    let mut opts=cap_std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).follow(FollowSymlinks::No);
+    root.check_current()?;
+    let mut file=dir.open_with(&name,&opts).map_err(|_|"无法排他新建明确产物；不会覆盖已有文件或跟随链接")?;
+    let initial=file.metadata().map_err(|_|"无法确认新产物身份")?;
+    if !advisor_regular(&initial,device){return Err("新产物身份不可核实".into());}
+    advisor_path_still_open(root,input,&dir,&name,device,&initial)?;
+    file.write_all(text.as_bytes()).map_err(|_|"产物写入未完成")?;
+    file.flush().map_err(|_|"产物写入未完成")?;
+    let written=file.metadata().map_err(|_|"无法确认新产物写入")?;
+    advisor_path_still_open(root,input,&dir,&name,device,&written)?;
+    if advisor_read_at(&dir,&name,device,1024*1024)?.as_slice()!=text.as_bytes(){return Err("产物实际读回不同".into());}
+    root.check_current()
+}
+
 fn expand_home(input: &str) -> PathBuf {
     let trimmed = input.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
     let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed);

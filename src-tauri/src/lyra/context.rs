@@ -136,6 +136,8 @@ struct State {
     /// Frozen MCP wrapper capability of the native session, not model text.
     #[serde(default)]
     mcp_smart_discovery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    advisor_checkpoint: Option<Value>,
     /// 上下文检查器没有运行中的模型配置，沿用最近一次配置的预算。
     inspect_budget: Option<InspectBudget>,
     /// 上一次因输出耗尽恢复仍失败的模型配置指纹；下一轮配置未变时直接进入恢复模式，避免「继续」重复耗尽。
@@ -272,6 +274,24 @@ impl ContextWindow {
         Self { path: Some(path), state, ..Self::ephemeral(window, overhead) }
     }
 
+    // Read only the same authorized session ledger before workspace
+    // initialization. A persisted protected root must be checked before
+    // probing a new apparent cwd or creating an ambient project index.
+    pub(crate) fn saved_advisor_checkpoint(root:&Path,session_id:&str)->Option<Value>{
+        if session_id.is_empty()||session_id.len()>128||!session_id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')){return None;}
+        let path=context_path(root,session_id);
+        let meta=std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file()||meta.file_type().is_symlink(){return None;}
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes()&0x400!=0{return None;}
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all="camelCase")]
+        struct Saved{version:u32,#[serde(default)]advisor_checkpoint:Option<Value>}
+        let saved:Saved=serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        if saved.version==STATE_VERSION{saved.advisor_checkpoint}else{None}
+    }
     pub(crate) fn saved_mcp_smart_discovery(root:&Path,session_id:&str)->bool {
         // Only a single legitimate local session identifier, never an
         // arbitrary path supplied as sessionId or a linked metadata file.
@@ -397,6 +417,45 @@ impl ContextWindow {
         self.normalize_prompt(&self.view(canonical))
     }
 
+    pub(crate) fn advisor_checkpoint(&self)->Option<Value>{self.state.advisor_checkpoint.clone()}
+    pub(crate) fn set_advisor_checkpoint(&mut self,v:Option<Value>){
+        if self.state.advisor_checkpoint!=v{self.state.advisor_checkpoint=v;self.save();}
+    }
+    // A possible workspace effect may only dispatch after its execution
+    // fence has actually reached the session ledger. Unlike ordinary
+    // best-effort projection saves, a failed fence is an admission error.
+    pub(crate) fn commit_advisor_checkpoint(&mut self,v:Option<Value>)->Result<(),String>{
+        let Some(path)=self.path.clone()else{
+            #[cfg(test)]{
+                self.state.advisor_checkpoint=v;return Ok(());
+            }
+            #[cfg(not(test))]{
+                return Err("当前会话缺少可持久化的修改前账本；未执行工作区修改。".into());
+            }
+        };
+        let previous=std::mem::replace(&mut self.state.advisor_checkpoint,v);
+        self.state.version=STATE_VERSION;
+        let result=(||->Result<(),String>{
+            use std::io::Write;
+            let bytes=serde_json::to_vec(&self.state).map_err(|e|e.to_string())?;
+            let tmp=path.with_extension(format!("advisor-{}.tmp",uuid::Uuid::new_v4()));
+            let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e|e.to_string())?;
+            let written=file.write_all(&bytes).and_then(|_|file.sync_all());
+            drop(file);
+            let updated=written.and_then(|_|std::fs::rename(&tmp,&path));
+            if let Err(error)=updated{
+                let _=std::fs::remove_file(&tmp);
+                return Err(error.to_string());
+            }
+            Ok(())
+        })();
+        if let Err(error)=result{
+            self.state.advisor_checkpoint=previous;
+            eprintln!("lyra: advisor 执行前账本写入失败：{error}");
+            return Err("无法持久化修改前的会话账本；未执行本批工具，不能宣称修改已完成。".into());
+        }
+        Ok(())
+    }
     fn save(&mut self) {
         let Some(path) = &self.path else { return };
         self.state.version = STATE_VERSION;

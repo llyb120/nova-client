@@ -595,7 +595,16 @@ async fn handle_prompt(
             .unwrap_or("build")
             .to_string(),
     };
-    let cwd_path = dunce::canonicalize(&ctx.cwd).unwrap_or_else(|_| std::path::PathBuf::from(&ctx.cwd));
+    // Preserve the host-selected path before legacy canonicalization could
+    // hide a directory symlink/reparse alias from the coding advisor gate.
+    let advisor_selected_root=std::path::absolute(&ctx.cwd).unwrap_or_else(|_|std::path::PathBuf::from(&ctx.cwd));
+    let advisor_gate=crate::lyra::turn::advisor_gate::Gate::default();
+    let configured_advisor=ctx.mode!="plan"&&request["botBrain"]!=true&&request.get("novaThreadId").and_then(Value::as_str)
+        .and_then(crate::orchestrator::delegate::advisor_scope_snapshot).is_some();
+    let saved_advisor=requested_id.as_ref().and_then(|id|ContextWindow::saved_advisor_checkpoint(&sessions_root,id));
+    let protected_root=configured_advisor||saved_advisor.as_ref().is_some_and(crate::lyra::turn::advisor_gate::Gate::checkpoint_has_root);
+    if protected_root{advisor_gate.capture_initial_root(&advisor_selected_root,saved_advisor.as_ref())?;}
+    let cwd_path=if protected_root{advisor_selected_root.clone()}else{dunce::canonicalize(&ctx.cwd).unwrap_or_else(|_|std::path::PathBuf::from(&ctx.cwd))};
 
     let env = config::process_env();
     let config_value = roots.load_config(request.get("alkaidServerConfig").cloned())?;
@@ -872,7 +881,12 @@ async fn handle_prompt(
     }
     context.configure_tokens(Default::default(), &system_prompt, &dynamic_prompt, &tool_definitions, resolved.model.max_output_tokens);
     if !bot_brain && settings.project_memory_enabled {
-        context.enable_project_memory(&roots.data().join("project-memory"), &cwd_path);
+        if protected_root{
+            // Keep a previously frozen prefix byte-for-byte, but do not
+            // discover/index an ambient repo or probe its parent directories.
+            context.load_project_memory();
+            if context.project_memory_key().is_some(){context.enable_project_memory(&roots.data().join("project-memory"), &cwd_path);}
+        }else{context.enable_project_memory(&roots.data().join("project-memory"), &cwd_path);}
     }
     if context.project_memory_key().is_some() {
         system_prompt.push_str(crate::lyra::memory::GUIDE);
@@ -923,6 +937,7 @@ async fn handle_prompt(
         mcp_config,
         mcp: tokio::sync::Mutex::new(mcp),
         cwd: cwd_path,
+        advisor_selected_root,
         session_id: ctx.session_id.clone(),
         nova_thread_id: request
             .get("novaThreadId")
@@ -957,6 +972,8 @@ async fn handle_prompt(
         stuck_loop_guard: desktop,
         confirm_policy,
         ctf_enabled: ctf,
+        advisor_gate,
+        advisor_guarded_child: false,
     };
     if let Some(routing) = routing { routing.install(&mut session); }
     session.cache_key = session.context.memory_prompt_cache_key(&session.system_prompt, &tool_definitions);

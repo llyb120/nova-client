@@ -635,6 +635,7 @@ fn spawn(
     if let Some(wt) = &worktree {
         // 仅在可变段更新 cwd，绝不动 system_prompt / tools / cache_key，100% 复用父会话前缀缓存。
         session.cwd = wt.wt_dir.clone();
+        session.advisor_selected_root=session.cwd.clone();
         session.dynamic_prompt =
             crate::lyra::prompt::replace_working_directory(&session.dynamic_prompt, &wt.wt_dir);
     }
@@ -705,6 +706,7 @@ fn child_session(
         read_only: settings.read_only,
         mcp_config: settings.mcp_config,
         mcp,
+        advisor_selected_root:settings.cwd.clone(),
         cwd: settings.cwd,
         session_id: child.session_id.clone(),
         nova_thread_id: None,
@@ -728,6 +730,8 @@ fn child_session(
         stuck_loop_guard: parent.stuck_loop_guard,
         confirm_policy: parent.confirm_policy.clone(),
         ctf_enabled: parent.ctf_enabled,
+        advisor_gate: Default::default(),
+        advisor_guarded_child: crate::lyra::turn::advisor_gate::protecting(parent),
     })
 }
 

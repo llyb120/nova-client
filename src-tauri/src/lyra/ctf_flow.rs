@@ -11,7 +11,7 @@ use crate::lyra::edit as native_edit;
 use crate::lyra::tools::{detect_high_risk_action, HighRiskAction, Tool, ToolOutcome};
 use crate::lyra::turn::{
     call_tool_for_ctf, desktop_taken_over, extract_tool_payload, inject_host_approved_confirmed,
-    outcome_is_soft_error, text_outcome, tools_conflict_with_headless, ConfirmPolicy, Session,
+    outcome_is_soft_error, text_outcome, tools_conflict_for_workspace, ConfirmPolicy, Session,
     TurnEvent, CANCELLED_TEXT, DESKTOP_PAUSED,
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -707,7 +707,7 @@ async fn invoke_single_subtool(
             "isError": outcome.is_error,
         }));
     }
-    if matches!(tool_name, "read" | "edit" | "write") && !outcome.is_error {
+    if !crate::lyra::turn::advisor_gate::protected(s)&&matches!(tool_name, "read" | "edit" | "write") && !outcome.is_error {
         s.context.record_project_file_hit(&s.cwd, &effective_args);
     }
     if takeover {
@@ -776,13 +776,15 @@ fn run_read_slices(
             detail: Value::Null,
         });
     }
-    let Ok(canon_root) = dunce::canonicalize(&s.cwd) else {
-        return Err(Control::Trap {
-            step_path: step_path.to_string(),
-            reason: "无法解析当前工作目录".into(),
-            detail: Value::Null,
-        });
-    };
+    let scoped_root=crate::lyra::turn::advisor_gate::selected_root(s).map_err(|reason|Control::Trap{
+        step_path:step_path.to_string(),reason,detail:Value::Null
+    })?;
+    let canon_root=if scoped_root.is_none(){
+        Some(dunce::canonicalize(&s.cwd).map_err(|_|Control::Trap{
+            step_path:step_path.to_string(),reason:"无法解析当前工作目录".into(),detail:Value::Null
+        })?)
+    }else{None};
+
 
     on_event(TurnEvent::ToolProgress {
         id: flow_call_id.to_string(),
@@ -818,6 +820,17 @@ fn run_read_slices(
             });
         };
 
+        let (read_result,display_rel)=if let Some(root)=scoped_root.as_ref(){
+            let path=match crate::lyra::turn::advisor_gate::scoped_relative(root,rel_path,false){
+                Ok(path)=>path,
+                Err(reason)=>{
+                    if allow_error{file_summaries.push(json!({"path":rel_path,"ok":false,"error":reason}));continue;}
+                    return Err(Control::Trap{step_path:format!("{step_path}.items[{idx}]"),reason,detail:Value::Null});
+                }
+            };
+            state.calls_used+=1;
+            (crate::lyra::read::advisor_read_bytes(root,&path,8*1024*1024),path)
+        }else{
         let norm_rel = if cfg!(windows) {
             std::borrow::Cow::Borrowed(rel_path)
         } else {
@@ -847,7 +860,7 @@ fn run_read_slices(
                 detail: Value::Null,
             });
         };
-        if !canon_file.starts_with(&canon_root) {
+        if !canon_file.starts_with(canon_root.as_ref().expect("ordinary root")) {
             if allow_error {
                 file_summaries.push(json!({ "path": rel_path, "ok": false, "error": "outside_cwd" }));
                 continue;
@@ -860,7 +873,11 @@ fn run_read_slices(
         }
 
         state.calls_used += 1;
-        let bytes = match std::fs::read(&canon_file) {
+        let display_rel=canon_file.strip_prefix(canon_root.as_ref().expect("ordinary root"))
+            .unwrap_or(&canon_file).to_string_lossy().replace('\\',"/");
+        (std::fs::read(&canon_file).map_err(|e|e.to_string()),display_rel)
+        };
+        let bytes=match read_result {
             Ok(b) if !b.contains(&0) => b,
             Ok(_) => {
                 if allow_error {
@@ -959,13 +976,9 @@ fn run_read_slices(
             merged.push((a, b));
         }
 
-        let display_rel = canon_file
-            .strip_prefix(&canon_root)
-            .unwrap_or(&canon_file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        s.context
-            .record_project_file_hit(&s.cwd, &json!({ "path": display_rel }));
+        if scoped_root.is_none()&&!crate::lyra::turn::advisor_gate::protected(s){
+            s.context.record_project_file_hit(&s.cwd, &json!({ "path": display_rel }));
+        }
         files_read += 1;
 
         let mut file_slice_text = String::new();
@@ -1053,6 +1066,15 @@ async fn run_transact_edit(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    // The host-authorized transaction checks every actual interpolated target
+    // before any backup file read. This is a no-follow path capability, not
+    // ambient canonicalization followed by a late scope check.
+    let actual_paths=files.iter().map(|item|item.get("path").and_then(Value::as_str).filter(|p|!p.trim().is_empty()).map(str::to_owned))
+        .collect::<Option<Vec<_>>>().ok_or_else(||Control::Trap{step_path:step_path.to_string(),reason:"transact_edit 每项需要实际 path".into(),detail:Value::Null})?;
+    let scoped_root=crate::lyra::turn::advisor_gate::record_transaction(s,&actual_paths).map_err(|reason|Control::Trap{
+        step_path:step_path.to_string(),reason,detail:Value::Null
+    })?;
+    let mut scoped_bytes=8*1024*1024u64;
     // 1. Snapshot original file bytes for atomic rollback & reject duplicate file targets in one tx.
     let mut backups: Vec<(String, PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
     for (idx, item) in files.iter().enumerate() {
@@ -1070,31 +1092,48 @@ async fn run_transact_edit(
                 detail: Value::Null,
             });
         }
-        let target = if PathBuf::from(rel_path).is_absolute() {
-            PathBuf::from(rel_path)
-        } else {
-            s.cwd.join(rel_path)
+        let (stored_path,canon,original)=if let Some(root)=scoped_root.as_ref(){
+            let path=crate::lyra::turn::advisor_gate::scoped_relative(root,rel_path,false).map_err(|reason|Control::Trap{
+                step_path:format!("{step_path}.files[{idx}]"),reason,detail:Value::Null
+            })?;
+            let target=root.path().join(&path);
+            let data=crate::lyra::read::advisor_read_bytes(root,&path,scoped_bytes).map_err(|reason|Control::Trap{
+                step_path:format!("{step_path}.files[{idx}]"),reason,detail:Value::Null
+            })?;
+            scoped_bytes=scoped_bytes.checked_sub(data.len() as u64).ok_or_else(||Control::Trap{
+                step_path:step_path.to_string(),reason:"事务的真实文件备份超出安全上限".into(),detail:Value::Null
+            })?;
+            (path,target,data)
+        }else{
+            // The unconfigured legacy transaction keeps its original behavior.
+            let target=if PathBuf::from(rel_path).is_absolute(){PathBuf::from(rel_path)}else{s.cwd.join(rel_path)};
+            let canon=dunce::canonicalize(&target).unwrap_or_else(|_|target.clone());
+            if backups.iter().any(|(_,existing,_)|*existing==canon){
+                return Err(Control::Trap{
+                    step_path:format!("{step_path}.files[{idx}]"),
+                    reason:format!("transact_edit 中同一文件 `{rel_path}` 出现多次，请合并到同一 edits 数组中"),
+                    detail:Value::Null
+                });
+            }
+            let data=std::fs::read(&canon).map_err(|e|Control::Trap{
+                step_path:format!("{step_path}.files[{idx}]"),reason:format!("无法读取待编辑文件 `{rel_path}`：{e}"),detail:Value::Null
+            })?;
+            (rel_path.to_owned(),canon,data)
         };
-        let canon = dunce::canonicalize(&target).unwrap_or_else(|_| target.clone());
-        if backups.iter().any(|(_, existing, _)| *existing == canon) {
-            return Err(Control::Trap {
-                step_path: format!("{step_path}.files[{idx}]"),
-                reason: format!("transact_edit 中同一文件 `{rel_path}` 出现多次，请合并到同一 edits 数组中"),
-                detail: Value::Null,
-            });
+        if backups.iter().any(|(_,existing,_)|*existing==canon){
+            return Err(Control::Trap{step_path:format!("{step_path}.files[{idx}]"),
+                reason:format!("transact_edit 中同一文件 `{rel_path}` 出现多次，请合并到同一 edits 数组中"),detail:Value::Null});
         }
-        let original = std::fs::read(&canon).map_err(|e| Control::Trap {
-            step_path: format!("{step_path}.files[{idx}]"),
-            reason: format!("无法读取待编辑文件 `{rel_path}`：{e}"),
-            detail: Value::Null,
-        })?;
-        backups.push((rel_path.to_string(), canon, original));
+        backups.push((stored_path,canon,original));
     }
-
-    let restore_backups = |backups: &[(String, PathBuf, Vec<u8>)], touched: usize| {
-        for (_, path, bytes) in backups.iter().take(touched) {
-            let _ = std::fs::write(path, bytes);
+    let restore_backups = |backups: &[(String, PathBuf, Vec<u8>)], touched: usize| -> bool {
+        let mut restored=true;
+        for (rel,path,bytes) in backups.iter().take(touched){
+            if let Some(root)=scoped_root.as_ref(){
+                if native_edit::write_verified(root,rel,bytes,false).is_err(){restored=false;}
+            }else{let _=std::fs::write(path,bytes);}
         }
+        restored
     };
 
     if state.calls_used >= state.max_calls {
@@ -1123,15 +1162,21 @@ async fn run_transact_edit(
         let rel_path = backups[idx].0.clone();
         let edits = item["edits"].clone();
         let cwd = s.cwd.clone();
-        let res = tokio::task::spawn_blocking(move || native_edit::edit(&cwd, &rel_path, edits))
-            .await
-            .map_err(|e| format!("edit 线程异常：{e}"))
-            .and_then(|r| r);
+        let scoped=scoped_root.clone();
+        let res=if scoped.as_ref().is_some_and(|root|!crate::lyra::turn::advisor_gate::transaction_still_current(s,root)){
+            Err("当前真实授权已变化；未执行其余事务修改".into())
+        }else{
+            tokio::task::spawn_blocking(move||match scoped{
+                Some(root)=>native_edit::edit_verified(&root,&rel_path,edits),
+                None=>native_edit::edit(&cwd,&rel_path,edits)
+            }).await.map_err(|e|format!("edit 线程异常：{e}")).and_then(|r|r)
+        };
         match res {
             Ok(val) => {
                 touched = idx + 1;
-                s.context
-                    .record_project_file_hit(&s.cwd, &json!({ "path": backups[idx].0 }));
+                if scoped_root.is_none()&&!crate::lyra::turn::advisor_gate::protected(s){
+                    s.context.record_project_file_hit(&s.cwd, &json!({ "path": backups[idx].0 }));
+                }
                 edit_messages.push(
                     val.get("message")
                         .and_then(Value::as_str)
@@ -1140,20 +1185,27 @@ async fn run_transact_edit(
                 );
             }
             Err(err) => {
-                restore_backups(&backups, touched);
+                let prior_restored=restore_backups(&backups,touched);
+                // The rejected file may itself have been partially written.
+                // Do not claim atomic rollback unless actual bytes still equal
+                // its scoped original; never follow a changed alias to repair.
+                let failed_unchanged=scoped_root.as_ref().is_none_or(|root|{
+                    crate::lyra::read::advisor_read_bytes(root,&backups[idx].0,8*1024*1024).ok().as_ref()==Some(&backups[idx].2)
+                });
+                let restored=prior_restored&&failed_unchanged;
                 state.record_ledger(json!({
                     "seq": tx_seq,
                     "step": step_path,
                     "tool": "transact_edit",
                     "files": file_names,
                     "ok": false,
-                    "rolledBack": true,
+                    "rolledBack": restored,
                     "failedFile": backups[idx].0,
                 }));
                 let payload = json!({
                     "ok": false,
                     "isError": true,
-                    "rolledBack": true,
+                    "rolledBack": restored,
                     "failedFile": backups[idx].0,
                     "error": err,
                 });
@@ -1162,7 +1214,8 @@ async fn run_transact_edit(
                 }
                 return Err(Control::Trap {
                     step_path: format!("{step_path}.files[{idx}]"),
-                    reason: format!("transact_edit 在 `{}` 匹配失败，已原子回滚全部文件：{err}", backups[idx].0),
+                    reason: if restored {format!("transact_edit 在 `{}` 匹配失败，已原子回滚全部文件：{err}", backups[idx].0)}
+                        else{format!("transact_edit 在 `{}` 修改失败，回滚尚未确认：{err}", backups[idx].0)},
                     detail: payload,
                 });
             }
@@ -1172,13 +1225,11 @@ async fn run_transact_edit(
     // 3. Optional inline verification command (e.g. `cargo check` / `npm test`).
     if let Some(verify_raw) = step.get("verify").filter(|v| !v.is_null()) {
         let verify_val = interpolate_vars(verify_raw, &state.vars).map_err(|reason| {
-            if rollback_on_fail {
-                restore_backups(&backups, backups.len());
-            }
+            let restored=rollback_on_fail&&restore_backups(&backups,backups.len());
             Control::Trap {
-                step_path: format!("{step_path}.verify"),
+                step_path:format!("{step_path}.verify"),
                 reason,
-                detail: Value::Null,
+                detail:if scoped_root.is_some(){json!({"rolledBack":restored})}else{Value::Null},
             }
         })?;
         let cmd_opt = verify_val
@@ -1242,10 +1293,7 @@ async fn run_transact_edit(
             }
             let backgrounded = verify_scratch.get("jobId").is_some();
             if !verify_ok || backgrounded {
-                if rollback_on_fail && !backgrounded {
-                    restore_backups(&backups, backups.len());
-                }
-                let rolled_back = rollback_on_fail && !backgrounded;
+                let rolled_back=rollback_on_fail&&!backgrounded&&restore_backups(&backups,backups.len());
                 state.record_ledger(json!({
                     "seq": tx_seq,
                     "step": step_path,
@@ -1546,12 +1594,16 @@ fn execute_block<'a>(
                         && prepared
                             .iter()
                             .any(|(_, t, a, _)| detect_high_risk_action(t, a).is_some());
+                    // Do not open or stat model-supplied file paths before
+                    // the protected leaf admission. Same conservative file
+                    // ordering as the main native scheduler.
+                    let protected_workspace=!matches!(crate::lyra::turn::advisor_gate::selected_root(s),Ok(None));
                     let any_conflict = (0..prepared.len()).any(|a| {
                         ((a + 1)..prepared.len()).any(|b| {
                             let left = (String::new(), prepared[a].1.clone(), prepared[a].2.clone());
                             let right =
                                 (String::new(), prepared[b].1.clone(), prepared[b].2.clone());
-                            tools_conflict_with_headless(&s.cwd, &left, &right, browser_headless)
+                            tools_conflict_for_workspace(&s.cwd, &left, &right, browser_headless,protected_workspace)
                         })
                     });
 
@@ -1636,7 +1688,7 @@ fn execute_block<'a>(
                                     "isError": out.is_error,
                                 }));
                             }
-                            if matches!(tname.as_str(), "read" | "edit" | "write") && !out.is_error
+                            if !crate::lyra::turn::advisor_gate::protected(s)&&matches!(tname.as_str(), "read" | "edit" | "write") && !out.is_error
                             {
                                 s.context.record_project_file_hit(&s.cwd, &eff_a);
                             }

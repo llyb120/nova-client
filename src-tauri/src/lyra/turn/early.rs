@@ -22,6 +22,8 @@ pub(super) fn starter(
     let spec_summarizer = s.summarizer.clone();
     let spec_parent_cancel = s.cancelled.clone();
     let spec_ctf = s.ctf_enabled;
+    let spec_root=advisor_gate::selected_root(s);
+    let protected_workspace=!matches!(&spec_root,Ok(None));
     let spec_owner = spec_archive
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
@@ -35,7 +37,7 @@ pub(super) fn starter(
           name: String,
           arguments: Value,
           speculative: &mut SpeculativePool| {
-        if !speculative_open || id.is_empty() || spec_parent_cancel.load(Ordering::SeqCst) {
+        if !speculative_open || id.is_empty() || spec_parent_cancel.load(Ordering::SeqCst) || spec_root.is_err() {
             return;
         }
         let required = allowed_tools.get(name.as_str()).into_iter().flatten().map(String::as_str);
@@ -54,11 +56,12 @@ pub(super) fn starter(
             let current_tuple = (id.clone(), name.clone(), arguments.clone());
             let conflicts_with_prior = barrier_seen
                 || streamed_calls.iter().any(|prior| {
-                    tools_conflict_with_headless(
+                    tools_conflict_for_workspace(
                         &spec_cwd,
                         prior,
                         &current_tuple,
                         spec_browser_headless,
+                        protected_workspace,
                     )
                 });
             streamed_calls.push(current_tuple);
@@ -87,6 +90,14 @@ pub(super) fn starter(
                 return;
             }
         }
+        // A protected workspace may prefetch exact native reads through
+        // the same held root. Other potentially ambient observations defer
+        // to the actual admitted dispatcher; ordinary sessions are unchanged.
+        let scoped_read=match &spec_root{
+            Ok(Some(root)) if name=="read"=>Some(root.clone()),
+            Ok(Some(_))|Err(_)=>return,
+            Ok(None)=>None,
+        };
         speculative.identities.insert(id.clone(), (name.clone(), arguments.clone()));
         let call_cancel = Arc::new(AtomicBool::new(false));
         let run_cancel = call_cancel.clone();
@@ -97,6 +108,7 @@ pub(super) fn starter(
         let summarizer = spec_summarizer.clone();
         let client = spec_http.clone();
         let id_clone = id.clone();
+        let scoped_identity = scoped_read.as_ref().map(|root|root.identity());
         let work = async move {
             let started = std::time::Instant::now();
             let mut clean_args = arguments;
@@ -109,7 +121,10 @@ pub(super) fn starter(
                 }
                 obj.remove("_hostApprovedConfirmed");
             }
-            let (outcome,read_proof) = if spec_ctf && name == "polaris" {
+            let (outcome,read_proof) = if let Some(root)=scoped_read{
+                let raw=advisor_gate::scoped_read_args(root,&clean_args,spec_ctf).await;
+                (crate::lyra::tools::govern(raw,&name,&id_clone,archive_dir.as_deref()),None)
+            }else if spec_ctf && name == "polaris" {
                 let raw = match crate::lyra::polaris_agent::run(
                     &cwd,
                     &clean_args,
@@ -150,6 +165,7 @@ pub(super) fn starter(
             SpeculativeRun {
                 handle,
                 cancel: call_cancel,
+                scoped_identity,
             },
         );
     }
