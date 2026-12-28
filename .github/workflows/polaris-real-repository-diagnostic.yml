@@ -1,0 +1,54 @@
+# Isolated diagnostic-only draft. Do not merge or publish this branch.
+name: Polaris same-owner real corpus confirmation (never merge)
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/polaris-real-repository-diagnostic.yml'
+      - 'scripts/diagnostics/polaris-real-ab/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: polaris-owner-confirm-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  real-native-core-ab:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dot/polaris-same-owner-real-corpus-diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Checkout diagnostic fixtures only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup standard Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify diagnostic fixture declaration and scope
+        run: python3 scripts/diagnostics/polaris-real-ab/run-diagnostic.py --validate-only
+
+      - name: Execute actual native retrieval on pinned public repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/diagnostics/polaris-real-ab/run-diagnostic.py \
+            --work-root "$RUNNER_TEMP/polaris-owner-confirm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --out "$RUNNER_TEMP/polaris-owner-confirm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/output"
+
+      - name: Retain real diagnostic outputs including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-same-owner-real-corpus-confirmation
+          path: ${{ runner.temp }}/polaris-owner-confirm-${{ github.run_id }}-${{ github.run_attempt }}/output/
+          if-no-files-found: warn
+          retention-days: 7
