@@ -1001,3 +1001,181 @@ fn go_local_import_real_build_header_after_commented_package_is_not_guessed() {
         go_local_import_assert_no_guess(&go_local_import_workspace(dir.path()), GO_LOCAL_IMPORT_TASK, compact, "records.LoadTotal()", "real-build-header");
     }
 }
+
+// Diagnostic for partial-primary overlap, pinned to the existing synthetic
+// local-module fixture from #131. The selector picked the entire genuine
+// caller but only one or two original callee lines. It did NOT choose the
+// missing lines. The native resolver must prove the exact direct call and
+// the assembler must retain its bounded body, not mistake overlap for
+// coverage. No model or ranking changes are needed for these native cases.
+const OVERLAP_TASK: &str = "分析 svc/entry.go 的入口及额度获取逻辑";
+const OVERLAP_BODY: [&str; 3] = ["func LoadTotal() int {", "    return 1729", "}"];
+const OVERLAP_ENTRY: [&str; 3] = ["func CheckoutTotal() int {", "    return records.LoadTotal()", "}"];
+
+fn overlap_selection(file: &str, start: usize, end: usize) -> Selection {
+    Selection { file: file.into(), start: Some(start), end: Some(end), ..Default::default() }
+}
+
+fn overlap_line_coverage(text: &str, file: &str, start: usize, expected: &[&str], compact: bool) -> usize {
+    let suffix = format!("/{file}");
+    let mut covered = vec![false; expected.len()];
+    for section in text.split("\n## ").skip(1) {
+        let Some((header, body)) = section.split_once('\n') else { continue; };
+        let Some((path, range)) = header.rsplit_once(':') else { continue; };
+        let path = path.replace('\\', "/");
+        if path != file && !path.ends_with(suffix.as_str()) { continue; }
+        let Some((from, to)) = range.split_once('-') else { continue; };
+        let (Ok(from), Ok(to)) = (from.parse::<usize>(), to.parse::<usize>()) else { continue; };
+        for (index, row) in body.lines().enumerate() {
+            let (number, original) = if compact {
+                let Some((number, original)) = row.split_once('|') else { continue; };
+                let Ok(number) = number.parse::<usize>() else { continue; };
+                (number, original)
+            } else {
+                (from + index, row)
+            };
+            if number < from || number > to || number < start { continue; }
+            let offset = number - start;
+            if expected.get(offset).is_some_and(|want| *want == original) { covered[offset] = true; }
+        }
+    }
+    covered.into_iter().filter(|ok| *ok).count()
+}
+
+fn overlap_assert_packet(text: &str, compact: bool, start: usize, end: usize, elapsed: u128) {
+    let entry = go_local_import_has_body(text, "svc/entry.go", 5, &OVERLAP_ENTRY, compact);
+    let body = go_local_import_has_body(text, "dao/fetch.go", 3, &OVERLAP_BODY, compact);
+    let entry_lines = overlap_line_coverage(text, "svc/entry.go", 5, &OVERLAP_ENTRY, compact);
+    let helper_lines = overlap_line_coverage(text, "dao/fetch.go", 3, &OVERLAP_BODY, compact);
+    let wrong = text.contains("return 9999") || text.contains("return 7777");
+    eprintln!("POLARIS_OVERLAP compact={compact} selected={start}-{end} entry_lines={entry_lines} exact_helper_lines={helper_lines} contiguous_helper={body} wrong={wrong} bytes={} elapsed_ms={elapsed}", text.len());
+    assert_eq!(entry_lines, 3);
+    assert_eq!(helper_lines, 3);
+    assert!(entry, "entry missing: {text}");
+    assert!(body, "proved helper body missing despite partially selected path: {text}");
+    assert!(!wrong, "wrong package/test leaked: {text}");
+    assert_eq!(text.matches(OVERLAP_BODY[0]).count(), 1, "repeated helper signature: {text}");
+    assert_eq!(text.matches(OVERLAP_BODY[1]).count(), 1, "repeated helper body: {text}");
+    assert!(text.len() <= if compact { 10 * 1024 } else { 220 * 1024 });
+}
+
+fn overlap_native(compact: bool, start: usize, end: usize) {
+    let dir = go_local_import_fixture();
+    let ws = go_local_import_workspace(dir.path());
+    let selection = [go_local_import_entry(), overlap_selection("dao/fetch.go", start, end)];
+    let started = Instant::now();
+    let (text, files) = go_local_import_assemble(&ws, OVERLAP_TASK, compact, &selection);
+    overlap_assert_packet(&text, compact, start, end, started.elapsed().as_millis());
+    assert_eq!(files, 2, "{text}");
+    if compact { assert!(text.len() <= 9 * 1024); }
+}
+
+#[test]
+fn polaris_overlap_partial_prefix_compact() { overlap_native(true, 3, 3); }
+#[test]
+fn polaris_overlap_partial_middle_compact() { overlap_native(true, 4, 4); }
+#[test]
+fn polaris_overlap_partial_suffix_compact() { overlap_native(true, 4, 5); }
+#[test]
+fn polaris_overlap_partial_prefix_focused_control() { overlap_native(false, 3, 3); }
+#[test]
+fn polaris_overlap_full_coverage_control() {
+    for compact in [false, true] { overlap_native(compact, 3, 5); }
+}
+
+#[test]
+fn polaris_overlap_wrong_or_ambiguous_import_never_extends_selected_signature() {
+    for compact in [false, true] {
+        let external = go_local_import_fixture();
+        go_local_import_caller(external.path(), "import records \"example.invalid/polaris-import-other/dao\"", "records");
+        let selection = [go_local_import_entry(), overlap_selection("dao/fetch.go", 3, 3)];
+        let (text, _) = go_local_import_assemble(&go_local_import_workspace(external.path()), OVERLAP_TASK, compact, &selection);
+        assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &OVERLAP_BODY[..1], compact), "{text}");
+        assert!(!text.contains("return 1729"), "selected local signature does not establish external binding: {text}");
+
+        let ambiguous = go_local_import_fixture();
+        put(ambiguous.path(), "dao/competing.go", "package dao\n\nfunc LoadTotal() int {\n    return 4319\n}\n");
+        let selection = [go_local_import_entry(), overlap_selection("dao/fetch.go", 3, 3),
+            overlap_selection("dao/competing.go", 3, 3)];
+        let (text, _) = go_local_import_assemble(&go_local_import_workspace(ambiguous.path()), OVERLAP_TASK, compact, &selection);
+        assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &OVERLAP_BODY[..1], compact), "{text}");
+        assert!(go_local_import_has_body(&text, "dao/competing.go", 3, &OVERLAP_BODY[..1], compact), "{text}");
+        assert!(!text.contains("return 1729") && !text.contains("return 4319"),
+            "explicit candidate signatures do not prove which body binds: {text}");
+    }
+}
+
+#[test]
+fn polaris_overlap_shadowed_compact_does_not_expand_selected_import_signature() {
+    let dir = go_local_import_fixture();
+    // The path is real and selected, but the caller's records name is
+    // shadowed by a parameter. Completing a partly selected helper must not
+    // promote a generic name match into a new proved imported call.
+    put(dir.path(), "svc/entry.go", &format!(
+        "package svc\nimport records \"{GO_LOCAL_IMPORT_PATH}\"\n\nfunc CheckoutTotal(records LocalRecords) int {{\n    return records.LoadTotal()\n}}\n\ntype LocalRecords struct{{}}\nfunc (r LocalRecords) LoadTotal() int {{ return 3141 }}\nfunc UseImportedRecords() int {{ return records.LoadTotal() }}\n"
+    ));
+    let selection = [go_local_import_entry(), overlap_selection("dao/fetch.go", 3, 3)];
+    let (text, _) = go_local_import_assemble(&go_local_import_workspace(dir.path()), OVERLAP_TASK, true, &selection);
+    assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &OVERLAP_BODY[..1], true), "{text}");
+    assert!(!text.contains("return 1729"), "shadowed binding must not extend the selected signature: {text}");
+}
+
+#[test]
+fn polaris_overlap_clipped_shadow_scope_and_real_unshadowed_call() {
+    let dir = go_local_import_fixture();
+    put(dir.path(), "svc/entry.go", &format!(
+        "package svc\nimport records \"{GO_LOCAL_IMPORT_PATH}\"\n\nfunc CheckoutTotal(records LocalRecords) int {{\n    return records.LoadTotal()\n}}\n\ntype LocalRecords struct{{}}\nfunc (r LocalRecords) LoadTotal() int {{ return 3141 }}\nfunc UseImportedRecords() int {{ return records.LoadTotal() }}\n"
+    ));
+    // The selected slice excludes the declaration of the shadowing parameter.
+    // Its genuine containing function still disqualifies the generic import.
+    let clipped = [overlap_selection("svc/entry.go", 5, 5), overlap_selection("dao/fetch.go", 3, 3)];
+    let (text, _) = go_local_import_assemble(&go_local_import_workspace(dir.path()), OVERLAP_TASK, true, &clipped);
+    assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &OVERLAP_BODY[..1], true), "{text}");
+    assert!(!text.contains("return 1729"), "clipping cannot erase lexical shadow evidence: {text}");
+
+    // The same source file really does contain a different, unshadowed call.
+    // Select that call explicitly: the same partial import now needs its body.
+    let bound = [Selection {file:"svc/entry.go".into(), symbols:vec!["UseImportedRecords".into()], ..Default::default()},
+        overlap_selection("dao/fetch.go", 3, 3)];
+    let (text, _) = go_local_import_assemble(&go_local_import_workspace(dir.path()), OVERLAP_TASK, true, &bound);
+    assert!(go_local_import_has_body(&text, "dao/fetch.go", 3, &OVERLAP_BODY, true), "{text}");
+}
+
+#[test]
+fn polaris_overlap_small_budget_and_out_of_root_selection_control() {
+    let dir = go_local_import_fixture();
+    let ws = go_local_import_workspace(dir.path());
+    let selection = [go_local_import_entry(), overlap_selection("dao/fetch.go", 3, 3), whole("../outside.go")];
+    let budget = 512;
+    let output = ws.assemble_compact(&selection, &[], CompactAssembleOptions {
+        task: OVERLAP_TASK, max_total_bytes: budget, want_tests: false,
+    }).unwrap();
+    assert!(output.text.len() <= budget, "compact response exceeds explicit budget");
+    assert_eq!(output.file_count, 2, "out-of-root path must not be read or become a source");
+}
+
+// Real run_with_delivery (selector parser + production Workspace + assembly)
+// driven by the repository's existing loopback fixture. Exactly one local
+// HTTP selector response; no paid model, user key or real account.
+async fn overlap_loopback(compact: bool) {
+    use crate::lyra::turn::tests::{capturing_server, text_reply};
+    let (url, bodies) = capturing_server(vec![text_reply(
+        r#"{"select":[{"file":"svc/entry.go","symbols":["CheckoutTotal"]},{"file":"dao/fetch.go","start":3,"end":3}],"done":true}"#
+    )]).await;
+    let dir = go_local_import_fixture();
+    let config = json!({"provider":{"p":{"api":"openai-completions","options":{"baseURL":url},
+        "models":{"m":{"reasoning":true,"options":{"supportsThinkingToggle":false,"reasoning_effort":"none"}}}}}});
+    let model = crate::lyra::config::resolve_model(&config, Some("p/m"), &HashMap::new()).unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let args = json!({"task":OVERLAP_TASK,"files":["svc/entry.go"]});
+    let now = Instant::now();
+    let output = run_with_delivery(dir.path(), &args, &model, &http,
+        &Arc::new(AtomicBool::new(false)), compact).await.unwrap();
+    assert_eq!(bodies.lock().unwrap().len(), 1, "selector must not require a second request");
+    assert!(output.contains("模型请求=1"), "{output}");
+    overlap_assert_packet(&output, compact, 3, 3, now.elapsed().as_millis());
+}
+#[tokio::test]
+async fn polaris_overlap_one_selector_request_compact() { overlap_loopback(true).await; }
+#[tokio::test]
+async fn polaris_overlap_one_selector_request_focused_control() { overlap_loopback(false).await; }

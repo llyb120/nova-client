@@ -2406,6 +2406,7 @@ impl Workspace {
                 &mut dep_ranges,
                 &mut implementations,
                 evidence.map(|ev| ev.task.as_str()),
+                None,
             );
         }
 
@@ -2717,8 +2718,10 @@ impl Workspace {
         let mut seeds = Vec::new();
         add_range_seeds(&file_order, &primary_ranges, &file_entries, &mut seeds);
         let mut deps = HashMap::new();
+        let mut completion_ranges = HashMap::new();
         if !seeds.is_empty() {
-            self.collect_compact_deps(&seeds, &mut file_lines, &mut file_entries, &mut deps, &mut Vec::new(), Some(opts.task));
+            self.collect_compact_deps(&seeds, &mut file_lines, &mut file_entries, &mut deps, &mut Vec::new(), Some(opts.task),
+                Some(&mut completion_ranges));
         }
         let mut final_files: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
         for rel in &file_order {
@@ -2733,21 +2736,23 @@ impl Workspace {
             return Err("Polaris 选定范围为空".into());
         }
 
-        // Keep dependencies after all primary ranges, even for helpers early in the same file.
+        // Disjoint helpers keep their original lower priority. A partially selected
+        // proved dependency is not covered; if admitted by the existing helper cap,
+        // complete its range in place rather than discard it or duplicate source.
         let primary_count = final_files.len();
         let mut helpers = Vec::new();
         for (file, ranges) in deps {
             if !opts.want_tests && is_test_or_fixture_path(&file) { continue; }
-            let primary = final_files.iter().find(|(f, _)| *f == file);
-            for (s, e) in merge_ranges(ranges) {
-                if primary.is_some_and(|(_, rs)| rs.iter().any(|&(a,b)| a <= e && b >= s)) { continue; }
+            let primary = final_files.iter().find(|(f, _)| *f == file).map(|(_, rs)| rs.as_slice()).unwrap_or(&[]);
+            let proved = completion_ranges.remove(&file).unwrap_or_default();
+            for (s, e) in compact_dependency_candidates(ranges, proved, primary) {
                 helpers.push((file.clone(), s, e));
             }
         }
         helpers.sort_by(|a, b| (a.2 - a.1, &a.0, a.1).cmp(&(b.2 - b.1, &b.0, b.1)));
         for (file, s, e) in helpers.into_iter().take(4) {
             if let Some((_, ranges)) = final_files.iter_mut().find(|(f,_)| *f == file) {
-                ranges.push((s,e));
+                merge_compact_dependency(ranges, s, e);
             } else {
                 final_files.push((file, vec![(s,e)]));
             }
@@ -2948,6 +2953,7 @@ impl Workspace {
         dep_ranges: &mut HashMap<String, Vec<(usize, usize)>>,
         implementations: &mut Vec<(String, usize, usize)>,
         task: Option<&str>,
+        mut completion_ranges: Option<&mut HashMap<String, Vec<(usize, usize)>>>,
     ) {
         let go_target = task.filter(|_| seeds.iter().any(|(rel, _)| rel.ends_with(".go"))).and_then(go::BuildTarget::from_task);
         static IDENT_RE: OnceLock<Regex> = OnceLock::new();
@@ -3230,6 +3236,7 @@ impl Workspace {
                     continue;
                 }
                 let before = &code[..m.start()];
+                let mut completion_allowed = true;
                 let resolved = if rel.ends_with(".go") {
                     let trimmed = before.trim_end();
                     let qualifier = trimmed.strip_suffix('.').and_then(|s| {
@@ -3272,11 +3279,26 @@ impl Workspace {
                         } else {
                             go::resolve(&index, name, rel, qualifier, &go_module, sym)
                         };
-                        existing.or_else(|| {
-                            if !call { return None; }
-                            let qualifier = qualifier?;
-                            local_defs.get(&(seed, qualifier.to_string(), name.to_string()))
-                        })
+                        let need_import_proof = completion_ranges.is_some() &&
+                            qualifier.is_some_and(|q| !go::receiver(&sym.sig).is_some_and(|r| r.0 == q));
+                        let bound = if existing.is_none() || need_import_proof {
+                            qualifier.filter(|_| call).and_then(|q|
+                                local_defs.get(&(seed, q.to_string(), name.to_string())))
+                        } else { None };
+                        let chosen = existing.or(bound);
+                        // A generic Go resolver can find a package-level name
+                        // in an already-selected file even when a parameter or
+                        // local declaration shadows the imported qualifier.
+                        // Retain that legacy disjoint/focused resolution, but
+                        // do not use it to enlarge a selected interval unless
+                        // the existing bounded, full-containing-function
+                        // import proof identifies this exact same definition.
+                        if need_import_proof {
+                            completion_allowed = chosen.zip(bound).is_some_and(|(a,b)|
+                                a.file == b.file && a.symbol.name == b.symbol.name &&
+                                a.symbol.ln == b.symbol.ln && a.symbol.end == b.symbol.end);
+                        }
+                        chosen
                     }
                 } else if before.trim_end().ends_with('.') || before.trim_end().ends_with("::") {
                     None
@@ -3317,6 +3339,16 @@ impl Workspace {
                     continue;
                 }
                 if span > MAX_AUTO_DEP_LINES && !direct { continue; }
+                // A later independently bound call can prove the same
+                // candidate even when an earlier generic reference found it.
+                if completion_allowed {
+                    if let Some(proved) = completion_ranges.as_deref_mut() {
+                        let ranges = proved.entry(def.file.clone()).or_default();
+                        if !ranges.contains(&(start, def.symbol.end)) {
+                            ranges.push((start, def.symbol.end));
+                        }
+                    }
+                }
                 let ranges = dep_ranges.entry(def.file.clone()).or_default();
                 if ranges.contains(&(start, def.symbol.end)) { continue; }
                 ranges.push((start, def.symbol.end));
@@ -3380,6 +3412,57 @@ fn expand_leading_comments(lines: &[String], ln: usize) -> usize {
         }
     }
     start
+}
+
+/// Keep the historical disjoint helper candidates, but only a proved
+/// dependency may add source to an overlapping primary selection. Merge
+/// provenance separately: a neighbouring generic candidate must not inherit
+/// proof merely because its interval was adjacent to a proved one.
+fn compact_dependency_candidates(
+    ranges: Vec<(usize, usize)>,
+    proved: Vec<(usize, usize)>,
+    primary: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let overlaps = |s, e| primary.iter().any(|&(a,b)| a <= e && b >= s);
+    let covered = |s, e| primary.iter().any(|&(a,b)| a <= s && b >= e);
+    let proved = merge_ranges(proved);
+    let mut candidates = Vec::new();
+    for (s, e) in merge_ranges(ranges) {
+        if covered(s, e) { continue; }
+        if !overlaps(s, e) {
+            candidates.push((s,e));
+        } else {
+            candidates.extend(proved.iter().copied().filter(|&(a,b)|
+                a >= s && b <= e && overlaps(a,b) && !covered(a,b)));
+        }
+    }
+    candidates
+}
+
+/// Complete an already-resolved helper without promoting disjoint ranges.
+/// Existing ranges are disjoint; the first overlap is their earliest priority.
+/// Only the actual helper span and intersecting ranges are joined. Do not sort
+/// by source line here: a disjoint helper above a selected function must stay
+/// after the selector's ranges, and a gap outside the admitted union is not read.
+fn merge_compact_dependency(ranges: &mut Vec<(usize, usize)>, s: usize, e: usize) {
+    let (mut start, mut end) = (s, e);
+    let mut first = None;
+    let mut kept = 0usize;
+    ranges.retain(|&(a, b)| {
+        if a <= e && b >= s {
+            start = start.min(a);
+            end = end.max(b);
+            if first.is_some() { return false; }
+            first = Some(kept);
+        }
+        kept += 1;
+        true
+    });
+    if let Some(index) = first {
+        ranges[index] = (start, end);
+    } else {
+        ranges.push((s, e));
+    }
 }
 
 /// Merge overlapping, adjacent, or blank-line-only-separated ranges (gap <= 2 blank lines)
@@ -3760,6 +3843,94 @@ func (b *browserBridge) status() string {
         let lyra = ws.assemble(&[narrow], &[], true).unwrap();
         assert!(lyra.text.contains("fn recover_failed_call()"), "{}", lyra.text);
         assert!(!lyra.text.contains("process();"));
+    }
+
+    #[test]
+    fn compact_proved_dependency_joins_disjoint_selected_slices_without_reordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [
+            "fn early_dependency() -> i32 {", "    11", "}", "",
+            "fn entry_point() -> i32 {", "    early_dependency() + late_dependency()", "}", "",
+            "fn late_dependency() -> i32 {", "    let base = 17;", "    let multiplier = 3;",
+            "    let result = base * multiplier;", "    result", "}", "",
+            "fn unrelated_noise() -> i32 { 999 }",
+        ];
+        fs::write(dir.path().join("core.rs"), lines.join("\n")).unwrap();
+        let ws = Workspace::open(dir.path(), None, &[]).unwrap();
+        let selection = [
+            Selection { file: "core.rs".into(), symbols: vec!["entry_point".into()], ..Default::default() },
+            Selection { file: "core.rs".into(), start: Some(10), end: Some(10), ..Default::default() },
+            Selection { file: "core.rs".into(), start: Some(13), end: Some(13), ..Default::default() },
+        ];
+        let output = ws.assemble_compact(&selection, &[], CompactAssembleOptions {
+            task: "entry_point early_dependency late_dependency", max_total_bytes: 4096, want_tests: false,
+        }).unwrap();
+        assert_eq!(output.file_count, 1);
+        assert_eq!(output.block_count, 3, "{}", output.text);
+        assert!(output.text.len() <= 4096);
+        assert!(output.text.contains("- core.rs: 5-7, 9-14, 1-3"), "{}", output.text);
+        let entry = output.text.find("\n## core.rs:5-7\n").unwrap();
+        let complete = output.text.find("\n## core.rs:9-14\n").unwrap();
+        let early = output.text.find("\n## core.rs:1-3\n").unwrap();
+        assert!(entry < complete && complete < early);
+        for (offset, line) in lines[8..14].iter().enumerate() {
+            assert_eq!(output.text.matches(format!("{}|{}\n", offset + 9, line).as_str()).count(), 1, "{}", output.text);
+        }
+        assert!(!output.text.contains("unrelated_noise"));
+    }
+
+    #[test]
+    fn compact_partial_long_dependency_preserves_precise_selection_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = vec![
+            "fn caller() -> i32 {".to_string(), "    long_helper()".to_string(), "}".to_string(), String::new(),
+            "fn long_helper() -> i32 {".to_string(), "    let mut value = 0i32;".to_string(),
+        ];
+        for i in 0..96 {
+            lines.push(format!("    value = value.wrapping_add({i}); // original source line"));
+        }
+        let selected = lines.len() + 1;
+        lines.push("    let decisive_marker = 1729;".to_string());
+        lines.push("    value + decisive_marker".to_string());
+        lines.push("}".to_string());
+        fs::write(dir.path().join("core.rs"), lines.join("\n")).unwrap();
+        let ws = Workspace::open(dir.path(), None, &[]).unwrap();
+        let selection = [
+            Selection { file: "core.rs".into(), symbols: vec!["caller".into()], ..Default::default() },
+            Selection { file: "core.rs".into(), start: Some(selected), end: Some(selected), ..Default::default() },
+        ];
+        let budget = 1200;
+        let output = ws.assemble_compact(&selection, &[], CompactAssembleOptions {
+            task: "caller long_helper", max_total_bytes: budget, want_tests: false,
+        }).unwrap();
+        assert!(output.text.len() <= budget);
+        assert!(output.text.contains("1|fn caller() -> i32 {"), "{}", output.text);
+        assert!(output.text.contains(format!("- core.rs: 1-3, 5-{}", lines.len()).as_str()), "{}", output.text);
+        assert_eq!(output.text.matches(format!("{selected}|    let decisive_marker = 1729;").as_str()).count(), 1, "{}", output.text);
+        assert!(output.text.contains("仅内联部分核心片段"), "{}", output.text);
+    }
+
+    #[test]
+    fn compact_dependency_proof_does_not_spread_to_adjacent_generic_ranges() {
+        // Proven helper 8-11 shares the primary line 9 with an adjacent
+        // unproved generic range 12-15. Their merged candidate is 8-15;
+        // completing the selected helper must not admit the generic suffix.
+        assert_eq!(compact_dependency_candidates(vec![(8,11),(12,15),(21,23)],
+            vec![(8,11)], &[(9,9)]), vec![(8,11),(21,23)]);
+        assert_eq!(compact_dependency_candidates(vec![(8,11)], vec![], &[(9,9)]), vec![]);
+        assert_eq!(compact_dependency_candidates(vec![(8,11)], vec![(8,11)], &[(8,11)]), vec![]);
+        assert_eq!(compact_dependency_candidates(vec![(8,11)], vec![], &[(20,20)]), vec![(8,11)]);
+    }
+
+    #[test]
+    fn compact_dependency_union_keeps_first_priority_and_real_gaps() {
+        let mut ranges = vec![(20, 22), (30, 31), (34, 35), (1, 4)];
+        merge_compact_dependency(&mut ranges, 29, 36);
+        assert_eq!(ranges, vec![(20, 22), (29, 36), (1, 4)]);
+        merge_compact_dependency(&mut ranges, 10, 12);
+        assert_eq!(ranges, vec![(20, 22), (29, 36), (1, 4), (10, 12)]);
+        merge_compact_dependency(&mut ranges, 30, 32);
+        assert_eq!(ranges, vec![(20, 22), (29, 36), (1, 4), (10, 12)]);
     }
 
     #[test]
