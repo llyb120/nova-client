@@ -414,6 +414,10 @@ async fn advisor_gate_diagnostic_real_native_plan_before_edit_and_versioned_veri
     let peer=phases.lock().unwrap();assert_eq!(peer.len(),2);
     assert_eq!(peer[0]["role"],"planner");assert_eq!(peer[1]["role"],"verifier");
     assert_eq!(peer[0]["episode"],peer[1]["episode"]);
+    let handoff=peer[0]["prompt"].as_str().unwrap();
+    assert!(handoff.contains("主会话历史回执（非顾问本轮操作）") && handoff.contains("read：工具返回成功"));
+    assert!(handoff.contains("edit：须先取得规划；此操作未执行"));
+    assert!(handoff.contains("无额外补充") && !handoff.contains("exitCode=null"));
     assert_eq!(main.lock().unwrap().len(),5);
     assert!(main.lock().unwrap()[2].contains("只修改目标函数"));
     assert!(!main.lock().unwrap()[2].contains("host-advisor-"),"host receipts are not fake provider function calls");

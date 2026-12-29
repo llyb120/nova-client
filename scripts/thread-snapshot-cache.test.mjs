@@ -76,6 +76,7 @@ function createHarness(overrides = {}) {
     hostWindowTabs: () => overrides.openOnHost ? {} : null,
     createdThreadPaneBridge: { openOnHost: overrides.openOnHost },
     LruMap,
+    chatReadingPositions: new Map(),
     displayHistory,
     mergeHistoryTail,
     state,

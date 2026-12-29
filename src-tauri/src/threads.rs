@@ -552,6 +552,32 @@ fn deserialize_printed_tool<'de, D: serde::Deserializer<'de>>(d: D)
     }))
 }
 
+/// Display only. The native gate attaches this to an exact completed worker turn after
+/// accepting the bound receipt. Never inferred from a title, prompt or model-supplied JSON.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvisorReplyPresentation {
+    pub role: crate::orchestrator::types::AdvisorRole,
+    pub item_ids: Vec<u64>,
+    pub source_sha256: String,
+    pub turn_instance_id: String,
+}
+fn deserialize_advisor_reply<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<AdvisorReplyPresentation>,D::Error>{
+    Ok(Option::<Value>::deserialize(d)?.and_then(|v|serde_json::from_value(v).ok()))
+}
+
+/// Presentation events are metadata patches, not transcript upserts. Desktop,
+/// roaming and replay must all reject late updates to an ID reused after editing.
+pub(crate) fn attach_advisor_presentation(existing: &mut Item, incoming: &Item) -> bool {
+    let Item::Turn { id, ts, stop_reason, turn_instance_id: Some(instance), advisor_reply: Some(marker), .. } = incoming else { return false; };
+    if instance.is_empty() || marker.turn_instance_id != *instance || stop_reason != "end_turn" { return false; }
+    let Item::Turn { id: current_id, ts: current_ts, stop_reason: current_stop, turn_instance_id: Some(current_instance), advisor_reply, .. } = existing else { return false; };
+    if *current_id != *id || *current_ts != *ts || *current_instance != *instance || current_stop != "end_turn"
+        || advisor_reply.as_ref() == Some(marker) { return false; }
+    *advisor_reply = Some(marker.clone());
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(
     tag = "type",
@@ -623,6 +649,11 @@ pub enum Item {
         /// for scheduling, accounting, display, or model requests.
         #[serde(default, rename = "interleaved", skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_retired_interleaved")]
         retired_interleaved: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_advisor_reply")]
+        advisor_reply: Option<AdvisorReplyPresentation>,
+        /// Stable identity of this occurrence, even when an edited history reuses item IDs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_instance_id: Option<String>,
         /// 按本轮实际请求逐笔累加的估算；缺省表示旧轮次没有逐请求价格。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
@@ -1154,6 +1185,8 @@ impl Thread {
             memory_prefix_tokens: g(&["memoryPrefixTokens", "memory_prefix_tokens"]),
             memory_prefix_cache_read: g(&["memoryPrefixCacheRead", "memory_prefix_cache_read"]),
             retired_interleaved: None,
+            advisor_reply: None,
+            turn_instance_id: Some(uuid::Uuid::new_v4().to_string()),
             cost_usd: usage.and_then(|u| u["costUsd"].as_f64()).filter(|value| value.is_finite() && *value >= 0.0),
             unpriced_tokens: g(&["unpricedTokens"]),
             unknown_requests: g(&["unknownRequests"]),
@@ -3529,6 +3562,8 @@ mod tests {
                 memory_prefix_tokens: None,
                 memory_prefix_cache_read: None,
                 retired_interleaved: None,
+                advisor_reply: None,
+                turn_instance_id: None,
                 cost_usd: None,
                 unpriced_tokens: None,
                 unknown_requests: None,

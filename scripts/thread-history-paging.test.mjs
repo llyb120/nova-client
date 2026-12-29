@@ -30,3 +30,14 @@ test("adjacent pages retain the opposite edge, original order, live rows and bou
   assert.throws(()=>mergeHistoryPage(items,view,"after",{items:rows(117,97)}),/历史已更新/);
   assert.throws(()=>mergeHistoryPage(items,view,"after",{items:rows(117,96),historyAfter:edge(116)}),/历史已更新/);
 });
+
+test("a detached reading window never bridges an unverified gap",()=>{
+  const old=rows(11,96), prior=range(10,null);
+  const fresh=rows(501,96), next=range(500,null);
+  assert.deepEqual(mergeHistoryTail(old,prior,fresh,next,33),{items:old,history:range(10,106)});
+  for(const out of [mergeHistoryTail(old,prior,fresh,next),mergeHistoryTail(old,prior,fresh,next,900),
+    mergeHistoryTail(old,range(10,null,"old"),fresh,next,33),
+    mergeHistoryTail(old,range(10,null,"r1","elsewhere"),fresh,next,33)]){
+    assert.deepEqual(out,{items:fresh,history:next});
+  }
+});

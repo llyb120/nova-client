@@ -12,7 +12,8 @@ import { printedToolProjection, thoughtPrintedProjection } from "../printedToolP
 import type { MarkdownRevealDetail } from "./LongMarkdown";
 import "./HtmlTranscript.css";
 
-export interface TranscriptPosition { index: number; itemId: number; inset: number }
+import type { TranscriptPosition } from "../chatReadingPositions";
+export type { TranscriptPosition } from "../chatReadingPositions";
 
 export interface HtmlTranscriptHandle {
   scrollToBottom(): void;
@@ -40,9 +41,12 @@ interface HtmlTranscriptProps {
   onReturnToCurrent: () => void;
   // Only store a small logical anchor when switching away, never a copy of the transcript.
   positions?: Map<string, TranscriptPosition>;
+  historyRevision?: string;
+  onDropReadingAnchor?: () => void;
   onScroll?: (top: number, max: number, user: boolean) => void;
   loadItems?: (ids: number[]) => Promise<void>;
   historyPager?: { busy: boolean; failed: boolean; load: () => void };
+  onSparseTail?: () => void;
   onBrowseDetail?: () => void;
   renderTurnBeforeConclusion?: (group: Group, index: number) => JSX.Element;
   renderTurnExtras?: (group: Group, index: number) => JSX.Element;
@@ -102,6 +106,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   let lastClientHeight = 0;
   let expectedTop: number | undefined;
   let threadId = untrack(() => props.threadId);
+  let historyRevision = untrack(() => props.historyRevision);
   let previous: Group[] = [];
   let jump: number | null = null;
   let focused: number | null = null;
@@ -472,6 +477,12 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     }
     if (props.groups.length) traceThreadSwitchLayoutDone(props.threadId, props.groups.length);
     gateCheck?.();
+    // Row counts don't indicate how much the reader can see: almost all of a
+    // raw page can be status events that have no standalone chat UI. Ask for
+    // context only after actual layout, never for a hidden pane or a full view.
+    if (props.onSparseTail && keepBottom && !props.loading && !props.preview && !windowLoading()
+      && props.historyPager && host.clientHeight > 0 && heights.total > 0 && heights.total < host.clientHeight / 2
+      && !unmeasured.size && props.groups.length && !props.groups.some(group => group.user)) props.onSparseTail();
   }
 
   function schedule() {
@@ -765,16 +776,22 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const index = at(lastTop + 32);
     const itemId = groupId(previous[index]);
     if (itemId == null) return;
-    positions.set(threadId, { index, itemId, inset: lastTop - offset(index) });
+    positions.set(threadId, { index, itemId, inset: lastTop - offset(index), historyRevision });
     if (positions.size > 64) positions.delete(positions.keys().next().value!);
   };
 
-  createEffect(() => [props.groups, props.threadId] as const, ([groups, id]) => {
+  createEffect(() => [props.groups, props.threadId, props.historyRevision] as const, ([groups, id, sourceRevision]) => {
     const handoff = !!id && !!threadId && optimisticHandoffs.get(id) === threadId;
-    const firstContent = (id !== threadId && !handoff) || (!previous.length && groups.length > 0);
+    // Truncating/recreating a timeline can reuse every numeric item ID. Its prior reading
+    // offset, row heights and selection belong to the old generation, not these new rows.
+    const replaced = !!id && id === threadId && historyRevision !== undefined &&
+      sourceRevision !== undefined && historyRevision !== sourceRevision;
+    const switched = (id !== threadId && !handoff) || replaced;
+    const firstContent = switched || (!previous.length && groups.length > 0);
     const prevTotal = heights.total;
-    if (id !== threadId && !handoff) {
-      rememberPosition();
+    if (switched) {
+      if (replaced) { props.positions?.delete(id!); props.onDropReadingAnchor?.(); }
+      else rememberPosition();
       heights.reset(groups.length, 240);
       measurements.clear();
       unmeasured.clear();
@@ -836,19 +853,26 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const totalChanged = heights.total !== prevTotal;
     previous = groups;
     threadId = id;
+    historyRevision = sourceRevision;
     setRevision(value => value + 1);
     untrack(() => {
       if (host) {
         // Sync space height before pinToBottom so cold/cross-size switches target the real tail
         // instead of mounting rows 0..7 at scrollTop=0 and triggering wasted history IPCs.
         if (space) space.style.height = `${heights.total + TOP + BOTTOM}px`;
-        const saved = firstContent && id && groups.length && !props.preview && props.positions?.get(id);
-        if (saved && groupId(groups[saved.index]) === saved.itemId) {
+        const candidate = firstContent && id && groups.length && !props.preview && props.positions?.get(id);
+        const saved = candidate && candidate.historyRevision === sourceRevision ? candidate : undefined;
+        if (candidate && !saved) { props.positions?.delete(id!); props.onDropReadingAnchor?.(); }
+        // Paging changes the numerical row index and can prepend the missing user to
+        // a previously clipped turn. Restore by event identity, not the stale index.
+        const savedIndex = saved ? groupId(groups[saved.index]) === saved.itemId ? saved.index :
+          groups.findIndex(g => g.user?.id === saved.itemId || g.turn?.id === saved.itemId || g.body.some(it => it.id === saved.itemId)) : -1;
+        if (saved && savedIndex >= 0) {
           setKeepBottom(false);
           lastUserDirection = -1;
-          const targetTop = offset(saved.index) + saved.inset;
+          const targetTop = offset(savedIndex) + saved.inset;
           setTop(targetTop);
-          readingAnchor = { index: saved.index, inset: saved.inset, top: host.scrollTop, explicit: true };
+          readingAnchor = { index: savedIndex, inset: saved.inset, top: host.scrollTop, explicit: true };
         }
         // Only force-pin synchronously when switching/loading first content or when known height
         // already changed; in-place streaming updates wait for RO/layout to measure the real new height

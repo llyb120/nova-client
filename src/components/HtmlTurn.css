@@ -589,3 +589,10 @@
 .ht-printed-tool-action { margin-left: auto; color: var(--canvas-text-faint, var(--text-faint)); white-space: nowrap; }
 .ht-printed-tool-raw { max-width: 100%; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
   color: var(--canvas-text-dim, var(--text-dim)); font: 12px/1.55 var(--mono); margin: 2px 0 6px; padding: 6px; }
+
+.ht-advisor-reply { overflow-wrap: anywhere; }
+.ht-advisor-reply p, .ht-advisor-reply li { white-space: pre-wrap; }
+.ht-advisor-reply p, .ht-advisor-reply ul { margin: .35em 0 .8em; }
+.ht-advisor-reply ul { padding-inline-start: 1.5em; }
+.ht-advisor-reply summary { cursor: pointer; font-size: .86em; opacity: .72; }
+.ht-advisor-reply pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85em; }

@@ -15,11 +15,17 @@ export function displayHistory(page: Omit<ThreadHistoryPage, "items"> & { id: st
 }
 
 /** Keep an indexed window at the same revision; never bridge a gap on tail refresh. */
-export function mergeHistoryTail(previous: readonly Item[], prior: DisplayHistory | null | undefined, incoming: Item[], next: DisplayHistory | null) {
+export function mergeHistoryTail(previous: readonly Item[], prior: DisplayHistory | null | undefined, incoming: Item[], next: DisplayHistory | null, readingItemId?: number) {
   if (!prior || !next || prior.owner !== next.owner || prior.revision !== next.revision) return { items: incoming, history: next };
   if (prior.after) return { items: [...previous], history: prior };
   if (!next.before || !incoming.length) return { items: incoming, history: next };
   const at = previous.findIndex(item => item.id === incoming[0].id);
+  const previousEnd = (prior.before?.before ?? 0) + previous.length;
+  if (at < 0 && previousEnd <= next.before.before && readingItemId != null && previous.some(item => item.id === readingItemId)) {
+    // A reader left this window open. Keep it as a separate, navigable history
+    // window rather than concatenating across the gap or taking them to the tail.
+    return { items: [...previous], history: { ...prior, after: {before:previousEnd, revision:prior.revision} } };
+  }
   if (at < 0 || incoming.slice(0, Math.min(incoming.length, previous.length - at)).some((item, i) => item.id !== previous[at + i].id)) {
     return { items: incoming, history: next };
   }

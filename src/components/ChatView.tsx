@@ -44,7 +44,8 @@ import {
 import type { Item } from "../types";
 import { agentLabel } from "../utils";
 import { isMobileViewport } from "../responsive";
-import { HtmlTranscript, type HtmlTranscriptHandle, type TranscriptPosition } from "./HtmlTranscript";
+import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
+import { chatReadingPositions } from "../chatReadingPositions";
 import { Composer } from "./Composer";
 import { isFateTheme, isSteinsTheme } from "../themes";
 import { SteinsChatHeader } from "./SteinsHome";
@@ -71,7 +72,6 @@ export interface ChatViewProps {
   focused?: boolean;
 }
 
-const mobilePositions = new Map<string, TranscriptPosition>();
 
 export function ChatView(props: ChatViewProps = {}) {
   const threadId = () => props.threadId ?? state.currentId ?? "";
@@ -87,6 +87,7 @@ export function ChatView(props: ChatViewProps = {}) {
   let revealGeneration = 0;
   onCleanup(() => { pageGeneration++; revealGeneration++; });
 
+  let sparseFirst = "", sparsePages = 0, sparseCursor = "";
   const loadPage = (direction: "before" | "after", automatic = false) => {
     const id = threadId();
     if (!id || view.loadingThread() || previewItems() ||
@@ -100,6 +101,21 @@ export function ChatView(props: ChatViewProps = {}) {
     });
   };
 
+
+  // A detached reader never asks for the tail. A genuinely sparse cold/replaced
+  // tail gets at most two adjacent pages; exact cursor de-duplication also covers
+  // ResizeObserver, streaming layout and failed page requests. Manual paging remains available.
+  function fillSparseTail() {
+    const id = threadId(), cursor = view.olderHistoryCursor();
+    if (!id || !cursor || !isFocused() || view.canLoadNewerHistory() ||
+      view.loadingThread() || previewItems() || pager().busy || pager().error) return;
+    const key = JSON.stringify([id,cursor.revision]);
+    if (sparseFirst !== key) { sparseFirst = key; sparsePages = 0; sparseCursor = ""; }
+    const edge = String(cursor.before);
+    if (sparsePages >= 2 || sparseCursor === edge) return;
+    sparsePages++; sparseCursor = edge;
+    loadPage("before",true);
+  }
 
   mountSessionShortcuts({
     allowedActions: ["selectModel"],
@@ -386,13 +402,13 @@ export function ChatView(props: ChatViewProps = {}) {
     return () => window.removeEventListener("keydown", handleScrollKey, true);
   });
 
-  // 保留手机上正在回看的轮次；读到末尾的会话仍随新消息吸底。
+  // 按会话保留正在回看的轮次；读到末尾的会话仍随新消息吸底。
   // 初始定位由 HtmlTranscript 随 threadId 切换一次性完成，此处仅同步吸底标记，避免重复写 scrollTop。
   createEffect(threadId, (id, prevId) => {
     if (id !== prevId) {
       pageGeneration++; revealGeneration++;
       setPager({id,busy:false,error:""});
-      if (untrack(isMobileViewport) && mobilePositions.has(id)) cancelBottomFollow();
+      if (chatReadingPositions.has(id)) cancelBottomFollow();
       else setStickToBottom(true);
       setActiveTimeIndex(latestTimeIndex());
     }
@@ -738,7 +754,10 @@ export function ChatView(props: ChatViewProps = {}) {
           <div class="chat-body">
             <Show keyed when={!isSubagent() && threadId()}>{(id) => <LayoutBack threadId={id} />}</Show>
             <HtmlTranscript
-              positions={isMobileViewport() ? mobilePositions : undefined}
+              positions={chatReadingPositions}
+              historyRevision={view.historyRevision()}
+              onDropReadingAnchor={() => setStickToBottom(true)}
+              onSparseTail={fillSparseTail}
               ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); }}
               threadId={threadId() || null}
               groups={groups()}

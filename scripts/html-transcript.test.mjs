@@ -147,6 +147,7 @@ function loadItems(ids){
   }});return promise;
 }
 window.test={
+  advisorGroup(group){setSession({id:'advisor-display',groups:[group],running:!group.turn,loading:false});},
   // Presentation fixture mirrors the actual same-ID assistant upsert and
   // serialized thread reload. It never connects to real IPC or a provider.
   printedTool(items, running=false) {
@@ -616,6 +617,59 @@ async function run(browser, port, report, browserPath) {
     if (selectedChecks.some(prefix => prefix.startsWith('scroll-hotpath'))) {
       await check('scroll-hotpath', () => scrollHotpath({ page, context, output, report, check, settle }));
     }
+    await check('advisor-confirmed-reply', async () => {
+      const assistant = (id,text) => ({type:'assistant',id,ts:12,text});
+      const user = {type:'user',id:1,ts:10,text:'只读规划；这一句本身不能证明角色。'};
+      const plan = {plan:'先看现有规则。\n再改一处。',acceptance:['测试返回预期结果。','原行为不变。']};
+      const send = async (raw,role='planner',extra={}) => {
+        const hashed=createHash('sha256').update(raw.trim()).digest('hex');
+        const group={user,body:[assistant(2,raw)],turn:{type:'turn',id:3,ts:14,durationMs:12,stopReason:'end_turn',turnInstanceId:"completed-occurrence",
+          advisorReply:{role,itemIds:[2],sourceSha256:hashed,turnInstanceId:"completed-occurrence"}},...extra};
+        await page.evaluate(g=>window.test.advisorGroup(g),group);await settle();return group;
+      };
+      for (const width of [1120,390]) {
+        await page.setViewportSize({width,height:800});
+        const raw=JSON.stringify(plan);const g=await send(raw);
+        const card=page.locator('.ht-advisor-reply');
+        assert.equal(await card.count(),1,'a settled native planner reply must present its approved schema');
+        assert.ok((await card.innerText()).includes('验收标准'));
+        assert.equal((await card.innerText()).includes('{"plan"'),false);
+        await card.locator('summary').click();assert.equal(await card.locator('pre').textContent(),raw);
+        await card.locator('summary').click();
+        await send(JSON.stringify({verdict:'unknown',evidence:['缺少可复查文件'],issues:['需要核对输入']}),'verifier');
+        assert.match(await card.innerText(),/无法核实/);
+        for(const extra of [{turn:undefined},{turn:{...g.turn,advisorReply:undefined}},{turn:{...g.turn,stopReason:'cancelled'}},
+          {turn:{...g.turn,advisorReply:{...g.turn.advisorReply,sourceSha256:'0'.repeat(64)}}},
+          {turn:{...g.turn,turnInstanceId:'rewritten-occurrence'}},
+          {body:[assistant(2,'{"plan":"手工改过的记录","acceptance":["不能冒充原结果"]}')] }]){
+          await send(raw,'planner',extra);assert.equal(await card.count(),0,'not a matching host-confirmed receipt');
+        }
+        await send('{"plan":','planner');assert.equal(await card.count(),0);
+        await send('{"plan":"xx","acceptance":[]}','planner');assert.equal(await card.count(),0);
+        await send('{"verdict":"pass","evidence":["读了"],"issues":["有问题"]}','verifier');assert.equal(await card.count(),0);
+        const p1='{"plan":"分段回复",',p2='"acceptance":["通过"]}',both=p1+'\n\n'+p2;
+        const multi={...g,body:[assistant(2,p1),assistant(4,p2)],turn:{...g.turn,id:5,
+          advisorReply:{role:'planner',itemIds:[2,4],sourceSha256:createHash('sha256').update(both).digest('hex'),turnInstanceId:g.turn.turnInstanceId}}};
+        await send(raw,'planner',multi);assert.equal(await card.count(),1);assert.ok((await card.innerText()).includes('分段回复'));
+      }
+    });
+    if (process.env.NOVA_ADVISOR_NATIVE_FIXTURE) await check('advisor-confirmed-reply-native-transcript', async () => {
+      const group=JSON.parse(await readFile(process.env.NOVA_ADVISOR_NATIVE_FIXTURE,'utf8'));
+      const original=group.body.find(i=>i.id===group.turn.advisorReply.itemIds[0]).text;
+      const plan=JSON.parse(original).plan;
+      for (const width of [1120,390]) {
+        await page.setViewportSize({width,height:800});
+        await page.evaluate(g=>window.test.advisorGroup(g),group);await settle();
+        const card=page.locator('.ht-advisor-reply');
+        assert.equal(await card.count(),1);assert.equal(await card.locator('p').innerText(),plan);
+        assert.equal(await card.locator('li').count(),2);
+        await screenshot('advisor-reply-'+width);
+        const details=card.locator('details');
+        if (await details.getAttribute('open')===null) await card.locator('summary').click();
+        assert.equal(await card.locator('pre').textContent(),original);
+        await card.locator('summary').click();
+      }
+    });
     await check('printed-tool-presentation', async () => {
       const prefix = '实际 A 已核实为 11。😀\n接下来还需要通过终端读取 B：\n';
       const raw = '[Called tool bash with {"command":"cat b.txt && printf SAFE_FIXTURE_ONLY","timeout":12}]\n';

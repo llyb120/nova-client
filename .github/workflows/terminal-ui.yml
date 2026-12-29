@@ -25,6 +25,9 @@ on:
       - 'scripts/starlink-*.mjs'
       - 'scripts/responsive-mobile.test.mjs'
       - 'scripts/session-switch.test.mjs'
+      - 'scripts/thread-switch-restore.ui.test.mjs'
+      - 'scripts/advisor-identity-switch.test.mjs'
+      - 'src/advisorReplyPresentation.ts'
       - 'scripts/lyra-settings-ui.test.mjs'
       - 'src/components/SettingsModal.tsx'
       - 'src/components/PermissionCard.tsx'
@@ -86,6 +89,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run check
       - run: node --test scripts/session-switch.test.mjs
+      - run: node scripts/thread-switch-restore.ui.test.mjs
+      - run: node scripts/advisor-identity-switch.test.mjs
       - run: node --test --test-name-pattern="Retired Lyra interleaving" scripts/lyra-settings-ui.test.mjs
       - run: node scripts/terminal-home-theme.test.mjs
       - run: node scripts/vega-handoff-ui.test.mjs
@@ -96,7 +101,7 @@ jobs:
       - run: npm run test:starlink-web
       - name: Printed protocol presentation and split stream regression
         run: |
-          node scripts/html-transcript.test.mjs --only=printed-tool-presentation,printed-tool-stream-lifecycle
+          node scripts/html-transcript.test.mjs --only=advisor-confirmed-reply,printed-tool-presentation,printed-tool-stream-lifecycle
           node scripts/responsive-mobile.test.mjs --printed-tool-stream-only
       - name: Native transcript reading anchor and bottom-follow regression
         run: node scripts/html-transcript.test.mjs --only=native-downward-wheel,native-upper-tool-growth-idle-reader,stream-follow-and-browse,bottom-wheel-fractional-dpi "--output=$TEST_OUTPUT_DIR/scroll-anchor"

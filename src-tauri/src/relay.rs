@@ -2818,14 +2818,19 @@ impl RelayManager {
         {
             let state = self.app.state::<AppState>();
             let mut store = state.store.lock().unwrap();
-            {
+            let presentation_start = {
                 let Some(t) = store.get_mut(&thread_id) else {
                     return;
                 };
+                let mut presentation_start = None::<usize>;
                 for op in &ops {
-                    apply_op_to_thread(t, op);
+                    if let Some(index) = apply_op_to_thread(t, op) {
+                        presentation_start = Some(presentation_start.map_or(index, |n| n.min(index)));
+                    }
                 }
-            }
+                presentation_start
+            };
+            if let Some(index) = presentation_start { store.save_thread_from(&thread_id, index); }
             let mut last = self.last_store_save.lock().unwrap();
             if last.elapsed() >= Duration::from_millis(1500) {
                 store.save();
@@ -3050,7 +3055,12 @@ impl RelayManager {
 
 // ===== 自由函数 =====
 
-fn apply_op_to_thread(thread: &mut Thread, op: &Value) {
+fn apply_op_to_thread(thread: &mut Thread, op: &Value) -> Option<usize> {
+    if op["t"] == "upsert" && op["presentationOnly"] == true {
+        let item = serde_json::from_value::<Item>(op["item"].clone()).ok()?;
+        let index = thread.items.iter().position(|row| row.id() == item.id())?;
+        return crate::threads::attach_advisor_presentation(&mut thread.items[index], &item).then_some(index);
+    }
     match op["t"].as_str() {
         Some("upsert") => {
             if let Ok(item) = serde_json::from_value::<Item>(op["item"].clone()) {
@@ -3086,6 +3096,7 @@ fn apply_op_to_thread(thread: &mut Thread, op: &Value) {
         _ => {}
     }
     thread.updated_at = now_ms();
+    None
 }
 
 /// 取用户消息的文本（非用户条目返回 None）。漫游快照重同步时用于按文本把
@@ -3717,6 +3728,31 @@ mod tests {
         assert_eq!(thread.items.len(),1);
         assert_eq!(build_transcript(&thread.items),transcript);
         assert_eq!(serde_json::to_value(&thread.items[0]).unwrap(),new);
+    }
+
+    #[test]
+    fn roaming_advisor_presentation_is_only_a_patch_to_exact_existing_occurrence() {
+        let mut thread=Thread::new("/synthetic".into(),AgentKind::Lyra,None,None,None,false);
+        let instance="original-native-occurrence";
+        let incoming=json!({"type":"turn","id":5,"ts":1,"turnInstanceId":instance,"durationMs":1,
+            "stopReason":"end_turn","inputTokens":7,"advisorReply":{"role":"planner","itemIds":[4],
+            "sourceSha256":"a".repeat(64),"turnInstanceId":instance}});
+        let op=json!({"t":"upsert","item":incoming,"presentationOnly":true});
+        assert!(apply_op_to_thread(&mut thread,&op).is_none());
+        assert!(thread.items.is_empty(),"missing turn must not append");
+        let replacement=json!({"type":"turn","id":5,"ts":1,"turnInstanceId":"new-occurrence","durationMs":99,
+            "stopReason":"end_turn","inputTokens":99});
+        apply_op_to_thread(&mut thread,&json!({"t":"upsert","item":replacement}));
+        assert!(apply_op_to_thread(&mut thread,&op).is_none());
+        assert_eq!(serde_json::to_value(&thread.items[0]).unwrap(),replacement);
+        let mut current=replacement.clone();current["turnInstanceId"]=json!(instance);
+        apply_op_to_thread(&mut thread,&json!({"t":"upsert","item":current}));
+        let updated=thread.updated_at;
+        assert_eq!(apply_op_to_thread(&mut thread,&op),Some(0));
+        current["advisorReply"]=incoming["advisorReply"].clone();
+        assert_eq!(serde_json::to_value(&thread.items[0]).unwrap(),current);
+        assert_eq!(thread.updated_at,updated,"presentation must not advance task activity");
+        assert!(apply_op_to_thread(&mut thread,&op).is_none(),"idempotent");
     }
 
     #[test]
