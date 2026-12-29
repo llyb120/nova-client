@@ -4322,21 +4322,6 @@ fn nova_agy_provider_accounts(state: State<'_, AppState>) -> Result<Vec<Value>, 
 }
 
 #[tauri::command]
-fn nova_agy_provider_create_account(state: State<'_, AppState>, name: String) -> Result<Value, String> {
-    ensure_agy_provider_settings(&state)?;
-    lyra::agy_acp_provider::create_account(&lyra::config::nova_root(), &name)
-}
-
-#[tauri::command]
-async fn nova_agy_provider_login(state: State<'_, AppState>, options: Value) -> Result<(), String> {
-    ensure_agy_provider_settings(&state)?;
-    let options = lyra::config::agy_provider_options(&json!({"api":"agy-acp","options":options}))?;
-    lyra::agy_acp_provider::login(&lyra::config::nova_root(), &options).await?;
-    state.lyra.notify_config_changed();
-    Ok(())
-}
-
-#[tauri::command]
 async fn nova_agy_provider_auth_status(state: State<'_, AppState>, options: Value) -> Result<bool, String> {
     ensure_agy_provider_settings(&state)?;
     let options = lyra::config::agy_provider_options(&json!({"api":"agy-acp","options":options}))?;
@@ -6319,8 +6304,6 @@ pub fn run() {
             lyra_login_start,
             lyra_login_poll,
             nova_agy_provider_accounts,
-            nova_agy_provider_create_account,
-            nova_agy_provider_login,
             nova_agy_provider_auth_status,
             save_lyra_config,
             test_lyra_mcp_server,

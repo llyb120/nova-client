@@ -11,8 +11,8 @@ pub mod bridge;
 pub mod core;
 #[cfg(windows)]
 pub mod monitor_bypass;
-#[cfg(windows)]
-mod proxy;
+#[cfg(any(windows,test))]
+pub(crate) mod proxy;
 pub mod runtime;
 pub mod sidecar;
 pub mod unlock;

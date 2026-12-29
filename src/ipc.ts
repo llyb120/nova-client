@@ -427,8 +427,6 @@ export const api = {
     invoke<boolean>("lyra_login_poll", { preset, site, loginState, pasted: pasted || null }),
   /** 本机 AGY ACP 账号选择；CLI 账号只列身份元数据，不传凭据。 */
   agyProviderAccounts: () => invoke<{ id: string; name: string; source?: "cli"; cliWarning?: string }[]>("nova_agy_provider_accounts"),
-  agyProviderCreateAccount: (name: string) => invoke<{ id: string; name: string }>("nova_agy_provider_create_account", { name }),
-  agyProviderLogin: (options: AgyProviderOptions) => invoke<void>("nova_agy_provider_login", { options }),
   agyProviderAuthStatus: (options: AgyProviderOptions) => invoke<boolean>("nova_agy_provider_auth_status", { options }),
   getSlashCommands: (agentKind: AgentKind) =>
     invoke<SlashCommand[]>("get_slash_commands", { agentKind }),

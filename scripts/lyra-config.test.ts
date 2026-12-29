@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { splitAgyProxy } from "../src/agyProxyInput.ts";
 import {
   configFromDraft,
   contextPreview,
@@ -648,7 +649,7 @@ assert.deepEqual(caps(),{context:200000,output:32000});
   const bad = providerDraft("bad", { preset: "agy-acp", options: { agyAccount: "../escape" } });
   assert.match(validate([bad], []) ?? "", /账号标识/);
   bad.agyAccount="";
-  assert.match(validate([bad], []) ?? "", /账号标识/);
+  assert.match(validate([bad], []) ?? "", /请选择反重力 CLI/);
   assert.throws(()=>providerDraft("bad",{preset:"agy-acp",options:{agyAccount:42}}),/须为字符串/);
   native.agyProxy = "https://proxy.example/query?token=private";
   assert.match(validate([native], []) ?? "", /代理/);
@@ -661,4 +662,37 @@ assert.deepEqual(caps(),{context:200000,output:32000});
   assert.deepEqual(serializeProvider(http).options, { baseURL: "https://example.invalid", temperature: 0.7 });
   assert.deepEqual(serializeProvider(http).models.m.options, { top_p: 0.5 });
   assert.equal(draftFromConfig({ provider: { old: { preset: "antigravity", options: { token: "retired" } }, new: saved } }).providers.length, 1);
+}
+
+
+{
+  const cli="cli_00000000-0000-4000-8000-00000000000b";
+  for (const [options,mode] of [
+    [{agyAccount:cli},"direct"], [{agyAccount:cli,agyProxy:"http://localhost:1234"},"manual"],
+    [{agyAccount:cli,agyProxyMode:"system"},"system"], [{agyAccount:cli,agyProxyMode:"direct"},"direct"],
+    [{agyAccount:cli,agyProxyMode:"manual",agyProxy:"http://localhost:1234"},"manual"],
+  ] as const) {
+    const p=providerDraft("agy",{preset:"agy-acp",options});
+    assert.equal(p.agyProxyMode,mode);assert.deepEqual(serializeProvider(p).options,options);
+  }
+  assert.throws(()=>providerDraft("agy",{preset:"agy-acp",options:{agyProxyMode:"system",agyProxy:"http://localhost:1234"}}),/模式/);
+  assert.throws(()=>providerDraft("agy",{preset:"agy-acp",options:{agyProxyMode:"typo"}}),/模式/);
+  const p=providerDraft("agy",{preset:"agy-acp",options:{agyAccount:cli,agyProxyMode:"manual"}});
+  assert.match(validate([p],[])??"",/请输入手动代理地址/);
+}
+
+
+// Secret-like text must not be mistaken for a plain proxy endpoint when
+// pasted without percent encoding. All examples are deliberately synthetic.
+{
+  for (const delimiter of ["/","?","#","\\"]) {
+    const parts=splitAgyProxy("http://fixture-user:fixture-pass"+delimiter+"more@localhost:8080");
+    assert.deepEqual(parts,{endpoint:"",auth:"",invalid:true});
+  }
+  const normal=splitAgyProxy("http://localhost:8080/path?fixture=value");
+  assert.deepEqual(normal,{endpoint:"http://localhost:8080",auth:"",invalid:true});
+  const encoded=splitAgyProxy("http://fixture-user:fixture%2F%3F%23%5C@localhost:8080");
+  assert.deepEqual(encoded,{endpoint:"http://localhost:8080",auth:"fixture-user:fixture/?#\\",invalid:false});
+  assert.deepEqual(splitAgyProxy("socks5://127.0.0.1:1080"),
+    {endpoint:"socks5://127.0.0.1:1080",auth:"",invalid:false});
 }

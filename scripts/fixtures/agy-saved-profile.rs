@@ -14,18 +14,28 @@ fn main(){
     let local=clean.join("home");
     assert_eq!(PathBuf::from(env::var_os("APPDATA").unwrap()),local.join("appdata"));
     assert_eq!(PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap()),local.join("config"));
-    assert_eq!(env::var("HTTPS_PROXY").ok(),if id.ends_with('a'){Some("http://127.0.0.1:8088".into())}else{None});
-    let dir=clean.join("gemini");
+    let expected=fs::read_to_string(root.join(format!("system-route-{id}"))).ok();
+    let route=expected.clone().or_else(||id.ends_with('a').then(||"http://127.0.0.1:8088".into()));
+    assert_eq!(env::var("HTTPS_PROXY").ok(),route);
+    assert_eq!(env::var("https_proxy").ok(),route);
+    assert!(env::var_os("NOVA_AGY_SYNTH_SECRET").is_none());
+    if route.is_none(){assert_eq!(env::var("NO_PROXY").unwrap(),"*");}
+    if expected.is_some(){assert!(env::var("NO_PROXY").unwrap().contains("local.test"));}
+    let dir=home.clone();
+    let data=format!("--app_data_dir={}",PathBuf::from(".gemini").join("antigravity-cli").display());
     assert!(fs::read_to_string(dir.join("config/agents/nova-lyra-provider.md")).unwrap().contains("tools: []"));
     if args.iter().any(|s|s=="login") || args.iter().any(|s|s=="agents"){
         assert_eq!(args[0],format!("--gemini_dir={}",dir.display()));
-        if args[1]=="login" {
-            assert_eq!(&args[2..],["--status"]);
-            println!("{}",fs::read_to_string(root.join(format!("reply-{id}"))).unwrap());
+        assert_eq!(args[1],data);
+        if args[2]=="login" {
+            assert_eq!(&args[3..],["--status"]);
+            let response=fs::read_to_string(root.join(format!("reply-{id}"))).unwrap();
+            if let Some(err)=response.strip_prefix("exit-1:"){eprintln!("{err}");std::process::exit(1);}
+            eprintln!("{response}");
         } else {println!("nova-lyra-provider");}
         return;
     }
-    assert_eq!(args,["acp","--include-default-customizations=false","--gemini-dir",dir.to_str().unwrap(),"--agent=nova-lyra-provider"]);
+    assert_eq!(args,["acp", &data,"--cli_dir_name=nova-lyra-provider","--include-default-customizations=false","--gemini-dir",dir.to_str().unwrap(),"--agent=nova-lyra-provider"]);
     fs::write(root.join(format!("acp-{id}")),"started").unwrap();
     for (i,line) in io::stdin().lock().lines().enumerate(){
         let line=line.unwrap();

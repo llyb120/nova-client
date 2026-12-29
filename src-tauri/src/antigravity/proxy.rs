@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 // agy reads Go's HTTP(S)_PROXY, not Windows Internet Settings. PAC is not a proxy URL.
-pub(super) fn proxy_env(server: &str, bypass: &str, existing_no_proxy: String) -> HashMap<String, String> {
+pub(crate) fn proxy_env(server: &str, bypass: &str, existing_no_proxy: String) -> HashMap<String, String> {
     let mut env = HashMap::new();
     let entries: Vec<_> = server.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
     for (scheme, upper_key, lower_key) in [

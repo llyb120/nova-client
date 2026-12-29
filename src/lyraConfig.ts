@@ -28,6 +28,7 @@ export type ProviderDraft = {
   autoRoute: boolean;
   /** AGY ACP 独立本机账号及连接选项，不是 HTTP 请求字段。 */
   agyAccount: string;
+  agyProxyMode: AgyProxyMode;
   agyProxy: string;
   agyBinary: string;
   /** 模型关键词过滤（逗号分隔），空表示不过滤。 */
@@ -47,23 +48,28 @@ const RETIRED_PROVIDERS = new Set(["antigravity", "devin"]);
 const isRetiredProvider = (raw: Record<string, any>) =>
   (typeof raw.preset === "string" && RETIRED_PROVIDERS.has(raw.preset)) ||
   (typeof raw.api === "string" && RETIRED_PROVIDERS.has(raw.api));
-const AGY_OPTIONS = ["agyAccount", "agyProxy", "agyBinary"];
+export type AgyProxyMode = "system" | "direct" | "manual";
+const AGY_OPTIONS = ["agyAccount", "agyProxyMode", "agyProxy", "agyBinary"];
 const OPTION_KEYS = ["baseURL", "baseUrl", "apiKey", "autoRoute", "proxy", "headers", ...AGY_OPTIONS];
 export const isAgyProvider = (p: { preset?: string; api?: string }) => p.preset === "agy-acp" || p.api === "agy-acp";
-export type AgyProviderOptions = { agyAccount: string; agyProxy?: string; agyBinary?: string };
+export type AgyProviderOptions = { agyAccount: string; agyProxyMode?: AgyProxyMode; agyProxy?: string; agyBinary?: string };
 export const agyProviderOptions = (p: ProviderDraft): AgyProviderOptions => ({
   agyAccount: p.agyAccount.trim(),
-  ...(p.agyProxy.trim() ? { agyProxy: p.agyProxy.trim() } : {}),
+  // Keep the exact legacy direct/manual representation on incidental saves.
+  ...(p.agyProxyMode === "system" || p.raw.options?.agyProxyMode !== undefined ? { agyProxyMode: p.agyProxyMode } : {}),
+  ...(p.agyProxyMode === "manual" && p.agyProxy.trim() ? { agyProxy: p.agyProxy.trim() } : {}),
   ...(p.agyBinary.trim() ? { agyBinary: p.agyBinary.trim() } : {}),
 });
 export function validateAgyOptions(p: ProviderDraft): string | null {
   const o = agyProviderOptions(p);
+  if (!o.agyAccount) return "请选择反重力 CLI 已保存的账号";
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(o.agyAccount)) return "AGY ACP 账号标识无效";
   if (o.agyBinary && /[\0\r\n]|:\/\//.test(o.agyBinary)) return "AGY ACP CLI 路径无效";
+  if (p.agyProxyMode === "manual" && !o.agyProxy) return "请输入手动代理地址";
   if (o.agyProxy) {
     try {
       const u = new URL(o.agyProxy);
-      if (!["http:", "https:", "socks5:", "socks5h:", "socks4:"].includes(u.protocol) || !u.hostname || u.search || u.hash || !["", "/"].includes(u.pathname)) throw Error();
+      if (/[\u0000-\u0020]/.test(o.agyProxy) || !["http:", "https:", "socks5:", "socks5h:", "socks4:"].includes(u.protocol) || !u.hostname || u.search || u.hash || !["", "/"].includes(u.pathname)) throw Error();
     } catch { return "AGY ACP 代理须为 HTTP(S) 或 SOCKS 地址"; }
   }
   return null;
@@ -317,6 +323,9 @@ export function providerDraft(id: string, raw: Record<string, any>): ProviderDra
       || AGY_OPTIONS.some(key => Object.hasOwn(options, key) && typeof options[key] !== "string"))) {
     throw new Error("AGY ACP Provider 的账号、代理和 CLI 路径须为字符串");
   }
+  if (isAgyProvider(raw) && options.agyProxyMode !== undefined &&
+      (!["system","direct","manual"].includes(options.agyProxyMode) ||
+       (options.agyProxyMode !== "manual" && !!options.agyProxy?.trim()))) throw new Error("AGY ACP 代理模式与地址不匹配");
   if (raw.contextRules !== undefined && !Array.isArray(raw.contextRules)) throw new Error(`Provider ${id} 的 contextRules 必须是数组`);
   const contextRules = (raw.contextRules ?? []).map((rule: unknown, index: number) => {
     if (!isObject(rule) || typeof rule.keyword !== "string" || typeof rule.context !== "number" || Object.keys(rule).some((key) => !["keyword", "context"].includes(key))) {
@@ -337,6 +346,7 @@ export function providerDraft(id: string, raw: Record<string, any>): ProviderDra
     apiKey: options.apiKey ?? "",
     autoRoute: options.autoRoute === true,
     agyAccount: typeof options.agyAccount === "string" ? options.agyAccount : "default",
+    agyProxyMode: options.agyProxyMode ?? (typeof options.agyProxy === "string" && options.agyProxy.trim() ? "manual" : "direct"),
     agyProxy: typeof options.agyProxy === "string" ? options.agyProxy : "",
     agyBinary: typeof options.agyBinary === "string" ? options.agyBinary : "",
     modelFilter: Array.isArray(raw.modelFilter) ? raw.modelFilter.join(", ") : "",
