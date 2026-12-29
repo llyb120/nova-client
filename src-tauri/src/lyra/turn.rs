@@ -7,6 +7,7 @@ pub(super) mod ctf;
 mod early;
 mod printed_work;
 pub(super) mod advisor_gate;
+mod advisor_evidence;
 pub(super) mod bash_dependency;
 #[cfg(test)]
 mod native_turn_tests;

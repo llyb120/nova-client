@@ -615,3 +615,37 @@ test("会话列表的任务链索引只构建一次，重复查询不扫描历�
     } finally { dispose(); }
   });
 });
+
+
+test("顾问的迟到展示更新不追加旧行，也不重放完成或清掉下一轮实时用量", () => {
+  const select = (from,to) => store.slice(store.indexOf(from),store.indexOf(to,store.indexOf(from)));
+  const attach = new Function(js(select("function attachAdvisorPresentation(","function applyPaneOp("))+";return attachAdvisorPresentation;")();
+  const existing={type:"turn",id:4,ts:1,turnInstanceId:"exact-occurrence",stopReason:"end_turn",durationMs:12};
+  const state=[existing,{type:"user",id:5,text:"新一轮"}];
+  const meta={role:"planner",itemIds:[3],sourceSha256:"a".repeat(64),turnInstanceId:"exact-occurrence"};
+  attach(state,{...existing,durationMs:99,advisorReply:meta});
+  assert.equal(existing.durationMs,12);assert.deepEqual(existing.advisorReply,meta);
+  attach(state,{type:"turn",id:1000,advisorReply:meta});assert.equal(state.length,2);
+  const cancelled={...existing,id:6,stopReason:"cancelled",advisorReply:undefined};attach([cancelled],{...cancelled,advisorReply:meta});
+  assert.equal(cancelled.advisorReply,undefined);
+  for(const body of [select("function applyPaneOp(","function applyOp("),select("function applyOp(","// upsert")]){
+    assert.ok(body.indexOf("presentationOnly")<body.indexOf('op.t === "usage"'));
+    assert.ok(body.includes("attachAdvisorPresentation"));
+  }
+  const rewritten={...existing,advisorReply:undefined,turnInstanceId:"new-occurrence"};
+  attach([rewritten],{...existing,advisorReply:meta});
+  assert.equal(rewritten.advisorReply,undefined,"same id/timestamp but different generation");
+  const newer={...existing,advisorReply:undefined,ts:2};
+  attach([newer],{...existing,advisorReply:meta});
+  assert.equal(newer.advisorReply,undefined,"old timestamp");
+  const noIdentity={...existing,advisorReply:undefined,turnInstanceId:undefined};
+  attach([noIdentity],{...noIdentity,advisorReply:meta});
+  assert.equal(noIdentity.advisorReply,undefined);
+  const head=select("function applyOp(","  if (op.t === \"usage\")");
+  const live={loadingThread:true,items:[{...existing,advisorReply:undefined}],liveUsage:{inputTokens:21}};
+  const apply=new Function("setState","attachAdvisorPresentation","state",js(head+"}")+";return applyOp;")(cb=>cb(live),attach,live);
+  apply({t:"upsert",item:{...existing,advisorReply:meta},presentationOnly:true});
+  assert.deepEqual(live.items[0].advisorReply,meta);assert.deepEqual(live.liveUsage,{inputTokens:21});
+  assert.ok(store.includes("for (const item of toolUpdates.presentations.values())"));
+  assert.ok(store.includes('!op.presentationOnly && op.item.type === "turn") liveUsageByThread.delete'));
+});

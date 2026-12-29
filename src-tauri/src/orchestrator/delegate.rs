@@ -391,6 +391,7 @@ struct RunSignal {
 /// The host adapter is intentionally not a JSON tool or an action_status reply.
 #[derive(Clone, Debug)]
 pub(crate) struct BoundAdvisorReceipt {
+    pub display: Option<AdvisorDisplayBinding>,
     pub role: AdvisorRole,
     pub config_revision: u64,
     pub commander_thread_id: String,
@@ -461,6 +462,24 @@ struct BoundAdvisorLaunch {
     scope_stamp: String,
 }
 
+/// Captured while the original worker's completion is still under the thread-store lock.
+#[derive(Clone, Debug)]
+pub(crate) struct AdvisorDisplayBinding {
+    start: u64,
+    user_id: u64,
+    user_ts: i64,
+    user_sha256: String,
+    turn_id: u64,
+    turn_ts: i64,
+    turn_instance_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct BoundAdvisorConclusion {
+    output: String,
+    display: Option<AdvisorDisplayBinding>,
+}
+
 struct BoundAdvisorRun {
     request_id: String,
     config: SessionDelegateConfig,
@@ -476,7 +495,7 @@ struct BoundAdvisorRun {
     prompt: Mutex<Option<String>>,
     // The captured conclusion is from the exact launched turn, never a later
     // lookup of the worker's historical transcript or a partial report.
-    result: Mutex<Option<Result<String, String>>>,
+    result: Mutex<Option<Result<BoundAdvisorConclusion, String>>>,
 }
 
 struct BoundAdvisorCallGuard {
@@ -526,9 +545,10 @@ fn bound_complete(
     if signal.launch_error.is_some() { return Err("规划/验证当前执行失败".into()); }
     if signal.running { return Ok(None); }
     let result = run.result.lock().unwrap().clone().ok_or("规划/验证缺少当前执行的完成回执")?;
-    let output = result?;
+    let BoundAdvisorConclusion { output, display } = result?;
     if output.trim().is_empty() { return Err("规划/验证当前执行没有结论".into()); }
     Ok(Some(BoundAdvisorReceipt {
+        display,
         role: run.role, config_revision: run.config.revision,
         commander_thread_id: run.config.thread_id.clone(), session_id: launch.session_id.clone(),
         generation: launch.generation, status: DelegationStatus::Completed, output,
@@ -538,33 +558,100 @@ fn bound_complete(
 
 /// Native UI history must contain the exact accepted request and one normal
 /// terminal boundary. Earlier partial assistant text is not a conclusion.
-fn bound_lyra_conclusion(items: &[Item], start_item_id: u64, prompt: &str) -> Result<String, String> {
-    let mut user = false;
+fn bound_lyra_conclusion(items: &[Item], start_item_id: u64, prompt: &str) -> Result<BoundAdvisorConclusion, String> {
+    let mut user = None;
+    let mut display = None;
     let mut done = false;
     let mut output = Vec::new();
     for item in items.iter().filter(|item| item.id() > start_item_id) {
         match item {
-            Item::User { text, .. } => {
-                if user || done || text != prompt { return Err("规划/验证收到不同或追加的用户请求".into()); }
-                user = true;
+            Item::User { id, ts, text, .. } => {
+                if user.is_some() || done || text != prompt { return Err("规划/验证收到不同或追加的用户请求".into()); }
+                user = Some((*id, *ts));
             }
             Item::System { level, .. } if level == "error" => return Err("规划/验证出现执行错误".into()),
-            Item::Tool { .. } if user && !done => output.clear(),
-            Item::Assistant { printed_tool: Some(_), .. } if user && !done => output.clear(),
-            Item::Assistant { text, .. } if user && !done => {
+            Item::Tool { .. } if user.is_some() && !done => output.clear(),
+            Item::Assistant { printed_tool: Some(_), .. } if user.is_some() && !done => output.clear(),
+            Item::Assistant { text, .. } if user.is_some() && !done => {
                 if !text.trim().is_empty() { output.push(text.trim()); }
             }
-            Item::Turn { stop_reason, .. } => {
-                if !user || done || stop_reason != "end_turn" {
+            Item::Turn { id, ts, stop_reason, turn_instance_id, .. } => {
+                let Some((user_id, user_ts)) = user else {
+                    return Err("规划/验证没有正常完成当前请求".into());
+                };
+                if done || stop_reason != "end_turn" {
                     return Err("规划/验证没有正常完成当前请求".into());
                 }
+                display = turn_instance_id.as_ref().filter(|instance| !instance.is_empty()).map(|instance| AdvisorDisplayBinding {
+                    start: start_item_id, user_id, user_ts,
+                    user_sha256: format!("{:x}", Sha256::digest(prompt.as_bytes())),
+                    turn_id: *id, turn_ts: *ts, turn_instance_id: instance.clone(),
+                });
                 done = true;
             }
             _ => {}
         }
     }
-    if !user || !done || output.is_empty() { return Err("规划/验证当前执行没有完整结论".into()); }
-    Ok(output.join("\n\n"))
+    if user.is_none() || !done || output.is_empty() { return Err("规划/验证当前执行没有完整结论".into()); }
+    Ok(BoundAdvisorConclusion { output: output.join("\n\n"), display })
+}
+
+/// The captured output remains the only protocol source. Independently locate the
+/// original completed occurrence, never an edited/reused ID or the latest sticky turn.
+fn mark_advisor_reply(items: &mut [Item], binding: &AdvisorDisplayBinding, role: AdvisorRole, output: &str) -> Option<(usize,Item)> {
+    if output.is_empty() || output.len() > 16*1024 { return None; }
+    let start = binding.start;
+    let first = if start == 0 { 0 } else { items.iter().rposition(|i| i.id()==start)?+1 };
+    let mut user = false;
+    let mut ids = Vec::new();
+    let mut joined = String::new();
+    let mut oversized = false;
+    let mut end = None;
+    for (n,i) in items.iter().enumerate().skip(first) {
+        match i {
+            Item::User {id,ts,text,..} if !user && *id==binding.user_id && *ts==binding.user_ts
+                && format!("{:x}",Sha256::digest(text.as_bytes()))==binding.user_sha256 => user=true,
+            Item::User {..} => return None,
+            Item::System {level,..} if level=="error" => return None,
+            Item::Tool {..} | Item::Assistant {printed_tool:Some(_),..} => {ids.clear();joined.clear();oversized=false;},
+            Item::Assistant {id,text,..} if user && !text.trim().is_empty() => {
+                // The original captured output may only be a small terminal suffix.
+                if !oversized {
+                    if !joined.is_empty() { joined.push_str("\n\n"); }
+                    if joined.len()+text.trim().len()<=16*1024 {joined.push_str(text.trim());ids.push(*id);}
+                    else {oversized=true;ids.clear();}
+                }
+            }
+            Item::Turn {id,ts,stop_reason,turn_instance_id,..} if user && stop_reason=="end_turn"
+                && *id==binding.turn_id && *ts==binding.turn_ts
+                && turn_instance_id.as_deref()==Some(binding.turn_instance_id.as_str()) => {end=Some(n);break;},
+            Item::Turn {..} => return None,
+            _=>{}
+        }
+    }
+    let n=end?;
+    if oversized || ids.is_empty() || joined!=output {return None;}
+    let Item::Turn {advisor_reply,..}=&mut items[n] else{return None;};
+    let marker=crate::threads::AdvisorReplyPresentation{role,item_ids:ids,source_sha256:format!("{:x}",Sha256::digest(output.as_bytes())),turn_instance_id:binding.turn_instance_id.clone()};
+    if advisor_reply.as_ref()==Some(&marker) {return None;}
+    *advisor_reply=Some(marker);
+    Some((n,items[n].clone()))
+}
+
+pub(crate) fn present_accepted_advisor(session: String, binding: AdvisorDisplayBinding, role: AdvisorRole, output: String) {
+    let Some(app)=GLOBAL_APP.get().cloned() else{return;};
+    // UI diagnostics must never block the main turn, add a model request or alter acceptance.
+    tauri::async_runtime::spawn_blocking(move || {
+        let item={
+            let state=app.state::<AppState>();
+            let Ok(mut store)=state.store.lock() else{return;};
+            let Some(thread)=store.get_mut(&session) else{return;};
+            let Some((index,item))=mark_advisor_reply(&mut thread.items,&binding,role,&output) else{return;};
+            store.save_thread_from(&session,index);
+            item
+        };
+        let _=app.emit(crate::acp::EV_UPDATE, json!({"threadId":session,"op":{"t":"upsert","item":item,"presentationOnly":true}}));
+    });
 }
 
 fn bound_config_matches(config: Option<&SessionDelegateConfig>, epoch: u64, run: &BoundAdvisorRun) -> bool {
@@ -4812,16 +4899,16 @@ mod bound_advisor_tests {
         let run = configured(AdvisorRole::Verifier);
         let (launch, _) = fixture(&run, 44);
         let mut signal = RunSignal{generation:44,running:true,..Default::default()};
-        *run.result.lock().unwrap() = Some(Ok("partial, not yet accepted".into()));
+        *run.result.lock().unwrap() = Some(Ok(BoundAdvisorConclusion {output:"partial, not yet accepted".into(),display:None}));
         assert!(bound_complete(&run,&launch,&signal).unwrap().is_none());
         signal.running=false;
         *run.result.lock().unwrap() = None;
         assert!(bound_complete(&run,&launch,&signal).is_err());
-        *run.result.lock().unwrap() = Some(Ok("  ".into()));
+        *run.result.lock().unwrap() = Some(Ok(BoundAdvisorConclusion {output:"  ".into(),display:None}));
         assert!(bound_complete(&run,&launch,&signal).is_err());
         *run.result.lock().unwrap() = Some(Err("denied".into()));
         assert!(bound_complete(&run,&launch,&signal).is_err());
-        *run.result.lock().unwrap() = Some(Ok("actual verification result".into()));
+        *run.result.lock().unwrap() = Some(Ok(BoundAdvisorConclusion {output:"actual verification result".into(),display:None}));
         let done=bound_complete(&run,&launch,&signal).unwrap().unwrap();
         assert_eq!(done.role,AdvisorRole::Verifier);
         assert_eq!(done.config_revision,run.config.revision);
@@ -4857,8 +4944,73 @@ mod bound_advisor_tests {
     fn item(v: Value) -> Item { serde_json::from_value(v).unwrap() }
     fn user(id:u64,text:&str) -> Item { item(json!({"type":"user","id":id,"ts":1,"text":text})) }
     fn assistant(id:u64,text:&str) -> Item { item(json!({"type":"assistant","id":id,"ts":1,"text":text})) }
-    fn terminal(id:u64,stop:&str) -> Item { item(json!({"type":"turn","id":id,"ts":1,"durationMs":1,"stopReason":stop})) }
+    fn terminal(id:u64,stop:&str) -> Item { item(json!({"type":"turn","id":id,"ts":1,"durationMs":1,"stopReason":stop,"turnInstanceId":uuid::Uuid::new_v4().to_string()})) }
     fn tool(id:u64) -> Item { item(json!({"type":"tool","id":id,"ts":1,"toolCallId":"native","title":"read source","status":"completed"})) }
+
+    #[test]
+    fn accepted_advisor_display_binds_exact_completed_segment_and_survives_reload() {
+        let a=r#"{"plan":"first","#;let b=r#""acceptance":["check"]}"#;
+        let raw=format!("{a}\n\n{b}");
+        let mut rows=vec![user(1,"earlier"),assistant(2,"past"),terminal(3,"end_turn"),
+            user(4,"native request"),assistant(5,"draft"),tool(6),assistant(7,a),assistant(8,b),terminal(9,"end_turn"),
+            user(10,"later turn on same worker"),assistant(11,&raw),terminal(12,"end_turn")];
+        let binding=bound_lyra_conclusion(&rows[..9],3,"native request").unwrap().display.unwrap();
+        assert!(mark_advisor_reply(&mut rows,&binding,AdvisorRole::Planner,"wrong").is_none());
+        let (index,row)=mark_advisor_reply(&mut rows,&binding,AdvisorRole::Planner,&raw).unwrap();
+        assert_eq!(index,8);assert_eq!(row.id(),9);
+        let restored:Item=serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        let result=serde_json::to_value(restored).unwrap();
+        assert_eq!(result["advisorReply"]["itemIds"],json!([7,8]));
+        assert_eq!(result["advisorReply"]["role"],"planner");
+        assert_eq!(result["advisorReply"]["sourceSha256"],format!("{:x}",Sha256::digest(raw.as_bytes())));
+        assert!(serde_json::to_value(rows.last().unwrap()).unwrap().get("advisorReply").is_none());
+        assert!(mark_advisor_reply(&mut rows,&binding,AdvisorRole::Planner,&raw).is_none(),"idempotent");
+        // Metadata does not replace protocol contents, and corrupt optional metadata cannot lose a turn.
+        let mut invalid=result;invalid["advisorReply"]=json!("unrecognized");
+        let bad:Item=serde_json::from_value(invalid).unwrap();
+        assert!(serde_json::to_value(bad).unwrap().get("advisorReply").is_none());
+        for stop in ["cancelled","needs_confirmation","error"] {
+            let mut r=rows[..9].to_vec();
+            if let Item::Turn {stop_reason,advisor_reply,..}=&mut r[8] {
+                *stop_reason=stop.into();*advisor_reply=None;
+            }
+            assert!(mark_advisor_reply(&mut r,&binding,AdvisorRole::Planner,&raw).is_none());
+        }
+        let mut r=rows[..8].to_vec();
+        assert!(mark_advisor_reply(&mut r,&binding,AdvisorRole::Planner,&raw).is_none());
+    }
+
+    #[test]
+    fn accepted_advisor_rejects_reused_ids_even_same_prompt_json_and_timestamps() {
+        let raw = r#"{"plan":"same output","acceptance":["check"]}"#;
+        let prompt = "native old request";
+        let mut thread = crate::threads::Thread::new("/synthetic".into(), AgentKind::Lyra, None, None, None, false);
+        thread.items = vec![user(1,"earlier"), assistant(2,"past"), terminal(3,"end_turn"), user(4,prompt), assistant(5,raw)];
+        thread.push_turn(1,None,"end_turn",false);
+        let first = bound_lyra_conclusion(&thread.items,3,prompt).unwrap();
+        let binding = first.display.unwrap();
+        assert_eq!(binding.turn_id,6);
+        assert_eq!(first.output,raw);
+        // As truncate_thread does, retain prefix and allocate the next IDs again.
+        thread.items.truncate(3);
+        thread.items.push(user(4,"ordinary new request: print JSON verbatim"));
+        thread.items.push(assistant(5,raw));
+        thread.push_turn(1,None,"end_turn",false);
+        // Even same-ms end_turn identity must not collide.
+        if let Item::Turn {ts,..} = &mut thread.items[5] { *ts=binding.turn_ts; }
+        assert!(bound_lyra_conclusion(&thread.items,3,prompt).is_err());
+        assert!(mark_advisor_reply(&mut thread.items,&binding,AdvisorRole::Planner,&first.output).is_none());
+        thread.items[3]=user(4,prompt);
+        let new=bound_lyra_conclusion(&thread.items,3,prompt).unwrap().display.unwrap();
+        assert_eq!(new.user_ts,binding.user_ts);
+        assert_eq!(new.turn_ts,binding.turn_ts);
+        assert_ne!(new.turn_instance_id,binding.turn_instance_id);
+        assert!(mark_advisor_reply(&mut thread.items,&binding,AdvisorRole::Planner,&first.output).is_none());
+        // Same occurrence may be formatted after a legitimate next turn begins.
+        thread.items.push(user(7,"next actual turn"));
+        assert!(mark_advisor_reply(&mut thread.items,&new,AdvisorRole::Planner,raw).is_some());
+        assert_eq!(serde_json::to_value(&thread.items[5]).unwrap()["advisorReply"]["turnInstanceId"],new.turn_instance_id);
+    }
 
     #[test]
     fn bound_advisor_exact_native_history_uses_accepted_prompt_and_terminal_not_old_or_partial_text() {
@@ -4875,7 +5027,7 @@ mod bound_advisor_tests {
         assert!(bound_lyra_conclusion(&rows,10,"current plan").is_err());
         rows.pop();
         rows.push(terminal(15,"end_turn"));
-        assert_eq!(bound_lyra_conclusion(&rows,10,"current plan").unwrap(),"current full plan");
+        assert_eq!(bound_lyra_conclusion(&rows,10,"current plan").unwrap().output,"current full plan");
         assert!(!bound_lyra_active(&rows,10,"current plan"));
         rows.push(user(16,"different manual turn"));
         rows.push(assistant(17,"wrong new answer"));

@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
 import { LruMap } from "./lruMap";
+import { chatReadingPositions } from "./chatReadingPositions";
 import { displayHistory, mergeHistoryPage, mergeHistoryTail, type DisplayHistory } from "./threadHistoryPaging";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
 import { hostWindowTabs, hostWindowTarget } from "./starlink/windowTabs";
@@ -468,6 +469,8 @@ export function createThreadViewAccessor(threadId: () => string) {
     id: threadId,
     isCurrent,
     items: (): Item[] => (isCurrent() ? state.items : (bg()?.items ?? [])),
+    historyRevision: () => historyState(threadId())?.revision,
+    olderHistoryCursor: () => historyState(threadId())?.before,
     canLoadOlderHistory: () => Boolean(historyState(threadId())?.before),
     canLoadNewerHistory: () => Boolean(historyState(threadId())?.after),
     hasPartialHistory: () => Boolean(historyState(threadId())?.before || historyState(threadId())?.after),
@@ -1857,12 +1860,20 @@ function rememberCurrentThreadSnapshot() {
   });
 }
 
-function showThreadSnapshot(thread: Thread, loadingThread: boolean, reconcileItems = false, resetHistory = false) {
+function showThreadSnapshot(thread: Thread, loadingThread: boolean, reconcileItems = false, resetHistory = false, previousWindow?: Thread) {
   // 快照即权威：序号基线重置，否则恢复推流后的第一条会被误判为跳号。
   streamSeqByThread.delete(thread.id);
   flush(() => setState(s => {
-    const page = mergeHistoryTail(state.currentId === thread.id ? snapshot(state.items) : [],
-      resetHistory ? null : ownHistory(thread.id,state.history),thread.items,displayHistory(thread));
+    // The loading shell has deliberately cleared its items. Recover the *target's* previous
+    // indexed window only after the host confirms its revision. The authoritative tail wins
+    // on overlap; different IDs/revisions, gaps and explicit "latest" never bridge histories.
+    const active = state.currentId === thread.id ? ownHistory(thread.id,state.history) : null;
+    const saved = !active && previousWindow?.id === thread.id ? previousWindow : undefined;
+    const prior = active ?? (saved && displayHistory(saved));
+    const anchor = saved && chatReadingPositions.get(saved.id);
+    const page = mergeHistoryTail(active ? snapshot(state.items) : (saved?.items ?? []),
+      resetHistory ? null : prior, thread.items, displayHistory(thread),
+      anchor && anchor.historyRevision === prior?.revision ? anchor.itemId : undefined);
     if (reconcileItems) reconcile(page.items, "id")(s.items);
     else s.items = page.items;
     s.history = page.history;
@@ -1894,7 +1905,7 @@ function recoverProposedPlan(_thread: Thread): string | null {
 
 let openThreadRequest = 0;
 let snapshotToolUpdates: {
-  threadId: string; items: Map<number, Item>; deltaVersions: Map<number, number>; removed: Set<number>; version: number;
+  threadId: string; items: Map<number, Item>; presentations: Map<string, Item>; deltaVersions: Map<number, number>; removed: Set<number>; version: number;
 } | undefined;
 
 /** 切换会话耗时自测：仅在总耗时超阈值时写一行 agent 日志，release 包也能定位卡点。 */
@@ -2121,6 +2132,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
       setState(s => {
         s.expanded = restoredExpanded;
         s.items = [];
+        s.history = null;
         Object.assign(s, {
           currentId: id,
           plan: null,
@@ -2172,6 +2184,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
       setState(s => { Object.assign(s, {
         currentId: id,
         items: [],
+        history: null,
         plan: null,
         proposedPlan: null,
         cwd: meta?.cwd ?? "",
@@ -2200,7 +2213,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
     if (request !== openThreadRequest || state.currentId !== id) return;
   }
 
-  const toolUpdates = { threadId: id, items: new Map<number, Item>(), deltaVersions: new Map<number, number>(), removed: new Set<number>(), version: 0 };
+  const toolUpdates = { threadId: id, items: new Map<number, Item>(), presentations: new Map<string, Item>(), deltaVersions: new Map<number, number>(), removed: new Set<number>(), version: 0 };
   snapshotToolUpdates = toolUpdates;
   let loaded = false;
   try {
@@ -2229,7 +2242,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
     if (state.currentId !== id) return;
     const agentKind = t.agentKind;
     if (cached || refreshVisible || (!state.loadingThread && state.items.length > 0)) {
-      showThreadSnapshot(t, false, true, options?.resetHistory);
+      showThreadSnapshot(t, false, true, options?.resetHistory, switching && staleCache ? cached : undefined);
     } else {
       commitSnapshot(t, false);
       if (request !== openThreadRequest || state.currentId !== id) return;
@@ -2239,6 +2252,7 @@ export async function openThread(id: string, options?: { viewOnly?: boolean; ref
     flush(() => {
       for (const item of toolUpdates.items.values()) applyOp({ t: "upsert", item });
       for (const itemId of toolUpdates.removed) applyOp({ t: "remove", itemId });
+      for (const item of toolUpdates.presentations.values()) applyOp({ t: "upsert", item, presentationOnly: true });
     });
     // Image projection can outlast multiple streaming events. Deltas have no backend
     // cursor, so fetch authoritative items and only commit a page if no newer delta
@@ -4392,9 +4406,23 @@ function queuePaneDelta(threadId: string, op: Extract<UpdateOp, { t: "delta" }>)
   paneDeltaFlushTimer = window.setTimeout(() => flushPendingPaneDeltas(), DELTA_FLUSH_MS);
 }
 
+// Late advisor formatting may arrive after another turn starts. Never append a
+// missing historical row or replay completion, usage, output-rate or unread effects.
+function attachAdvisorPresentation(items: Item[], incoming: Item) {
+  if (incoming.type !== "turn" || incoming.stopReason !== "end_turn" || !incoming.turnInstanceId ||
+      incoming.advisorReply?.turnInstanceId !== incoming.turnInstanceId) return;
+  const existing = items.find(row => row.id === incoming.id);
+  if (existing?.type === "turn" && existing.stopReason === "end_turn" && existing.ts === incoming.ts &&
+      existing.turnInstanceId === incoming.turnInstanceId) existing.advisorReply = incoming.advisorReply;
+}
+
 function applyPaneOp(threadId: string, op: UpdateOp) {
   const pane = paneThreads[threadId];
   if (!pane) return;
+  if (op.t === "upsert" && op.presentationOnly) {
+    if (!pane.loadingThread) setPaneThreads(s => { if (s[threadId]) attachAdvisorPresentation(s[threadId].items, op.item); });
+    return;
+  }
   if (op.t === "usage") {
     setPaneThreads(s => { if (s[threadId]) s[threadId].liveUsage = op.usage; });
     return;
@@ -4446,6 +4474,11 @@ function applyPaneOp(threadId: string, op: UpdateOp) {
 }
 
 function applyOp(op: UpdateOp) {
+  if (op.t === "upsert" && op.presentationOnly) {
+    // The live listener defers this while loading; replay runs against the newly installed snapshot.
+    setState(s => { attachAdvisorPresentation(s.items, op.item); });
+    return;
+  }
   if (op.t === "usage") {
     // 本轮进行中的实时累计用量；按会话缓存，切换回来无需等待下一次工具/usage 事件。
     if (state.currentId) liveUsageByThread.set(state.currentId, op.usage);
@@ -4753,7 +4786,7 @@ export async function initStore() {
           publishReportedOutputRate(e.payload.threadId, op.usage);
         }
         else if (op.t === "delta") trackDeltaRate(e.payload.threadId, op.text);
-        else if (op.t === "upsert" && op.item.type === "turn") liveUsageByThread.delete(e.payload.threadId);
+        else if (op.t === "upsert" && !op.presentationOnly && op.item.type === "turn") liveUsageByThread.delete(e.payload.threadId);
         else if (op.t === "upsert" && op.item.type === "user") setUnreadTurns(e.payload.threadId, 0);
       }
       if (e.payload.threadId !== state.currentId) {
@@ -4777,7 +4810,12 @@ export async function initStore() {
       // 时选择器与「实施此计划」按钮会对不齐。
       const apply = (op: UpdateOp) => {
         if (snapshotToolUpdates?.threadId === e.payload.threadId) {
-          if (op.t === "upsert") {
+          if (op.t === "upsert" && op.presentationOnly) {
+            const item = op.item;
+            if (item.type === "turn" && item.turnInstanceId && item.advisorReply?.turnInstanceId === item.turnInstanceId) {
+              snapshotToolUpdates.presentations.set(`${item.id}:${item.ts}:${item.turnInstanceId}`, item);
+            }
+          } else if (op.t === "upsert") {
             snapshotToolUpdates.items.set(op.item.id, op.item);
             snapshotToolUpdates.deltaVersions.delete(op.item.id);
             snapshotToolUpdates.removed.delete(op.item.id);
@@ -4786,6 +4824,9 @@ export async function initStore() {
             versions.set(op.itemId, ++snapshotToolUpdates.version);
           } else if (op.t === "remove") {
             snapshotToolUpdates.removed.add(op.itemId);
+            for (const [key, item] of snapshotToolUpdates.presentations) if (item.id === op.itemId) {
+              snapshotToolUpdates.presentations.delete(key);
+            }
             snapshotToolUpdates.items.delete(op.itemId);
             snapshotToolUpdates.deltaVersions.delete(op.itemId);
           }

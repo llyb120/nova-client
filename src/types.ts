@@ -407,6 +407,10 @@ interface RequestPricing {
 
 /** 轮次结束标记：耗时 + token 用量 */
 export interface TurnItem extends RequestPricing {
+  /** Host-certified display reference, never a directive or an execution receipt. */
+  advisorReply?: {role: "planner" | "verifier"; itemIds: number[]; sourceSha256: string; turnInstanceId: string};
+  /** Host-generated identity of this terminal occurrence; legacy rows may omit it. */
+  turnInstanceId?: string;
   type: "turn";
   id: number;
   ts: number;
@@ -1203,7 +1207,7 @@ export interface StorageCleanupResult {
 }
 
 export type UpdateOp =
-  | { t: "upsert"; item: Item }
+  | { t: "upsert"; item: Item; presentationOnly?: true }
   | { t: "remove"; itemId: number }
   | { t: "delta"; itemId: number; text: string }
   | { t: "plan"; plan: PlanEntry[] }

@@ -13,6 +13,7 @@ import { displayToolTitle, stripAnsi, toolDisplayText } from "../utils";
 import { openWorkspaceFile } from "../workspaceLinks";
 import { createFileContextMenu } from "./FileContextMenu";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
+import { advisorReplyProjection, type AdvisorCard } from "../advisorReplyPresentation";
 import { Markdown } from "./Markdown";
 import { HtmlPromptText } from "./HtmlPromptText";
 import type { Group } from "./TurnGroup";
@@ -55,6 +56,7 @@ export function HtmlTurn(props: HtmlTurnProps) {
       ? splitTurnBody(props.group.body.slice(props.group.preAskBodyCount!), !!props.group.turn)
       : body(),
   );
+  const advisor = createMemo(() => advisorReplyProjection(props.group.turn, postSplit().conclusion));
   const active = () => props.running && !props.group.turn;
   // Use the original ordered body, not its filtered display segments. A
   // same-response thinking/usage update must not expose the suspect tail;
@@ -175,7 +177,7 @@ export function HtmlTurn(props: HtmlTurnProps) {
           <HtmlProcess items={postSplit().process} live={active()} pendingAssistantId={pendingAssistantId()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
         </div>
       </Show>
-      <HtmlItems items={postSplit().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+      <HtmlItems items={postSplit().conclusion} advisor={advisor()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
       {props.extra}
     </Show>
     <fileMenu.Menu />
@@ -373,12 +375,24 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean; pendin
   }}</For>;
 }
 
-function HtmlItems(props: DetailProps & { items: Item[]; live?: boolean; autoOpenThought?: boolean }) {
+function AdvisorReply(props: {card: AdvisorCard}) {
+  return <section class="ht-assistant ht-advisor-reply" data-item-id={props.card.ids[0]}>
+    <strong>{props.card.title}</strong>
+    <Show when={props.card.lead}>{lead => <p>{lead()}</p>}</Show>
+    <For each={props.card.sections}>{part => <div><strong>{part.title}</strong>
+      <ul><For each={part.lines}>{line => <li>{line}</li>}</For></ul></div>}</For>
+    <details><summary>原始 JSON</summary><pre>{props.card.raw}</pre></details>
+  </section>;
+}
+function HtmlItems(props: DetailProps & { advisor?: AdvisorCard; items: Item[]; live?: boolean; autoOpenThought?: boolean }) {
   // Key by ID, with a separate accessor per row: a streaming sibling must not invalidate every tool icon.
-  return <For each={props.items} keyed={item => item.id}>{item => <HtmlItem item={item()}
+  return <For each={props.items} keyed={item => item.id}>{item => <Show when={props.advisor?.ids.includes(item().id)}
+    fallback={<HtmlItem item={item()}
     active={!!props.live && item().type === "thought" && item().id === props.items.at(-1)?.id}
     autoOpenThought={props.autoOpenThought}
-    threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />}</For>;
+    threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />}>
+    <Show when={props.advisor && props.advisor.ids[0]===item().id && props.advisor}>{card => <AdvisorReply card={card()} />}</Show>
+  </Show>}</For>;
 }
 
 function systemNoticeKind(item: Item, text: string): "quota" | "notice" | undefined {
