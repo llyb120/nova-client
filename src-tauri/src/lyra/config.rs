@@ -690,9 +690,10 @@ pub(crate) fn agy_provider_options(provider: &Value) -> Result<Value, String> {
     let options = provider.get("options");
     if options.is_some_and(|v| !v.is_object()) { return Err("AGY ACP 连接选项必须为对象".into()); }
     let mut native = Map::new();
-    for key in ["agyAccount", "agyProxy", "agyBinary"] {
+    for key in ["agyAccount", "agyProxyMode", "agyProxy", "agyBinary"] {
         if let Some(value) = options.and_then(|opts| opts.get(key)) {
             let value = value.as_str().ok_or("AGY ACP 连接选项必须为字符串")?.trim();
+            if key == "agyProxyMode" && !matches!(value,"system"|"direct"|"manual"){return Err("AGY ACP 代理模式无效".into());}
             if key == "agyAccount" {
                 if value.is_empty() || value.len() > 64 || !value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
                     return Err("AGY ACP 账号标识无效".into());
@@ -742,7 +743,7 @@ const RESERVED_OPTION_KEYS: &[&str] = &[
     "autoRoute",
     // 已废弃：Lyra 跟随系统代理；旧配置里的 proxy 忽略且不透传进请求体。
     "proxy",
-    "agyAccount", "agyProxy", "agyBinary",
+    "agyAccount", "agyProxyMode", "agyProxy", "agyBinary",
     // 请求体的 tools 字段由实际启用的工具列表计算得出；放行会在无工具请求（如 Altair）时
     // 把 body["tools"] 覆盖成非数组值，被网关拒绝（"tools must be an array"）。
     "tools",

@@ -23,11 +23,13 @@ impl AccountId {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct AccountConfig {
-    // Contains only user-selected connection options, not tokens.
+    // Connection details may contain proxy authentication. Never derive Debug.
     pub root: PathBuf,
     pub id: AccountId,
     pub binary: String,
     pub proxy: Option<String>,
+    pub system_proxy: bool,
+    route: Option<super::proxy::Env>,
     pub cli: Option<cli_profiles::Profile>,
 }
 impl std::fmt::Debug for AccountConfig {
@@ -50,15 +52,17 @@ impl AccountConfig {
             return Err("AGY ACP CLI 路径无效".into());
         }
         let proxy = options.get("agyProxy").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
-        if let Some(p) = &proxy {
-            let u = reqwest::Url::parse(p).map_err(|_| "AGY ACP 代理地址无效")?;
-            if !matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h" | "socks4")
-                || u.host_str().is_none() || u.fragment().is_some() || u.query().is_some()
-                || !matches!(u.path(), "" | "/") {
-                return Err("AGY ACP 代理须为 HTTP(S) 或 SOCKS 地址".into());
+        let system_proxy = match options.get("agyProxyMode") {
+            None => false,
+            Some(mode) => match mode.as_str() {
+                Some("system") if proxy.is_none() => true,
+                Some("direct") if proxy.is_none() => false,
+                Some("manual") if proxy.is_some() => false,
+                _ => return Err("AGY ACP 代理模式与地址不匹配".into())
             }
-        }
-        let cfg=Self { root: root.to_owned(), id, binary, proxy, cli };
+        };
+        if proxy.as_deref().is_some_and(|p| !super::proxy::valid(p)) {return Err("AGY ACP 代理须为 HTTP(S) 或 SOCKS 地址".into());}
+        let cfg=Self { root: root.to_owned(), id, binary, proxy, system_proxy, route:None, cli };
         // Existing provider directories must never be followed through links,
         // including the implicit default account. Missing default is allowed.
         for part in [cfg.root.join("agy-provider"),cfg.root.join("agy-provider/accounts"),cfg.directory()]{
@@ -77,8 +81,18 @@ impl AccountConfig {
         }
         Ok(cfg)
     }
+    /// Snapshot only at launch, not while displaying a cached model or editing
+    /// settings. A system route change alters a worker's connection identity.
+    pub(super) fn for_launch(mut self) -> Result<Self,String> {
+        if self.system_proxy { self.route=Some(super::proxy::system()?); }
+        Ok(self)
+    }
     pub(super) fn directory(&self) -> PathBuf { self.root.join("agy-provider").join("accounts").join(self.id.as_str()) }
-    pub(super) fn gemini_dir(&self) -> PathBuf { self.directory().join("gemini") }
+    pub(super) fn gemini_dir(&self) -> PathBuf {
+        // Inside one registered terminal HOME only. The terminal uses HOME/.gemini/config;
+        // the provider uses HOME/config (claimed exclusively below), never terminal customizations.
+        self.cli.as_ref().map(|p|p.home.clone()).unwrap_or_else(||self.directory().join("gemini"))
+    }
     pub(super) fn home(&self) -> PathBuf { self.directory().join("home") }
     /// Non-secret account generation written only after a successful official
     /// browser login. Do not inspect tokens or claim a user identity.
@@ -140,16 +154,39 @@ impl AccountConfig {
         self.verify_isolated_keychain()?;
         Ok(())
     }
+    /// The terminal profile is Nova-managed, but an existing HOME/config may belong
+    /// to something else. Claim a *new* directory atomically; never adopt, replace,
+    /// chmod or write any unmarked existing configuration. Never open credentials.
+    fn claim_cli_config(&self, config: &Path) -> Result<(), String> {
+        const OWNER: &[u8] = b"nova-agy-provider-config-v1";
+        static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _claim=CLAIM.lock().unwrap_or_else(|e|e.into_inner());
+        let marker=config.join(".nova-agy-provider-owner");
+        match std::fs::create_dir(config) {
+            Ok(()) => { Self::private_dir(config)?; Self::write_owned(&marker,OWNER) }
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {
+                let dir_ok=std::fs::symlink_metadata(config).is_ok_and(|m|m.is_dir()&&!Self::is_link(&m));
+                let marker_ok=dir_ok && std::fs::symlink_metadata(&marker).is_ok_and(|m|m.is_file()&&!Self::is_link(&m)&&m.len()==OWNER.len() as u64);
+                if marker_ok && std::fs::read(&marker).ok().as_deref()==Some(OWNER){Ok(())}
+                else {Err("所选终端账号已有非此 Provider 管理的配置目录；未覆盖现有文件，也未切换账号。".into())}
+            }
+            Err(_)=>Err("无法为所选 CLI 账号建立专用 clean 配置；未启动 CLI。".into())
+        }
+    }
     fn prepare_files(&self) -> Result<(), String> {
         // Nova root is the caller's already-selected app data root.
         std::fs::create_dir_all(&self.root).map_err(|_| "无法创建 Nova 数据目录")?;
-        for p in [self.root.join("agy-provider"), self.root.join("agy-provider/accounts"), self.directory(), self.home(), self.gemini_dir(), self.gemini_dir().join("config"), self.gemini_dir().join("config/agents")] {
+        for p in [self.root.join("agy-provider"), self.root.join("agy-provider/accounts"), self.directory(), self.home()] {
             Self::private_dir(&p)?;
         }
         for name in ["config", "data", "cache", "tmp", "appdata", "localappdata"] {
             Self::private_dir(&self.home().join(name))?;
         }
         let config = self.gemini_dir().join("config");
+        if self.cli.is_some() {self.claim_cli_config(&config)?;} else {
+            Self::private_dir(&self.gemini_dir())?; Self::private_dir(&config)?;
+        }
+        Self::private_dir(&config.join("agents"))?;
         // Prevent historical user configurations from being copied into this clean provider.
         Self::write_owned(&config.join(".migrated"), b"")?;
         Self::write_owned(&config.join("agents").join(format!("{AGENT}.md")), AGENT_TEXT.as_bytes())?;
@@ -166,15 +203,15 @@ impl AccountConfig {
     }
     /// Same environment for official login/catalog/inference. No model/provider secrets
     /// from the parent environment are passed through. The selected proxy is explicit.
-    pub(super) fn command(&self) -> Command {
+    pub(super) fn command(&self) -> Result<Command,String> {
         let mut command = Command::new(&self.binary);
         command.env_clear();
         for k in ["PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
             if let Some(v) = std::env::var_os(k) { command.env(k, v); }
         }
         let h = self.home();
-        // Only HOME/USERPROFILE designate the official terminal account. All
-        // customization, scratch, cache and workspace paths stay Provider-local.
+        // Auth stays in the explicit official profile. XDG, temporary data and
+        // the working directory never use the global terminal HOME or workspace.
         let auth_home=self.cli.as_ref().map_or(h.as_path(),|cli|cli.home.as_path());
         command.env("HOME", auth_home).env("USERPROFILE", auth_home)
             .env("XDG_CONFIG_HOME", h.join("config")).env("XDG_DATA_HOME", h.join("data"))
@@ -191,16 +228,32 @@ impl AccountConfig {
         if let Some(p) = &self.proxy {
             for k in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"] { command.env(k, p); }
         }
-        command
+        if self.system_proxy {command.envs(self.route.as_ref().ok_or("尚未确认系统代理，未启动 AGY")?);}
+        else if self.proxy.is_none(){command.env("NO_PROXY","*").env("no_proxy","*");}
+        Ok(command)
     }
-    pub(super) fn login_command(&self, cwd:&Path, status:bool) -> Command {
-        let mut cmd=self.command();
+    /// AGY derives the login store from gemini_dir unless app_data_dir is explicit.
+    /// Keep the provider's tool-less agent and policy under the isolated gemini path;
+    /// the official CLI alone opens its own, explicitly selected account data.
+    fn select_cli_data(&self, cmd: &mut Command) {
+        if self.cli.is_some() {
+            // Official `login` accepts absolute paths but `agents` and `acp`
+            // reject them. Both separators are ordinary PathBuf components on
+            // each OS; the path never leaves the explicitly selected HOME.
+            let relative=crate::antigravity::accounts::terminal_cli_dir(Path::new(""));
+            let mut arg=std::ffi::OsString::from("--app_data_dir=");arg.push(relative);
+            cmd.arg(arg);
+        }
+    }
+    pub(super) fn login_command(&self, cwd:&Path, status:bool) -> Result<Command,String> {
+        let mut cmd=self.command()?;
         // Official non-interactive browser login and status command, in the
         // exact isolated account environment used for ACP. The global flag
         // precedes the subcommand, as in AGY's documented CLI convention.
         let mut flag=std::ffi::OsString::from("--gemini_dir=");
         flag.push(self.gemini_dir());
-        cmd.arg(flag).arg("login").current_dir(cwd);
+        cmd.arg(flag); self.select_cli_data(&mut cmd);
+        cmd.arg("login").current_dir(cwd);
         if status {cmd.arg("--status");}
         #[cfg(target_os="linux")]
         if !status {
@@ -211,15 +264,16 @@ impl AccountConfig {
                 if let Some(value)=std::env::var_os(key){cmd.env(key,value);}
             }
         }
-        cmd
+        Ok(cmd)
     }
 
-    pub(super) fn agent_list_command(&self,cwd:&Path)->Command{
-        let mut cmd=self.command();
+    pub(super) fn agent_list_command(&self,cwd:&Path)->Result<Command,String>{
+        let mut cmd=self.command()?;
         let mut flag=std::ffi::OsString::from("--gemini_dir=");
         flag.push(self.gemini_dir());
-        cmd.arg(flag).arg("agents").current_dir(cwd);
-        cmd
+        cmd.arg(flag); self.select_cli_data(&mut cmd);
+        cmd.arg("agents").current_dir(cwd);
+        Ok(cmd)
     }
 
     #[cfg(target_os="macos")]
@@ -257,13 +311,15 @@ impl AccountConfig {
         Ok(())
     }
 
-    pub(super) fn acp_command(&self, cwd: &Path) -> Command {
-        let mut cmd = self.command();
-        cmd.arg("acp").arg("--include-default-customizations=false")
+    pub(super) fn acp_command(&self, cwd: &Path) -> Result<Command,String> {
+        let mut cmd = self.command()?;
+        cmd.arg("acp"); self.select_cli_data(&mut cmd);
+        if self.cli.is_some() {cmd.arg("--cli_dir_name=nova-lyra-provider");}
+        cmd.arg("--include-default-customizations=false")
             .arg("--gemini-dir").arg(self.gemini_dir())
             .arg(format!("--agent={AGENT}"))
             .current_dir(cwd);
-        cmd
+        Ok(cmd)
     }
 }
 
@@ -291,10 +347,11 @@ pub(crate) fn list(root: &Path) -> Vec<Value> {
     out[1..].sort_by(|a,b|a["id"].as_str().cmp(&b["id"].as_str()));
     out
 }
+#[cfg(test)]
 pub(crate) fn create(root: &Path, name: &str) -> Result<Value,String> {
     let name=name.trim(); if name.is_empty() || name.len()>160 { return Err("账号名称长度无效".into()); }
     let id=format!("agy-{}",Uuid::new_v4().simple());
-    let c=AccountConfig{root:root.to_owned(),id:AccountId::parse(&id)?,binary:"agy".into(),proxy:None,cli:None};
+    let c=AccountConfig{root:root.to_owned(),id:AccountId::parse(&id)?,binary:"agy".into(),proxy:None,system_proxy:false,route:None,cli:None};
     c.prepare_files()?;
     AccountConfig::write_owned(&c.directory().join("account.json"),json!({"name":name}).to_string().as_bytes())?;
     Ok(json!({"id":id,"name":name}))
@@ -316,7 +373,7 @@ mod tests {
         assert!(a.gemini_dir().join("config/agents/nova-lyra-provider.md").exists());
         assert!(AGENT_TEXT.contains("excludeDefaultComponents: true") && AGENT_TEXT.contains("tools: []"));
         let wa=a.workspace().unwrap(); assert!(std::fs::read_dir(wa.path()).unwrap().next().is_none());
-        let ac=a.acp_command(wa.path());let bc=b.acp_command(wa.path());
+        let ac=a.acp_command(wa.path()).unwrap();let bc=b.acp_command(wa.path()).unwrap();
         assert!(ac.get_args().any(|arg|arg=="--include-default-customizations=false"));
         assert!(!ac.get_args().any(|arg|arg=="--dangerously-skip-permissions"));
         assert!(ac.get_envs().any(|(k,v)|k=="HTTPS_PROXY"&&v.is_some()));

@@ -46,6 +46,17 @@ pub(crate) fn windows_system_proxy() -> (u32, String, String, String) {
     )
 }
 
+/// WinINET connection flags: PROXY_TYPE_AUTO_DETECT. A PAC/WPAD policy cannot
+/// be faithfully represented by a static Go HTTP_PROXY, so do not silently bypass it.
+#[cfg(windows)]
+pub(crate) fn windows_agy_auto_detect() -> bool {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let Ok(settings)=RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") else {return false};
+    if let Ok(enabled)=settings.get_value::<u32,_>("AutoDetect"){return enabled!=0;}
+    settings.open_subkey("Connections").ok().and_then(|k|k.get_raw_value("DefaultConnectionSettings").ok())
+        .and_then(|v|v.bytes.get(8).copied()).is_some_and(|flags|flags&8!=0)
+}
+
 /// Refresh the current process environment from the Windows system and current-user registry.
 /// Values from the user key override system values; `Path` keeps both scopes, matching Windows'
 /// environment-block behavior. Existing process-only variables are left untouched.

@@ -48,11 +48,42 @@ fn registry(root:&Path)->Result<BTreeMap<Uuid,Row>,String> {
 }
 
 pub(super) fn choices(root:&Path)->Result<Vec<Value>,String> {
-    Ok(registry(root)?.into_iter().map(|(id,row)| {
+    // This list is used only in the local provider settings (never the
+    // shared catalog). The terminal settings already display account email.
+    // Keep ordinary aliases unchanged; expose a discriminator only if needed.
+    let rows:Vec<_>=registry(root)?.into_iter().map(|(id,row)| {
         let label=if row.label.trim().is_empty(){row.email.trim()}else{row.label.trim()};
         let name=if label.is_empty(){format!("CLI 账号 {}",&id.to_string()[..8])}
             else{label.chars().filter(|c|!c.is_control()).take(100).collect()};
-        json!({"id":format!("{PREFIX}{id}"),"name":name,"source":"cli"})
+        let email=row.email.trim().to_ascii_lowercase();
+        (id.to_string(), name, valid_email(&email).then_some(email))
+    }).collect();
+    let mut used:std::collections::BTreeSet<_>=rows.iter().map(|(_,name,_)|name.clone()).collect();
+    let mut names=BTreeMap::<String,usize>::new();
+    let mut identities=BTreeMap::<(String,Option<String>),usize>::new();
+    for (_,name,email) in &rows {
+        *names.entry(name.clone()).or_default()+=1;
+        *identities.entry((name.clone(),email.clone())).or_default()+=1;
+    }
+    Ok(rows.iter().map(|(id,name,email)| {
+        let mut display=name.clone();
+        if names[name]>1 {
+            if let Some(email)=email.as_deref().filter(|_|identities[&(name.clone(),email.clone())]==1) {
+                let candidate=format!("{name} · {email}");
+                if used.insert(candidate.clone()) {display=candidate;}
+            }
+            if display==*name {
+                // Use the shortest uniquely identifying prefix, at least 8
+                // chars (the terminal already shows the first eight). Even
+                // imported UUIDs with the same first eight stay distinct.
+                let stem=email.as_deref().map_or_else(||name.clone(),|mail|format!("{name} · {mail}"));
+                let width=(8..=id.len()).find(|n|!rows.iter().any(|(other,_,_)|other!=id && other.starts_with(&id[..*n]))).unwrap_or(id.len());
+                let mut candidate=format!("{stem} · ID {}",&id[..width]);
+                while !used.insert(candidate.clone()) {candidate.push('·');}
+                display=candidate;
+            }
+        }
+        json!({"id":format!("{PREFIX}{id}"),"name":display,"source":"cli"})
     }).collect())
 }
 
@@ -72,7 +103,7 @@ pub(super) fn resolve(root:&Path,raw:&str)->Result<Profile,String>{
 impl Profile {
     pub(super) fn ensure_ready(&self,root:&Path)->Result<(),String> {
         if cfg!(target_os="macos"){
-            return Err("macOS 尚未验证复用 CLI 账号的钥匙串隔离；请使用 Provider 独立账号。".into());
+            return Err("macOS 暂不能安全核对所选 CLI 账号的钥匙串；未启动 CLI。".into());
         }
         let cli_dir=crate::antigravity::accounts::terminal_cli_dir(&self.home);
         for path in [root.join("terminal-agy-profiles"),self.home.clone(),self.home.join(".gemini"),cli_dir] {
@@ -112,13 +143,88 @@ fn valid_email(email:&str)->bool{
 
 /// A successful status exit without an explicit identity proves login only, not *whose* login.
 /// Do not search for email substrings in diagnostics or echo raw CLI output.
-pub(super) fn check_identity(expected:&str,output:&[u8])->Result<(),String>{
-    let s=std::str::from_utf8(output).map_err(|_|"CLI 未报告可核对的账号身份。")?.trim().to_ascii_lowercase();
-    let actual=["signed in as: ","signed in as ","logged in as: ","logged in as ","authenticated as: ","authenticated as ","email: "]
-        .into_iter().find_map(|p|s.strip_prefix(p)).map(str::trim).filter(|v|valid_email(v));
-    match actual{
-        Some(v) if v.eq_ignore_ascii_case(expected)=>Ok(()),
-        Some(_)=>Err("官方 CLI 返回的账号与所选账号不符，已停止；不会改用当前默认账号。".into()),
-        None=>Err("此账号目录的 CLI 报告已登录，但没有返回可核对的邮箱；未调用模型。请在反重力终端选中同一账号核对登录；若此 CLI 版本仍不报告邮箱，可改用 Provider 独立账号。".into()),
+pub(super) fn check_status(expected: &str, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<bool, String> {
+    let read = |bytes| std::str::from_utf8(bytes).map(str::trim).map_err(|_| "官方 CLI 登录状态输出无法识别。");
+    let (out, err) = (read(stdout)?, read(stderr)?);
+    let lines: Vec<_> = out.lines().chain(err.lines()).map(str::trim).filter(|s| !s.is_empty()).collect();
+    if code != Some(0) {
+        if code == Some(1) && lines.len() == 1 {
+            let line = lines[0].trim_start_matches("Error: ").trim();
+            if ["not signed in; run 'antigravity login' to sign in", "not signed in; run 'agy login' to sign in", "not signed in"]
+                .iter().any(|s| line.eq_ignore_ascii_case(s)) { return Ok(false); }
+            let diagnostic=line.to_ascii_lowercase();
+            if diagnostic.starts_with("not signed in (unrecognized saved credential format)") || diagnostic.starts_with("failed to load saved credentials: failed to unmarshal token:") {
+                return Err("官方 CLI 找到了所选账号的登录数据，但无法识别其格式。请核对终端与 Nova 使用的 CLI 版本；未切换账号。".into());
+            }
+        }
+        return Err("官方 CLI 身份检查没有完成，不能据此判定未登录。请检查所选账号、CLI 路径及代理。".into());
+    }
+    let mut matched = false;
+    for line in lines {
+        let line = line.to_ascii_lowercase();
+        let identified = ["signed in as: ", "signed in as ", "logged in as: ", "logged in as ",
+            "authenticated as: ", "authenticated as ", "email: "].iter().find_map(|p| line.strip_prefix(p))
+            .or_else(|| line.trim_end_matches('.').strip_prefix("signed in (").and_then(|s| s.strip_suffix(')')));
+        if let Some(value) = identified {
+            let value = value.trim().trim_end_matches('.');
+            if !valid_email(value) || !value.eq_ignore_ascii_case(expected) {
+                return Err("官方 CLI 返回的账号与所选账号不符，已停止；不会改用当前默认账号。".into());
+            }
+            matched = true;
+        }
+    }
+    if matched { Ok(true) } else {
+        Err("官方 CLI 报告已登录，但没有返回可核对的邮箱；未调用模型。请在所选账号的终端核对 CLI 版本与身份。".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_status, choices};
+    #[test]
+    fn duplicate_menu_labels_use_known_identity_and_distinct_ids_without_changing_unique_labels() {
+        use serde_json::json;
+        let root=tempfile::tempdir().unwrap();
+        let ids=[
+            "00000000-0000-4000-8000-00000000000a",
+            "00000000-0000-4000-8000-00000000000b",
+            "00000000-0000-4000-8000-00000000000c",
+            "00000000-0000-4000-8000-00000000000d",
+            "00000000-0000-4000-8000-00000000000e",
+            "00000000-0000-4000-8000-00000000000f",
+            "00000000-0000-4000-8000-000000000010",
+        ];
+        let rows=json!({"accounts":[
+            {"id":ids[0],"label":"Duplicate","email":"one@example.invalid"},
+            {"id":ids[1],"label":"Duplicate","email":"two@example.invalid"},
+            {"id":ids[2],"label":"Duplicate","email":"same@example.invalid"},
+            {"id":ids[3],"label":"Duplicate","email":"same@example.invalid"},
+            {"id":ids[4],"label":"Duplicate","email":"malformed"},
+            {"id":ids[5],"label":"Ordinary","email":"hidden@example.invalid"},
+            {"id":ids[6],"label":"Duplicate · one@example.invalid"}
+        ]});
+        std::fs::write(root.path().join("antigravity-accounts.json"),rows.to_string()).unwrap();
+        let choices=choices(root.path()).unwrap();
+        let name=|i:usize|choices.iter().find(|row|row["id"]==format!("cli_{}",ids[i])).unwrap()["name"].as_str().unwrap();
+        assert_eq!(name(1),"Duplicate · two@example.invalid");
+        assert_eq!(name(5),"Ordinary");
+        assert_eq!(name(6),"Duplicate · one@example.invalid");
+        assert!(name(0).contains(ids[0]));assert!(name(2).contains(ids[2]));assert!(name(3).contains(ids[3]));
+        assert!(name(4).contains(ids[4])&&!name(4).contains("malformed"));
+        assert_eq!(choices.iter().map(|row|row["name"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>().len(),ids.len());
+        assert!(choices.iter().all(|row|row.get("email").is_none()));
+    }
+
+    #[test]
+    fn disambiguates_official_status_without_echoing_diagnostics() {
+        let email = "sample@example.invalid";
+        assert_eq!(check_status(email, Some(0), b"", b"Logged in as Sample@example.invalid.").unwrap(), true);
+        assert!(check_status(email, Some(0), b"Signed in (sample@example.invalid).", b"").unwrap());
+        assert!(check_status(email, Some(0), b"Email: sample@example.invalid", b"Email: other@example.invalid").is_err());
+        assert!(check_status(email, Some(0), b"Diagnostic: email: sample@example.invalid", b"").is_err());
+        assert!(!check_status(email, Some(1), b"", b"Error: not signed in; run 'antigravity login' to sign in").unwrap());
+        assert!(check_status(email, Some(1), b"", b"Error: not signed in (unrecognized saved credential format); run 'antigravity login' to sign in").unwrap_err().contains("格式"));
+        assert!(!check_status(email, Some(1), b"", b"failed: synthetic private detail").unwrap_err().contains("synthetic"));
+        assert!(check_status(email, Some(7), b"", b"").is_err());
     }
 }

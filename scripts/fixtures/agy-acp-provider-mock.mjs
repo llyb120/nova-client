@@ -15,7 +15,7 @@ if(args.includes('agents')||args.includes('login')||args.includes('acp')){
   assert.equal(process.env.USERPROFILE,home);
   assert.equal(process.env.XDG_CONFIG_HOME,join(home,'config'));
   assert.equal(process.env.DBUS_SESSION_BUS_ADDRESS,'disabled:');
-  assert.equal(process.env.NO_PROXY,'127.0.0.1,localhost,::1');
+  assert.equal(process.env.NO_PROXY,process.env.HTTPS_PROXY?'127.0.0.1,localhost,::1':'*');
   assert.equal(process.env.OPENAI_API_KEY,undefined);
   assert.equal(process.env.ANTHROPIC_API_KEY,undefined);
   assert.ok(readdirSync(process.cwd()).length===0);

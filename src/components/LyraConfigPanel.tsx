@@ -20,7 +20,6 @@ import {
   hasVariants,
   importMcpServersFromJson,
   isLocalPreset,
-  agyProviderOptions,
   isAgyProvider,
   validateAgyOptions,
   mcpDraftFromForm,
@@ -1486,20 +1485,11 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
     const result = fetched[p.id.trim()];
     return result?.key === connectionViewKey(p) ? result : undefined;
   };
-  const invalidateAgyCatalogs = (account: string) => {
-    viewRevision++;
-    for (const p of draft.providers) {
-      if (isAgyProvider(p) && agyProviderOptions(p).agyAccount === account) {
-        const id = p.id.trim();
-        generations.set(id, ++fetchSerial);
-        setFetched(s => { delete s[id]; });
-      }
-    }
-  };
   const fetchModels = async (p: ProviderDraft) => {
     const id = p.id.trim(), key = connectionViewKey(p);
     if (!id) return setFetched(s => { s[""] = { key, error: "请先填写 Provider ID" }; });
     if (isAgyProvider(p)) {
+      if (!p.agyAccount.startsWith("cli_")) return setFetched(s => { s[id] = { key, error: "请先选择反重力 CLI 已保存的账号；原配置未更改。" }; });
       const invalid = validateAgyOptions(p);
       if (invalid) return setFetched(s => { s[id] = { key, error: invalid }; });
     }
@@ -1522,7 +1512,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
     let id = presetId === "openai-compatible" ? "" : presetId;
     for (let n = 2; id && draft.providers.some((p) => p.id === id); n++) id = `${presetId}-${n}`;
     // 新项插到最前，紧跟「添加」按钮，服务商再多也不用翻到底。
-    edit((d) => void d.providers.unshift(presetId === "manual" ? providerDraft("", { api: APIS[0] }) : providerDraft(id, { preset: presetId })));
+    edit((d) => void d.providers.unshift(presetId === "manual" ? providerDraft("", { api: APIS[0] }) : providerDraft(id, { preset: presetId, ...(presetId === "agy-acp" ? { options: { agyAccount: "", agyProxyMode: "system" } } : {}) })));
     requestAnimationFrame(() => {
       const el = root?.querySelector<HTMLElement>(".lyra-provider");
       el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -1565,7 +1555,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
         <Show when={!draft.providers.length}>
           <div class="lyra-empty">
             <span class="field-label">添加第一个模型服务商</span>
-            <span class="field-hint">server support 使用团队中转和 token；AGY ACP 使用本机隔离账号；CodeBuddy 在 Nova 登录；本地 Codex / Claude Code 自动读取本机认证，其他预设填写 API Key。</span>
+            <span class="field-hint">server support 使用团队中转和 token；AGY ACP 使用反重力 CLI 已保存的账号；CodeBuddy 在 Nova 登录；本地 Codex / Claude Code 自动读取本机认证，其他预设填写 API Key。</span>
           </div>
         </Show>
         {/* For 按对象跟踪：头部插入时各项的展开状态不会错位。 */}
@@ -1647,8 +1637,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
                   </Show>
 
                   <Show when={agy()}>
-                    <AgyProviderSettings provider={p()} onChange={setP} onLoginStarting={invalidateAgyCatalogs}
-                      onLoggedIn={() => void fetchModels(p())} />
+                    <AgyProviderSettings provider={p()} onChange={setP} />
                   </Show>
                   <Show when={LOGIN_PRESETS.has(p().preset)}>
                     <LocalLogin

@@ -1,153 +1,111 @@
 import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { api } from "../ipc";
-import { agyProviderOptions, connectionViewKey, validateAgyOptions, type ProviderDraft } from "../lyraConfig";
+import { agyProviderOptions, connectionViewKey, validateAgyOptions, type AgyProxyMode, type ProviderDraft } from "../lyraConfig";
+import { splitAgyProxy, withAgyProxyAuth } from "../agyProxyInput";
 
 type Account = { id: string; name: string; source?: "cli" };
-
-/** Independent, local login. Nothing executes the CLI until the user explicitly
- * checks, logs in, or fetches models; editing/importing a path is not a launch. */
-export function AgyProviderSettings(props: {
-  provider: ProviderDraft;
-  onChange: (fn: (provider: ProviderDraft) => void) => void;
-  onLoginStarting: (account: string) => void;
-  onLoggedIn: () => void;
-}) {
+export function AgyProviderSettings(props: { provider: ProviderDraft; onChange: (fn: (p: ProviderDraft) => void) => void }) {
   const [accounts, setAccounts] = createSignal<Account[]>([]);
-  const [listing, setListing] = createSignal(false);
-  const [busy, setBusy] = createSignal<"create" | "check" | "login" | null>(null);
-  const [name, setName] = createSignal("");
-  const [status, setStatus] = createSignal<{ key: string; ok: boolean } | null>(null);
-  const [issue, setIssue] = createSignal<{ key: string; text: string } | null>(null);
+  const [listing, setListing] = createSignal(false), [checking, setChecking] = createSignal(false);
+  const [notice, setNotice] = createSignal<{ key: string; ok?: boolean; error?: string } | null>(null);
   const [listError, setListError] = createSignal("");
-  const selected = () => agyProviderOptions(props.provider).agyAccount;
-  const linked = () => selected().startsWith("cli_");
-  const selectedName = () => accounts().find(a => a.id === selected())?.name
-    ?? (selected() === "default" ? "默认账号" : "未找到账号");
-  const modelPickerName = () => props.provider.name.trim()
-    || ("AGY · " + selectedName() + " (" + props.provider.id.trim() + ")");
+  const [rejectedAddress, setRejectedAddress] = createSignal(false);
+  const selected = () => props.provider.agyAccount;
+  const row = () => accounts().find(a => a.id === selected());
+  const legacy = () => !!selected() && !selected().startsWith("cli_");
+  const label = () => props.provider.name.trim() || ("AGY · " + (row()?.name || (legacy() ? "原账号" : "待选账号")) + " (" + props.provider.id.trim() + ")");
   const key = () => connectionViewKey(props.provider);
-  const currentStatus = () => status()?.key === key() ? status()?.ok : undefined;
-  const currentIssue = () => issue()?.key === key() ? issue()?.text : undefined;
-  let disposed = false;
-  let listGen = 0;
+  const current = () => notice()?.key === key() ? notice() : null;
+  const proxy = () => splitAgyProxy(props.provider.agyProxy);
+  let disposed = false, listGen = 0;
   onCleanup(() => { disposed = true; });
-  const refreshAccounts = async () => {
-    const generation = ++listGen;
-    setListing(true);
-    setListError("");
+  const refresh = async () => {
+    const gen = ++listGen;
+    setListing(true); setListError(""); setNotice(null);
     try {
       const rows = await api.agyProviderAccounts();
-      if (!disposed && generation === listGen) {
-        setAccounts(rows);
-        const warning = rows.find(row => row.cliWarning)?.cliWarning;
-        if (warning) setListError("独立账号仍可用；" + warning);
-      }
+      if (!disposed && gen === listGen) setAccounts(rows.filter(a => a.source === "cli" && a.id.startsWith("cli_")));
     } catch (e) {
-      if (!disposed && generation === listGen) setListError(String(e));
-    } finally {
-      if (!disposed && generation === listGen) setListing(false);
-    }
+      if (!disposed && gen === listGen) { setAccounts([]); setListError(String(e)); }
+    } finally { if (!disposed && gen === listGen) setListing(false); }
   };
-  onSettled(() => { void refreshAccounts(); });
-
-  const create = async () => {
-    if (busy() || !name().trim()) return;
-    const capture = key();
-    setBusy("create");
-    setIssue(null);
+  onSettled(() => { void refresh(); });
+  const check = async () => {
+    if (checking() || !row()) return;
+    const capture = key(), invalid = validateAgyOptions(props.provider);
+    if (invalid) {setNotice({key:capture,error:invalid});return;}
+    setChecking(true); setNotice(null);
     try {
-      const account = await api.agyProviderCreateAccount(name().trim());
-      if (disposed) return;
-      setAccounts(rows => [...rows.filter(row => row.id !== account.id), account]);
-      if (key() === capture) {
-        props.onChange(p => { p.agyAccount = account.id; });
-        setName("");
-      }
-      void refreshAccounts();
+      const ok = await api.agyProviderAuthStatus(agyProviderOptions(props.provider));
+      if (!disposed && key() === capture) setNotice({key:capture,ok});
     } catch (e) {
-      if (!disposed && key() === capture) setIssue({ key: capture, text: String(e) });
-    } finally {
-      if (!disposed) setBusy(null);
-    }
+      if (!disposed && key() === capture) setNotice({key:capture,error:String(e)});
+    } finally { if (!disposed) setChecking(false); }
   };
-
-  const auth = async (operation: "check" | "login") => {
-    if (busy()) return;
-    const capture = key();
-    const invalid = validateAgyOptions(props.provider);
-    setIssue(null);
-    if (invalid) { setIssue({ key: capture, text: invalid }); return; }
-    const options = agyProviderOptions(props.provider);
-    setBusy(operation);
-    setStatus(null);
-    const current = () => !disposed && key() === capture;
-    try {
-      if (operation === "login") {
-        // Avoid stale same-account catalog observations, including sibling providers.
-        props.onLoginStarting(options.agyAccount);
-        await api.agyProviderLogin(options);
-      }
-      if (!current()) return;
-      const ok = operation === "login" || await api.agyProviderAuthStatus(options);
-      if (!current()) return;
-      setStatus({ key: capture, ok });
-      if (ok && operation === "login") props.onLoggedIn();
-    } catch (e) {
-      if (current()) setIssue({ key: capture, text: String(e) });
-    } finally {
-      if (!disposed) setBusy(null);
+  const changeAddress = (raw: string, field: HTMLInputElement) => {
+    const parts = splitAgyProxy(raw);
+    // Drop old credentials on destination changes, even if only the port changes.
+    // Auth in a newly pasted URL is handled as a replacement and never rendered.
+    setRejectedAddress(parts.invalid); setNotice(null);
+    if (parts.invalid) {
+      // Never persist the ambiguous raw text in a draft, a catalog call or
+      // a plaintext field. Require an explicit corrected endpoint.
+      field.value = "";
+      props.onChange(p => {p.agyProxy = "";});
+      return;
     }
+    const newValue = parts.auth || parts.endpoint !== proxy().endpoint ? raw : props.provider.agyProxy;
+    field.value = parts.endpoint;
+    props.onChange(p => {p.agyProxy = newValue;});
   };
-
-  return (
-    <section aria-label="AGY ACP 本机连接" class="lyra-fetch"
-      style={{ display: "flex", "flex-direction": "column", "align-items": "stretch" }}>
-      <p class="field-hint">可选反重力 CLI 已保存的账号，也可使用 Provider 独立账号。选择只对这个 Provider 生效，不切换终端当前账号。</p>
+  return <section aria-label="AGY ACP 本机连接" class="lyra-fetch" style={{ display:"flex", "flex-direction":"column", "align-items":"stretch" }}>
+    <div class="backend-fields">
+      <label class="backend-field">
+        <span class="field-label">反重力 CLI 账号</span>
+        <select class="field-input" aria-label="AGY 账号" value={selected()} disabled={checking() || listing()} onChange={e => {
+          const id=e.currentTarget.value;
+          if(id!==selected() && accounts().some(a=>a.id===id)) {setNotice(null);props.onChange(p=>{p.agyAccount=id;p.agyBinary="";});}
+        }}>
+          <Show when={!row()}><option value={selected()} selected disabled>{legacy() ? "旧版账号（保留中）" : selected() ? "所选 CLI 账号待核对" : "请选择已保存的 CLI 账号"}</option></Show>
+          <For each={accounts()}>{a=><option value={a.id} selected={a.id===selected()}>反重力 CLI · {a.name}</option>}</For>
+        </select>
+      </label>
+      <label class="backend-field">
+        <span class="field-label">代理</span>
+        <select class="field-input" aria-label="AGY 代理模式" value={props.provider.agyProxyMode} disabled={checking()}
+          onChange={e=>{const mode=e.currentTarget.value as AgyProxyMode;setRejectedAddress(false);setNotice(null);props.onChange(p=>{p.agyProxyMode=mode;p.agyProxy="";});}}>
+          <option value="system" selected={props.provider.agyProxyMode==="system"}>使用系统代理</option>
+          <option value="direct" selected={props.provider.agyProxyMode==="direct"}>直连（不使用代理）</option>
+          <option value="manual" selected={props.provider.agyProxyMode==="manual"}>手动配置</option>
+        </select>
+      </label>
+    </div>
+    <Show when={props.provider.agyProxyMode==="manual"}>
       <div class="backend-fields">
-        <label class="backend-field">
-          <span class="field-label">AGY 账号</span>
-          <select class="field-input" aria-label="AGY 账号" value={selected()} disabled={!!busy() || listing()}
-            onChange={e => props.onChange(p => { p.agyAccount = e.currentTarget.value; if (p.agyAccount.startsWith("cli_")) p.agyBinary = ""; })}>
-            <Show when={!accounts().some(a => a.id === selected())}>
-              <option value={selected()} selected>{selected() === "default" ? "默认账号（待检查）" : "当前账号（未找到）"}</option>
-            </Show>
-            <For each={accounts()}>{a => <option value={a.id} selected={a.id === selected()}>{a.source === "cli" ? "反重力 CLI · " : ""}{a.name}</option>}</For>
-          </select>
+        <label class="backend-field"><span class="field-label">代理地址</span>
+          <input class="field-input" type="text" aria-label="AGY 代理地址" disabled={checking()} spellcheck={false} autocomplete="off" placeholder="如 socks5://127.0.0.1:1080" value={proxy().endpoint}
+            onInput={e=>changeAddress(e.currentTarget.value,e.currentTarget)}
+            onPaste={e=>{const raw=e.clipboardData?.getData("text");if(raw && /[@?#\\\r\n]/.test(raw)){e.preventDefault();changeAddress(raw,e.currentTarget);}}} />
         </label>
-        <label class="backend-field">
-          <span class="field-label">HTTP(S) / SOCKS 代理</span>
-          <input class="field-input" type="password" autocomplete="off" aria-label="AGY 代理" placeholder="留空直连，如 socks5://127.0.0.1:1080"
-            disabled={!!busy()} value={props.provider.agyProxy} onInput={e => props.onChange(p => { p.agyProxy = e.currentTarget.value; })} />
-        </label>
-        <label class="backend-field">
-          <span class="field-label">AGY CLI 路径</span>
-          <input class="field-input" aria-label="AGY CLI 路径" autocomplete="off" placeholder={linked() ? "使用反重力 CLI 设置中的路径" : "留空使用系统 PATH 的 agy"}
-            disabled={!!busy() || linked()} value={props.provider.agyBinary} onInput={e => props.onChange(p => { p.agyBinary = e.currentTarget.value; })} />
+        <label class="backend-field"><span class="field-label">代理认证（可选）</span>
+          <input class="field-input" type="password" aria-label="AGY 代理认证" autocomplete="off" placeholder="用户名:密码" value={proxy().auth} disabled={!/^\w+:\/\/.+/.test(proxy().endpoint) || checking()}
+            onInput={e=>{const value=withAgyProxyAuth(proxy().endpoint,e.currentTarget.value);setNotice(null);props.onChange(p=>{p.agyProxy=value;});}} />
         </label>
       </div>
-      <p class="field-hint">模型列表显示：{modelPickerName()}</p>
-      <div class="backend-fields">
-        <label class="backend-field">
-          <span class="field-label">新增隔离账号</span>
-          <input class="field-input" aria-label="AGY 新账号名称" placeholder="例如 工作账号" maxlength={80}
-            value={name()} disabled={!!busy()} onInput={e => setName(e.currentTarget.value)} />
-        </label>
-        <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap", "align-items": "flex-end" }}>
-          <button type="button" class="btn secondary" disabled={!!busy() || !name().trim()} onClick={() => void create()}>创建账号</button>
-          <button type="button" class="btn secondary" disabled={!!busy() || listing()} onClick={() => void refreshAccounts()}>刷新账号</button>
-        </div>
-      </div>
-      <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
-        <button type="button" class="btn secondary" disabled={!!busy()} onClick={() => void auth("check")}>{linked() ? "核对 CLI 账号" : "检查登录状态"}</button>
-        <Show when={!linked()}><button type="button" class="btn secondary" disabled={!!busy()} onClick={() => void auth("login")}>{currentStatus() ? "重新登录" : "在本机浏览器登录"}</button></Show>
-      </div>
-      <p class="field-hint" role="status" aria-live="polite">
-        {busy() === "login" ? "请在 AGY 官方浏览器页面完成当前账号登录…" : busy() === "check" ? "检查当前账号…" :
-          busy() === "create" ? "创建隔离账号…" : currentStatus() === true ? (linked() ? "官方 CLI 回报的邮箱与所选账号匹配，可获取模型。" : "当前账号已认证，可获取模型。") :
-          currentStatus() === false ? (linked() ? "所选 CLI 账号未登录，请在对应终端中登录。" : "当前账号未认证，请登录。") : "登录状态尚未检查。"}
-      </p>
-      <Show when={currentIssue() || listError()}><p role="alert" class="field-hint lyra-error">{currentIssue() || listError()}</p></Show>
-      <p class="field-hint">{linked() ? "Windows / Linux 可尝试复用，macOS 暂不支持。首次使用前在终端打开一次这个账号。「核对 CLI 账号」仅检查所选账号，不调用模型；官方 CLI 未返回匹配邮箱时不连接、不切换默认账号，可改用 Provider 独立账号。" : "新建的独立账号需单独登录。"} 账号及代理在底部保存后生效。</p>
-    </section>
-  );
+      <Show when={rejectedAddress() || proxy().invalid}><p class="field-hint lyra-error" role="alert">代理地址格式有误；请重新填写主机和端口，认证请分开填写或先将特殊字符进行 URL 编码。</p></Show>
+    </Show>
+    <Show when={props.provider.agyProxyMode==="system"}><p class="field-hint">优先使用 Windows / macOS 的静态代理；未配置时读取代理环境变量。Linux 使用代理环境变量。PAC / 自动发现请改为手动配置。</p></Show>
+    <Show when={legacy()}><p class="field-hint">已保留旧版账号及登录数据，不会自动换号。请从列表明确选择 CLI 账号，保存后才会切换。</p></Show>
+    <Show when={!listing() && !listError() && selected().startsWith("cli_") && !row()}><p class="field-hint lyra-error" role="alert">所选 CLI 账号已不在列表。原配置保留，请重新选择。</p></Show>
+    <Show when={!listing() && !listError() && !accounts().length}><p class="field-hint">还没有可选账号。请先在设置 → 反重力 CLI 添加账号，再刷新。</p></Show>
+    <p class="field-hint">模型列表显示：{label()}</p>
+    <div style={{display:"flex",gap:"8px","flex-wrap":"wrap"}}>
+      <button type="button" class="btn secondary" disabled={listing() || checking()} onClick={()=>void refresh()}>刷新账号</button>
+      <button type="button" class="btn secondary" disabled={!row() || listing() || checking()} onClick={()=>void check()}>核对 CLI 账号</button>
+    </div>
+    <p class="field-hint" role="status" aria-live="polite">{checking() ? "正在核对所选账号…" : current()?.ok===true ? "官方 CLI 回报的邮箱与所选账号匹配，可获取模型。" :
+      current()?.ok===false ? "官方 CLI 明确报告该账号没有登录。" : ""}</p>
+    <Show when={current()?.error || listError()}><p class="field-hint lyra-error" role="alert">{current()?.error || listError()}</p></Show>
+    <p class="field-hint">使用反重力 CLI 设置中的可执行文件和所选账号，不切换终端当前账号。Windows / Linux 支持；macOS 暂不支持账号复用。</p>
+  </section>;
 }
