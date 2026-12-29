@@ -54,6 +54,23 @@ pub(crate) fn terminal_cli_dir(home: &Path) -> PathBuf {
     home.join(".gemini").join("antigravity-cli")
 }
 
+/// Presence only in a pre-validated, explicitly selected terminal HOME. This
+/// never opens a login file or touches the active/account credential stores.
+pub(crate) fn terminal_file_login_present(home: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(terminal_cli_dir(home).join(TERMINAL_TOKEN_FILE)) {
+        Ok(m) => {
+            #[cfg(windows)] {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes() & 0x400 != 0 { return Err("账号专用登录文件路径不安全".into()); }
+            }
+            if m.is_file() && !m.file_type().is_symlink() { Ok(true) }
+            else { Err("账号专用登录文件路径不安全".into()) }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("无法检查所选终端账号的登录目录".into()),
+    }
+}
+
 /// 为指定账号生成隔离的 `--app_data_dir` 目录名（如 `antigravity-acp-3f8a9c12`），
 /// 使不同账号拥有独立的本地会话库、`installation_id`、缓存与日志目录。
 pub fn app_data_dir_for_account(account_id: &str) -> String {

@@ -119,8 +119,10 @@ render(() => <Show when={open()}><SettingsModal initialTab="backends" onClose={(
   await page.getByText('alice@example.test').waitFor({ state: 'visible' });
   await page.getByText('bob@example.test').waitFor({ state: 'visible' });
 
+  // Other terminal backends offer identically named import/export actions.
+  const agySettings = page.locator('section.settings-group').filter({ has: page.getByRole('heading', { name: /^Antigravity CLI/ }) });
   // 1. 进入多选导出模式，默认全选，取消勾选 bob 后导出
-  await page.getByRole('button', { name: '导出账号' }).click();
+  await agySettings.getByRole('button', { name: '导出账号', exact: true }).click();
   const aliceCheckbox = page.getByLabel('选择导出 主号');
   const bobCheckbox = page.getByLabel('选择导出 备用号');
   await aliceCheckbox.waitFor({ state: 'visible' });
@@ -141,7 +143,7 @@ render(() => <Show when={open()}><SettingsModal initialTab="backends" onClose={(
   await page.getByText(/已导出 1 个账号至 C:\/tmp\/exported-accounts\.json/).waitFor({ state: 'visible' });
 
   // 2. 导入账号后列表立即可见且提示完整
-  await page.getByRole('button', { name: '导入账号' }).click();
+  await agySettings.getByRole('button', { name: '导入账号', exact: true }).click();
   await page.waitForFunction(() => !!window.fixture.importedCall());
   const imported = await page.evaluate(() => window.fixture.importedCall());
   assert.deepEqual(imported, { path: 'C:/tmp/incoming-accounts.json' });

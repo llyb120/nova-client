@@ -2,6 +2,24 @@
 use std::{env,fs,io::{self,BufRead,Write},path::PathBuf};
 fn main(){
     let args:Vec<_>=env::args().skip(1).collect();
+    if args==["--version"] {
+        assert!(env::var_os("NOVA_AGY_SYNTH_SECRET").is_none());
+        let exe=env::current_exe().unwrap();
+        // Version checks run with no terminal profile or global credentials.
+        // All filesystem observations are in the marked synthetic executable root.
+        let root=exe.parent().unwrap();
+        assert_eq!(fs::read_to_string(root.join("fixture-only")).unwrap(),"synthetic; no credentials");
+        assert_eq!(env::var("AGY_CLI_DISABLE_AUTO_UPDATE").unwrap(),"true");
+        let empty_home=PathBuf::from(env::var_os("HOME").unwrap());
+        assert_eq!(empty_home,PathBuf::from(env::var_os("USERPROFILE").unwrap()));
+        assert_ne!(empty_home,root);
+        for key in ["XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","TMPDIR","TEMP","TMP","APPDATA","LOCALAPPDATA"] {
+            assert_eq!(PathBuf::from(env::var_os(key).unwrap()),empty_home);
+        }
+        let old=cfg!(synthetic_old_cli)||exe.file_stem().unwrap().to_string_lossy().contains("too-old-fixture")||
+            root.join("synthetic-version-now-old").is_file();
+        println!("{}",if old {"1.5.17"} else {"1.6.4"});return;
+    }
     let home=PathBuf::from(env::var_os("HOME").unwrap());
     assert_eq!(home,PathBuf::from(env::var_os("USERPROFILE").unwrap()));
     let id=home.file_name().unwrap().to_str().unwrap();
@@ -28,11 +46,32 @@ fn main(){
         assert_eq!(args[0],format!("--gemini_dir={}",dir.display()));
         assert_eq!(args[1],data);
         if args[2]=="login" {
+            fs::write(root.join(format!("status-{id}")),"started").unwrap();
+            if root.join("synthetic-downgrade-after-status").is_file(){
+                fs::write(root.join("synthetic-version-now-old"),"1.5.17").unwrap();
+            }
             assert_eq!(&args[3..],["--status"]);
             let response=fs::read_to_string(root.join(format!("reply-{id}"))).unwrap();
+            if response=="from-synthetic-terminal-slot" {
+                // Only for the explicitly marked synthetic root above. Selection
+                // itself is not an identity; reply from the synthetic B/A slot.
+                let p=home.join(".gemini").join("antigravity-cli").join("antigravity-oauth-token");
+                let slot=fs::read_to_string(p).unwrap_or_default();
+                if slot.is_empty(){eprintln!("Error: not signed in");std::process::exit(1);}
+                let mail=["a@example.invalid","b@example.invalid"].into_iter()
+                    .find(|m|slot.contains(&format!(r#""id_token_email":"{m}""#))).unwrap();
+                assert!(slot.contains("synthetic-test-only"));
+                eprintln!("Signed in (Google OAuth).\nEmail: {mail}");return;
+            }
             if let Some(err)=response.strip_prefix("exit-1:"){eprintln!("{err}");std::process::exit(1);}
             eprintln!("{response}");
-        } else {println!("nova-lyra-provider");}
+        } else {
+            fs::write(root.join(format!("agents-{id}")),"started").unwrap();
+            if root.join("synthetic-downgrade-after-agents").is_file(){
+                fs::write(root.join("synthetic-version-now-old"),"1.5.17").unwrap();
+            }
+            println!("nova-lyra-provider");
+        }
         return;
     }
     assert_eq!(args,["acp", &data,"--cli_dir_name=nova-lyra-provider","--include-default-customizations=false","--gemini-dir",dir.to_str().unwrap(),"--agent=nova-lyra-provider"]);

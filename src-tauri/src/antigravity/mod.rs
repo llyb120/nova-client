@@ -30,7 +30,7 @@ pub(crate) const DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
 const MIN_FILE_TOKEN_VERSION: semver::Version = semver::Version::new(1, 5, 18);
 
-fn supports_file_token_storage(version: &str) -> bool {
+pub(crate) fn supports_file_token_storage(version: &str) -> bool {
     semver::Version::parse(version.trim()).is_ok_and(|v| v >= MIN_FILE_TOKEN_VERSION)
 }
 
