@@ -106,6 +106,6 @@ export function AgyProviderSettings(props: { provider: ProviderDraft; onChange: 
     <p class="field-hint" role="status" aria-live="polite">{checking() ? "正在核对所选账号…" : current()?.ok===true ? "官方 CLI 回报的邮箱与所选账号匹配，可获取模型。" :
       current()?.ok===false ? "官方 CLI 明确报告该账号没有登录。" : ""}</p>
     <Show when={current()?.error || listError()}><p class="field-hint lyra-error" role="alert">{current()?.error || listError()}</p></Show>
-    <p class="field-hint">使用反重力 CLI 设置中的可执行文件和所选账号，不切换终端当前账号。Windows / Linux 支持；macOS 暂不支持账号复用。</p>
+    <p class="field-hint">所选账号可以和当前终端不同。首次核对或获取模型时复用这个账号已保存的终端登录，不会切换默认账号或创建新账号。Windows / Linux 支持；macOS 暂不支持账号复用。</p>
   </section>;
 }

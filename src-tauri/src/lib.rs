@@ -4322,16 +4322,26 @@ fn nova_agy_provider_accounts(state: State<'_, AppState>) -> Result<Vec<Value>, 
 }
 
 #[tauri::command]
-async fn nova_agy_provider_auth_status(state: State<'_, AppState>, options: Value) -> Result<bool, String> {
+async fn nova_agy_provider_auth_status(webview: tauri::Webview, state: State<'_, AppState>, options: Value) -> Result<bool, String> {
+    workspace_terminal::require_main(&webview)?;
     ensure_agy_provider_settings(&state)?;
     let options = lyra::config::agy_provider_options(&json!({"api":"agy-acp","options":options}))?;
-    lyra::agy_acp_provider::auth_status(&lyra::config::nova_root(), &options).await
+    let root=lyra::config::nova_root();
+    let terminal=state.antigravity.clone();
+    lyra::agy_acp_provider::prepare_explicit_cli_profile(&root,&options,move |id| terminal.prepare_terminal_account_home(id)).await?;
+    lyra::agy_acp_provider::auth_status(&root, &options).await
 }
 
 /// 设置页「获取模型」：按编辑中的 provider（可未保存）立即拉取模型列表写入缓存并返回。
 #[tauri::command]
-async fn fetch_lyra_models(state: State<'_, AppState>, id: String, provider: Value) -> Result<Value, String> {
-    if lyra::config::is_agy_provider(&provider) { ensure_agy_provider_settings(&state)?; }
+async fn fetch_lyra_models(webview: tauri::Webview, state: State<'_, AppState>, id: String, provider: Value) -> Result<Value, String> {
+    if lyra::config::is_agy_provider(&provider) {
+        workspace_terminal::require_main(&webview)?;
+        ensure_agy_provider_settings(&state)?;
+        let options=lyra::config::agy_provider_options(&provider)?;
+        let terminal=state.antigravity.clone();
+        lyra::agy_acp_provider::prepare_explicit_cli_profile(&lyra::config::nova_root(),&options,move |id| terminal.prepare_terminal_account_home(id)).await?;
+    }
     let http = lyra::provider::http_client();
     let root = lyra::config::nova_root();
     let (persisted, models) = lyra::presets::fetch_for_settings(&http, &root, &id, &provider).await?;

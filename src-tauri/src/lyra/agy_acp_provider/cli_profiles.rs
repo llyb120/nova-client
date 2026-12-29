@@ -1,5 +1,6 @@
 //! Read-only projection of the terminal account *index*. Never use credential
-//! managers, list_and_sync, prepare_terminal_home, or the global active login.
+//! managers, list_and_sync, or the global active login. The local settings command
+//! alone can ask the terminal owner to initialize an explicitly selected UUID.
 use super::account::AccountConfig;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -101,14 +102,16 @@ pub(super) fn resolve(root:&Path,raw:&str)->Result<Profile,String>{
 }
 
 impl Profile {
-    pub(super) fn ensure_ready(&self,root:&Path)->Result<(),String> {
+    pub(super) fn directory_ready(&self,root:&Path)->Result<bool,String> {
         if cfg!(target_os="macos"){
             return Err("macOS 暂不能安全核对所选 CLI 账号的钥匙串；未启动 CLI。".into());
         }
         let cli_dir=crate::antigravity::accounts::terminal_cli_dir(&self.home);
         for path in [root.join("terminal-agy-profiles"),self.home.clone(),self.home.join(".gemini"),cli_dir] {
-            if !fs::symlink_metadata(path).is_ok_and(|m|m.is_dir()&&!AccountConfig::is_link(&m)){
-                return Err("尚无安全的账号专用目录；请先在反重力终端打开一次所选账号，再回来检查登录状态。".into());
+            match fs::symlink_metadata(path) {
+                Ok(m) if m.is_dir() && !AccountConfig::is_link(&m) => {},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(false),
+                _ => return Err("账号专用目录不安全，未启动 CLI，也未更改现有登录。".into()),
             }
         }
         #[cfg(unix)] {
@@ -117,7 +120,12 @@ impl Profile {
                 return Err("反重力 CLI 账号专用目录权限过宽，未启动。".into());
             }
         }
-        Ok(())
+        Ok(true)
+    }
+    pub(super) fn ensure_ready(&self,root:&Path)->Result<(),String> {
+        if self.directory_ready(root)? { Ok(()) } else {
+            Err("尚无账号专用目录；请在本机 Provider 设置中选中该账号并点击「核对 CLI 账号」或「获取模型」，不需要切换终端默认账号。".into())
+        }
     }
 }
 
@@ -128,6 +136,10 @@ pub(super) fn binary(root:&Path)->Result<String,String>{
     let name=if name.is_empty(){"agy"}else{name};
     if name!="agy"&&!Path::new(name).is_absolute(){return Err("请在反重力 CLI 设置中指定官方可执行文件的绝对路径，或使用 agy。".into());}
     let path=crate::acp::resolve_program_on_path(name).filter(|p|p.is_absolute()).ok_or("未找到反重力 CLI，请检查终端的 CLI 路径。")?;
+    // Resolve a PATH alias/symlink just once, so status, agents, ACP and their
+    // preflights all execute the same native path.
+    let path=dunce::canonicalize(&path).map_err(|_|"无法确认反重力 CLI 可执行文件")?;
+    if !path.is_file(){return Err("反重力 CLI 不是有效的可执行文件".into());}
     #[cfg(windows)]
     if !path.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("exe")){
         return Err("CLI 账号仅允许反重力设置中的原生可执行文件。".into());
@@ -139,6 +151,17 @@ fn valid_email(email:&str)->bool{
     let Some((a,b))=email.split_once('@') else{return false};
     !a.is_empty() && !b.is_empty() && !b.contains('@') && email.len()<=254 &&
         email.bytes().all(|c|c.is_ascii_graphic()&&!matches!(c,b'<'|b'>'|b'"'|b'\\'))
+}
+
+// Keep the existing local registry compatibility. In CLI output, where prose
+// is possible, do not misreport malformed fields as a verified other mailbox.
+fn status_mailbox(value: &str) -> bool {
+    if !valid_email(value) { return false; }
+    let (local, domain) = value.split_once('@').expect("valid_email requires @");
+    !local.starts_with('.') && !local.ends_with('.') && !local.contains("..") &&
+        local.bytes().all(|c| c.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&c)) &&
+        domain.split('.').all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-') &&
+            label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
 }
 
 /// A successful status exit without an explicit identity proves login only, not *whose* login.
@@ -159,22 +182,35 @@ pub(super) fn check_status(expected: &str, code: Option<i32>, stdout: &[u8], std
         }
         return Err("官方 CLI 身份检查没有完成，不能据此判定未登录。请检查所选账号、CLI 路径及代理。".into());
     }
+    // A method ("Google OAuth") describes how the CLI signed in, not whom.
+    // Treat only a standalone mailbox in an identity field as evidence.
+    // Never use a display label, a substring from diagnostics, or exit 0 alone.
     let mut matched = false;
+    let mut unresolved_identity = false;
     for line in lines {
         let line = line.to_ascii_lowercase();
+        let line = line.trim_end_matches('.');
         let identified = ["signed in as: ", "signed in as ", "logged in as: ", "logged in as ",
-            "authenticated as: ", "authenticated as ", "email: "].iter().find_map(|p| line.strip_prefix(p))
-            .or_else(|| line.trim_end_matches('.').strip_prefix("signed in (").and_then(|s| s.strip_suffix(')')));
-        if let Some(value) = identified {
-            let value = value.trim().trim_end_matches('.');
-            if !valid_email(value) || !value.eq_ignore_ascii_case(expected) {
-                return Err("官方 CLI 返回的账号与所选账号不符，已停止；不会改用当前默认账号。".into());
-            }
+            "authenticated as: ", "authenticated as ", "email: "].iter().find_map(|p| line.strip_prefix(p));
+        let candidate = if let Some(field) = identified {
+            // Some clients include the auth method after a clearly labeled
+            // address. Do not strip arbitrary trailing words or another address.
+            field.strip_suffix(" (google oauth)").unwrap_or(field)
+        } else if let Some(detail) = line.strip_prefix("signed in (").and_then(|s| s.strip_suffix(')')) {
+            if detail == "google oauth" { continue; }
+            detail
+        } else { continue };
+        let candidate = candidate.trim();
+        if !status_mailbox(candidate) {
+            unresolved_identity = true;
+        } else if !candidate.eq_ignore_ascii_case(expected) {
+            return Err("官方 CLI 明确返回了另一个邮箱，已停止；不会切换或改用终端默认账号。".into());
+        } else {
             matched = true;
         }
     }
-    if matched { Ok(true) } else {
-        Err("官方 CLI 报告已登录，但没有返回可核对的邮箱；未调用模型。请在所选账号的终端核对 CLI 版本与身份。".into())
+    if matched && !unresolved_identity { Ok(true) } else {
+        Err("官方 CLI 报告已登录，但没有返回可核对的邮箱；这不代表账号错误。未调用模型，不需要切换终端默认账号。".into())
     }
 }
 
@@ -213,6 +249,27 @@ mod tests {
         assert!(name(4).contains(ids[4])&&!name(4).contains("malformed"));
         assert_eq!(choices.iter().map(|row|row["name"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>().len(),ids.len());
         assert!(choices.iter().all(|row|row.get("email").is_none()));
+    }
+
+    #[test]
+    fn login_method_is_not_a_mailbox_or_proof_of_the_current_default() {
+        let email = "chosen+account@example.invalid";
+        let check = |out: &[u8], err: &[u8]| check_status(email, Some(0), out, err);
+        assert!(check(b"Signed in (Google OAuth).", b"").unwrap_err().contains("没有返回可核对"));
+        assert!(check(b"Signed in (Google OAuth).", b"Email: Chosen+Account@Example.invalid").unwrap());
+        assert!(check(b"Logged in as chosen+account@example.invalid (Google OAuth).", b"").unwrap());
+        for other in [b"Email: other@example.invalid".as_slice(), b"Email: chosen@example.invalid"] {
+            assert!(check(b"Signed in (Google OAuth).", other).unwrap_err().contains("另一个邮箱"));
+            assert!(check(b"Email: chosen+account@example.invalid", other).unwrap_err().contains("另一个邮箱"));
+        }
+        // An exact address in unrelated stderr, or an unparseable/ambiguous
+        // identity mixed with the right address, must never authorize a session.
+        for v in ["Signed in as: chosen+account@example.invalid, OTHER",
+                  "Email: chosen+account@example.invalid (unknown)",
+                  "Signed in (bad@domain..invalid)", "Email: not an address"] {
+            assert!(check(v.as_bytes(), b"Email: chosen+account@example.invalid").is_err());
+        }
+        assert!(check(b"Signed in (Google OAuth).", b"Diagnostic: chosen+account@example.invalid").is_err());
     }
 
     #[test]

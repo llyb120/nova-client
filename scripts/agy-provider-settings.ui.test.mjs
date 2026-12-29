@@ -61,6 +61,7 @@ test("native AGY provider settings: explicit CLI identity, understandable proxy,
     await account.locator('option[value="'+b+'"]').waitFor({state:"attached"});
     assert.equal(await account.inputValue(),"account-a");
     await card.getByText("已保留旧版账号及登录数据",{exact:false}).waitFor();
+    await card.getByText("所选账号可以和当前终端不同。",{exact:false}).waitFor();
     assert.equal(await account.locator("option").count(),4);
     assert.equal(await account.locator('option[value="'+a+'"]').textContent(),"反重力 CLI · 同名终端 · a@example.invalid");
     assert.equal(await account.locator('option[value="'+b+'"]').textContent(),"反重力 CLI · 同名终端 · b@example.invalid");

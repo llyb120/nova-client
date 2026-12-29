@@ -224,7 +224,7 @@ impl AccountConfig {
         // The official CLI fallback storage flag is needed on Windows because
         // USERPROFILE alone does not isolate Windows Credential Manager.
         #[cfg(windows)] command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-        if self.cli.is_some(){command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE","true");}
+        if self.cli.is_some(){command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE","true").env("AGY_CLI_DISABLE_AUTO_UPDATE","true");}
         if let Some(p) = &self.proxy {
             for k in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"] { command.env(k, p); }
         }

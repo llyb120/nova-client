@@ -33,6 +33,64 @@ pub(crate) fn settings_accounts(root:&Path)->Result<Vec<Value>,String>{
 // now creates, logs into, migrates or deletes a provider-owned account.
 #[cfg(test)]
 pub(crate) fn create_account(root:&Path,name:&str)->Result<Value,String>{account::create(root,name)}
+/// Called only for an explicit, local settings check or model-list click.
+/// Background refresh, inference, registry listing and imports have no
+/// initializer. The terminal owner alone touches its saved account slot;
+/// the Provider never receives credentials, activates an account or mints
+/// a second login. In particular a mismatched/unknown status never triggers
+/// repair, even when a newer CLI uses a different on-disk format.
+pub(crate) async fn prepare_explicit_cli_profile<F>(root:&Path,options:&Value,initialize:F)->Result<(),String>
+where F:FnOnce(&str)->Result<std::path::PathBuf,String> + Send + 'static {
+    let empty=Map::new();
+    let cfg=AccountConfig::from_options(root,options.as_object().unwrap_or(&empty))?;
+    let Some(cli)=&cfg.cli else { return Ok(()) };
+    let ready=cli.directory_ready(root)?;
+    let launch=cfg.clone().for_launch()?;
+    require_cli_file_token_support(&launch).await?;
+    let id=cfg.id.as_str().strip_prefix(cli_profiles::PREFIX).ok_or("无效的 CLI 账号")?.to_owned();
+    if ready {
+        if crate::antigravity::accounts::terminal_file_login_present(&cli.home)? { return Ok(()); }
+        // Do not overwrite newer layouts: if the official CLI already confirms
+        // this exact B use it as-is. Only a definite signed-out response retries.
+        if auth_status(root,options).await? { return Ok(()); }
+    }
+    let expected=cli.home.clone();
+    let prepared=tokio::task::spawn_blocking(move|| initialize(&id)).await.map_err(|_|"无法准备所选终端账号")??;
+    if !dunce::canonicalize(&expected).is_ok_and(|v| v==prepared) {
+        return Err("终端未准备所选账号的既有目录，未启动 Provider。".into());
+    }
+    launch.cli.as_ref().ok_or("所选终端账号不存在")?.ensure_ready(root)
+}
+
+/// Each new official child for a selected terminal account must support the
+/// exact file-token mode used by the original terminal. Do not cache a result
+/// keyed only by path: a CLI can be replaced or downgraded at that path.
+/// Existing ACP sessions do not repeat this check for each prompt/tool result.
+async fn require_cli_file_token_support(cfg:&AccountConfig)->Result<(),String>{
+    if cfg.cli.is_none(){return Ok(());}
+    let version_home=tempfile::tempdir().map_err(|_|"无法准备 CLI 版本检查")?;
+    let mut version=Command::from(cfg.command()?);
+    // This version-only probe never opens even the selected profile's data.
+    for key in ["XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","TMPDIR","TEMP","TMP","APPDATA","LOCALAPPDATA"] { version.env(key,version_home.path()); }
+    version.current_dir(version_home.path()).env("HOME",version_home.path()).env("USERPROFILE",version_home.path())
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE","true").arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)] version.creation_flags(0x08000000);
+    #[cfg(unix)] version.process_group(0);
+    let mut child=OwnedChild(version.spawn().map_err(|_|"无法验证反重力 CLI 版本")?);
+    #[cfg(windows)] crate::acp::assign_to_agent_job(&child.0);
+    let stdout=child.0.stdout.take().ok_or("CLI 版本检查无输出")?;
+    use tokio::io::AsyncReadExt;
+    let supported=tokio::time::timeout(Duration::from_secs(5),async {
+        let mut out=Vec::new();
+        stdout.take(257).read_to_end(&mut out).await.map_err(|_|"无法读取反重力 CLI 版本")?;
+        if out.len()>256 {return Ok::<bool,String>(false);}
+        let ok=child.0.wait().await.map_err(|_|"无法确认反重力 CLI 版本")?.success();
+        Ok(ok && crate::antigravity::supports_file_token_storage(&String::from_utf8_lossy(&out)))
+    }).await.map_err(|_|"反重力 CLI 版本检查超时，未启动所选账号")??;
+    if !supported {return Err("反重力终端账号复用需要 AGY 1.5.18 或以上版本；未启动或切换账号。".into());}
+    Ok(())
+}
+
 /// Non-secret provider/cache identity; no network calls or credential reads.
 /// The proxy/binary are hashed along with account generation, not logged.
 pub(crate) fn catalog_identity(root:&Path,options:&Value)->Option<String>{
@@ -107,6 +165,7 @@ async fn login_impl(root:&Path,options:&Value,status:bool)->Result<bool,String>{
 }
 async fn status_or_login(cfg:&AccountConfig,cwd:&Path,status:bool)->Result<bool,String>{
     if !status && cfg.cli.is_some(){return Err("CLI 账号请在反重力终端中管理登录。".into());}
+    require_cli_file_token_support(cfg).await?;
     let mut command=Command::from(cfg.login_command(cwd,status)?);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
     if cfg.cli.is_some(){command.stdout(Stdio::piped()).stderr(Stdio::piped());}
@@ -278,6 +337,7 @@ impl Wire {
         // Some AGY releases silently fall back to their default main agent
         // if a custom agent cannot be discovered. Verify the clean agent
         // exists in this exact isolated configuration before starting ACP.
+        require_cli_file_token_support(account).await?;
         let mut probe=Command::from(account.agent_list_command(workspace.path())?);
         probe.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         #[cfg(unix)] probe.process_group(0);
@@ -296,6 +356,7 @@ impl Wire {
             Ok(())
         }).await.map_err(|_|"AGY ACP clean agent检查超时")?;
         status?;
+        require_cli_file_token_support(account).await?;
         Self::spawn(Command::from(account.acp_command(workspace.path())?),workspace)
     }
     fn spawn(mut cmd:Command,workspace:tempfile::TempDir)->Result<Self,String>{
@@ -788,6 +849,9 @@ mod tests{
         fs::rename(&foreign,root.join("foreign-config-fixture")).unwrap();
         assert!(login(root,&oa).await.unwrap_err().contains("终端"));
         assert!(auth_status(root,&oa).await.unwrap());
+        // The terminal remains on A while the Provider confirms and lists B.
+        // Auth method alone is not identity; a separate explicit B address is.
+        fs::write(root.join(format!("reply-{b}")),"Signed in (Google OAuth).\nEmail: b@example.invalid").unwrap();
         let (ma,mb)=tokio::join!(fetch_models(root,&oa),fetch_models(root,&ob));
         assert_eq!(ma.unwrap().keys().cloned().collect::<Vec<_>>(),[format!("fixture-{a}")]);
         assert_eq!(mb.unwrap().keys().cloned().collect::<Vec<_>>(),[format!("fixture-{b}")]);
@@ -810,7 +874,11 @@ mod tests{
             assert!(auth_status(root,&json!({"agyAccount":format!("cli_{b}"),"agyProxyMode":"direct"})).await.unwrap());
         }
         let started=root.join(format!("acp-{b}"));fs::remove_file(&started).unwrap();
-        for reply in ["Signed in as a@example.invalid","Signed in","Diagnostic: email: b@example.invalid"] {
+        fs::write(root.join(format!("reply-{b}")),"Signed in (Google OAuth).").unwrap();
+        assert!(auth_status(root,&ob).await.unwrap_err().contains("没有返回可核对"));
+        assert!(fetch_models(root,&ob).await.is_err());assert!(!started.exists());
+        assert_eq!(fs::read_to_string(&index).unwrap(),rows.to_string());
+        for reply in ["Signed in as a@example.invalid","Signed in (Google OAuth).\nEmail: a@example.invalid","Signed in","Diagnostic: email: b@example.invalid"] {
             fs::write(root.join(format!("reply-{b}")),reply).unwrap();
             assert!(fetch_models(root,&ob).await.is_err());assert!(!started.exists());
         }
@@ -823,6 +891,115 @@ mod tests{
         fs::write(&index,json!({"activeAccountId":a,"accounts":[{"id":a,"email":"a@example.invalid"}]}).to_string()).unwrap();
         assert!(fetch_models(root,&ob).await.unwrap_err().contains("移除"));assert!(!started.exists());
     }
+    #[cfg(not(target_os="macos"))]
+    #[tokio::test]
+    async fn explicit_settings_bootstraps_only_b_through_the_existing_terminal_owner() {
+        use crate::antigravity::accounts::{AccountManager,CredentialStore,terminal_account_home,terminal_cli_dir};
+        use std::fs;
+        const A:&str="00000000-0000-4000-8000-00000000000a";
+        const B:&str="00000000-0000-4000-8000-00000000000b";
+        struct SavedOnly;
+        impl CredentialStore for SavedOnly {
+            fn is_supported(&self)->bool {true}
+            fn read_active(&self)->Result<Option<Vec<u8>>,String>{panic!("must not inspect global A")}
+            fn write_active(&self,_:&[u8])->Result<(),String>{panic!("must not switch A")}
+            fn delete_active(&self)->Result<(),String>{panic!("must not sign out A")}
+            fn read_saved(&self,id:&str)->Result<Option<Vec<u8>>,String>{
+                assert_eq!(id,B);
+                Ok(Some(json!({"auth_method":"oauth-personal","id_token_email":"b@example.invalid",
+                    "token":{"access_token":"synthetic-test-only"}}).to_string().into_bytes()))
+            }
+            fn write_saved(&self,_:&str,_:&str,_:&[u8])->Result<(),String>{panic!("must not replace saved login")}
+            fn delete_saved(&self,_:&str)->Result<(),String>{panic!("must not delete login")}
+        }
+        let tmp=tempfile::tempdir().unwrap();let root=tmp.path();
+        fs::write(root.join("fixture-only"),"synthetic; no credentials").unwrap();
+        let rows=json!({"activeAccountId":A,"accounts":[{"id":A,"label":"first","email":"a@example.invalid"},{"id":B,"label":"second","email":"b@example.invalid"}]}).to_string();
+        let index=root.join("antigravity-accounts.json");fs::write(&index,&rows).unwrap();
+        let a_home=terminal_account_home(root,A).unwrap();let b_home=terminal_account_home(root,B).unwrap();
+        let a_dir=terminal_cli_dir(&a_home);fs::create_dir_all(&a_dir).unwrap();
+        fs::write(a_dir.join("fixture-pin"),"original terminal A").unwrap();
+        let cli=root.join(format!("agy-fixture{}",std::env::consts::EXE_SUFFIX));
+        let source=Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/fixtures/agy-saved-profile.rs");
+        assert!(std::process::Command::new("rustc").args(["--edition=2021","--crate-name","agy_fixture"]).arg(&source).arg("-o").arg(&cli).status().unwrap().success());
+        let old=root.join(format!("too-old-fixture{}",std::env::consts::EXE_SUFFIX));fs::copy(&cli,&old).unwrap();
+        let settings=root.join("settings.json");
+        fs::write(&settings,json!({"antigravityPath":old}).to_string()).unwrap();
+        let ob=json!({"agyAccount":format!("cli_{B}"),"agyProxyMode":"direct"});
+        let never=|_:&str|->Result<std::path::PathBuf,String>{panic!("must not bootstrap here")};
+        assert!(auth_status(root,&ob).await.unwrap_err().contains("专用目录"));
+        assert!(prepare_explicit_cli_profile(root,&ob,never).await.unwrap_err().contains("1.5.18"));
+        assert!(!b_home.exists());
+        fs::write(&settings,json!({"antigravityPath":cli}).to_string()).unwrap();
+        let reply=root.join(format!("reply-{B}"));fs::write(&reply,"from-synthetic-terminal-slot").unwrap();
+        let manager=Arc::new(AccountManager::with_store(root.into(),Box::new(SavedOnly)));
+        let first=Arc::clone(&manager);
+        prepare_explicit_cli_profile(root,&ob,move|id|first.prepare_terminal_home(id)).await.unwrap();
+        let token=terminal_cli_dir(&b_home).join("antigravity-oauth-token");
+        assert!(token.is_file());
+        assert!(auth_status(root,&ob).await.unwrap());
+        assert!(fetch_models(root,&ob).await.unwrap().contains_key(&format!("fixture-{B}")));
+        prepare_explicit_cli_profile(root,&ob,never).await.unwrap();
+        // The selected B remains fully initialized. An old or replaced CLI
+        // must not reopen it with a version that ignores file-backed login.
+        let markers=[format!("status-{B}"),format!("agents-{B}"),format!("acp-{B}")];
+        let clear_markers=||{for item in &markers{let _=fs::remove_file(root.join(item));}};
+        clear_markers();
+        fs::write(&settings,json!({"antigravityPath":old}).to_string()).unwrap();
+        let old_prepare=prepare_explicit_cli_profile(root,&ob,never).await;
+        let old_status=auth_status(root,&ob).await;
+        let old_models=fetch_models(root,&ob).await;
+        assert!(old_prepare.as_ref().is_err_and(|e|e.contains("1.5.18")) &&
+            old_status.as_ref().is_err_and(|e|e.contains("1.5.18")) &&
+            old_models.as_ref().is_err_and(|e|e.contains("1.5.18")),
+            "ready B and unsupported CLI: prepare_ok={}, status_ok={}, models_ok={}", old_prepare.is_ok(),old_status.is_ok(),old_models.is_ok());
+        for item in &markers{assert!(!root.join(item).exists(),"unsupported CLI launched {item}");}
+        fs::write(&settings,json!({"antigravityPath":cli}).to_string()).unwrap();
+        assert!(auth_status(root,&ob).await.unwrap());
+        // A successful probe at the same path is not a cache key: replace the
+        // synthetic executable with a separately built binary reporting 1.5.17.
+        let valid=root.join(format!("supported-backup{}",std::env::consts::EXE_SUFFIX));
+        let replacement=root.join(format!("replacement{}",std::env::consts::EXE_SUFFIX));
+        fs::copy(&cli,&valid).unwrap();
+        assert!(std::process::Command::new("rustc").args(["--edition=2021","--crate-name","agy_fixture","--cfg","synthetic_old_cli"]).arg(source).arg("-o").arg(&replacement).status().unwrap().success());
+        fs::copy(&replacement,&cli).unwrap();
+        clear_markers();
+        assert!(auth_status(root,&ob).await.unwrap_err().contains("1.5.18"));
+        assert!(fetch_models(root,&ob).await.unwrap_err().contains("1.5.18"));
+        for item in &markers{assert!(!root.join(item).exists());}
+        fs::copy(&valid,&cli).unwrap();
+        // Simulate successive new subcommands losing capability between
+        // checks. A good status result must not waive the agents check, and
+        // good discovery must not waive the ACP launch check.
+        for phase in ["status","agents"] {
+            clear_markers();
+            let signal=root.join(format!("synthetic-downgrade-after-{phase}"));
+            fs::write(&signal,"1.5.17").unwrap();
+            assert!(fetch_models(root,&ob).await.unwrap_err().contains("1.5.18"));
+            assert!(root.join(&markers[0]).exists());
+            assert_eq!(root.join(&markers[1]).exists(),phase=="agents");
+            assert!(!root.join(&markers[2]).exists());
+            fs::remove_file(&signal).unwrap();
+            fs::remove_file(root.join("synthetic-version-now-old")).unwrap();
+        }
+        assert!(fetch_models(root,&ob).await.unwrap().contains_key(&format!("fixture-{B}")));
+        // Empty owned terminal directory, before first launch. Only an explicit
+        // signed-out response may reinitialize using the original saved B.
+        fs::remove_file(&token).unwrap();
+        fs::write(&reply,"Signed in (Google OAuth).").unwrap();
+        assert!(prepare_explicit_cli_profile(root,&ob,never).await.unwrap_err().contains("没有返回可核对"));
+        fs::write(&reply,"Email: a@example.invalid").unwrap();
+        assert!(prepare_explicit_cli_profile(root,&ob,never).await.unwrap_err().contains("另一个邮箱"));
+        fs::write(&reply,"Email: b@example.invalid").unwrap();
+        prepare_explicit_cli_profile(root,&ob,never).await.unwrap();assert!(!token.exists());
+        fs::write(&reply,"from-synthetic-terminal-slot").unwrap();
+        prepare_explicit_cli_profile(root,&ob,move|id|manager.prepare_terminal_home(id)).await.unwrap();
+        assert!(auth_status(root,&ob).await.unwrap());
+        assert_eq!(fs::read_to_string(a_dir.join("fixture-pin")).unwrap(),"original terminal A");
+        assert_eq!(fs::read_to_string(index).unwrap(),rows);
+        assert!(!root.join("agy-provider/accounts").join(format!("cli_{B}")).join("home/.gemini/antigravity-cli/antigravity-oauth-token").exists());
+    }
+
     /// Manual integration test with an installed official executable, never a
     /// real login. All profiles are temp files, and all upstream proxies point
     /// to a closed loopback port. An explicitly invalid marker must remain invalid.
