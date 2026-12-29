@@ -1083,10 +1083,16 @@ async fn advisor_gate_diagnostic_protected_cwd_and_polaris_never_use_ambient_roo
         std::fs::create_dir_all(root.join("child")).unwrap();std::fs::create_dir(&outside).unwrap();
         std::fs::write(root.join("sample.rs"),OLD).unwrap();std::fs::write(root.join("child/inner.rs"),"AUTHORIZED_CHILD").unwrap();
         std::fs::write(outside.join("sample.rs"),"OUTSIDE_ROOT_SENTINEL").unwrap();
+        std::fs::write(root.join("scoped.rs"),"pub fn scopedUniqueSymbol() -> i32 { 7319 }\n").unwrap();
+        std::fs::write(root.join("child/scoped.rs"),"pub fn scopedNestedSymbol() -> i32 { 8197 }\n").unwrap();
+        std::fs::write(outside.join("scoped.rs"),"pub fn scopedUniqueSymbol() -> i32 { 99999 } // OUTSIDE_ROOT_SENTINEL").unwrap();
         let (url,main)=capturing_server(vec![calls(&[
             ("outside-cwd","change_working_directory",json!({"path":outside})),
             ("inside-cwd","change_working_directory",json!({"path":"child"})),
             ("parent-cwd","change_working_directory",json!({"path":".."})),
+            ("root-polaris","polaris",json!({"task":"find definition of scopedUniqueSymbol"})),
+            ("child-polaris","polaris",json!({"task":"find definition of scopedNestedSymbol","root":"child"})),
+            ("absolute-polaris","polaris",json!({"task":"find definition of scopedNestedSymbol","root":root.join("child")})),
             ("ambient-polaris","polaris",json!({"task":"查找 sample.rs","root":outside,"files":["sample.rs"]})),
             ("nested-polaris","ctf_flow",json!({"steps":[{"op":"call","tool":"polaris","args":{"task":"查找 sample.rs","root":outside,"files":["sample.rs"]}}]})),
             ("root-read","read",json!({"path":"sample.rs"})),
@@ -1104,10 +1110,13 @@ async fn advisor_gate_diagnostic_protected_cwd_and_polaris_never_use_ambient_roo
             let r=receipt(&s,id).expect(id);assert_eq!(r["isError"],true,"{id}: {r}");
             assert!(!r["content"].to_string().contains("OUTSIDE_ROOT_SENTINEL"));
         }
-        for id in ["root-read","child-read","root-list"]{assert_eq!(receipt(&s,id).expect(id)["isError"],false,"{id}");}
+        for id in ["root-read","child-read","root-list","root-polaris","child-polaris","absolute-polaris"]{assert_eq!(receipt(&s,id).expect(id)["isError"],false,"{id}");}
         assert!(receipt(&s,"root-read").unwrap()["content"].to_string().contains("value()"));
         assert!(receipt(&s,"child-read").unwrap()["content"].to_string().contains("AUTHORIZED_CHILD"));
         assert!(receipt(&s,"root-list").unwrap()["content"].to_string().contains("sample.rs"));
+        assert!(receipt(&s,"root-polaris").unwrap()["content"].to_string().contains("7319"));
+        for id in ["child-polaris","absolute-polaris"]{assert!(receipt(&s,id).unwrap()["content"].to_string().contains("8197"));}
+        for id in ["root-polaris","child-polaris","absolute-polaris"]{assert!(!receipt(&s,id).unwrap()["content"].to_string().contains("OUTSIDE_ROOT_SENTINEL"));}
         assert!(!main.lock().unwrap().join("\n").contains("OUTSIDE_ROOT_SENTINEL"));
         assert_eq!(std::fs::read_to_string(root.join("sample.rs")).unwrap(),OLD);
         assert_eq!(std::fs::read_to_string(outside.join("sample.rs")).unwrap(),"OUTSIDE_ROOT_SENTINEL");

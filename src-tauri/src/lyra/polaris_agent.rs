@@ -622,6 +622,19 @@ pub(crate) async fn run_with_delivery(
     cancelled: &Arc<AtomicBool>,
     compact: bool,
 ) -> Result<String, String> {
+    run_inner(cwd,args,model,http,cancelled,compact,None).await
+}
+pub(crate) async fn run_scoped(
+    root:Arc<crate::lyra::read::AdvisorRoot>,args:&Value,model:&Resolved,
+    http:&reqwest::Client,cancelled:&Arc<AtomicBool>,
+)->Result<String,String>{
+    let path=root.path().to_owned();
+    run_inner(&path,args,model,http,cancelled,false,Some(root)).await
+}
+async fn run_inner(
+    cwd:&Path,args:&Value,model:&Resolved,http:&reqwest::Client,
+    cancelled:&Arc<AtomicBool>,compact:bool,scoped:Option<Arc<crate::lyra::read::AdvisorRoot>>,
+)->Result<String,String>{
     if cancelled.load(Ordering::SeqCst) {
         return Err("已取消".into());
     }
@@ -629,6 +642,7 @@ pub(crate) async fn run_with_delivery(
         return Err("polaris 参数必须是对象".into());
     }
     let start = Instant::now();
+    let protected_scope=scoped.is_some();
     let root_arg = match args.get("root") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -649,8 +663,12 @@ pub(crate) async fn run_with_delivery(
     let task_for_brief = task.clone();
     let kw_for_brief = keywords.clone();
     let (workspace, briefing) = tokio::task::spawn_blocking(move || {
-        let ws = Workspace::open(&cwd_owned, root_arg.as_deref(), &explicit_files)?;
+        let ws = match scoped{
+            Some(root)=>Workspace::open_scoped(root,root_arg.as_deref(),&explicit_files)?,
+            None=>Workspace::open(&cwd_owned,root_arg.as_deref(),&explicit_files)?,
+        };
         let briefing = ws.briefing(&task_for_brief, &kw_for_brief);
+        ws.check_scope()?;
         Ok::<_, String>((Arc::new(ws), briefing))
     })
     .await
@@ -713,6 +731,11 @@ pub(crate) async fn run_with_delivery(
         compact_prompt.as_str()
     } else { SYSTEM_PROMPT };
     let direct = briefing.direct.is_some();
+    let scoped_prompt;
+    let system=if protected_scope{
+        scoped_prompt=format!("{system}\n当前是已授权根内原生只读检索；请使用 list/grep/outline/read，不请求 Git、外部命令或切换根。");
+        scoped_prompt.as_str()
+    }else{system};
     let mut accumulated: Vec<Selection> = briefing.direct.into_iter().collect();
     let mut extra_notes: Vec<String> = Vec::new();
     let mut thinking_chars = 0usize;
@@ -728,6 +751,7 @@ pub(crate) async fn run_with_delivery(
         }
         let sent = Instant::now();
         let mut request = async |disable: bool, low: bool| {
+            workspace.check_scope()?;
             let (target, effort) = if disable {
                 let (target, level) = off_model.as_ref().unwrap();
                 (target, Some(*level))
@@ -879,9 +903,11 @@ pub(crate) async fn run_with_delivery(
         total_actions += step.batch.action_count();
         let ws = workspace.clone();
         let batch = step.batch;
-        let batch_output = tokio::task::spawn_blocking(move || ws.execute_batch(&batch, want_tests))
-            .await
-            .map_err(|e| format!("Polaris 本地并行探索失败：{e}"))?;
+        let batch_output = tokio::task::spawn_blocking(move || {
+            ws.check_scope()?;
+            let result=ws.execute_batch(&batch,want_tests);
+            ws.check_scope()?;Ok::<_,String>(result)
+        }).await.map_err(|e|format!("Polaris 本地并行探索失败：{e}"))??;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err("已取消".into());
@@ -939,6 +965,7 @@ pub(crate) async fn run_with_delivery(
             return Err("已取消".into());
         }
 
+        workspace.check_scope()?;
         let elapsed = start.elapsed().as_millis();
         let local_ms = elapsed.saturating_sub(model_ms);
         return Ok(format!(
@@ -957,6 +984,7 @@ pub(crate) async fn run_with_delivery(
         return Err("已取消".into());
     }
 
+    workspace.check_scope()?;
     let elapsed = start.elapsed().as_millis();
     let local_ms = elapsed.saturating_sub(model_ms);
     Ok(format!(

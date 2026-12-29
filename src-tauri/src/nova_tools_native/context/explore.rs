@@ -56,8 +56,13 @@ struct CachedFileList {
 static PROJECT_FILES_CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<PathBuf>), CachedFileList>>> =
     OnceLock::new();
 
+struct ScopedWorkspace {
+    search: crate::lyra::read::PolarisSearchRoot,
+    sizes: HashMap<String,u64>,
+}
 pub(crate) struct Workspace {
     pub(crate) root: PathBuf,
+    scoped: Option<ScopedWorkspace>,
     pub(crate) nested: Option<(PathBuf, String)>,
     pub(crate) files: Arc<Vec<String>>,
     pub(crate) allowed: HashSet<String>,
@@ -621,6 +626,7 @@ impl Workspace {
         }
         Ok(Self {
             root,
+            scoped: None,
             nested,
             files,
             allowed,
@@ -631,7 +637,57 @@ impl Workspace {
         })
     }
 
+    // Protected sessions use the same authorized handle as native read.
+    // No ordinary canonical-path open, shared repository cache, git or rg.
+    pub(crate) fn open_scoped(
+        cap: Arc<crate::lyra::read::AdvisorRoot>, root_arg: Option<&str>, explicit_files:&[String],
+    )->Result<Self,String>{
+        use crate::lyra::read::{advisor_polaris_relative,PolarisSearchRoot};
+        let prefix=match root_arg {
+            None=>String::new(),Some(path)=>advisor_polaris_relative(cap.path(),path,true)?,
+        };
+        let root=if prefix.is_empty(){cap.path().to_owned()}else{cap.path().join(&prefix)};
+        let search=PolarisSearchRoot::select(cap,&prefix)?;
+        let (listed,truncated)=search.files(MAX_PROJECT_FILES*4,is_project_text_file)?;
+        let mut sizes:HashMap<String,u64>=listed.into_iter().take(MAX_PROJECT_FILES).collect();
+        let mut explicit=Vec::new();
+        for file in explicit_files {
+            let rel=advisor_polaris_relative(&root,file,false)?;
+            let bytes=search.read(&rel,MAX_FILE_BYTES)?;
+            if bytes.iter().take(4096).any(|b|*b==0){return Err("Polaris 指定文件为二进制".into());}
+            sizes.insert(rel.clone(),bytes.len() as u64);explicit.push(rel);
+        }
+        explicit.sort();explicit.dedup();
+        let mut files:Vec<String>=sizes.keys().cloned().collect();
+        files.sort();
+        let allowed=files.iter().cloned().collect();
+        let mut notes=Vec::new();
+        if truncated||files.len()>=MAX_PROJECT_FILES{notes.push("授权目录清单达到有界搜索上限；可指定更精确的根内文件。".into());}
+        search.check_current()?;
+        Ok(Self{root,scoped:Some(ScopedWorkspace{search,sizes}),nested:None,
+            files:Arc::new(files),allowed,explicit,notes,sources:Mutex::new(HashMap::new()),
+            file_cache:Mutex::new(HashMap::new())})
+    }
+
+    pub(crate) fn check_scope(&self)->Result<(),String>{
+        if let Some(scope)=&self.scoped{scope.search.check_current()?;}
+        Ok(())
+    }
+
+    fn source_bytes(&self,rel:&str)->Result<Vec<u8>,String>{
+        if let Some(scope)=&self.scoped{
+            if !self.allowed.contains(rel){return Err("Polaris 文件未获当前授权清单确认".into());}
+            let bytes=scope.search.read(rel,MAX_FILE_BYTES)?;
+            if bytes.iter().take(4096).any(|b|*b==0){return Err("Polaris 文件为二进制".into());}
+            Ok(bytes)
+        }else{read_bytes_confined(&self.root,rel)}
+    }
     fn cached_lines(&self, rel: &str) -> Result<Arc<Vec<String>>, String> {
+        self.check_scope()?;
+        if self.scoped.is_some(){
+            // Do not reuse a scoped path's stale bytes after a replacement.
+            return Ok(Arc::new(String::from_utf8_lossy(&self.source_bytes(rel)?).lines().map(str::to_owned).collect()));
+        }
         if let Ok(guard) = self.file_cache.lock() {
             if let Some(entry) = guard.get(rel) {
                 return entry
@@ -665,6 +721,7 @@ impl Workspace {
         if trimmed.is_empty() {
             return Err("空路径".into());
         }
+        if self.scoped.is_some(){return crate::lyra::read::advisor_polaris_relative(&self.root,trimmed,true);}
         let p = Path::new(trimmed);
         if p.is_absolute() {
             let canon = dunce::canonicalize(p).map_err(|e| format!("无法访问 {trimmed}：{e}"))?;
@@ -915,6 +972,7 @@ impl Workspace {
     }
 
     fn inspect_task_commits(&self, task: &str) -> String {
+        if self.scoped.is_some(){return String::new();}
         static SHA_RE: OnceLock<Regex> = OnceLock::new();
         let re = SHA_RE.get_or_init(|| Regex::new(r"\b([0-9a-fA-F]{7,40})\b").unwrap());
         let mut shas = Vec::new();
@@ -1294,16 +1352,9 @@ impl Workspace {
             let total = matched.len();
             matched.truncate(MAX_LIST_RESULTS);
             for f in matched {
-                let size_hint = fs::metadata(self.root.join(f))
-                    .map(|m| {
-                        let kb = m.len() / 1024;
-                        if kb == 0 {
-                            format!("{}B", m.len())
-                        } else {
-                            format!("{kb}KB")
-                        }
-                    })
-                    .unwrap_or_default();
+                let size = if let Some(scope)=&self.scoped{scope.sizes.get(f.as_str()).copied()}
+                    else{fs::metadata(self.root.join(f)).ok().map(|m|m.len())};
+                let size_hint=size.map(|n|if n<1024{format!("{n}B")}else{format!("{}KB",n/1024)}).unwrap_or_default();
                 out.push_str(&format!("  {f} ({size_hint})\n"));
             }
             if total > MAX_LIST_RESULTS {
@@ -1358,7 +1409,7 @@ impl Workspace {
         let mut literal_groups: BTreeMap<(Option<String>, bool), Vec<usize>> = BTreeMap::new();
         let mut regex_indices: Vec<usize> = Vec::new();
         for (i, gq) in queries.iter().enumerate() {
-            if gq.q.trim().is_empty() {
+            if gq.q.trim().is_empty() || (self.scoped.is_some()&&gq.path.as_deref().is_some_and(|p|!p.trim().is_empty()&&self.normalize_input_path(p).is_err())) {
                 continue;
             }
             if gq.regex {
@@ -1443,7 +1494,7 @@ impl Workspace {
 
         // Fast path 1: In-process parallel AhoCorasick scan when file set is <= IN_PROCESS_GREP_FILE_LIMIT!
         // Avoids Windows process spawn + Defender overhead completely (~10-30ms for 12 queries!).
-        if target_files.len() <= IN_PROCESS_GREP_FILE_LIMIT || !rg_available(&self.root) {
+        if self.scoped.is_some() || target_files.len() <= IN_PROCESS_GREP_FILE_LIMIT || !rg_available(&self.root) {
             let ac = aho_corasick::AhoCorasick::builder()
                 .ascii_case_insensitive(!case_sensitive)
                 .build(&patterns)
@@ -1567,6 +1618,7 @@ impl Workspace {
         case_sensitive: bool,
         deadline: Instant,
     ) -> Vec<SearchRow> {
+        if self.scoped.is_some(){return Vec::new();}
         let run_in = |repo: &Path, path_arg: Option<&str>, prefix: &str| -> Vec<SearchRow> {
             let mut args = vec![
                 "-n".into(),
@@ -1667,7 +1719,7 @@ impl Workspace {
 
     fn run_grep_one(&self, q: &GrepQuery, max_hits: usize, deadline: Instant) -> Vec<SearchRow> {
         let pattern = q.q.trim();
-        if pattern.is_empty() || Instant::now() >= deadline {
+        if pattern.is_empty() || Instant::now() >= deadline || (self.scoped.is_some()&&q.path.as_deref().is_some_and(|p|!p.trim().is_empty()&&self.normalize_input_path(p).is_err())) {
             return Vec::new();
         }
         let scope_rel = q
@@ -1677,7 +1729,7 @@ impl Workspace {
             .filter(|s| !s.is_empty())
             .and_then(|p| self.normalize_input_path(p).ok());
         let target_files = self.scoped_files(scope_rel.as_deref());
-        let mut rows = if target_files.len() <= IN_PROCESS_GREP_FILE_LIMIT || !rg_available(&self.root) {
+        let mut rows = if self.scoped.is_some() || target_files.len() <= IN_PROCESS_GREP_FILE_LIMIT || !rg_available(&self.root) {
             let flag = if q.case_sensitive { "" } else { "(?i)" };
             let Ok(re) = Regex::new(&format!("{flag}{pattern}")) else {
                 return Vec::new();
@@ -2078,6 +2130,7 @@ impl Workspace {
     }
 
     fn exec_git(&self, queries: &[GitQuery]) -> String {
+        if self.scoped.is_some(){return if queries.is_empty(){String::new()}else{"当前授权工作区不运行 Git 子进程，请使用原生 list/grep/read。".into()};}
         if queries.is_empty() {
             return String::new();
         }
@@ -2094,6 +2147,7 @@ impl Workspace {
     }
 
     fn git_one(&self, gq: &GitQuery, deadline: Instant) -> String {
+        if self.scoped.is_some(){return "当前授权工作区不运行 Git 子进程。".into();}
         let rev = gq.rev.trim();
         if rev.is_empty()
             || rev.starts_with('-')
@@ -2144,6 +2198,19 @@ impl Workspace {
     }
 
     fn find_go_module_for(&self, rel: &str) -> (PathBuf, String) {
+        if self.scoped.is_some(){
+            let mut dir=Path::new(rel).parent();
+            while let Some(d)=dir{
+                let module=normalize_rel(&d.join("go.mod").to_string_lossy());
+                if let Ok(lines)=self.cached_lines(&module){
+                    if let Some(name)=lines.iter().find_map(|line|line.trim().strip_prefix("module ").map(|n|n.trim().trim_matches('"').to_owned())){
+                        return (d.to_path_buf(),name);
+                    }
+                }
+                if d.as_os_str().is_empty(){break;}dir=d.parent();
+            }
+            return (PathBuf::new(),String::new());
+        }
         let mut dir = Path::new(rel).parent();
         while let Some(d) = dir {
             let candidate = if d.as_os_str().is_empty() {
@@ -2879,6 +2946,7 @@ impl Workspace {
     // Narrow root-module import path. Do not interpret go.work, replacements,
     // vendored modules or a nearer/malformed/unreadable module declaration.
     fn local_go_module(&self) -> Option<String> {
+        if self.scoped.is_some(){return None;}
         if !self.allowed.contains("go.mod") || self.files.len() >= MAX_PROJECT_FILES { return None; }
         match fs::symlink_metadata(self.root.join("go.work")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
@@ -2902,6 +2970,7 @@ impl Workspace {
     }
 
     fn local_go_same_root(&self, dir: &Path) -> bool {
+        if self.scoped.is_some(){return false;}
         let relative = normalize_rel(&dir.to_string_lossy());
         if !relative.is_empty() && !safe_local_go_path(&relative) { return false; }
         let path = self.root.join(dir);
@@ -2919,6 +2988,7 @@ impl Workspace {
     }
 
     fn local_go_admitted_package(&self, dir: &Path) -> Option<LocalGoPackage> {
+        if self.scoped.is_some(){return None;}
         if self.files.len() >= MAX_PROJECT_FILES { return None; }
         let prefix = if dir.as_os_str().is_empty() { String::new() }
             else { format!("{}/", normalize_rel(&dir.to_string_lossy())) };
@@ -2958,6 +3028,7 @@ impl Workspace {
     // Check the same directory identity/snapshot again after reads. Do not
     // enumerate another 32 names; a changed directory loses the new binding.
     fn local_go_package_unchanged(&self, dir: &Path, stamp: std::time::SystemTime) -> bool {
+        if self.scoped.is_some(){return false;}
         self.local_go_same_root(dir) &&
             fs::metadata(self.root.join(dir)).ok().and_then(|m| m.modified().ok()) == Some(stamp)
     }
@@ -2973,7 +3044,7 @@ impl Workspace {
         task: Option<&str>,
         mut completion_ranges: Option<&mut HashMap<String, Vec<(usize, usize)>>>,
     ) {
-        let go_target = task.filter(|_| seeds.iter().any(|(rel, _)| rel.ends_with(".go"))).and_then(go::BuildTarget::from_task);
+        let go_target = task.filter(|_| self.scoped.is_none()&&seeds.iter().any(|(rel, _)| rel.ends_with(".go"))).and_then(go::BuildTarget::from_task);
         static IDENT_RE: OnceLock<Regex> = OnceLock::new();
         let ident_re = IDENT_RE.get_or_init(|| Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b").unwrap());
 
@@ -3804,6 +3875,105 @@ mod tests {
         assert!(!is_project_text_file("Cargo.lock"));
         assert!(!is_project_text_file("node_modules/pkg/index.js"));
         assert!(!is_project_text_file("web/dist/app.min.js"));
+    }
+
+    #[test]
+    fn scoped_subroot_inherits_task_ignore_rules_without_reading_above_task(){
+        use crate::lyra::read::AdvisorRoot;
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().join("task");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        // Outer parent ignore rules must not participate at all.
+        fs::write(temp.path().join(".gitignore"),"live.ts\n").unwrap();
+        fs::write(root.join(".gitignore"),"ignored.ts\n*.private.ts\nignored-dir/\n").unwrap();
+        fs::create_dir(root.join("src/ignored-dir")).unwrap();
+        fs::write(root.join("src/ignored-dir/.gitignore"),"!hidden.ts\n").unwrap();
+        fs::write(root.join("src/ignored-dir/hidden.ts"),"IGNORED_DIRECTORY_NONCE").unwrap();
+        fs::write(root.join("src/.gitignore"),"!reinclude.private.ts\n").unwrap();
+        for (name,data) in [("src/live.ts","export const live = 'LIVE_NONCE';"),("src/ignored.ts","export const hidden = 'IGNORE_NONCE';"),
+            ("src/reinclude.private.ts","export const keep = 'REINCLUDE_NONCE';"),("src/nested/secret.private.ts","export const hidden = 'NESTED_IGNORE_NONCE';")]{
+            fs::write(root.join(name),data).unwrap();
+        }
+        let cap=Arc::new(AdvisorRoot::select(&root).unwrap());
+        for prefix in ["src",root.join("src").to_str().unwrap()]{
+            let ws=Workspace::open_scoped(cap.clone(),Some(prefix),&[]).unwrap();
+            assert!(ws.files.iter().any(|f|f=="live.ts"));
+            assert!(ws.files.iter().any(|f|f=="reinclude.private.ts"));
+            assert!(!ws.files.iter().any(|f|f=="ignored.ts"||f=="nested/secret.private.ts"));
+            let req=BatchRequest{grep:vec![GrepQuery{q:"NONCE".into(),..Default::default()}],..Default::default()};
+            let out=ws.execute_batch(&req,false);
+            assert!(out.contains("LIVE_NONCE")&&out.contains("REINCLUDE_NONCE")&&!out.contains("IGNORE_NONCE"),"{out}");
+        }
+        let nested=Workspace::open_scoped(cap.clone(),Some("src/nested"),&[]).unwrap();
+        assert!(!nested.files.iter().any(|f|f=="secret.private.ts"));
+        let ignored=Workspace::open_scoped(cap,Some("src/ignored-dir"),&[]).unwrap();
+        assert!(ignored.files.is_empty());
+    }
+
+    #[test]
+    fn scoped_polaris_uses_authorized_handle_for_real_search_and_exact_sources() {
+        use crate::lyra::read::AdvisorRoot;
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().join("selected");let other=temp.path().join("unapproved");
+        fs::create_dir_all(root.join("nested")).unwrap();fs::create_dir(&other).unwrap();
+        fs::write(root.join("nested/core.rs"),r#"pub fn scopedUniqueSymbol() -> &'static str { "AUTHORIZED_SOURCE_NONCE" }"#).unwrap();
+        fs::write(other.join("other.rs"),r#"pub fn scopedUniqueSymbol() -> &'static str { "UNAPPROVED_SOURCE_NONCE" }"#).unwrap();
+        fs::write(root.join(".gitignore"),"private.json\n").unwrap();
+        fs::write(root.join("private.json"),r#""IGNORED_SOURCE_NONCE""#).unwrap();
+        let cap=Arc::new(AdvisorRoot::select(&root).unwrap());
+        let ws=Workspace::open_scoped(cap.clone(),None,&[]).unwrap();
+        assert!(ws.files.iter().any(|p|p=="nested/core.rs"));
+        assert!(!ws.files.iter().any(|p|p=="private.json"));
+        let brief=ws.briefing("find definition of scopedUniqueSymbol",&[]);
+        assert!(brief.direct.is_some(),"scoped exact lookup should not need a model round");
+        let request=BatchRequest{list:vec!["*".into()],grep:vec![GrepQuery{q:"AUTHORIZED_SOURCE_NONCE".into(),..Default::default()}],
+            read:vec![ReadSlice{file:root.join("nested/core.rs").to_string_lossy().into_owned(),start:Some(1),end:Some(1)}],
+            outline:vec!["nested/core.rs".into()],git:vec![GitQuery{rev:"HEAD".into(),..Default::default()}]};
+        let output=ws.execute_batch(&request,false);
+        assert!(output.contains("AUTHORIZED_SOURCE_NONCE"),"{output}");
+        assert!(!output.contains("UNAPPROVED_SOURCE_NONCE")&&!output.contains("IGNORED_SOURCE_NONCE"));
+        let assembled=ws.assemble(&[Selection{file:"nested/core.rs".into(),full:true,..Default::default()}],&[],false).unwrap();
+        assert!(assembled.text.contains("AUTHORIZED_SOURCE_NONCE"));
+        for selected in [Some("nested"),Some(root.join("nested").to_str().unwrap())]{
+            let inside=Workspace::open_scoped(cap.clone(),selected,&["core.rs".into()]).unwrap();
+            assert_eq!(&*inside.cached_lines("core.rs").unwrap(),&[r#"pub fn scopedUniqueSymbol() -> &'static str { "AUTHORIZED_SOURCE_NONCE" }"#.to_owned()]);
+        }
+        for outside in [other.to_str().unwrap(),"../unapproved"] {
+            assert!(Workspace::open_scoped(cap.clone(),Some(outside),&[]).is_err());
+            assert!(ws.normalize_input_path(outside).is_err());
+        }
+        assert!(Workspace::open_scoped(cap.clone(),None,&["../unapproved/other.rs".into()]).is_err());
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(&other,root.join("alias")).unwrap();
+            assert!(Workspace::open_scoped(cap.clone(),Some("alias"),&[]).is_err());
+            assert!(Workspace::open_scoped(cap.clone(),None,&["alias/other.rs".into()]).is_err());
+            std::os::unix::fs::symlink(other.join("other.rs"),root.join("alias.rs")).unwrap();
+            assert!(Workspace::open_scoped(cap.clone(),None,&["alias.rs".into()]).is_err());
+            fs::hard_link(other.join("other.rs"),root.join("hard.rs")).unwrap();
+            assert!(Workspace::open_scoped(cap.clone(),None,&["hard.rs".into()]).is_err());
+            fs::remove_file(root.join("hard.rs")).unwrap();
+        }
+        #[cfg(windows)] {
+            // A directory junction is a real reparse point, not a string simulation.
+            let alias=root.join("junction");
+            let output=std::process::Command::new("cmd").args(["/C","mklink","/J"]).arg(&alias).arg(&other).output().unwrap();
+            assert!(output.status.success(),"junction fixture creation: {}",String::from_utf8_lossy(&output.stderr));
+            assert!(Workspace::open_scoped(cap.clone(),Some("junction"),&[]).is_err());
+            assert!(Workspace::open_scoped(cap.clone(),None,&["junction/other.rs".into()]).is_err());
+            fs::remove_dir(alias).unwrap();
+        }
+        // No task can borrow another selected root's cache.
+        let separate=Workspace::open_scoped(Arc::new(AdvisorRoot::select(&other).unwrap()),None,&[]).unwrap();
+        assert!(separate.cached_lines("other.rs").unwrap()[0].contains("UNAPPROVED_SOURCE_NONCE"));
+        assert!(ws.cached_lines("other.rs").is_err());
+        #[cfg(unix)] {
+            let sub=Workspace::open_scoped(cap.clone(),Some("nested"),&[]).unwrap();
+            fs::rename(root.join("nested"),root.join("old-nested")).unwrap();
+            fs::create_dir(root.join("nested")).unwrap();
+            assert!(sub.check_scope().is_err(),"replacing an authorized search subdirectory invalidates that search");
+            fs::rename(&root,temp.path().join("old-selected")).unwrap();fs::create_dir(&root).unwrap();
+            fs::write(root.join("replacement.rs"),"REPLACEMENT_ROOT_NONCE").unwrap();
+            assert!(ws.check_scope().is_err());
+            assert!(Workspace::open_scoped(cap,None,&[]).is_err());
+        }
     }
 
     #[test]

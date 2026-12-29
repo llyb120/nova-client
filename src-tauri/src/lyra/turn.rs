@@ -4159,7 +4159,12 @@ async fn call_tool(
         return crate::lyra::tools::govern(outcome, name, id, s.archive_dir.as_deref());
     }
     if name == "polaris" {
-        let outcome = match crate::lyra::polaris_agent::run(&s.cwd, args, &s.summarizer, &s.http(), &s.cancelled).await {
+        let result=match advisor_gate::selected_root(s){
+            Ok(Some(root))=>crate::lyra::polaris_agent::run_scoped(root,args,&s.summarizer,&s.http(),&s.cancelled).await,
+            Ok(None)=>crate::lyra::polaris_agent::run(&s.cwd,args,&s.summarizer,&s.http(),&s.cancelled).await,
+            Err(reason)=>Err(reason),
+        };
+        let outcome = match result {
             Ok(text) => text_outcome(text, false),
             Err(error) => text_outcome(error, true),
         };

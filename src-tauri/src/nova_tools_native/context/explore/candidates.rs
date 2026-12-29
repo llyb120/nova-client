@@ -19,7 +19,7 @@ impl Workspace {
         let deadline = Instant::now() + Duration::from_millis(500);
         let eligible = |f: &str| is_code_file(f) && !anchor_noise_path(f) && !is_test_or_fixture_path(f);
         let mut files = Vec::new();
-        if self.files.len() <= IN_PROCESS_GREP_FILE_LIMIT {
+        if self.scoped.is_some() || self.files.len() <= IN_PROCESS_GREP_FILE_LIMIT {
             // Scan bytes in parallel. Materializing every line in the project just to find
             // the handful of files containing one identifier can exhaust the lookup deadline.
             let matcher = aho_corasick::AhoCorasick::new([name]).ok()?;
@@ -36,7 +36,7 @@ impl Workspace {
                                 if Instant::now() >= deadline {
                                     return None;
                                 }
-                                let bytes = read_bytes_confined(&self.root, file).ok()?;
+                                let bytes = self.source_bytes(file).ok()?;
                                 if matcher.is_match(&bytes) {
                                     matches.push(file.clone());
                                 }
