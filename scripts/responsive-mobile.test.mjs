@@ -147,6 +147,7 @@ const nativeBrainId = "paired-bot-native-brain";
 let rejectedBotRead = "";
 let rejectedBotIndex = false;
 let holdBotReply;
+const mockCreateTickets=new Map();
 function handleMockCommand(cmd, payload, device) {
   switch (cmd) {
     case "get_host_window_tabs":
@@ -165,8 +166,23 @@ function handleMockCommand(cmd, payload, device) {
         if (rejectedBotIndex) throw Error("Synthetic directory error");
         return index;
       }
+      const createScope=JSON.stringify([device,payload.session]);
+      if(kind==="prepare_create"){
+        assert.equal(windowTabs.personalBotCreateGrants,true,"old Host must not receive grant RPC");
+        const id=crypto.randomUUID();
+        mockCreateTickets.set(id,createScope);
+        return id;
+      }
+      if(kind==="cancel_create"){
+        if(mockCreateTickets.get(payload.action.request)===createScope)mockCreateTickets.delete(payload.action.request);
+        return null;
+      }
       if (kind === "create") {
         const { name, request } = payload.action;
+        const existing=list.find(b=>b.id===request);
+        if(existing&&existing.name===name)return request;
+        assert.equal(mockCreateTickets.get(request),createScope,"the UI must use the Host-prepared grant");
+        mockCreateTickets.delete(request);
         assert.ok(!list.some(b => b.id === request));
         list.push({ id: request, name, body: "网页新建正文" });
         return request;
@@ -1527,7 +1543,7 @@ async function testBotSidebarAndRecovery(page) {
   const previous = windowTabs;
   const previousBots = legacyBots;
   legacyBots = [];
-  windowTabs = { ...hostLayout("bot-index", 1, [a], a), editSession: "phone-A", personalBots: 2, personalBotIndex: true };
+  windowTabs = { ...hostLayout("bot-index", 1, [a], a), editSession: "phone-A", personalBots: 2, personalBotIndex: true, personalBotCreateGrants: true };
   let second, secondRelay;
   try {
     await page.reload();
@@ -1643,10 +1659,14 @@ async function testBotSidebarAndRecovery(page) {
     await error.getByRole("button", { name: "重试" }).tap();
     await chat.getByText("第二助手独有对话", { exact: true }).waitFor();
 
+    const priorPrepare=actions("prepare_create").length;
     await topBotBtn.tap();
     await page.locator(".mobile-bot-sheet .mobile-bot-option").filter({ hasText: "创建个人 Bot" }).tap();
+    await until(()=>actions("prepare_create").length>priorPrepare && mockCreateTickets.size>0);
     await page.getByLabel("Bot 名称", { exact: true }).fill("网页新 Bot");
+    const preparedCount=actions("prepare_create").length;
     await panes.getByRole("button", { name: "创建", exact: true }).tap();
+    assert.equal(actions("prepare_create").length,preparedCount,"submit must not fetch an additional grant");
     await chat.getByText("网页新建正文", { exact: true }).waitFor();
     await expectTopBotIcon("网页新 Bot", true);
     assert.equal(legacyBots.filter(b => b.name === "网页新 Bot").length, 1);

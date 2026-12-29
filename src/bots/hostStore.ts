@@ -6,6 +6,7 @@ import { latestVisibleHumanTurn } from "./routing";
 
 export type Summary = { id: string; name: string; wake: boolean };
 type Row = { bot: Bot; total: number };
+export type BotCreation = { bot: Bot; scope: string };
 type Call = <T>(op: Record<string, unknown>) => Promise<T>;
 
 export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: string) => void) {
@@ -22,6 +23,8 @@ export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: str
   const record = (id: string) => call<Row | null>({ kind: "read", id });
   return {
     index: () => call<Summary[]>({ kind: "index" }),
+    prepareCreate: (scope: string) => call<string>({kind:"prepareCreate",scope}),
+    cancelCreate: (id:string,scope:string) => call({kind:"cancelCreate",id,scope}),
     line: (id: string, line: string) => call<ChatLine | null>({ kind: "line", id, line }),
     page: (id: string, revision: number, before: number) =>
       call<ChatLine[]>({ kind: "page", id, revision, before }),
@@ -30,14 +33,14 @@ export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: str
       if (row) put(row);
       return row?.bot;
     }),
-    edit: (id: string, change: (bot: Bot) => void | false, create?: Bot, remove = false, once?: string) => locked(id, async () => {
+    edit: (id: string, change: (bot: Bot) => void | false, create?: BotCreation, remove = false, once?: string) => locked(id, async () => {
       const row = await record(id);
       if (create && row) {
-        if (row.bot.name !== create.name) throw Error(stale);
+        if (row.bot.name !== create.bot.name) throw Error(stale);
         put(row);
         return row.bot;
       }
-      const bot = row?.bot ?? create;
+      const bot = row?.bot ?? create?.bot;
       if (!bot || bot.id !== id) return null;
       // A native receipt may be replayed even after its original line has
       // paged out of the renderer. Check under the same per-Bot lock; SQL's
@@ -72,7 +75,7 @@ export function hostStore(call: Call, put: (row: Row) => void, deleted: (id: str
         return JSON.stringify(lines[i]) === old.text ? [] : [{ seq: total - originals.length + i, row: lines[i] }];
       });
       const wake = !!bot.pending || !!bot.inbox?.length || bot.tasks.some(t => !t.answeredBy && !(t.phase === "waiting" && t.questionSkipped) && ["queued", "starting", "running", "cancelling", "waiting", "syncing"].includes(t.phase));
-      const count = await call<number>({ kind: "commit", id, expected, body, wake, changes, append: lines.slice(originals.length) });
+      const count = await call<number>({ kind: "commit", id, expected, ...(create && !row ? {scope:create.scope} : {}), body, wake, changes, append: lines.slice(originals.length) });
       put({bot, total: count});
       return bot;
     }),

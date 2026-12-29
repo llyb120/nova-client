@@ -60,7 +60,7 @@ try {
   await ready(page);
   const first=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts");
-    const a=crypto.randomUUID(),b=crypto.randomUUID(),runId=crypto.randomUUID();
+    const a=await rt.prepareBotCreate(),b=await rt.prepareBotCreate(),runId=crypto.randomUUID();
     await rt.createBot("Routine A",a);
     await rt.createBot("Routine B",b);
     const evt={botId:a,taskId:"routine-test",taskName:"Routine",runId,status:"succeeded",threadId:"synthetic-thread",summary:"Same answer"};

@@ -210,7 +210,7 @@ try {
       return base(cmd, a);
     };
 
-    const id = crypto.randomUUID();
+    const id = await rt.prepareBotCreate();
     await rt.createBot("异步测试", id);
 
     // 1. Fast turn runs directly on Bot's lightweight brain and replies inline.

@@ -51,7 +51,7 @@ try {
   const cases=[];
   for(const scenario of ["lookup","updated","deleted"]){
     const payload=await lag.evaluate(async scenario=>{
-      const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+      const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate();
       await rt.createBot("Snapshot "+scenario,id);
       const evt={botId:id,taskId:"routine-test",taskName:"Snapshot",runId:crypto.randomUUID(),
         status:"succeeded",summary:"Initial "+scenario};

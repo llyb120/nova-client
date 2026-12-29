@@ -10,7 +10,7 @@ import { resolveUserScrollStick } from "../scrollStick";
 import { memoryKinds, type Kind, type Memory } from "../bots/memory";
 
 import {
-  available, botId, bots, cancelQueuedTask, change, closeBotPane, collapsed, createBot, creatingPane, directory,
+  available, botId, bots, cancelQueuedTask, change, closeBotPane, collapsed, createBot, prepareBotCreate, cancelBotCreate, creatingPane, directory,
   focusBot, getBotLive, getBotView, lastUsedBot, lastUsedBotId, localBots, localDirectoryReady, storedUserLine,
   localUnread, loadLocalHistory, markFollowUp, mattersOpen, notifyError, openBotIds, openCreateBotPane, panel, reconcileLastUsedBotWithDirectory,
   rehydrateLastUsedBotId, rehydrateMattersOpen, removeBot, clearRestoredApprovals, respondBotApproval, restoreApproval, saveBot, select,
@@ -21,7 +21,7 @@ import { PermissionCard } from "./PermissionCard";
 import {
   ask, clearViewer, detail, indexNotice, loaded, drafts, loadOlder, notice, olderTasks, outdatedHost,
   pairedBotTarget, readyToWrite, refreshDirectory, retainedTarget, retainTarget, suspendViewer,
-  remoteIndexSession, remoteSession, unreadLines, waiting,
+  remoteIndexSession, remoteSession, unreadLines, waiting, remoteCreateSupported, legacyBotCreate,
 } from "../bots/viewer";
 import { isMobileViewport, mobileNavOpen } from "../responsive";
 import { useMobileDismiss } from "../starlink/mobileHistory";
@@ -484,8 +484,64 @@ function Settings(props: { bot?: View; close: () => void; embedded?: boolean }) 
   const [name, setName] = createSignal(props.bot?.name ?? "");
   createEffect(() => !id && !botId() && !name().trim() && directory()[0]?.id,
     first => { if (first) select(first); });
-  const request = uuid();
   const targetScope = pairedBotTarget();
+  const [request, setRequest] = createSignal<string>();
+  const [preparing, setPreparing] = createSignal(false);
+  const [grantError, setGrantError] = createSignal("");
+  let grantSession: string|undefined, lastPrefetch: string|undefined, grantVersion=0, closed=false, submitted=false, created=false;
+  const currentTarget=()=>targetScope===pairedBotTarget();
+  const canPrepare=()=>localBots()||remoteCreateSupported();
+  const releaseGrant=()=>{
+    const ticket=request();
+    if(ticket && currentTarget() && (localBots()||remoteCreateSupported()&&grantSession===remoteSession()))
+      void cancelBotCreate(ticket).catch(()=>{});
+    setRequest(undefined);
+  };
+  const prepareGrant=async()=>{
+    if(id||closed||!currentTarget())return;
+    const session=remoteSession();
+    if(!localBots()&&!session)return;
+    if(!canPrepare()){setGrantError(legacyBotCreate);return;}
+    const version=++grantVersion;
+    releaseGrant();setPreparing(true);setGrantError("");submitted=false;
+    try{
+      const ticket=await prepareBotCreate();
+      if(closed||version!==grantVersion||!currentTarget()||(!localBots()&&session!==remoteSession())){
+        if(currentTarget()&&(localBots()||session===remoteSession()))void cancelBotCreate(ticket).catch(()=>{});
+        return;
+      }
+      grantSession=session;setRequest(ticket);
+    }catch(e){
+      if(!closed&&version===grantVersion)setGrantError(String(e));
+    }finally{
+      if(version===grantVersion)setPreparing(false);
+    }
+  };
+  createEffect(()=>[pairedBotTarget(),remoteSession(),canPrepare()] as const,([target,session,supported])=>{
+    if(id||closed)return;
+    if(target!==targetScope){
+      grantVersion++;setPreparing(false);setRequest(undefined);
+      setGrantError("\u76ee\u6807\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u6253\u5f00\u65b0\u5efa\u8868\u5355");
+      return;
+    }
+    if(session&&!supported){
+      // Existing read/write operations on an old Host still work. Only
+      // creation requires the negotiated grant contract.
+      grantVersion++;setPreparing(false);
+      if(!submitted){setRequest(undefined);lastPrefetch=undefined;}
+      setGrantError(legacyBotCreate);
+      return;
+    }
+    if(supported&&submitted&&grantError()===legacyBotCreate)setGrantError("");
+    // Before a user submits, reconnecting may safely prefetch a new grant.
+    // After submit, preserve the original ID: an ACK may have been lost.
+    const key=localBots()?"local":session;
+    if(!submitted&&key&&lastPrefetch!==key){
+      lastPrefetch=key;
+      void prepareGrant();
+    }
+  });
+  onCleanup(()=>{closed=true;grantVersion++;if(!created)releaseGrant();});
   const [auto, setAuto] = createSignal(props.bot?.remember ?? true);
   const [allowSubagents, setAllowSubagents] = createSignal(props.bot?.allowSubagents === true);
   const initialBrain = props.bot?.brain;
@@ -511,6 +567,7 @@ function Settings(props: { bot?: View; close: () => void; embedded?: boolean }) 
   };
   const ready = () => {
     if (!name().trim()) return false;
+    if (!id && (!request() || preparing() || !currentTarget() || !canPrepare())) return false;
     if (id && brainMode() === "lyra" && !brainModel().trim()) return false;
     return true;
   };
@@ -528,10 +585,21 @@ function Settings(props: { bot?: View; close: () => void; embedded?: boolean }) 
         window.setTimeout(() => setSavedTip(false), 1800);
         if (!props.embedded) props.close();
       } else {
-        await createBot(name().trim(), request);
+        const ticket=request();
+        if(!ticket)return;
+        submitted=true;
+        await createBot(name().trim(), ticket);
+        created=true;
         props.close();
       }
-    } catch (e) { notifyError(e); } finally { setSaving(false); }
+    } catch (e) {
+      // Only a definitive native expiry/rejection authorizes requesting a
+      // new creation ID. A transport timeout is retried with the old ID.
+      if(!id && String(e).includes("\u521b\u5efa\u7533\u8bf7\u5df2\u5931\u6548")){
+        setRequest(undefined);setGrantError(String(e));
+      }
+      notifyError(e);
+    } finally { setSaving(false); }
   };
   return <div class={["bot-form", { "is-embedded": props.embedded }]}>
     <Show when={!props.embedded}>
@@ -577,6 +645,11 @@ function Settings(props: { bot?: View; close: () => void; embedded?: boolean }) 
       </div>
     </Show>
     <Show when={!id}><p class="bot-hint">创建后可在右侧「自定义」中切换对话模型。任务在工作会话中执行，补充要求会优先追加到原会话。</p></Show>
+    <Show when={!id && preparing()}><p class="bot-hint">{"\u6b63\u5728\u51c6\u5907\u65b0\u5efa..."}</p></Show>
+    <Show when={!id && grantError()}>
+      <p class="bot-hint">{grantError()}</p>
+      <Show when={currentTarget() && canPrepare()}><button type="button" disabled={preparing()} onClick={()=>void prepareGrant()}>{"\u91cd\u8bd5\u51c6\u5907"}</button></Show>
+    </Show>
     <div class="bot-row bot-form-actions">
       <button class="bot-primary" disabled={saving() || !ready()} onClick={() => void save()}>{savedTip() ? "已保存 ✓" : (id ? "保存" : "创建")}</button>
       <Show when={!props.embedded && directory().length}><button onClick={close}>返回</button></Show>

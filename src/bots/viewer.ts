@@ -21,6 +21,10 @@ export const visibleRemote = () => retainedTarget()
   : !!remoteSession();
 const [confirmed, setConfirmed] = createSignal<{ session: string; id: string }>();
 let directorySession: string | undefined;
+export function readyToCreate() {
+  const session=remoteSession();
+  return !!session && directorySession===session;
+}
 export function readyToWrite(id: string) {
   const session = remoteSession(), fresh = confirmed();
   return !!session && session === fresh?.session && fresh.id === id;
@@ -30,6 +34,11 @@ export function readyToWrite(id: string) {
 // still open Bots on a Host that only implements the original detail read.
 export function remoteIndexSession() {
   return hostWindowTabs()?.personalBotIndex === true ? remoteSession() : undefined;
+}
+
+export const legacyBotCreate = "\u8bf7\u5347\u7ea7\u76ee\u6807\u673a Nova\uff0c\u518d\u5237\u65b0\u6216\u91cd\u65b0\u6253\u5f00\u7f51\u9875\u540e\u65b0\u5efa Bot\u3002";
+export function remoteCreateSupported() {
+  return !!remoteSession() && hostWindowTabs()?.personalBotCreateGrants === true;
 }
 
 export function outdatedHost() {
@@ -49,6 +58,15 @@ export const [notice, setNotice] = createSignal("");
 export const [indexNotice, setIndexNotice] = createSignal("");
 export const drafts = new Map<string, { request: string; text: string }>();
 let generation = 0;
+// Capturing before the first await prevents a former paired viewer from
+// issuing a grant against a new target/session after an index refresh.
+export function captureCreationScope() {
+  const target=pairedBotTarget(), session=remoteSession();
+  return target && session ? {target,session,generation} : undefined;
+}
+export function sameCreationScope(scope: NonNullable<ReturnType<typeof captureCreationScope>>) {
+  return scope.target===pairedBotTarget() && scope.session===remoteSession() && scope.generation===generation;
+}
 let reading = 0;
 let indexing = 0;
 let readingNow: { id: string; session: string; result: Promise<string | undefined> } | undefined;
@@ -86,7 +104,9 @@ export async function ask<T>(action: Action): Promise<T> {
   const session = remoteSession(), target = pairedBotTarget(), ticket = generation;
   if (!session) throw Error("请重新连接目标机并打开 Bot");
   if (action.kind !== "read" && action.kind !== "index") {
-    const ready = action.kind === "create" ? directorySession === session : readyToWrite(action.id);
+    const creation = action.kind === "create" || action.kind === "prepare_create" || action.kind === "cancel_create";
+    if(creation&&!remoteCreateSupported())throw Error(legacyBotCreate);
+    const ready = creation ? directorySession === session : readyToWrite(action.id);
     if (!ready) throw Error("正在重新读取目标机 Bot，请稍后再试");
   }
   try {

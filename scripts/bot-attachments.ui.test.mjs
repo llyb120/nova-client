@@ -129,7 +129,7 @@ try {
     const manual = await api.invoke("create_thread", { model: "test/manual", cwd: "/synthetic" });
     await refreshThreads();
     await activateTab(manual.id, { exactThread: true });
-    const id = crypto.randomUUID();
+    const id = await rt.prepareBotCreate();
     await rt.createBot("附件测试Bot", id);
     rt.select(id);
   });

@@ -10,7 +10,7 @@ import { nativeFixture } from "./bot-entry-fixture.mjs";
 import { testHostStore } from "./bot-store-fixture.mjs";
 const server=await createServer({root:process.env.NOVA_RECEIPT_APP_ROOT||process.cwd(),logLevel:"error",server:{host:"127.0.0.1",port:5198,strictPort:false}});
 const store=testHostStore();
-const id=randomUUID(), now=Date.now(), target={agentKind:"lyra",model:"test/worker"};
+const id=await store.run({kind:"prepareCreate",scope:"local"}), now=Date.now(), target={agentKind:"lyra",model:"test/worker"};
 const bot=newBot({name:"交付回执核验",remember:false,profile:{...target,cwd:"/synthetic",mode:"build"}},id);
 const build=(title,binding,expected)=>{
   const request=randomUUID(), task={id:request,request,title,phase:"running",linked:true,after:0,started:now-20000,target,
@@ -33,7 +33,7 @@ const threads=[missing,ambiguous,modern,live,cli,legacy].map(t=>({id:t.id,owner:
   ...(t===cli?{terminalThread:true,terminalConfig:{mode:"antigravity"}}:{}),
   items:[{id:1,type:"user",text:t.dispatchedText||"unrelated manual work",ts:now},{id:2,type:"assistant",text:t===modern?"结果：现代确切报告。":t===legacy?"结果：旧独立执行器回报。":"结果：UNRELATED PRIVATE SUCCESS",ts:now},{id:3,type:"turn",stopReason:"end_turn",ts:now,durationMs:25}]}));
 bot.revision=1;const {lines,...body}=bot;
-await store.run({kind:"commit",id,expected:null,body,wake:true,changes:[],append:lines});
+await store.run({kind:"commit",id,expected:null,scope:"local",body,wake:true,changes:[],append:lines});
 let browser;
 try{
   await server.listen();

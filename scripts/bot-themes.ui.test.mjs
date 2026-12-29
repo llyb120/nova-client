@@ -23,7 +23,7 @@ try {
   await page.waitForFunction(async () => !!(await import("/src/store.ts")).state.settings);
   const themes = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts");
-    const id = crypto.randomUUID(), now = Date.now();
+    const id = await rt.prepareBotCreate(), now = Date.now();
     await rt.createBot("小星", id);
     const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === id));
     const expected = body.revision++;

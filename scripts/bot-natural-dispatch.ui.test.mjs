@@ -148,7 +148,7 @@ try {
   },{fileA,fileB,brief,accept,action,advice});
   await installBrain();
   const id=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate();
     await rt.createBot("自然派单测试",id);
     await rt.saveBot({name:"自然派单测试",remember:false,profile:{cwd:"/synthetic",freshScratch:false,roam:null,quote:"",agentKind:"lyra",model:"test/worker",mode:"build",reasoningEffort:""}},id,rt.bots().find(b=>b.id===id).revision);
     rt.select(id);return id;
@@ -352,7 +352,7 @@ try {
   assert.equal(stop.second,"cancelled");
   assert.equal(stop.cancelled,1);
   const early=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate();
     await rt.createBot("启动中补充",id);
     const api=window.__TAURI_INTERNALS__,base=api.invoke,from=window.calls.length;
     const opening=Promise.withResolvers(),ready=Promise.withResolvers();
@@ -382,7 +382,7 @@ try {
   // Real Starlink host action and ordinary Bot dispatch, with a controlled
   // provider and synthetic native bridge. No real model or files are used.
   const amendment=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID();
     const text="这次只改日报表，把表头换成中文；其他照常。",req=crypto.randomUUID();
     await rt.createBot("定向补充",id);
     const bot=()=>rt.bots().find(x=>x.id===id);
@@ -453,7 +453,7 @@ try {
   assert.equal(reviewerCases.turns,8);assert.deepEqual(reviewerCases.queued,{parent:a.id,phase:"queued",deps:[b.id]});
   console.log("PASS named amendment: wrong matter corrected, only intended session steered, remote replay deduped");
   const compound=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID();
     const bot=()=>rt.bots().find(x=>x.id===id);
     await rt.createBot("两项分派",id);rt.select(id);
     const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
@@ -479,7 +479,7 @@ try {
   const recipientMatrix=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts");
     async function pair(english=false){
-      const id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),titles=english?["Daily Report","Export Page"]:["日报表","导出页"];
+      const id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID(),titles=english?["Daily Report","Export Page"]:["日报表","导出页"];
       const bot=()=>rt.bots().find(x=>x.id===id);
       await rt.createBot("明确对象"+id.slice(0,8),id);rt.select(id);
       const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
@@ -656,7 +656,7 @@ try {
   }
   console.log("PASS literal recipient roles: Chinese/English distinct exact spans, per-project compatible shared Lyra with no extra brain, incompatible executor/withdrawn/hold refuse, single reference retained; wrong-model single B corrected, unknown second work refused, comparisons answered");
   const heldScope=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID();
     const bot=()=>rt.bots().find(x=>x.id===id),api=window.__TAURI_INTERNALS__;
     await rt.createBot("逐事项授权",id);rt.select(id);
     const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
@@ -700,7 +700,7 @@ try {
   assert.equal(heldScope.turns2,1);assert.match(heldScope.secondTail,/日报表.*已追加.*导出页.*已追加/);
   console.log("PASS explicit per-recipient deferral: journal has no native UUID for held B, only A sent, no repeated send; new positive B authorization and local constraints remain intact");
   const closedAuthorization=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID();
     const bot=()=>rt.bots().find(x=>x.id===id);
     await rt.createBot("整项授权边界",id);rt.select(id);
     const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
@@ -767,7 +767,7 @@ try {
   // Crash with A's accepted native receipt stored and B explicitly held.
   // Reload may complete the acknowledgement, not resurrect B's authority.
   const heldCrash=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID();
     const bot=()=>rt.bots().find(x=>x.id===id);
     await rt.createBot("延期授权恢复",id);rt.select(id);
     const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
@@ -818,7 +818,7 @@ try {
   console.log("PASS accepted A and held conditional B survive renderer restart without any new native claims, sends, or model requests");
   const nativeBusy=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts"),queue=await import("/src/promptQueue.ts");
-    const id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID(), bot=()=>rt.bots().find(x=>x.id===id);
+    const id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID(), bot=()=>rt.bots().find(x=>x.id===id);
     await rt.createBot("原生队列边界",id);rt.select(id);
     const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
     await rt.send(id,"持续运行日报表",{...settings,cwd:"/synthetic",model:"test/worker"},a);
@@ -861,7 +861,7 @@ try {
   // Crash *after* A's accepted child receipt is committed but before B has
   // been reserved. The next renderer must drive B from SQLite, not the model.
   const crash=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID(),request=crypto.randomUUID();
     const bot=()=>rt.bots().find(x=>x.id===id);
     await rt.createBot("分派恢复",id);rt.select(id);
     const settings={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};
@@ -896,7 +896,7 @@ try {
   console.log("PASS real renderer restart after A's committed receipt before B: only B sent, original mobile ID deduped, zero model re-requests");
   for(const point of ["ready","sending","accepted"]){
     const before=await page.evaluate(async point=>{
-      const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID(),a=crypto.randomUUID(),request=crypto.randomUUID();
+      const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate(),a=crypto.randomUUID(),request=crypto.randomUUID();
       await rt.createBot("混合恢复"+point,id);
       await rt.send(id,"持续运行日报表",{freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:"",
         model:"test/worker",cwd:"/existing-only-"+point},a);
@@ -949,7 +949,7 @@ try {
   assert.deepEqual(noVolatileReplay.claims,[]);assert.deepEqual(noVolatileReplay.writes,[]);assert.equal(noVolatileReplay.bRequest,nativeBusy.b);
   console.log("PASS replay after renderer restart preserves reported busy child failure; no uncommitted queue or repeated send");
   const git=await page.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),id=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),id=await rt.prepareBotCreate();
     await rt.createBot("事项进度",id);
     rt.select(id);
     window.gitState=()=>rt.bots().find(b=>b.id===id);
@@ -1142,7 +1142,7 @@ try {
   // job finishing between reads, alongside an old unconfirmed receipt.
   const lag=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts");
-    const id=crypto.randomUUID(),current=crypto.randomUUID(),legacy=crypto.randomUUID(),notice=crypto.randomUUID();
+    const id=await rt.prepareBotCreate(),current=crypto.randomUUID(),legacy=crypto.randomUUID(),notice=crypto.randomUUID();
     await rt.createBot("同步结果",id);
     const {lines,...body}=structuredClone(rt.bots().find(b=>b.id===id));
     const expected=body.revision++,now=Date.now();
@@ -1194,7 +1194,7 @@ try {
   assert.doesNotMatch(JSON.stringify(checked.stored.lines),/已中断|不属于旧任务/);
   assert.match(checked.stored.lines.at(-1).text,/默认显示预览[\s\S]*按版本记住选择[\s\S]*47 项测试通过[\s\S]*未实测/);
   const syncBot = await page.evaluate(async () => {
-    const rt = await import("/src/bots/runtime.ts"), id = crypto.randomUUID();
+    const rt = await import("/src/bots/runtime.ts"), id = await rt.prepareBotCreate();
     const {setState}=await import("/src/store.ts");
     // This fixture supplies a native Lyra report. The earlier CLI tests
     // leave synthetic presets/history behind, so explicitly restore the
