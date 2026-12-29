@@ -497,14 +497,10 @@ impl Gate{
         let mut i=self.0.lock().unwrap();
         let blocked=i.blocked.contains(id);let inflight=i.inflight;let durable_batch=i.durable_batch;
         if i.managed(){
-            // Existing cwd and Polaris implementations use ambient paths,
-            // not this held capability. Refuse before metadata/read/model
-            // dispatch; a relative native read or host ls remains available.
+            // Changing the root still needs a fresh explicit authorization.
+            // Polaris now uses this exact held capability at dispatch.
             if name=="change_working_directory"{
                 return Some("当前任务使用固定的已授权工作区；暂不支持在受保护模式中切换目录。请使用根内相对路径和 read/ls，跨根请另开独立授权任务。".into());
-            }
-            if name=="polaris"{
-                return Some("当前 Polaris 不能证明使用本任务已授权的目录句柄，受保护模式未执行检索。请改用根内相对路径、read/ls 或 read_slices。".into());
             }
         }
         if i.readonly()&&!preparation(name,a,mcp){

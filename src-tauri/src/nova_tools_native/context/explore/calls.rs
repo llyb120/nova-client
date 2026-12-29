@@ -10,8 +10,8 @@ pub(super) struct Source {
 
 impl Workspace {
     pub(super) fn source(&self, file: &str, lines: &[String]) -> Arc<Source> {
-        if let Some(src) = self.sources.lock().unwrap().get(file) {
-            return src.clone();
+        if self.scoped.is_none(){
+            if let Some(src) = self.sources.lock().unwrap().get(file) { return src.clone(); }
         }
         let mut code = Vec::new();
         let mut entry = scan_source_inner(&lines.join("\n"), file, Some(&mut code));
@@ -28,10 +28,7 @@ impl Workspace {
             tests,
             calls: OnceLock::new(),
         });
-        self.sources
-            .lock()
-            .unwrap()
-            .insert(file.to_owned(), source.clone());
+        if self.scoped.is_none(){self.sources.lock().unwrap().insert(file.to_owned(),source.clone());}
         source
     }
 }

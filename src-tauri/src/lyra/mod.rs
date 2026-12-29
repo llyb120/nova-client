@@ -33,7 +33,7 @@ pub(crate) mod prompt;
 pub(crate) mod provider;
 pub(crate) mod raw_provider;
 pub(crate) mod protocol_text;
-mod read;
+pub(crate) mod read;
 pub(crate) mod rollout;
 pub(crate) mod route;
 pub(crate) mod runtime;

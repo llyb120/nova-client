@@ -378,6 +378,9 @@ pub(crate) fn advisor_effect_path(root:&AdvisorRoot,input:&str,allow_missing:boo
 // Read the exact directory entry through its already-open capability. Check
 // both opened file and directory entry after reading for rename/replacement.
 fn advisor_read_at(dir:&cap_std::fs::Dir,name:&str,device:u64,max:u64)->Result<Vec<u8>,String>{
+    advisor_read_at_with_scope(dir,name,device,max,None)
+}
+fn advisor_read_at_with_scope(dir:&cap_std::fs::Dir,name:&str,device:u64,max:u64,scope:Option<&str>)->Result<Vec<u8>,String>{
     #[cfg(unix)] use cap_fs_ext::OpenOptionsSyncExt as _;
     use cap_fs_ext::{FollowSymlinks,MetadataExt,OpenOptionsFollowExt};
     use std::io::Read;
@@ -389,6 +392,9 @@ fn advisor_read_at(dir:&cap_std::fs::Dir,name:&str,device:u64,max:u64)->Result<V
     opts.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)] opts.nonblock(true);
     let file=dir.open_with(name,&opts).map_err(|_|"无法安全读取已登记文件")?;
+    if let Some(scope)=scope{
+        if polaris_handle_scope(&file)?!=scope{return Err("Polaris 拒绝跨挂载或重解析文件".into());}
+    }
     let before=file.metadata().map_err(|_|"无法读取文件身份")?;
     if !advisor_regular(&before,device)||advisor_stamp(&before)?!=stamp{return Err("打开期间文件身份已变更".into());}
     let mut bytes=Vec::new();
@@ -406,6 +412,309 @@ pub(crate) fn advisor_read_bytes(root:&AdvisorRoot,input:&str,max:u64)->Result<V
     let data=advisor_read_at(&dir,&name,device,max)?;
     root.check_current()?;Ok(data)
 }
+// Polaris uses the same held AdvisorRoot as ordinary protected reads. In
+// addition to device/no-follow checks, a mounted alias of the same device
+// must not turn a directory search into access to another mounted tree.
+#[cfg(target_os="linux")]
+fn polaris_handle_scope<T:std::os::fd::AsRawFd>(h:&T)->Result<String,String>{
+    let mut out:libc::statx=unsafe{std::mem::zeroed()};
+    let rc=unsafe{libc::statx(h.as_raw_fd(),c"".as_ptr(),libc::AT_EMPTY_PATH|libc::AT_SYMLINK_NOFOLLOW,libc::STATX_MNT_ID,&mut out)};
+    if rc!=0||out.stx_mask&libc::STATX_MNT_ID==0{return Err("无法核实 Polaris 工作区挂载身份".into());}
+    Ok(out.stx_mnt_id.to_string())
+}
+#[cfg(target_os="macos")]
+fn polaris_handle_scope<T:std::os::fd::AsRawFd>(h:&T)->Result<String,String>{
+    let mut out:libc::statfs=unsafe{std::mem::zeroed()};
+    if unsafe{libc::fstatfs(h.as_raw_fd(),&mut out)}!=0{return Err("无法核实 Polaris 工作区挂载身份".into());}
+    let name:Vec<u8>=out.f_mntonname.iter().take_while(|c|**c!=0).map(|c|*c as u8).collect();
+    String::from_utf8(name).map_err(|_|"无法核实 Polaris 工作区挂载名称".into())
+}
+#[cfg(windows)]
+fn polaris_handle_scope<T:std::os::windows::io::AsRawHandle>(h:&T)->Result<String,String>{
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(h.as_raw_handle() as _,&mut info)}==0||info.dwFileAttributes&0x400!=0{
+        return Err("Polaris 拒绝不可核实的目录/文件重解析点".into());
+    }
+    Ok(info.dwVolumeSerialNumber.to_string())
+}
+#[cfg(not(any(target_os="linux",target_os="macos",windows)))]
+fn polaris_handle_scope<T>(_:&T)->Result<String,String>{Err("当前平台不能核实 Polaris 挂载身份".into())}
+
+pub(crate) fn advisor_polaris_relative(root:&Path,input:&str,allow_root:bool)->Result<String,String>{
+    // Make Windows separators lexical; do not canonicalize or inspect a
+    // model-supplied absolute path, including a path outside the root.
+    let path=Path::new(input);
+    let relative=if path.is_absolute(){path.strip_prefix(root).map_err(|_|"Polaris 路径不属于当前授权根")?}else{path};
+    let mut parts=Vec::new();
+    for part in relative.components(){
+        match part{
+            std::path::Component::CurDir=>{},
+            std::path::Component::Normal(name)=>parts.push(name.to_str().ok_or("Polaris 路径无法核实")?),
+            _=>return Err("Polaris 不允许越出当前授权根".into()),
+        }
+    }
+    let out=parts.join("/");
+    if out.is_empty()&&allow_root{return Ok(out);}
+    if !advisor_path_allowed(&out){return Err("Polaris 路径不是可核实的根内普通路径".into());}
+    Ok(out)
+}
+
+pub(crate) fn advisor_polaris_check_root(root:&AdvisorRoot)->Result<String,String>{
+    root.check_current()?;
+    let held=polaris_handle_scope(&root.dir)?;
+    let fresh=advisor_open_root_nofollow(&root.path)?;
+    if held!=polaris_handle_scope(&fresh)?||advisor_dir_identity(&fresh)?!=root.identity{
+        root.invalid.store(true,std::sync::atomic::Ordering::Release);
+        return Err("Polaris 工作区挂载或根身份已改变".into());
+    }
+    Ok(held)
+}
+
+fn polaris_child_dir(dir:&cap_std::fs::Dir,name:&str,scope:&str,device:u64)->Result<cap_std::fs::Dir,String>{
+    use cap_fs_ext::{DirExt,MetadataExt};
+    let before=dir.symlink_metadata(name).map_err(|_|"无法核实 Polaris 子目录")?;
+    if !before.is_dir()||before.file_type().is_symlink()||before.dev()!=device{return Err("Polaris 拒绝目录别名或跨设备挂载".into());}
+    let child=dir.open_dir_nofollow(name).map_err(|_|"无法无跟随打开 Polaris 子目录")?;
+    let actual=child.dir_metadata().map_err(|_|"无法核实 Polaris 子目录句柄")?;
+    if polaris_handle_scope(&child)?!=scope||(actual.dev(),actual.ino())!=(before.dev(),before.ino()){
+        return Err("Polaris 拒绝跨挂载、重解析或变化的子目录".into());
+    }
+    Ok(child)
+}
+fn polaris_open_from_held(root:&cap_std::fs::Dir,relative:&str,scope:&str)->Result<cap_std::fs::Dir,String>{
+    use cap_fs_ext::MetadataExt;
+    let mut dir=root.try_clone().map_err(|_|"无法复制已持有 Polaris 目录")?;
+    let device=dir.dir_metadata().map_err(|_|"无法核实 Polaris 根")?.dev();
+    if polaris_handle_scope(&dir)?!=scope{return Err("Polaris 工作区根挂载已变化".into());}
+    if relative.is_empty(){return Ok(dir);}
+    if !advisor_path_allowed(relative){return Err("Polaris 子目录路径无法核实".into());}
+    for name in relative.split('/'){dir=polaris_child_dir(&dir,name,scope,device)?;}
+    Ok(dir)
+}
+fn polaris_open_dir(root:&AdvisorRoot,relative:&str,scope:&str)->Result<cap_std::fs::Dir,String>{
+    polaris_open_from_held(&root.checked_dir()?,relative,scope)
+}
+
+type PolarisIgnore=std::sync::Arc<ignore::gitignore::Gitignore>;
+fn polaris_ignore_rules(dir:&cap_std::fs::Dir,device:u64,scope:&str)->Result<Option<PolarisIgnore>,String>{
+    match dir.symlink_metadata(".gitignore"){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+        Err(_)=>return Err("无法核实 Polaris 目录的忽略规则".into()),
+        // Git does not follow symlink .gitignore files. Do not follow them here either.
+        Ok(m) if m.file_type().is_symlink()=>return Ok(None),
+        Ok(_)=>{},
+    }
+    let data=advisor_read_at_with_scope(dir,".gitignore",device,64*1024,Some(scope))?;
+    let text=String::from_utf8(data).map_err(|_|"Polaris 忽略规则无法核实为文本")?;
+    let mut builder=ignore::gitignore::GitignoreBuilder::new("");
+    for line in text.lines(){let _=builder.add_line(None,line);}
+    builder.build().map(|rule|Some(std::sync::Arc::new(rule))).map_err(|_|"Polaris 无法解析目录忽略规则".into())
+}
+
+fn polaris_is_ignored(full:&str,is_dir:bool,filters:&[(String,PolarisIgnore)])->Result<bool,String>{
+    let mut ignored=false;
+    for (relative_root,filter) in filters{
+        let local=if relative_root.is_empty(){full}else{full.strip_prefix(relative_root).and_then(|v|v.strip_prefix('/')).ok_or("Polaris 忽略规则路径不在授权目录")?};
+        let matched=filter.matched_path_or_any_parents(local,is_dir);
+        if matched.is_ignore(){ignored=true;}else if matched.is_whitelist(){ignored=false;}
+    }
+    Ok(ignored)
+}
+
+/// A selected Polaris search directory is an actual held capability, not
+/// merely a saved pathname or inode. Every subsequent I/O is relative to
+/// this very handle. A freshly resolved path is used only to verify that
+/// the host-authorized root still contains the originally selected directory.
+pub(crate) struct PolarisSearchRoot {
+    task:std::sync::Arc<AdvisorRoot>,
+    prefix:String,
+    dir:cap_std::fs::Dir,
+    mount:String,
+    inherited:Vec<(String,PolarisIgnore)>,
+    ancestry:Vec<AdvisorRootIdentity>,
+    ignored_ancestor:bool,
+    invalid:std::sync::atomic::AtomicBool,
+}
+impl PolarisSearchRoot {
+    pub(crate) fn select(task:std::sync::Arc<AdvisorRoot>,prefix:&str)->Result<Self,String>{
+        use cap_fs_ext::MetadataExt;
+        if !prefix.is_empty()&&!advisor_path_allowed(prefix){return Err("Polaris 搜索目录不在授权路径内".into());}
+        let mount=advisor_polaris_check_root(&task)?;
+        let mut dir=task.checked_dir()?;
+        let device=dir.dir_metadata().map_err(|_|"无法核实 Polaris 根")?.dev();
+        let mut inherited=Vec::new();let mut base=String::new();
+        let mut ancestry=Vec::new();let mut ignored_ancestor=false;
+        if !prefix.is_empty(){
+            // Walk only inside the authorized task root. Reuse the exact
+            // ancestor handles that selected the child; never ask Git or
+            // inspect the task root's own parent for ignore configuration.
+            for name in prefix.split('/'){
+                if let Some(rules)=polaris_ignore_rules(&dir,device,&mount)?{inherited.push((base.clone(),rules));}
+                dir=polaris_child_dir(&dir,name,&mount,device)?;
+                if !base.is_empty(){base.push('/');}base.push_str(name);
+                ancestry.push(advisor_dir_identity(&dir)?);
+                // Git does not reinclude descendants of a directory already
+                // excluded by an ancestor; explicit reads remain possible.
+                ignored_ancestor|=polaris_is_ignored(&base,true,&inherited)?;
+            }
+        }
+        let selected=Self{task,prefix:prefix.to_owned(),dir,mount,inherited,ancestry,ignored_ancestor,
+            invalid:std::sync::atomic::AtomicBool::new(false)};
+        selected.check_current()?;Ok(selected)
+    }
+    pub(crate) fn check_current(&self)->Result<(),String>{
+        use std::sync::atomic::Ordering;
+        if self.invalid.load(Ordering::Acquire){return Err("Polaris 原搜索目录已失效".into());}
+        let verified=(||{
+            if advisor_polaris_check_root(&self.task)?!=self.mount||polaris_handle_scope(&self.dir)?!=self.mount{
+                return Err("Polaris 搜索目录挂载已变化".into());
+            }
+            use cap_fs_ext::MetadataExt;
+            let mut current=self.task.checked_dir()?;
+            let device=current.dir_metadata().map_err(|_|"无法核实 Polaris 祖先目录")?.dev();
+            if !self.prefix.is_empty(){
+                for (i,name) in self.prefix.split('/').enumerate(){
+                    current=polaris_child_dir(&current,name,&self.mount,device)?;
+                    if self.ancestry.get(i)!=Some(&advisor_dir_identity(&current)?){
+                        return Err("Polaris 搜索祖先目录已替换".into());
+                    }
+                }
+            }
+            if !advisor_same_dir(&self.dir,&current)?{return Err("Polaris 搜索范围的实际目录已替换".into());}
+            Ok(())
+        })();
+        if verified.is_err(){self.invalid.store(true,Ordering::Release);}
+        verified
+    }
+    pub(crate) fn read(&self,relative:&str,max:u64)->Result<Vec<u8>,String>{
+        use cap_fs_ext::MetadataExt;
+        if !advisor_path_allowed(relative){return Err("Polaris 只允许已授权根内普通文件".into());}
+        self.check_current()?;
+        let (parents,name)=relative.rsplit_once('/').unwrap_or(("",relative));
+        // I/O is bound to the held search root even if its original pathname
+        // is replaced between this check and opening/reading the file.
+        let dir=polaris_open_from_held(&self.dir,parents,&self.mount)?;
+        let device=dir.dir_metadata().map_err(|_|"无法核实 Polaris 文件目录")?.dev();
+        let data=advisor_read_at_with_scope(&dir,name,device,max,Some(&self.mount))?;
+        let current=polaris_open_from_held(&self.dir,parents,&self.mount)?;
+        if !advisor_same_dir(&dir,&current)?{return Err("Polaris 文件目录读取期间已替换".into());}
+        self.check_current()?;Ok(data)
+    }
+    pub(crate) fn files(&self,max_entries:usize,eligible:impl Fn(&str)->bool)->Result<(Vec<(String,u64)>,bool),String>{
+    use cap_fs_ext::{MetadataExt,OpenOptionsFollowExt,FollowSymlinks};
+    use std::time::{Instant,Duration};
+    struct Budget{remaining:usize,start:Instant,truncated:bool}
+    fn visit(dir:&cap_std::fs::Dir,scope:&str,device:u64,prefix:&str,base:&str,depth:usize,budget:&mut Budget,
+        files:&mut Vec<(String,u64)>,eligible:&dyn Fn(&str)->bool,
+        filters:&mut Vec<(String,PolarisIgnore)>)->Result<(),String>{
+        if depth>=32{budget.truncated=true;return Ok(());}
+        let initial=advisor_dir_identity(dir)?;
+        let pushed=if let Some(rules)=polaris_ignore_rules(dir,device,scope)?{
+            filters.push((base.to_owned(),rules));true
+        }else{false};
+        let mut names=Vec::new();
+        for entry in dir.entries().map_err(|_|"无法枚举 Polaris 授权目录")?{
+            if budget.remaining==0||budget.start.elapsed()>Duration::from_secs(5){budget.truncated=true;break;}
+            budget.remaining-=1;
+            let Some(name)=entry.ok().and_then(|e|e.file_name().into_string().ok())else{continue;};
+            if advisor_path_allowed(&name){names.push(name);}
+        }
+        names.sort();
+        for name in names{
+            if budget.start.elapsed()>Duration::from_secs(5){budget.truncated=true;break;}
+            let full=if base.is_empty(){name.clone()}else{format!("{base}/{name}")};
+            let relative=if prefix.is_empty(){full.as_str()}else{full.strip_prefix(prefix).and_then(|v|v.strip_prefix('/')).ok_or("Polaris 文件路径不在选择的子根")?};
+            let Ok(meta)=dir.symlink_metadata(&name)else{continue;};
+            if meta.file_type().is_symlink()||meta.dev()!=device{continue;}
+            if polaris_is_ignored(&full,meta.is_dir(),filters)?{continue;}
+            if meta.is_dir(){
+                // Do not recursively inspect private control trees or generated dependencies.
+                let leaf=name.to_ascii_lowercase();
+                if matches!(leaf.as_str(),".git"|".ssh"|".gnupg"|".aws"|".azure"|".cache"|".nova"|".codex"|".venv"|"node_modules"|"target"|"dist"|"build"|"vendor"|"coverage"){continue;}
+                let Ok(child)=polaris_child_dir(dir,&name,scope,device)else{continue;};
+                let first=files.len();
+                visit(&child,scope,device,prefix,&full,depth+1,budget,files,eligible,filters)?;
+                let same=polaris_child_dir(dir,&name,scope,device).ok()
+                    .is_some_and(|current|advisor_same_dir(&child,&current).unwrap_or(false));
+                if !same{files.truncate(first);return Err("Polaris 搜索目录枚举期间已替换".into());}
+            }else if advisor_regular(&meta,device)&&eligible(relative){
+                // Open only the actual entry to reject file-level bind mounts/
+                // Windows reparse files before admitting this candidate.
+                if meta.len()>2*1024*1024{continue;}
+                let mut opts=cap_std::fs::OpenOptions::new();opts.read(true).follow(FollowSymlinks::No);
+                #[cfg(unix)] {use cap_fs_ext::OpenOptionsSyncExt as _;opts.nonblock(true);}
+                let Ok(file)=dir.open_with(&name,&opts)else{continue;};
+                if polaris_handle_scope(&file).ok().as_deref()!=Some(scope){continue;}
+                let Ok(actual)=file.metadata()else{continue;};
+                if advisor_stamp(&actual).ok()!=advisor_stamp(&meta).ok()||!advisor_regular(&actual,device){continue;}
+                files.push((relative.to_owned(),actual.len()));
+            }
+        }
+        if pushed{filters.pop();}
+        if advisor_dir_identity(dir)?!=initial{return Err("Polaris 授权目录枚举期间已变化".into());}
+        Ok(())
+    }
+        self.check_current()?;
+        if self.ignored_ancestor{return Ok((Vec::new(),false));}
+        let device=self.dir.dir_metadata().map_err(|_|"无法核实 Polaris 搜索根")?.dev();
+        let mut files=Vec::new();let mut budget=Budget{remaining:max_entries,start:Instant::now(),truncated:false};
+        let mut rules=self.inherited.clone();
+        // Initial base is task-relative, but file results are search-root-relative.
+        visit(&self.dir,&self.mount,device,&self.prefix,&self.prefix,0,&mut budget,&mut files,&eligible,&mut rules)?;
+        self.check_current()?;
+        files.sort_by(|a,b|a.0.cmp(&b.0));Ok((files,budget.truncated))
+    }
+}
+
+// Fixture convenience for testing the whole task root; production Polaris
+// retains one selected search handle for its complete request lifecycle.
+#[cfg(test)]
+pub(crate) fn advisor_polaris_read(root:&std::sync::Arc<AdvisorRoot>,relative:&str,max:u64)->Result<Vec<u8>,String>{
+    PolarisSearchRoot::select(root.clone(),"")?.read(relative,max)
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn polaris_search_directory_remains_the_held_object_after_natural_replacement(){
+    use cap_fs_ext::MetadataExt;
+    let temp=tempfile::tempdir().unwrap();let task=temp.path().join("task");
+    std::fs::create_dir_all(task.join("src")).unwrap();
+    std::fs::write(task.join("src/file.rs"),b"ORIGINAL_AUTHORIZED").unwrap();
+    let cap=std::sync::Arc::new(AdvisorRoot::select(&task).unwrap());
+    let search=PolarisSearchRoot::select(cap.clone(),"src").unwrap();
+    assert_eq!(search.read("file.rs",128).unwrap(),b"ORIGINAL_AUTHORIZED");
+    std::fs::rename(task.join("src"),task.join("old-src")).unwrap();
+    std::fs::create_dir(task.join("src")).unwrap();
+    std::fs::write(task.join("src/file.rs"),b"REPLACEMENT_NOT_SELECTED").unwrap();
+    let device=search.dir.dir_metadata().unwrap().dev();
+    // Inspect the already held synthetic handle, not the replacement path.
+    assert_eq!(advisor_read_at_with_scope(&search.dir,"file.rs",device,128,Some(&search.mount)).unwrap(),b"ORIGINAL_AUTHORIZED");
+    assert!(search.read("file.rs",128).is_err());
+    assert!(search.files(32, |_|true).is_err());
+    let explicitly_reselected=PolarisSearchRoot::select(cap,"src").unwrap();
+    assert_eq!(explicitly_reselected.read("file.rs",128).unwrap(),b"REPLACEMENT_NOT_SELECTED");
+}
+
+#[cfg(test)]
+#[test]
+fn polaris_scope_checks_actual_directory_and_file_handles_before_io(){
+    use cap_fs_ext::MetadataExt;
+    let temp=tempfile::tempdir().unwrap();
+    let root=temp.path().join("root");std::fs::create_dir_all(root.join("nested")).unwrap();
+    std::fs::write(root.join("nested/sample.rs"),b"authorized").unwrap();
+    let cap=std::sync::Arc::new(AdvisorRoot::select(&root).unwrap());
+    let scope=advisor_polaris_check_root(&cap).unwrap();
+    let nested=polaris_open_dir(&cap,"nested",&scope).unwrap();
+    assert_eq!(advisor_polaris_read(&cap,"nested/sample.rs",1024).unwrap(),b"authorized");
+    let device=nested.dir_metadata().unwrap().dev();
+    let wrong=format!("{scope}/different-mount");
+    assert!(polaris_open_dir(&cap,"nested",&wrong).is_err());
+    assert!(advisor_read_at_with_scope(&nested,"sample.rs",device,1024,Some(&wrong)).is_err());
+    // Rechecking opened handles rejects a stale mount identity even on the
+    // same authorized path. Physical bind/junction tests are platform-specific.
+}
+
 pub(crate) fn advisor_file_digest(root:&AdvisorRoot,input:&str,max:u64)->Option<(u64,[u8;32])>{
     use sha2::{Digest,Sha256};
     let bytes=advisor_read_bytes(root,input,max).ok()?;
