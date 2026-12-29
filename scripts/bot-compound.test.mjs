@@ -231,8 +231,9 @@ test('the original composite human line and joint receipt are not single-worker 
 });
 test('A acknowledged, B not attempted: restore in a fresh host snapshot, only B can run; replay/competing reservations do not duplicate',async()=>{
  const store=testHostStore();try{
-  const x=bot(), request=randomUUID(), children=createJournal(x,request,plan(raw),randomUUID); x.pending=request;x.compound=children;
-  const save=async(x,old,append=[])=>{x.revision++;const {lines,...body}=x;await store.run({kind:'commit',id:x.id,expected:old,body,wake:true,changes:[],append});};
+  const x=bot(), request=randomUUID();x.id=await store.run({kind:"prepareCreate",scope:"local"});
+  const children=createJournal(x,request,plan(raw),randomUUID); x.pending=request;x.compound=children;
+  const save=async(x,old,append=[])=>{x.revision++;const {lines,...body}=x;await store.run({kind:'commit',id:x.id,expected:old,...(old===null?{scope:"local"}:{}),body,wake:true,changes:[],append});};
   await save(x,null,[{id:request,role:'user',text:raw}]);
   const reload=async()=> (await store.run({kind:'read',id:x.id})).bot;
   let s=await reload();assert.deepEqual(s.compound.children.map(e=>e.state),['ready','ready']);

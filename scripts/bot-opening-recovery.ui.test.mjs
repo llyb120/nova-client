@@ -23,7 +23,7 @@ try {
   }
   const oldPage=await open();
   const seed=await oldPage.evaluate(async()=>{
-    const rt=await import("/src/bots/runtime.ts"),bot=crypto.randomUUID(),firstId=crypto.randomUUID(),nextId=crypto.randomUUID();
+    const rt=await import("/src/bots/runtime.ts"),bot=await rt.prepareBotCreate(),firstId=crypto.randomUUID(),nextId=crypto.randomUUID();
     await rt.createBot("启动时失去原渲染器",bot);
     const state=()=>rt.bots().find(b=>b.id===bot);
     await rt.saveBot({name:"启动时失去原渲染器",remember:false,profile:{cwd:"/synthetic",freshScratch:false,roam:null,quote:"",agentKind:"lyra",model:"test/worker",mode:"build",reasoningEffort:""}},bot,state().revision);

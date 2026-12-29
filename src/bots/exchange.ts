@@ -27,6 +27,8 @@ type Scoped = { id: string; revision: number };
 export type Action =
   | { kind: "index" }
   | { kind: "read"; id: string; revision?: number }
+  | { kind: "prepare_create" }
+  | { kind: "cancel_create"; request: string }
   | { kind: "create"; name: string; request: string }
   | (Scoped & { kind: "save"; settings: Pick<BotSettings, "name" | "remember" | "allowSubagents" | "profile" | "brain"> })
   | { kind: "approval"; id: string; task: string }

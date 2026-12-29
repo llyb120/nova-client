@@ -2,6 +2,8 @@ export function nativeFixture() {
   const callbacks = new Map();
   const wire = new Map();
   const requests = new Map();
+  let createScope="relay-"+"a".repeat(64);
+  window.rotateBotCreationScope=(letter="b")=>{createScope="relay-"+letter.repeat(64);};
   window.viewerBotAction = action => new Promise((resolve,reject)=>{
     const id=crypto.randomUUID(), listener=callbacks.get(wire.get("starlink:bot-request"));
     if(!listener) return reject(Error("host listener not ready"));
@@ -54,7 +56,10 @@ export function nativeFixture() {
           if (args.op.kind === "commit" && window.failStoreWrite) throw Error("SQLite 测试保存失败");
           return window.nativeBotStore(args.op);
         case "plugin:event|listen": wire.set(args.event,args.handler); return ++seq;
-        case "starlink_claim_bot": {const p=requests.get(args.id); if(!p || p.claimed)return null; p.claimed=true;return p.action;}
+        case "starlink_claim_bot": {const p=requests.get(args.id); if(!p || p.claimed)return null; p.claimed=true;
+          const action=structuredClone(p.action);
+          if(["prepare_create","create","cancel_create"].includes(action.kind))action._creationScope=createScope;
+          return action;}
         case "starlink_finish_bot": {const p=requests.get(args.id); if(!p)return null;requests.delete(args.id);if(args.error)p.reject(Error(args.error));else p.resolve(args.data); return null;}
         case "plugin:app|version": return "0.1.820";
         case "starlink_status": return { active: false };

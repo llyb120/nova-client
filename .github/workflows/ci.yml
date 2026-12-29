@@ -88,6 +88,9 @@ jobs:
       - name: Ordinary history SQLite unit tests
         run: cargo test --manifest-path crates/nova-history-store/Cargo.toml
 
+      - name: Bot creation capability and storage unit tests
+        run: cargo test --manifest-path crates/nova-bot-store/Cargo.toml
+
       - name: Cargo check tests (cross-platform gate)
         run: cargo check --manifest-path src-tauri/Cargo.toml --tests
 
@@ -116,6 +119,9 @@ jobs:
 
       - name: Native scheduled Bot report identity (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib schedule::runner::tests::routine_report_uses_the_persisted_run_identity_and_preserves_outcome -- --exact
+
+      - name: Native paired Bot creation scope (cross-platform)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib starlink::bots::tests::create_scope_is_derived_from_native_client_and_session -- --exact
 
       - name: Native compact imported binding regression (macOS)
         if: runner.os == 'macOS'

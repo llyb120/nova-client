@@ -3,13 +3,15 @@ use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{path::Path, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 pub const PAGE: i64 = 32;
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Op {
     Index,
+    PrepareCreate { scope: String },
+    CancelCreate { id: String, scope: String },
     Read {
         id: String,
     },
@@ -25,6 +27,8 @@ pub enum Op {
     Commit {
         id: String,
         expected: Option<i64>,
+        #[serde(default)]
+        scope: Option<String>,
         body: Value,
         wake: bool,
         changes: Vec<Edit>,
@@ -46,7 +50,10 @@ const SCHEMA: &str = "
  wake INTEGER NOT NULL, body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS line (
  bot TEXT NOT NULL REFERENCES bot(id) ON DELETE CASCADE, seq INTEGER NOT NULL, id TEXT NOT NULL,
- body TEXT NOT NULL, PRIMARY KEY(bot,seq), UNIQUE(bot,id)) WITHOUT ROWID;";
+ body TEXT NOT NULL, PRIMARY KEY(bot,seq), UNIQUE(bot,id)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS bot_create_ticket (
+ id TEXT PRIMARY KEY, scope TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+ CREATE INDEX IF NOT EXISTS bot_create_ticket_scope ON bot_create_ticket(scope);";
 pub fn open(root: &Path) -> Result<Connection> {
     let folder = root.join("personal-bots");
     std::fs::create_dir_all(&folder)?;
@@ -71,12 +78,57 @@ fn page(db: &Connection, id: &str, before: i64) -> Result<Vec<Value>> {
     rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
 }
 const STALE: &str = "Bot 已变化，请核对最新内容再操作。";
+// Only unconsumed, short-lived creation grants are retained. Consumed
+// grants and deleted Bot data are never retained as tombstones.
+const CREATE_TTL_MS: i64 = 15 * 60 * 1000;
+const CREATE_TOTAL_CAP: i64 = 128;
+const CREATE_SCOPE_CAP: i64 = 8;
+const CREATE_EXPIRED: &str = "\u{521b}\u{5efa}\u{7533}\u{8bf7}\u{5df2}\u{5931}\u{6548}\u{ff0c}\u{8bf7}\u{91cd}\u{65b0}\u{6253}\u{5f00}\u{65b0}\u{5efa} Bot \u{8868}\u{5355}\u{ff1b}\u{65e7}\u{5ba2}\u{6237}\u{7aef}\u{8bf7}\u{5347}\u{7ea7}\u{ff0c}\u{7f51}\u{9875}\u{8bf7}\u{5237}\u{65b0}";
+fn validate_create_scope(scope: &str) -> Result<()> {
+    ensure!(
+        scope == "local" || scope.strip_prefix("relay-").is_some_and(|s|
+            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+        CREATE_EXPIRED
+    );
+    Ok(())
+}
+fn host_now_ms() -> Result<i64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?)
+}
+fn creation_uuid() -> Result<String> {
+    let mut bytes=[0u8;16];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!(CREATE_EXPIRED))?;
+    bytes[6]=(bytes[6]&0x0f)|0x40;
+    bytes[8]=(bytes[8]&0x3f)|0x80;
+    let hex=bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Ok(format!("{}-{}-{}-{}-{}", &hex[..8],&hex[8..12],&hex[12..16],&hex[16..20],&hex[20..]))
+}
 pub fn execute(db: &mut Connection, op: Op) -> Result<Value> {
     match op {
         Op::Index => {
             let mut q = db.prepare("SELECT id,name,wake FROM bot ORDER BY rowid")?;
             let rows = q.query_map([],|r| Ok(json!({"id": r.get::<_,String>(0)?, "name": r.get::<_,String>(1)?, "wake":r.get::<_,bool>(2)?})))?;
             Ok(Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+        }
+        Op::PrepareCreate { scope } => {
+            validate_create_scope(&scope)?;
+            let now = host_now_ms()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM bot_create_ticket WHERE expires_at<=?1", [now])?;
+            let total: i64 = tx.query_row("SELECT count(*) FROM bot_create_ticket", [], |r| r.get(0))?;
+            let scoped: i64 = tx.query_row("SELECT count(*) FROM bot_create_ticket WHERE scope=?1", [&scope], |r| r.get(0))?;
+            ensure!(total < CREATE_TOTAL_CAP && scoped < CREATE_SCOPE_CAP, CREATE_EXPIRED);
+            // The requester cannot choose (or reissue) a previously used ID.
+            let id = creation_uuid()?;
+            tx.execute("INSERT INTO bot_create_ticket(id,scope,expires_at) VALUES(?1,?2,?3)",
+                params![id,scope,now.checked_add(CREATE_TTL_MS).context(CREATE_EXPIRED)?])?;
+            tx.commit()?;
+            Ok(json!(id))
+        }
+        Op::CancelCreate { id, scope } => {
+            validate_create_scope(&scope)?;
+            db.execute("DELETE FROM bot_create_ticket WHERE id=?1 AND scope=?2", params![id,scope])?;
+            Ok(Value::Null)
         }
         Op::Read { id } => {
             let tx = db.transaction()?;
@@ -135,6 +187,7 @@ pub fn execute(db: &mut Connection, op: Op) -> Result<Value> {
         Op::Commit {
             id,
             expected,
+            scope,
             body,
             wake,
             changes,
@@ -157,6 +210,18 @@ pub fn execute(db: &mut Connection, op: Op) -> Result<Value> {
                 })
                 .optional()?;
             ensure!(old.map(|(rev, _)| rev) == expected, STALE);
+            if old.is_none() {
+                let scope = scope.as_deref().context(CREATE_EXPIRED)?;
+                validate_create_scope(scope)?;
+                // The grant is consumed in the same transaction as the
+                // Bot row. A failed write rolls back consumption as well.
+                ensure!(1 == tx.execute(
+                    "DELETE FROM bot_create_ticket WHERE id=?1 AND scope=?2 AND expires_at>?3",
+                    params![id,scope,host_now_ms()?]
+                )?, CREATE_EXPIRED);
+            } else {
+                ensure!(scope.is_none(), STALE);
+            }
             let start = old.map_or(0, |(_, n)| n);
             let total = start
                 .checked_add(append.len().try_into()?)

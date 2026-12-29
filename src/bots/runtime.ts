@@ -2,7 +2,7 @@ import { analyzeRecipients, recipientIntent, resumesNamed, standaloneBody, isMix
 import { answerDiscussion, checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
 import { isDirectStop, stopIntent } from "./stopIntent";
 import { forbidsDelegation } from "./quickTurn";
-import { hostStore, type Summary } from "./hostStore";
+import { hostStore, type Summary, type BotCreation } from "./hostStore";
 import { priorMatterContext } from "./matterContext";
 import { clarificationBrief, readClarification } from "./clarification";
 import { invoke } from "@tauri-apps/api/core";
@@ -10,7 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createSignal, flush } from "solid-js";
 import { newBrowserUuid as uuid } from "../browserUuid";
 import { changeBot, checkRevision, earlier, memoryPage, snapshot, stale, type Action, type Change, type LiveStatus, type View } from "./exchange";
-import { ask, detail, drafts, entries, loaded, pauseViewer, refresh, refreshDirectory, readyToWrite, remoteLive, remoteSession, visibleRemote, waiting } from "./viewer";
+import { ask, detail, drafts, entries, loaded, pauseViewer, refresh, refreshDirectory, readyToCreate, readyToWrite, remoteLive, remoteSession, visibleRemote, waiting, captureCreationScope, sameCreationScope, remoteCreateSupported, legacyBotCreate } from "./viewer";
 import { expire, ingestExtractedMemories, isProjectRule, operationPreference, prepareBook, type ExtractedMemoryCandidate } from "./memory";
 import { applyProjectCorrection, projectCorrection, reviewable, reviewScope, terminalFollowups, type ReviewEvidence } from "./projectReview";
 import { api } from "../ipc";
@@ -350,7 +350,7 @@ const storage = hostStore(async <T,>(op:Record<string,unknown>) => {
   setHostIndex(prev=>prev.filter(b=>b.id!==id)); setBots(prev=>prev.filter(b=>b.id!==id));
   setCounts(prev=>{const next={...prev}; delete next[id]; return next;});
 });
-function edit(id:string,change:(b:Bot)=>void|false,create?:Bot,remove=false,once?:string) {
+function edit(id:string,change:(b:Bot)=>void|false,create?:BotCreation,remove=false,once?:string) {
   return storage.edit(id, b => {
     prepareBook(b);
     const changed = change(b);
@@ -449,7 +449,7 @@ function botName(value: string) {
 // with different UUIDs. Reject this brief overlap only. Long-lived replay
 // protection is the per-request key in the desktop transaction above.
 const creating = new Map<string, string>();
-async function createLocal(value: string, request: string) {
+async function createLocal(value: string, request: string, scope: string) {
   if (typeof request !== "string" || !requestPattern.test(request)) throw Error("创建请求已失效，请重新打开创建表单");
   const name = botName(value);
   const pending = creating.get(name);
@@ -458,7 +458,7 @@ async function createLocal(value: string, request: string) {
   creating.set(name, request);
   const clear = () => { if (creating.get(name) === request) creating.delete(name); };
   try {
-    await edit(request, () => {}, bot);
+    await edit(request, () => {}, {bot,scope});
     window.setTimeout(clear, 2000);
     return request;
   } catch (e) {
@@ -3597,7 +3597,7 @@ function drainInbox(id: string) {
 }
 
 // Called only after the native one-shot claim, never from event contents.
-async function serve(a: Action) {
+async function serve(a: Action & { _creationScope?: string }) {
   if (!localBots()) throw Error(stale);
   if (a.kind === "index") return visibleIndex();
   if (a.kind === "read") {
@@ -3610,7 +3610,15 @@ async function serve(a: Action) {
     return {...result,index,...(result.bot ? {lineCount:counts()[id]} : {}),waiting:waiting.map(p=>p.threadId),live:brainLive()[id] ?? null};
   }
   if (a.kind === "stop_turn") return stopLocalTurn(a.id);
-  if (a.kind === "create") return createLocal(a.name, a.request);
+  if (a.kind === "prepare_create" || a.kind === "cancel_create" || a.kind === "create") {
+    // Populated only in the trusted native one-shot claim; the paired
+    // requester never controls this scope.
+    const scope = a._creationScope;
+    if (typeof scope !== "string" || !/^relay-[a-f0-9]{64}$/.test(scope)) throw Error(stale);
+    if (a.kind === "prepare_create") return storage.prepareCreate(scope);
+    if (a.kind === "cancel_create") return storage.cancelCreate(a.request,scope);
+    return createLocal(a.name, a.request, scope);
+  }
   if (a.kind === "save") {
     if (!a.id) throw Error("请更新目标机并另开网页，再创建 Bot");
     return saveLocal(a.settings, a.id, a.revision);
@@ -3734,16 +3742,36 @@ async function remote<T>(action: Action) {
     if (session && session === remoteSession()) {
       if (action.kind === "create" || action.kind === "remove" || action.kind === "save") void refreshDirectory(true);
       // After creation select the returned ID, not the predecessor's detail.
-      if (action.kind !== "create") await sync();
+      if (action.kind !== "create" && action.kind !== "prepare_create" && action.kind !== "cancel_create") await sync();
     }
     if (session !== remoteSession()) throw Error("目标机连接已变化，请重连并核对 Bot 列表后再试");
   }
 }
 
+export async function prepareBotCreate(): Promise<string> {
+  if (localBots()) return storage.prepareCreate("local");
+  const scope=captureCreationScope();
+  if(!scope)throw Error("\u8bf7\u91cd\u65b0\u8fde\u63a5\u76ee\u6807\u673a\u540e\u518d\u65b0\u5efa Bot");
+  if(!remoteCreateSupported())throw Error(legacyBotCreate);
+  // A form can open just before the refreshed Host directory arrives.
+  // Prepare while the user types, never add this round trip to submit.
+  if (!readyToCreate()) await refreshDirectory(true);
+  if(!sameCreationScope(scope))throw Error("\u76ee\u6807\u6216\u8fde\u63a5\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u6253\u5f00\u65b0\u5efa\u8868\u5355");
+  if(!remoteCreateSupported())throw Error(legacyBotCreate);
+  if(!readyToCreate())throw Error("\u8bf7\u91cd\u65b0\u8bfb\u53d6\u76ee\u6807 Bot \u5217\u8868\u540e\u518d\u8bd5");
+  return remote<string>({kind:"prepare_create"});
+}
+export async function cancelBotCreate(request: string) {
+  if (!requestPattern.test(request)) return;
+  if (localBots()) await storage.cancelCreate(request,"local");
+  else if(remoteCreateSupported())await remote({kind:"cancel_create",request});
+}
 export async function createBot(name: string, request: string) {
-  const saved = localBots() ? await createLocal(name, request)
+  if(!localBots()&&!remoteCreateSupported())throw Error(legacyBotCreate);
+  const saved = localBots() ? await createLocal(name, request,"local")
     : await remote<string>({kind: "create", name, request});
   select(saved);
+  return saved;
 }
 
 export async function saveBot(settings: Changes, id: string, revision: number) {

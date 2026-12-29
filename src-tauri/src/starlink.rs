@@ -2153,6 +2153,8 @@ async fn dispatch_invoke(
             }
             snapshot["personalBots"] = json!(2);
             snapshot["personalBotIndex"] = Value::Bool(true);
+            // Grant negotiation is independent of the existing read/write Bot protocol.
+            snapshot["personalBotCreateGrants"] = Value::Bool(true);
             snapshot["editSession"] = Value::String(session.to_string());
             snapshot["canResumeTerminal"] = Value::Bool(true);
         }

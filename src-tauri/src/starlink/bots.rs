@@ -108,7 +108,7 @@ fn parse(mut payload: Value, session: uuid::Uuid) -> Reply {
     let action = payload["action"].take();
     let limit = match action["kind"].as_str() {
         Some(
-            "read" | "index" | "create" | "approval" | "respond_approval" | "stop_turn"
+            "read" | "index" | "create" | "prepare_create" | "cancel_create" | "approval" | "respond_approval" | "stop_turn"
             | "history" | "tasks" | "memory" | "forget" | "remember" | "select" | "skip_ask"
             | "mark_followup" | "dismiss_followup" | "remove" | "cancel",
         ) => 8192,
@@ -122,6 +122,21 @@ fn parse(mut payload: Value, session: uuid::Uuid) -> Reply {
     Ok(action)
 }
 
+// The scope is derived from the native authenticated connection, never
+// from viewer action fields. Do not persist the raw client or session ID.
+fn creation_scope(client: &str, session: uuid::Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"nova-personal-bot-create:");
+    hash.update(session.as_bytes());
+    hash.update(client.as_bytes());
+    format!("relay-{:x}", hash.finalize())
+}
+fn bind_create_scope(action: &mut Value, client: &str, session: uuid::Uuid) {
+    if matches!(action["kind"].as_str(), Some("prepare_create" | "create" | "cancel_create")) {
+        action["_creationScope"] = Value::String(creation_scope(client, session));
+    }
+}
 #[tauri::command]
 pub fn starlink_claim_bot(app: AppHandle, webview: Webview, id: String) -> Reply {
     crate::workspace_terminal::require_main(&webview)?;
@@ -129,7 +144,9 @@ pub fn starlink_claim_bot(app: AppHandle, webview: Webview, id: String) -> Reply
     let mut pending = host.bot_requests.lock().unwrap();
     let request = pending.get_mut(&id).ok_or("Bot 请求已失效")?;
     host.check_bot(&app, &request.client, request.session)?;
-    request.action.take().ok_or_else(|| "Bot 请求已受理".into())
+    let mut action = request.action.take().ok_or_else(|| "Bot 请求已受理".to_string())?;
+    bind_create_scope(&mut action, &request.client, request.session);
+    Ok(action)
 }
 
 #[tauri::command]
@@ -160,6 +177,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn create_scope_is_derived_from_native_client_and_session() {
+        let session = uuid::Uuid::new_v4();
+        let own = creation_scope("client", session);
+        assert_eq!(own, creation_scope("client", session));
+        assert_ne!(own, creation_scope("other", session));
+        assert_ne!(own, creation_scope("client", uuid::Uuid::new_v4()));
+        assert!(own.starts_with("relay-"));
+        assert_eq!(own.len(), 70);
+        for kind in ["prepare_create", "create", "cancel_create"] {
+            let mut forged = json!({"kind":kind,"_creationScope":"local"});
+            bind_create_scope(&mut forged,"client",session);
+            assert_eq!(forged["_creationScope"],own);
+        }
+    }
+
+    #[test]
     fn scoped_actions_only_from_current_connection() {
         let session = uuid::Uuid::new_v4();
         let request = json!({"session":session.to_string(),"action":{"kind":"read"}});
@@ -168,7 +201,7 @@ mod tests {
         let index = json!({"session":session.to_string(),"action":{"kind":"index"}});
         assert!(parse(index.clone(), session).is_ok());
         assert!(parse(index, uuid::Uuid::new_v4()).is_err());
-        for kind in ["respond_approval", "stop_turn", "skip_ask", "mark_followup", "dismiss_followup"] {
+        for kind in ["respond_approval", "stop_turn", "skip_ask", "mark_followup", "dismiss_followup", "prepare_create", "cancel_create"] {
             assert!(parse(
                 json!({"session":session.to_string(),"action":{"kind":kind,"id":"b1"}}),
                 session

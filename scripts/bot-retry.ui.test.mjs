@@ -308,7 +308,7 @@ try {
 
   const botId = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts");
-    const id = crypto.randomUUID();
+    const id = await rt.prepareBotCreate();
     await rt.createBot("重试验证管家", id);
     await rt.saveBot(
       {

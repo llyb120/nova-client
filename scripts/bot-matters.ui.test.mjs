@@ -98,7 +98,7 @@ try {
     };
     await base("create_thread", {model:"test/manual",cwd:"/synthetic"});
     await refreshThreads();
-    const id = crypto.randomUUID();
+    const id = await rt.prepareBotCreate();
     await rt.createBot("工作助手",id);
     await rt.saveBot({name:"工作助手",remember:false},id,rt.bots().find(b=>b.id===id).revision);
     rt.select(id);
@@ -336,7 +336,7 @@ try {
   const switchCheck = await page.evaluate(async (firstId) => {
     const rt = await import("/src/bots/runtime.ts");
     const tick = () => new Promise(r => setTimeout(r, 20));
-    await rt.createBot("二号机", crypto.randomUUID());
+    await rt.createBot("二号机", await rt.prepareBotCreate());
     await tick();
     const secondId = rt.botId();
     const afterCreate = [...rt.openBotIds()];
@@ -486,7 +486,7 @@ try {
       entry.running = false;
       entry.report = { id: 2, reason: "end_turn", answer };
     };
-    const thirdId = crypto.randomUUID();
+    const thirdId = await rt.prepareBotCreate();
     await rt.createBot("等待测试机", thirdId);
     const initRev = rt.bots().find(b => b.id === thirdId).revision;
     await rt.saveBot({
@@ -805,7 +805,7 @@ try {
   await page.setViewportSize({ width: 1400, height: 860 });
   const sidebarOrderCheck = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts");
-    const botId = crypto.randomUUID();
+    const botId = await rt.prepareBotCreate();
     await rt.createBot("时间排序测试机", botId);
     const now = new Date();
     const atLocal = (daysAgo, hour, minute) => {
@@ -1319,7 +1319,7 @@ try {
       }
       return base(cmd, a);
     };
-    const bid = crypto.randomUUID();
+    const bid = await rt.prepareBotCreate();
     await rt.createBot("跳过验证助手", bid);
     rt.select(bid);
     rt.setMattersOpen(true);
@@ -1494,7 +1494,7 @@ try {
       }
       return base(cmd, a);
     };
-    const bid = crypto.randomUUID();
+    const bid = await rt.prepareBotCreate();
     await rt.createBot("待跟进助手", bid);
     const rev = rt.bots().find(b => b.id === bid).revision;
     await rt.saveBot({ name: "待跟进助手", remember: false }, bid, rev);

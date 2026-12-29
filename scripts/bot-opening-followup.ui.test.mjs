@@ -22,7 +22,7 @@ try {
   await page.goto(server.resolvedUrls.local[0],{waitUntil:"domcontentloaded"});
   const result=await page.evaluate(async scenario=>{
     const rt=await import("/src/bots/runtime.ts");
-    const bot=crypto.randomUUID(),firstId=crypto.randomUUID(),nextId=crypto.randomUUID(),otherId=crypto.randomUUID();
+    const bot=await rt.prepareBotCreate(),firstId=crypto.randomUUID(),nextId=crypto.randomUUID(),otherId=crypto.randomUUID();
     const firstText=scenario==="fast"?"检查索引并列出结果":"持续运行索引检查",nextText="继续",otherText="持续运行日志归档";
     const timeout=(p,label,ms=6000)=>Promise.race([p,new Promise((_,fail)=>setTimeout(()=>fail(Error(label)),ms))]);
     const until=async(fn,label,ms=6000)=>{

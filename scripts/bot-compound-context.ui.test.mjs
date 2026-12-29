@@ -39,7 +39,7 @@ try{
  });
  const result=await page.evaluate(async()=>{
   const rt=await import("/src/bots/runtime.ts"), {focusContext}=await import("/src/bots/conversation.ts"),{priorMatterContext}=await import("/src/bots/matterContext.ts");
-  const id=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID(),bot=()=>rt.bots().find(x=>x.id===id);
+  const id=await rt.prepareBotCreate(),a=crypto.randomUUID(),b=crypto.randomUUID(),bot=()=>rt.bots().find(x=>x.id===id);
   const wait=async(fn)=>{for(let i=0;i<600;i++){if(fn())return;await new Promise(r=>setTimeout(r,20));}throw Error("timeout waiting for real renderer state")};
   await rt.createBot("复合事项历史",id);rt.select(id);
   const common={freshScratch:false,roam:null,quote:"",agentKind:"lyra",mode:"build",reasoningEffort:""};

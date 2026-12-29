@@ -16,6 +16,7 @@ interface WindowTabs {
   editSession?: string;
   personalBots?: number;
   personalBotIndex?: boolean;
+  personalBotCreateGrants?: boolean;
   window: "main";
   source: string;
   revision: number;

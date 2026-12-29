@@ -50,7 +50,7 @@ try {
       if(cmd==="create_thread" && a.botLink) log.push(["work",a.botLink.requestId]);
       return base(cmd,a);
     };
-    const id=crypto.randomUUID();await rt.createBot("边界测试",id);
+    const id=await rt.prepareBotCreate();await rt.createBot("边界测试",id);
     await rt.saveBot({name:"边界测试",remember:false,profile:{cwd:"/synthetic",freshScratch:false,roam:null,quote:"",agentKind:"lyra",model:"test/worker",mode:"build",reasoningEffort:""}},id,rt.bots().find(b=>b.id===id).revision);
     const lines=()=>rt.bots().find(b=>b.id===id).lines;
     const last=()=>lines().at(-1).text;

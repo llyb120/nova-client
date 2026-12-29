@@ -66,7 +66,7 @@ try {
   await page.waitForFunction(async () => !!(await import("/src/store.ts")).state.settings);
   const { id, key, notice } = await page.evaluate(async () => {
     const rt = await import("/src/bots/runtime.ts");
-    const id = crypto.randomUUID(), key = crypto.randomUUID(), notice = crypto.randomUUID();
+    const id = await rt.prepareBotCreate(), key = crypto.randomUUID(), notice = crypto.randomUUID();
     sessionStorage.setItem("review-task", key);
     await rt.createBot("事项助手", id);
     const { lines, ...body } = structuredClone(rt.bots().find(b => b.id === id));
