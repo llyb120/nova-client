@@ -1,0 +1,86 @@
+{
+  "directory": {
+    "moonshotai": {
+      "models": {
+        "kimi-k3.2-flash": {
+          "reasoning": true,
+          "reasoning_options": [
+            {
+              "type": "effort",
+              "values": ["low", "high"]
+            }
+          ],
+          "modalities": {
+            "input": ["text", "image"]
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 32000
+          },
+          "provider": {
+            "npm": "@ai-sdk/anthropic"
+          }
+        }
+      }
+    },
+    "opendesign": {
+      "models": {
+        "kimi-k3.2-flash-eco": {
+          "name": "kimi-k3.2-flash-eco"
+        }
+      }
+    }
+  },
+  "routes": {
+    "od": {
+      "name": "OpenDesign",
+      "preset": "opendesign",
+      "list": {
+        "data": [
+          {
+            "id": "kimi-k3.2-flash"
+          },
+          {
+            "id": "kimi-k3.2-flash-eco",
+            "max_output_tokens": 8192
+          },
+          {
+            "id": "writer",
+            "reasoning": false
+          }
+        ]
+      }
+    },
+    "mengjia": {
+      "name": "梦嘉",
+      "preset": "openai-compatible",
+      "list": {
+        "data": [
+          {
+            "id": "kimi-k3.2-flash"
+          },
+          {
+            "id": "kimi-k3.2-flash-eco",
+            "max_output_tokens": 8192
+          },
+          {
+            "id": "writer",
+            "reasoning": false
+          }
+        ]
+      }
+    }
+  },
+  "pickerChoices": [
+    ["mengjia/kimi-k3.2-flash/variant/low", "梦嘉 / kimi-k3.2-flash · Low"],
+    ["mengjia/kimi-k3.2-flash/variant/high", "梦嘉 / kimi-k3.2-flash · High"],
+    ["mengjia/kimi-k3.2-flash-eco/variant/low", "梦嘉 / kimi-k3.2-flash-eco · Low"],
+    ["mengjia/kimi-k3.2-flash-eco/variant/high", "梦嘉 / kimi-k3.2-flash-eco · High"],
+    ["mengjia/writer", "梦嘉 / writer"],
+    ["od/kimi-k3.2-flash/variant/low", "OpenDesign / kimi-k3.2-flash · Low"],
+    ["od/kimi-k3.2-flash/variant/high", "OpenDesign / kimi-k3.2-flash · High"],
+    ["od/kimi-k3.2-flash-eco/variant/low", "OpenDesign / kimi-k3.2-flash-eco · Low"],
+    ["od/kimi-k3.2-flash-eco/variant/high", "OpenDesign / kimi-k3.2-flash-eco · High"],
+    ["od/writer", "OpenDesign / writer"]
+  ]
+}

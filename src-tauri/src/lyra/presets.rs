@@ -626,6 +626,21 @@ fn apply_cached_limits(own: &mut Map<String, Value>, cached: &Map<String, Value>
     }
 }
 
+// A cached exact denial is capability information too. Renaming an observed SKU
+// must not resurrect its denied effort menu in a later expansion.
+fn backfill_cached_reasoning_denial(own: &mut Map<String, Value>, cached: &Map<String, Value>) {
+    if own.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty()) { return; }
+    if cached.get("reasoning") == Some(&Value::Bool(false)) {
+        own.entry("reasoning").or_insert(json!(false));
+    }
+    if cached.get("options").and_then(|v| v.get("supportsReasoningEffort")) == Some(&Value::Bool(false)) {
+        let options = own.entry("options").or_insert_with(|| json!({}));
+        if let Some(map) = options.as_object_mut() {
+            map.entry("supportsReasoningEffort").or_insert(json!(false));
+        }
+    }
+}
+
 fn backfill_cached_model_fields(exp_obj: &mut Map<String, Value>, cached: &Map<String, Value>) {
     for inherited_key in ["api", "modalities", "name"] {
         if !exp_obj.contains_key(inherited_key) {
@@ -634,6 +649,7 @@ fn backfill_cached_model_fields(exp_obj: &mut Map<String, Value>, cached: &Map<S
             }
         }
     }
+    backfill_cached_reasoning_denial(exp_obj, cached);
     let cached_has_variants = cached.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
     let exp_has_variants = exp_obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
     let reasoning_disabled = exp_obj.get("reasoning") == Some(&json!(false))
@@ -708,6 +724,7 @@ fn enrich_non_preset_tree(node: &mut Value, prefix: &str, cached: Option<&Map<St
                 // 自定义 provider 也会缓存 models.dev，手填值仍优先，且不借用原厂协议。
                 if cached.and_then(|c| c.get(&full_id)).is_some() && !private_route { apply_cached_limits(obj,cached_entry); }
                 if let Some(name) = cached_entry.get("name") { obj.entry("name").or_insert_with(|| name.clone()); }
+                backfill_cached_reasoning_denial(obj, cached_entry);
                 let cached_has_variants = cached_entry.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
                 let exp_has_variants = obj.get("variants").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
                 let reasoning_disabled = obj.get("reasoning") == Some(&json!(false))
@@ -916,17 +933,7 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
 /// OpenDesign 的 eco（及 eco-1214 等日期快照）是同族 `deepseek-v4.1-flash` 的廉价后端，上游目录却没给它任何能力
 /// （连 name 都空，也没有图片模态）。继承基础能力，保留 Eco 自己的限额和用户配置。
 fn align_opendesign_eco(models: &mut Map<String, Value>) {
-    let Some(base) = models
-        .get("deepseek-v4.1-flash")
-        .or_else(|| {
-            models.iter().find_map(|(k, v)| {
-                (strip_date_snapshot_suffix(k) == Some("deepseek-v4.1-flash")).then_some(v)
-            })
-        })
-        .cloned()
-    else {
-        return;
-    };
+    const BASE: &str = "deepseek-v4.1-flash";
     let eco_keys: Vec<String> = models
         .keys()
         .filter(|k| {
@@ -937,20 +944,34 @@ fn align_opendesign_eco(models: &mut Map<String, Value>) {
         .cloned()
         .collect();
     for key in eco_keys {
+        let dated = strip_date_snapshot_suffix(&key).map(|prefix| format!("{BASE}{}", &key[prefix.len()..]));
+        let closest = dated.as_deref().and_then(|id| models.get(id)).or_else(|| models.get(BASE)).or_else(|| {
+            let mut candidates = models.iter().filter(|(id, _)| strip_date_snapshot_suffix(id) == Some(BASE));
+            let (_, base) = candidates.next()?;
+            candidates.next().is_none().then_some(base)
+        });
+        let Some(base) = closest.cloned() else { continue };
         let Some(eco) = models.get_mut(&key) else { continue };
         let name = match eco.get("name").and_then(Value::as_str) {
             Some(name) if !name.trim().is_empty() && !name.eq_ignore_ascii_case(&key) => name.to_string(),
             _ => "DeepSeek V4.1 Flash Eco".to_string(),
         };
-        // 基础模型的接口硬上限只适用于它自己的 ID。
-        let mut inherited = base.as_object().cloned().unwrap_or_default();
-        for field in ["limit", "providerOutputCap", "providerContextCap"] { inherited.remove(field); }
-        if let Some(own) = eco.as_object_mut() {
-            backfill_cached_model_fields(own, &inherited);
-            if own.get("reasoning") != Some(&Value::Bool(false)) {
-                for key in ["reasoning", "options"] {
-                    if let Some(value) = inherited.remove(key) {
-                        own.entry(key).or_insert(value);
+        // Legacy DeepSeek display metadata may be absent in persisted caches. Capability-only:
+        // a sibling's API, base URL, headers, caps and arbitrary variant/config options are its own.
+        if eco.get("modalities").is_none() && base.get("modalities").is_some() {
+            eco["modalities"] = base["modalities"].clone();
+        }
+        if eco["reasoning"] != false && eco.pointer("/options/supportsReasoningEffort") != Some(&Value::Bool(false))
+            && eco.get("variants").is_none() && !has_private_model_route(eco) && !has_private_model_route(&base) {
+            let variants: Map<_, _> = base["variants"].as_object().into_iter().flatten()
+                .filter(|(k, v)| v["reasoningEffort"].as_str() == Some(k.as_str()))
+                .map(|(k, _)| (k.clone(), json!({"reasoningEffort": k}))).collect();
+            if !variants.is_empty() && base["reasoning"] != false {
+                eco["reasoning"] = json!(true);
+                eco["variants"] = json!(variants);
+                for flag in ["supportsReasoningEffort","supportsThinkingToggle","requiresReasoningContentOnAssistantMessages"] {
+                    if eco["options"].get(flag).is_none() && base["options"][flag].is_boolean() {
+                        eco["options"][flag] = base["options"][flag].clone();
                     }
                 }
             }
@@ -1054,7 +1075,7 @@ async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value,
             }
             let api_str = provider["api"].as_str().unwrap_or(DEFAULT_API);
             let models_sig = leaf_ids.join(",");
-            let print = fingerprint(&["21", "manual", api_str, &models_sig]);
+            let print = fingerprint(&["22", "manual", api_str, &models_sig]);
             if !force && cache_fresh(&cache[id.as_str()], &print, now) {
                 continue;
             }
@@ -1149,7 +1170,7 @@ async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value,
         } else { String::new() };
         // 刷新旧的输出上限（包含 server-support 中转的 OpenDesign）。
         let explicit_models_sig = if local_source(preset.id).is_none() { provider["models"].to_string() } else { String::new() };
-        let print = fingerprint(&["21", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
+        let print = fingerprint(&["22", preset.id, &base_url, &api_key, &headers, &local_models, &explicit_models_sig,
             provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
         if !force && cache_fresh(&cache[id.as_str()], &print, now) {
             continue;
@@ -1225,6 +1246,8 @@ async fn refresh_inner(http: &reqwest::Client, nova_root: &Path, config: &Value,
                     for (name, model) in models.iter_mut() {
                         if let Some(old) = cache[id.as_str()]["models"].get(name) {
                             for field in ["modalities", "reasoning", "options", "variants"] {
+                                if field != "modalities" && (model["reasoning"] == false
+                                    || model.pointer("/options/supportsReasoningEffort") == Some(&Value::Bool(false))) { continue; }
                                 if model.get(field).is_none() && old.get(field).is_some() { model[field] = old[field].clone(); }
                             }
                         }
@@ -2046,6 +2069,92 @@ fn catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> 
     catalog_model_with_name(catalog, id).map(|(model, _)| model)
 }
 
+// Only known packaging suffixes may inherit. Do not use fuzzy display-name matching,
+// and never rewrite the actual SKU sent to the provider.
+fn eco_base_id(id: &str) -> Option<&str> {
+    let rolling = strip_date_snapshot_suffix(id).unwrap_or(id);
+    let boundary = rolling.len().checked_sub(4)?;
+    let suffix = rolling.get(boundary..)?;
+    (suffix.eq_ignore_ascii_case("-eco") && boundary > 0).then(|| &rolling[..boundary])
+}
+
+// Aliases identify the original laboratory, not the intermediate gateway. A gateway's
+// own unknown owned_by string is neutral; explicit and contradictory lab claims are not.
+fn original_lab(owner: &str) -> Option<&'static str> {
+    author_provider_aliases(&owner.trim().to_ascii_lowercase()).first().copied()
+}
+
+fn eco_model_family(id: &str) -> String {
+    let slug = id.rsplit('/').next().unwrap_or(id);
+    eco_base_id(slug).unwrap_or_else(|| strip_date_snapshot_suffix(slug).unwrap_or(slug)).to_ascii_lowercase()
+}
+
+#[derive(Debug)]
+struct EcoIdentity {
+    lab: Option<&'static str>,
+    family: String,
+}
+
+fn eco_identity(id: &str, rows: &[&Value]) -> Option<EcoIdentity> {
+    let mut lab = None;
+    let mut family = None;
+    let mut bind_lab = |owner: &str| -> Option<()> {
+        if let Some(candidate) = original_lab(owner) {
+            if lab.is_some_and(|previous| previous != candidate) { return None; }
+            lab = Some(candidate);
+        }
+        Some(())
+    };
+    if let Some((owner, _)) = id.split_once('/') { bind_lab(owner)?; }
+    for row in rows {
+        if let Some(owner) = row["owned_by"].as_str() { bind_lab(owner)?; }
+        if let Some(canonical) = row["canonical_model_id"].as_str().filter(|v| !v.trim().is_empty()) {
+            if let Some((owner, _)) = canonical.split_once('/') { bind_lab(owner)?; }
+            let candidate = eco_model_family(canonical);
+            if family.as_ref().is_some_and(|previous| previous != &candidate) { return None; }
+            family = Some(candidate);
+        }
+    }
+    Some(EcoIdentity { lab, family: family.unwrap_or_else(|| eco_model_family(id)) })
+}
+
+impl EcoIdentity {
+    fn compatible_with(&self, other: &Self) -> bool {
+        self.family == other.family && self.lab.zip(other.lab).is_none_or(|(a,b)| a == b)
+    }
+}
+
+// A base offered only by an unrelated reseller is not evidence for this endpoint.
+// Scope a qualified ID (or an explicit lab owner) strictly; for a bare ID require a unique lab.
+fn origin_capabilities_with_lab<'a>(catalog: Option<&'a Value>, id: &str, owner: Option<&str>) -> Option<(&'a Value, &'static str)> {
+    let catalog = catalog?.as_object()?;
+    if let Some((owner, slug)) = id.split_once('/').or_else(|| owner
+        .filter(|s| !author_provider_aliases(&s.to_ascii_lowercase()).is_empty()).map(|s| (s, id))) {
+        let family = original_lab(owner)?;
+        return match find_owner_catalog_model(catalog, owner, slug, None) {
+            OwnerCatalogLookup::Hit(row) if eco_identity(id, &[row]).is_some_and(|origin| origin.lab.is_none_or(|lab| lab == family)) => Some((row, family)),
+            _ => None,
+        };
+    }
+    let mut origin = None;
+    for (key, provider) in catalog.iter().filter(|(key, _)| is_first_party_provider(key)) {
+        if provider["models"].as_object().and_then(|m| exact_key(m, id)).is_some() {
+            let family = *author_provider_aliases(&key.to_ascii_lowercase()).first()?;
+            if origin.is_some_and(|existing| existing != family) { return None; }
+            origin = Some(family);
+        }
+    }
+    let family = origin?;
+    match find_owner_catalog_model(catalog, family, id, None) {
+        OwnerCatalogLookup::Hit(row) if eco_identity(id, &[row]).is_some_and(|origin| origin.lab.is_none_or(|lab| lab == family)) => Some((row, family)),
+        _ => None,
+    }
+}
+
+fn origin_capabilities<'a>(catalog: Option<&'a Value>, id: &str, owner: Option<&str>) -> Option<&'a Value> {
+    origin_capabilities_with_lab(catalog, id, owner).map(|(row, _)| row)
+}
+
 /// 计费/速度/上下文变体对应的原模型 ID。
 fn variant_base(id: &str) -> Option<&str> {
     ["[1m]", "-1m", "-fast", "-paid", ":free"].iter().find_map(|s| id.strip_suffix(s))
@@ -2106,6 +2215,11 @@ fn catalog_limits_for(known: Option<&Map<String, Value>>, catalog: Option<&Value
 
 // 目录里只借用基础模型的推理能力；同列表里的原模型由 convert 末尾整体补齐。
 fn reasoning_catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    if let Some(base) = eco_base_id(id) {
+        return origin_capabilities(catalog, id, None)
+            .filter(|v| v["reasoning"].as_bool().is_some() || v["reasoning_options"].is_array())
+            .or_else(|| origin_capabilities(catalog, base, None));
+    }
     catalog_model(catalog, id).or_else(|| catalog_model(catalog, variant_base(id)?))
 }
 
@@ -2139,13 +2253,14 @@ fn convert_with_capacity(list: &Value, meta: Option<&Value>, catalog: Option<&Va
         }
     }
     let mut out = Map::new();
+    let live_by_id: std::collections::HashMap<_, _> = entries.iter().copied().collect();
     let mut skip_reasoning_ids = std::collections::HashSet::new();
     for (id, entry) in entries {
         // ponytail: jev-* 是 /systemone 决策模型而非对话模型，按前缀排除；上游加新的非对话模型时再扩充。
         if id.starts_with("jev-") {
             continue;
         }
-        let provider_info = known.and_then(|m| m.get(id));
+        let provider_info = known.and_then(|m| exact_key(m, id));
         let (info, catalog_name) = match provider_info {
             Some(info) => (Some(info), present_model_name(info)),
             None => match catalog_model_with_name(catalog, id) {
@@ -2214,16 +2329,71 @@ fn convert_with_capacity(list: &Value, meta: Option<&Value>, catalog: Option<&Va
             if declared.is_some_and(|items| items.iter().any(|item| item == kind)) { input.push(kind); }
         }
         if input.len() > 1 { model["modalities"] = json!({ "input": input }); }
-        let reasoning_info = info.or_else(|| reasoning_catalog_model(catalog, id));
-        if let Some(info) = reasoning_info {
+        let eco = eco_base_id(id);
+        let mut contradictory_sibling = false;
+        let mut sources = vec![entry];
+        if let Some(base) = eco {
+            let exact_rows: Vec<_> = std::iter::once(entry).chain(provider_info).collect();
+            if let Some(mut identity) = eco_identity(id, &exact_rows) {
+                sources.extend(provider_info);
+                if let Some((row, lab)) = origin_capabilities_with_lab(catalog, id, identity.lab) {
+                    if eco_identity(id,&[row]).is_some_and(|origin| identity.compatible_with(&origin)) {
+                        identity.lab = Some(lab);
+                        sources.push(row);
+                    }
+                }
+                let canonical = entry["canonical_model_id"].as_str()
+                    .or_else(|| provider_info.and_then(|row| row["canonical_model_id"].as_str()));
+                if let Some(target) = canonical.filter(|s| *s != id && s.contains('/')) {
+                    if let Some((row, lab)) = origin_capabilities_with_lab(catalog, target, identity.lab) {
+                        if eco_identity(target, &[row]).is_some_and(|origin| identity.compatible_with(&origin)) {
+                            identity.lab = Some(lab);
+                            sources.push(row);
+                        }
+                    }
+                }
+                // Same-date base first, then a rolling base. Never borrow an arbitrary dated sibling.
+                let dated = strip_date_snapshot_suffix(id).map(|rolling| format!("{base}{}", &id[rolling.len()..]));
+                let mut inherited_lab = identity.lab;
+                for candidate in dated.as_deref().into_iter().chain(std::iter::once(base)) {
+                    let base_live = live_by_id.get(candidate).copied();
+                    let base_known = known.and_then(|m| exact_key(m, candidate));
+                    let base_rows: Vec<_> = base_live.into_iter().chain(base_known).collect();
+                    if let Some(base_identity) = eco_identity(candidate, &base_rows).filter(|base|
+                        identity.compatible_with(base) && inherited_lab.zip(base.lab).is_none_or(|(a,b)| a == b)) {
+                        inherited_lab = inherited_lab.or(base_identity.lab);
+                        sources.extend(base_rows);
+                    } else if !base_rows.is_empty() {
+                        contradictory_sibling = true;
+                    }
+                    // A conflicting sibling must not mask a separately identified official source.
+                    if identity.family == eco_model_family(candidate) {
+                        if let Some((row, lab)) = origin_capabilities_with_lab(catalog, candidate, inherited_lab) {
+                            if eco_identity(candidate,&[row]).is_some_and(|origin| identity.compatible_with(&origin)) {
+                                inherited_lab = Some(lab);
+                                sources.push(row);
+                            }
+                        }
+                    }
+                }
+            } else {
+                contradictory_sibling = true;
+            }
+        } else {
+            sources.extend(info.or_else(|| reasoning_catalog_model(catalog, id)));
+        }
+        // A negative declaration forms a boundary: weaker sources cannot restore denied fields.
+        let allowed = || sources.iter().copied().take_while(|row| row["reasoning"] != false);
+        let reasoning_declared = sources.iter().find_map(|row| row["reasoning"].as_bool()
+            .or_else(|| row["reasoning_options"].as_array().filter(|v| !v.is_empty()).map(|_| true)));
+        if let Some(info) = allowed().find(|row| row["interleaved"].is_object()) {
             // DeepSeek、GLM、Kimi 等要求多轮里回传 reasoning_content，否则报错或丢思维链。
             if info.pointer("/interleaved/field") == Some(&json!("reasoning_content")) {
                 model["options"] = json!({ "requiresReasoningContentOnAssistantMessages": true });
             }
         }
         // /models 显式声明优先，缺失时才补目录信息；兼容 provider 也走同一条路径。
-        let reasoning_options = entry["reasoning_options"].as_array()
-            .or_else(|| reasoning_info.and_then(|i| i["reasoning_options"].as_array()));
+        let reasoning_options = allowed().find_map(|row| row["reasoning_options"].as_array());
         let efforts = reasoning_options.into_iter().flatten()
             .find(|o| o["type"] == "effort")
             .and_then(|o| o["values"].as_array());
@@ -2241,10 +2411,15 @@ fn convert_with_capacity(list: &Value, meta: Option<&Value>, catalog: Option<&Va
         let reasoning = entry["reasoning"].as_bool()
             .or(router_reasoning.map(|_| true))
             .or(entry["reasoning_options"].as_array().filter(|o| !o.is_empty()).map(|_| true))
-            .or_else(|| reasoning_info.and_then(|i| i["reasoning"].as_bool()))
+            .or(reasoning_declared)
             .unwrap_or(!variants.is_empty());
-        if entry["reasoning"].as_bool() == Some(false) {
+        if !reasoning && reasoning_declared == Some(false) {
             skip_reasoning_ids.insert(id.to_string());
+            // Retain the negative on decorated rows through subsequent cache/expand passes.
+            if eco.is_some() || variant_base(id).is_some() { model["reasoning"] = json!(false); }
+        }
+        if eco.is_some() && reasoning_options.is_some() && !reasoning {
+            model["options"]["supportsReasoningEffort"] = json!(false);
         }
         if reasoning {
             model["reasoning"] = json!(true);
@@ -2262,6 +2437,10 @@ fn convert_with_capacity(list: &Value, meta: Option<&Value>, catalog: Option<&Va
                 model["variants"] = Value::Object(variants);
             }
         }
+        if eco.is_some() && model.get("variants").is_none()
+            && (reasoning_options.is_some() || contradictory_sibling) {
+            model["options"]["supportsReasoningEffort"] = json!(false);
+        }
         out.insert(id.to_string(), model);
     }
     // Sibling variants may share capabilities, never limits or endpoint constraints.
@@ -2270,6 +2449,8 @@ fn convert_with_capacity(list: &Value, meta: Option<&Value>, catalog: Option<&Va
         let Some(base) = variant_base(&id).and_then(|b| out.get(b)).cloned() else { continue };
         let model = out.get_mut(&id).unwrap();
         for field in ["modalities", "reasoning", "options", "variants"] {
+            if field != "modalities" && (skip_reasoning_ids.contains(&id)
+                || model.pointer("/options/supportsReasoningEffort") == Some(&Value::Bool(false))) { continue; }
             if model.get(field).is_none() {
                 if let Some(value) = base.get(field) { model[field] = value.clone(); }
             }
@@ -3688,6 +3869,126 @@ env_key = "TEST_KEY"
             assert_eq!(resolved.thinking_level.as_deref(), Some("max"));
             assert!(resolved.model.reasoning);
             assert_eq!(resolved.model.api, DEFAULT_API);
+        }
+    }
+
+    #[test]
+    fn eco_efforts_from_catalog_reach_picker_and_completions_payload() {
+        let fixture: Value = serde_json::from_str(include_str!("../../../scripts/fixtures/model-effort-eco.json")).unwrap();
+        let mut config = json!({"provider": {}});
+        for (pid, route) in fixture["routes"].as_object().unwrap() {
+            let models = convert(&route["list"], None, Some(&fixture["directory"]), route["preset"].as_str().unwrap());
+            config["provider"][pid] = json!({"name": route["name"], "api": DEFAULT_API,
+                "options": {"baseURL": "https://example.invalid/v1"}, "models": models});
+            let eco = &models["kimi-k3.2-flash-eco"];
+            assert_eq!(eco["providerOutputCap"], 8192);
+            assert!(eco.get("limit").is_none());
+            assert!(eco.get("api").is_none());
+            assert!(eco.pointer("/options/thinkingFormat").is_none());
+            assert!(eco.get("modalities").is_none());
+        }
+        let choices = super::super::config::model_options(&config);
+        let readback: Vec<_> = choices.iter().map(|row| json!([row["value"],row["name"]])).collect();
+        assert_eq!(json!(readback), fixture["pickerChoices"], "same picker contract as the browser test");
+        for (pid, route) in fixture["routes"].as_object().unwrap() {
+            for id in ["kimi-k3.2-flash", "kimi-k3.2-flash-eco", "writer"] {
+                let prefix = format!("{pid}/{id}/variant/");
+                let actual: Vec<_> = choices.iter().filter_map(|row| row["value"].as_str()?.strip_prefix(&prefix)).collect();
+                let expected = if id == "writer" { vec![] } else { vec!["low", "high"] };
+                assert_eq!(actual, expected, "{pid}/{id}");
+                for &effort in &actual {
+                    let model_ref = format!("{prefix}{effort}");
+                    let resolved = super::super::config::resolve_model(&config, Some(&model_ref), &Default::default()).unwrap();
+                    let body=super::super::provider::completions_body(&resolved.model, "test", &[], &[], resolved.thinking_level.as_deref(), None);
+                    assert_eq!(body["model"], id);
+                    assert_eq!(body["reasoning_effort"], effort);
+                    assert!(body.get("thinking").is_none());
+                    assert_eq!(resolved.model.provider, pid.as_str());
+                }
+            }
+            assert_eq!(config["provider"][pid]["name"], route["name"]);
+        }
+    }
+
+    #[test]
+    fn eco_only_inherits_verified_efforts_and_preserves_exact_overrides() {
+        let base=json!({"reasoning":true, "reasoning_options":[{"type":"effort","values":["low","high","max"]}]});
+        let directory=json!({"moonshotai":{"models":{"quiet":base, "conflict":base}},
+            "deepseek":{"models":{"conflict":base}}, "unrelated-reseller":{"models":{"ghost":base}}});
+        let live=json!({"data":[{"id":"quiet-eco","reasoning":false},{"id":"quiet-eco-1214","reasoning_options":[]},
+            {"id":"limited-eco","reasoning_options":[{"type":"effort","values":["low"]}]},
+            {"id":"limited","reasoning_options":[{"type":"effort","values":["low","high"]}]},
+            {"id":"quiet-ecology"},{"id":"quiet-economy"},{"id":"ghost-eco"},{"id":"conflict-eco"},
+            {"id":"other/quiet-eco"},{"id":"dated-eco-1214"},
+            {"id":"branded-eco","canonical_model_id":"moonshotai/quiet"},
+            {"id":"dated-1214","reasoning_options":[{"type":"effort","values":["high"]}]},
+            {"id":"deepseek-v4.1-flash","reasoning_options":[{"type":"effort","values":["high"]}]},
+            {"id":"deepseek-v4.1-flash-eco","reasoning":false}]});
+        for preset in ["opendesign","openai-compatible"] {
+            let rows=convert(&live,None,Some(&directory),preset);
+            for denied in ["quiet-eco","quiet-eco-1214","quiet-ecology","quiet-economy","ghost-eco",
+                "conflict-eco","other/quiet-eco","deepseek-v4.1-flash-eco"] {
+                assert!(rows[denied].get("variants").is_none(), "{denied}: {}",rows[denied]);
+            }
+            assert_eq!(rows["limited-eco"]["variants"],json!({"low":{"reasoningEffort":"low"}}));
+            assert_eq!(rows["dated-eco-1214"]["variants"],json!({"high":{"reasoningEffort":"high"}}));
+            assert_eq!(rows["branded-eco"]["variants"]["max"]["reasoningEffort"],"max");
+            let own=json!({"models":{"quiet-eco":{"name":"Local Name","reasoning":false},
+                "limited-eco":{"reasoning":true,"reasoning_options":[{"type":"effort","values":["high"]}]}}});
+            let rows=convert(&json!({"data":[{"id":"quiet-eco"},{"id":"limited-eco"}]}),Some(&own),Some(&directory),preset);
+            assert_eq!(rows["quiet-eco"]["name"],"Local Name");
+            assert!(rows["quiet-eco"].get("variants").is_none());
+            assert_eq!(rows["limited-eco"]["variants"],json!({"high":{"reasoningEffort":"high"}}));
+        }
+    }
+
+    #[test]
+    fn eco_never_borrows_reasoning_from_conflicting_lab_or_canonical_identity() {
+        let base = |id: &str, owner: &str| json!({"id":id,"owned_by":owner,
+            "reasoning_options":[{"type":"effort","values":["ultra"]}]});
+        let eco = |id: &str, owner:&str| json!({"id":id,"owned_by":owner});
+        let advertised = |e:&str| json!({"reasoning":true,"reasoning_options":[{"type":"effort","values":[e]}]});
+        for preset in ["opendesign","openai-compatible"] {
+            let live=json!({"data":[eco("shared-eco","moonshotai"),base("shared","openai"),
+                eco("same-eco","moonshot"),base("same","moonshotai-cn"),
+                eco("gateway-eco","gateway"),base("gateway","openai"),
+                eco("catalog-eco","relay"),base("catalog","openai"),
+                json!({"id":"alias-eco","canonical_model_id":"moonshotai/real"}),
+                json!({"id":"alias","canonical_model_id":"moonshotai/other","reasoning_options":[{"type":"effort","values":["ultra"]}]}),
+                json!({"id":"alias-good-eco","canonical_model_id":"moonshotai/real"}),
+                json!({"id":"alias-good","canonical_model_id":"kimi/real-2026-12-14","reasoning_options":[{"type":"effort","values":["high"]}]}),
+                eco("deepseek-v4.1-flash-eco","deepseek"),base("deepseek-v4.1-flash","openai")]});
+            let catalog=json!({"moonshotai":{"models":{"shared":advertised("low"),
+                "catalog-eco":{"name":"Eco exact origin"}}}});
+            let rows=convert(&live,None,Some(&catalog),preset);
+            // Instead of the incompatible live row, use a separately verified original-lab entry.
+            assert_eq!(rows["shared-eco"]["variants"],json!({"low":{"reasoningEffort":"low"}}));
+            assert_eq!(rows["same-eco"]["variants"]["ultra"]["reasoningEffort"],"ultra");
+            assert_eq!(rows["gateway-eco"]["variants"]["ultra"]["reasoningEffort"],"ultra");
+            assert_eq!(rows["alias-good-eco"]["variants"]["high"]["reasoningEffort"],"high");
+            for id in ["catalog-eco","alias-eco","deepseek-v4.1-flash-eco"] {
+                assert!(rows[id].get("variants").is_none(),"{id}:{}",rows[id]);
+            }
+            let without_catalog=convert(&live,None,None,preset);
+            assert!(without_catalog["shared-eco"].get("variants").is_none());
+        }
+    }
+
+    #[test]
+    fn eco_explicit_empty_effort_survives_legacy_and_manual_cache_expansion() {
+        for options in [json!([]),json!([{"type":"effort","values":[]}]),json!([{"type":"toggle"}])] {
+            let id="deepseek-v4.1-flash-eco";
+            let entries=json!({"data":[{"id":id,"reasoning":true,"reasoning_options":options},
+                {"id":"deepseek-v4.1-flash","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high"]}]}]});
+            let mut rows=convert(&entries,None,None,"opendesign");
+            assert_eq!(rows[id]["options"]["supportsReasoningEffort"],false);
+            assert!(rows[id].get("variants").is_none());
+            let manual=json!({id:{"name":"Custom Eco"}});
+            merge_preset_models(&mut rows,manual.as_object().unwrap());
+            align_opendesign_eco(&mut rows);
+            assert_eq!(rows[id]["name"],"Custom Eco");
+            assert_eq!(rows[id]["options"]["supportsReasoningEffort"],false);
+            assert!(rows[id].get("variants").is_none());
         }
     }
 
