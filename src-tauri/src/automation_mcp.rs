@@ -516,6 +516,15 @@ fn cleanup_session_ephemeral_files(config_dir: &Path, thread_id: &str, session_c
     }
 }
 
+/// The Tauri setup hook and synchronous commands need not be running on Tokio.
+/// Register with the same long-lived I/O driver that serves this socket, not the
+/// caller's (possibly absent or short-lived) runtime. Never block the GUI thread.
+fn register_mcp_listener(socket: std::net::TcpListener) -> std::io::Result<TcpListener> {
+    let runtime = tauri::async_runtime::handle();
+    let _entered = runtime.inner().enter();
+    TcpListener::from_std(socket)
+}
+
 pub struct AutomationMcpManager {
     app: AppHandle,
     config_dir: PathBuf,
@@ -688,7 +697,7 @@ impl AutomationMcpManager {
                     guard.error = Some(format!("设置本地 MCP 服务非阻塞失败：{err}"));
                     return;
                 }
-                match TcpListener::from_std(l) {
+                match register_mcp_listener(l) {
                     Ok(listener) => listener,
                     Err(err) => {
                         let mut guard = self.runtime.lock().unwrap();
@@ -799,7 +808,7 @@ impl AutomationMcpManager {
         listener
             .set_nonblocking(true)
             .map_err(|err| format!("设置本地内置 MCP 服务非阻塞失败：{err}"))?;
-        let listener = TcpListener::from_std(listener)
+        let listener = register_mcp_listener(listener)
             .map_err(|err| format!("初始化本地内置 MCP 监听失败：{err}"))?;
 
         let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -3457,6 +3466,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Deliberately a plain test: #[tokio::test] would conceal the startup panic.
+    #[test]
+    fn listener_from_sync_setup_uses_the_server_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        assert_listener_survives_caller(None);
+    }
+
+    #[test]
+    fn listener_outlives_an_unrelated_caller_runtime() {
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_listener_survives_caller(Some(caller));
+    }
+
+    fn assert_listener_survives_caller(caller: Option<tokio::runtime::Runtime>) {
+        let listener = {
+            let _entered = caller.as_ref().map(|rt| rt.enter());
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            register_mcp_listener(socket).unwrap()
+        };
+        drop(caller);
+        let addr = listener.local_addr().unwrap();
+        tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (accepted, connected) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+                let (mut peer, _) = accepted.unwrap();
+                let mut client = connected.unwrap();
+                client.write_all(b"mcp").await.unwrap();
+                let mut buf = [0; 3];
+                peer.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"mcp");
+            })
+            .await
+            .expect("listener not served by the application runtime");
+        });
+    }
 
     #[test]
     fn automation_session_history_depends_on_origin_not_title() {
