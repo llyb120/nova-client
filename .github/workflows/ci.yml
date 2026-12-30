@@ -91,6 +91,12 @@ jobs:
           TEST_BROWSER: /usr/bin/google-chrome
         run: node scripts/background-tasks.ui.test.mjs
 
+      - name: Input cache hit ratio (real usage panel)
+        if: runner.os == 'Linux'
+        env:
+          TEST_BROWSER: /usr/bin/google-chrome
+        run: node --test scripts/usage-stats-panel.test.mjs
+
       - name: Python delta generator unit tests
         run: python -m unittest discover -s scripts -p "test_generate_deltas.py" -v
 
@@ -111,6 +117,11 @@ jobs:
 
       - name: Model picker native catalog metadata (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib actual_native_model_ids_not_inferred_or_boosted
+
+      - name: Input cache hit ratio (native provider and ledger)
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::provider::tests::cache_read_ratio_is_independent_of_generated_output_for_each_protocol -- --exact
+          cargo test --manifest-path src-tauri/Cargo.toml --lib usage::tests::cache_hit_rate_uses_only_disjoint_input_buckets -- --exact
 
       - name: Retired Lyra setting migration (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib settings::tests::retired_interleaved_setting_is_ignored_and_dropped_on_save

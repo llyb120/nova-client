@@ -1133,15 +1133,7 @@ async fn handle_prompt(
     let usage_of = |key: &str| total_usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (input_tokens, cache_read_tokens, cache_write_tokens) =
         (usage_of("input"), usage_of("cacheRead"), usage_of("cacheWrite"));
-    // `input` in Lyra usage is always non-cached input tokens; total prompt tokens = input + cacheRead + cacheWrite.
-    let cache_denominator = input_tokens
-        .saturating_add(cache_read_tokens)
-        .saturating_add(cache_write_tokens);
-    let cache_hit_rate = if cache_denominator > 0 {
-        cache_read_tokens as f64 / cache_denominator as f64
-    } else {
-        0.0
-    };
+    let cache_hit_rate = crate::usage::input_cache_hit_rate(input_tokens, cache_read_tokens, cache_write_tokens);
     let elapsed_ms = turn_started.elapsed().as_millis() as u64;
     let rewrite_version = session.context.generation();
     emit(&json!({

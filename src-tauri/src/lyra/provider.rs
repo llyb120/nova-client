@@ -5838,6 +5838,49 @@ mod tests {
     }
 
     #[test]
+    fn cache_read_ratio_is_independent_of_generated_output_for_each_protocol() {
+        let ratio = |usage: &Value| crate::usage::input_cache_hit_rate(
+            usage["input"].as_u64().unwrap(), usage["cacheRead"].as_u64().unwrap(),
+            usage["cacheWrite"].as_u64().unwrap_or(0));
+        let mut combined = json!({});
+        for output in [1, 90_000] {
+            let chat = completions_usage(&json!({
+                "prompt_tokens":1000,"completion_tokens":output,
+                "prompt_tokens_details":{"cached_tokens":600},
+                "completion_tokens_details":{"cached_tokens":output,"reasoning_tokens":output}
+            }));
+            let responses = responses_usage(&json!({
+                "input_tokens":1000,"output_tokens":output,
+                "input_tokens_details":{"cached_tokens":600,"cache_write_tokens":100},
+                "output_tokens_details":{"cached_tokens":output,"reasoning_tokens":output}
+            }));
+            let mut anthropic=json!({});
+            anthropic_usage(&json!({"input_tokens":300,"cache_read_input_tokens":600,
+                "cache_creation_input_tokens":100}), &mut anthropic);
+            anthropic_usage(&json!({"output_tokens":output}), &mut anthropic);
+            let compat = completions_usage(&json!({"prompt_tokens":1000,
+                "completion_tokens":output,"prompt_cache_hit_tokens":600}));
+            for (u, uncached, write) in [(&chat,400,0),(&responses,300,100),(&anthropic,300,100),(&compat,400,0)] {
+                assert_eq!(u["input"],uncached);
+                assert_eq!(u["cacheRead"],600);
+                assert_eq!(u["cacheWrite"].as_u64().unwrap_or(0),write);
+                assert_eq!(u["output"],output);
+                assert_eq!(u["totalTokens"],1000+output);
+                assert_eq!(ratio(u),0.6);
+                crate::lyra::prompt::merge_usage(&mut combined,u,true);
+            }
+        }
+        let short = completions_usage(&json!({"prompt_tokens":100,"completion_tokens":70_000,
+            "prompt_tokens_details":{"cached_tokens":90}}));
+        crate::lyra::prompt::merge_usage(&mut combined,&short,true);
+        assert!((ratio(&combined)-4890.0/8100.0).abs()<1e-12);
+        let no_detail=completions_usage(&json!({"prompt_tokens":1000,"completion_tokens":90000,
+            "completion_tokens_details":{"cached_tokens":90000}}));
+        assert_eq!(no_detail["cacheUnknown"],true);
+        assert_eq!(ratio(&no_detail),0.0);
+    }
+
+    #[test]
     fn usage_splits_cached_tokens() {
         let usage = completions_usage(&json!({
             "prompt_tokens": 1000, "completion_tokens": 50,

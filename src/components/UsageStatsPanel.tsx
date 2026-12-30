@@ -5,9 +5,12 @@ import type { UsageBucket, UsageGroup, UsageStats } from "../types";
 import { fmtTokens } from "./TurnGroup";
 import "./UsageStatsPanel.css";
 
-/** 缓存命中率：命中读取占全部输入（新增 + 缓存读写）的比例。 */
-function hitRate(b: UsageBucket): number {
-  const prompt = b.input + b.cacheRead + b.cacheWrite;
+/** 输入缓存命中率。台账 input 为未缓存输入，缓存读写均是输入；不含输出或总 token。 */
+function inputTokens(b: Pick<UsageBucket, "input" | "cacheRead" | "cacheWrite">): number {
+  return b.input + b.cacheRead + b.cacheWrite;
+}
+function hitRate(b: Pick<UsageBucket, "input" | "cacheRead" | "cacheWrite">): number {
+  const prompt = inputTokens(b);
   return prompt > 0 ? b.cacheRead / prompt : 0;
 }
 
@@ -154,10 +157,10 @@ export default function UsageStatsPanel() {
                 <span class="usage-card-sub">{exact(s().total.turns)} 轮</span>
               </div>
               <div class="usage-card accent">
-                <span class="usage-card-label">缓存命中率</span>
+                <span class="usage-card-label">输入缓存命中率</span>
                 <strong
                   class="usage-card-value"
-                  title={`缓存读取 ${exact(s().total.cacheRead)}；命中率 = 缓存读取 /（新增输入 + 缓存读取 + 缓存写入）`}
+                  title={`缓存读取 ${exact(s().total.cacheRead)}；命中率 = 缓存读取 / 全部输入（新增输入 + 缓存读取 + 缓存写入，不含输出）`}
                 >
                   {pct(hitRate(s().total))}
                 </strong>
@@ -210,7 +213,7 @@ export default function UsageStatsPanel() {
                       <span class="usage-bar-cost" title={costTitle(d)}>{s().legacyPricingPending ? "待定价" : cost(d)}</span>
                       <span
                         class="usage-bar-hit"
-                        title={`命中 ${exact(d.cacheRead)} / 输入 ${exact(d.input + d.cacheRead + d.cacheWrite)}`}
+                        title={`命中 ${exact(d.cacheRead)} / 全部输入 ${exact(inputTokens(d))}（不含输出）`}
                       >
                         {pct(hitRate(d))}
                       </span>
@@ -236,7 +239,7 @@ export default function UsageStatsPanel() {
                       <span class="usage-bar-cost" title={costTitle(m)}>{s().legacyPricingPending ? "待定价" : cost(m)}</span>
                       <span
                         class="usage-bar-hit"
-                        title={`命中 ${exact(m.cacheRead)} / 输入 ${exact(m.input + m.cacheRead + m.cacheWrite)}`}
+                        title={`命中 ${exact(m.cacheRead)} / 全部输入 ${exact(inputTokens(m))}（不含输出）`}
                       >
                         {pct(hitRate(m))}
                       </span>

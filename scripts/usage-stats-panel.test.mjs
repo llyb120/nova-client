@@ -118,6 +118,45 @@ test("range switches keep the cards mounted until the latest selection succeeds"
     await reply(4, 404);
     await totalIs(404).waitFor();
     assert.equal(await tab("全部").getAttribute("aria-selected"), "true");
+
+    // Exercise the actual settings renderer, not just the helper. The
+    // backend fixture uses its real disjoint input buckets. Neither the
+    // total card nor the output card is an input-cache denominator.
+    const bucket = (input, cacheRead, cacheWrite, output, turns = 1) => ({
+      input, cacheRead, cacheWrite, output, total: input + cacheRead + cacheWrite + output, turns,
+      memory: 0, memoryCacheRead: 0, memoryPrefixTokens: 0, memoryPrefixCacheRead: 0,
+      costUsd: 0, unpricedTokens: 0, unknownRequests: 0,
+    });
+    const cacheCard = cards.locator(".usage-card").filter({ has: page.getByText("输入缓存命中率", { exact: true }) });
+    const sendUsage = async (index, outputA, outputB, monthly = false) => {
+      const a = bucket(300, 600, 100, outputA), b = bucket(10, 90, 0, outputB);
+      const total = bucket(310, 690, 100, outputA + outputB, 2);
+      // More than 31 days enters the actual byMonth rendering path.
+      const days = [{...a,name:"2026-10-01"},{...b,name:"2026-10-02"}];
+      if (monthly) for (let i=0; i<31; i++) {
+        const month = i<30 ? "11" : "12", day = String(i<30 ? i+1 : 1).padStart(2,"0");
+        days.push({...bucket(0,0,0,0,0),name:`2026-${month}-${day}`});
+      }
+      await page.evaluate(async ({index,data}) => {
+        requests[index].resolve(data);
+        await new Promise(requestAnimationFrame);
+      }, {index,data:{total,days,models:[{...a,name:"provider/a"},{...b,name:"provider/b"}]}});
+      await cacheCard.getByText("62.7%", {exact:true}).waitFor();
+      assert.match(await cacheCard.locator("strong").getAttribute("title"), /不含输出/);
+      const rateTitles = await page.locator(".usage-bar-hit").evaluateAll(nodes => nodes.map(n => [n.textContent.trim(),n.title]));
+      assert.ok(rateTitles.some(([rate,title]) => rate==="60.0%" && title.includes("1,000") && title.includes("不含输出")));
+      assert.ok(rateTitles.some(([rate,title]) => rate==="90.0%" && title.includes("100") && title.includes("不含输出")));
+      if (monthly) assert.ok(rateTitles.some(([rate,title]) => rate==="62.7%" && title.includes("1,100")));
+      else assert.equal(rateTitles.filter(([rate]) => rate==="60.0%").length,2,"day and model both show input rate");
+      assert.equal(await cards.getByText(String(total.total), {exact:true}).count(),1);
+    };
+    await refresh.click(); await sendUsage(5, 1, 2);
+    // Same input and cache counts with radically longer generated output.
+    await refresh.click(); await sendUsage(6, 90_001, 40_002);
+    await refresh.click(); await sendUsage(7, 900_001, 400_002, true);
+    await page.setViewportSize({width: 390, height: 844});
+    await cacheCard.getByText("62.7%", {exact:true}).waitFor();
+    assert.ok(await cacheCard.isVisible(), "input-only cache card remains visible on a narrow screen");
   } finally {
     await browser.close();
   }

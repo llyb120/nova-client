@@ -184,10 +184,17 @@ test("Composer 缓存命中率按当前会话累计，并随进行中用量更�
   try {
     const history = { input: 1100, read: 590, rate: "53.6" };
     assert.deepEqual(usage(), history, "按 token 加权，而不是对各轮命中率取平均");
+    setState(s => {
+      s.items[0].outputTokens = 20_000; s.items[0].totalTokens = 21_000;
+      s.items[1].outputTokens = 5_000; s.items[1].totalTokens = 5_100;
+    }); flush();
+    assert.deepEqual(usage(), history, "输出和总 token 变化不降低输入缓存命中率");
     setState(s => { s.running = true; s.liveUsage = null; }); flush();
     assert.deepEqual(usage(), history, "本轮未上报时保留会话已累计用量");
     setState(s => { s.liveUsage = { inputTokens: 400, cacheReadTokens: 100, cacheWriteTokens: 40 }; }); flush();
     assert.deepEqual(usage(), { input: 1500, read: 690, rate: "46.0" }, "实时用量只加一次，输入已包含缓存读写");
+    setState(s => { s.liveUsage.outputTokens = 90_000; s.liveUsage.totalTokens = 90_400; }); flush();
+    assert.deepEqual(usage(), { input: 1500, read: 690, rate: "46.0" }, "进行中只生成输出不会改变输入缓存命中率");
     setState(s => { s.liveUsage = { inputTokens: 200, cacheReadTokens: 0 }; }); flush();
     assert.deepEqual(usage(), { input: 1300, read: 590, rate: "45.4" });
     setState(s => { s.liveUsage = { inputTokens: 100 }; }); flush();
