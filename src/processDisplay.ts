@@ -5,7 +5,7 @@ type ProcessItem = ThoughtItem | ToolItem;
 
 // 后台交付的状态行。level 是契约；「等待后台任务」只覆盖改 level 之前存下的记录。
 function isBackgroundStatus(item: Item): boolean {
-  return item.type === "system" && (item.level === "background" || item.text.startsWith("等待后台任务"));
+  return item.type === "system" && (item.level === "background" || item.level === "background-progress" || item.text.startsWith("等待后台任务"));
 }
 
 /** 旧记录把后台交付存成了用户消息。返回状态行就不要再当成用户提示词；正文只给模型。 */

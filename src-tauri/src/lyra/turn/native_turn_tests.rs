@@ -1775,3 +1775,76 @@ async fn actual_native_smart_mcp_batch_reduces_model_rounds_with_identical_calls
         eprintln!("MCP_ROUNDS smart={smart} actual_controlled_provider_posts={} actual_tools_call={} elapsed_ms={}",captured.len(),calls.len(),began.elapsed().as_millis());
     }
 }
+
+
+// Native execution, not a fake job: actual shell crosses the normal 10s yield
+// and blocks on a file until the output arrives through the user's turn event.
+// The local SSE provider is deliberately quiet until the genuine exit.
+#[tokio::test]
+async fn actual_native_bash_output_wakes_ui_without_extra_provider_or_poll_rounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = crate::lyra::prompt::detect_shell();
+    let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+        "echo launch >> launched; while [ ! -f stage-ready ]; do sleep 0.02; done; printf 'native-stage-output\\n'; while [ ! -f release ]; do sleep 0.02; done; printf 'native-terminal-output\\n'"
+    } else {
+        "Add-Content -LiteralPath launched -Value launch; while (!(Test-Path stage-ready)) { Start-Sleep -Milliseconds 20 }; Write-Output native-stage-output; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }; Write-Output native-terminal-output"
+    };
+    let stage_ready = dir.path().join("stage-ready");
+    let (url, posts) = super::tests::responding_server(3, {
+        let mut round = 0;
+        move |body| {
+            round += 1;
+            match round {
+                1 => Some(vec![native_call("bash", json!({"command":command,"timeout":30}))]),
+                2 => {
+                    // A real launch receipt already reached the provider after
+                    // the 10s yield. Only then allow the process to print.
+                    let request:Value = serde_json::from_str(body).unwrap();
+                    assert!(tool_messages(&request).iter().any(|row| row["content"].to_string().contains("job_id=")));
+                    std::fs::write(&stage_ready, "").unwrap();
+                    Some(vec![final_reply("等待实际命令结果。")])
+                },
+                3 => {
+                    let request:Value = serde_json::from_str(body).unwrap();
+                    let delivered = request["messages"].as_array().unwrap().iter().filter(|message| {
+                        let text = crate::lyra::history::text_content(&message["content"]);
+                        message["role"]=="user" && text.contains("[后台命令交付]") && text.contains("exit=0") && text.contains("native-terminal-output")
+                    }).count();
+                    assert_eq!(delivered, 1);
+                    Some(vec![final_reply("真实命令已结束。")])
+                }
+                _ => None,
+            }
+        }
+    }).await;
+    let mut s = test_session(url, dir.path().to_path_buf());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.read_only = false;
+    s.ctf_enabled = false;
+    s.shell = Some(shell);
+    s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+    let release = dir.path().join("release");
+    let mut launches = 0;
+    let mut stage = 0;
+    let mut terminal_events = 0;
+    let mut sink = |event| match event {
+        TurnEvent::ToolStart { name, .. } if name == "bash" => launches += 1,
+        TurnEvent::AwaitingBackground { output, done: false, .. } if output.contains("native-stage-output") && !output.contains("native-terminal-output") => {
+            stage += 1;
+            assert_eq!(posts.lock().unwrap().len(), 2, "progress must not itself ask the model");
+            std::fs::write(&release, "").unwrap();
+        }
+        TurnEvent::AwaitingBackground { done: true, .. } => terminal_events += 1,
+        _ => {}
+    };
+    let outcome = timeout(Duration::from_secs(40), run_turn(&mut s,Some(user_message("运行一次命令并依据真实退出汇报。",&[])),&mut sink)).await.unwrap();
+    drop(sink);
+    assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
+    assert_eq!(launches,1);
+    assert_eq!(stage,1,"actual output delivered before process is released");
+    assert_eq!(terminal_events,1);
+    assert_eq!(std::fs::read_to_string(dir.path().join("launched")).unwrap().lines().count(),1);
+    assert_eq!(posts.lock().unwrap().len(),3);
+    assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
+    eprintln!("BASH_NATIVE_TURN actual launches={launches} stage_events={stage} terminal_events={terminal_events} model_posts=3 explicit_polls=0");
+}

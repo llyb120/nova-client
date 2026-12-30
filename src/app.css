@@ -6204,6 +6204,19 @@ button {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
   animation: composer-run-pulse 1.5s ease-in-out infinite;
 }
+/* Native bash progress updates the existing task row, not the transcript. */
+.background-tasks-content { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 2px; }
+.background-tasks-progress {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  min-width: 0;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font: 11px/1.4 var(--mono);
+}
 .background-tasks-command {
   flex: 1;
   min-width: 0;
