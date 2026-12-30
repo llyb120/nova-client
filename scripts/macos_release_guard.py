@@ -19,6 +19,7 @@ import tempfile
 import zipfile
 
 from package import validate_mach_o_image
+from release_notes import manifest_notes, render_body
 
 ARCHES = ("aarch64", "x86_64")
 CHANNELS = ("develop", "release")
@@ -371,9 +372,10 @@ class Github:
                  "-H", "Content-Type: application/octet-stream", "--data-binary", f"@{path}",
                  f"https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets?name={path.name}"])
 
-    def publish(self, release_id, channel, version):
+    def publish(self, release_id, channel, version, notes_body=None):
         body = {"draft": False, "prerelease": channel == "develop",
-                "body": f"macOS {channel + ' ' if channel == 'develop' else ''}v{version}"}
+                "body": notes_body if notes_body is not None else
+                f"macOS {channel + ' ' if channel == 'develop' else ''}v{version}"}
         if channel == "release":
             body["make_latest"] = "false"
         return self.api("PATCH", f"releases/{release_id}", body)
@@ -522,7 +524,17 @@ def publish(api, root, version, sha, channel):
     # Last read-only fence before the irreversible publication request;
     # the post-publish check remains an independent verification.
     verify_tag_target(api, tag, sha)
-    api.publish(release_id, channel, version)
+    # The optional history was copied from the exact primary manifest and
+    # is now already part of the checked manifest bytes. Never synthesize
+    # a platform-specific history or let malformed optional notes stop a release.
+    try:
+        notes = manifest_notes(read_json(root / "deltas" / MANIFEST), channel, version, sha)
+    except Exception:
+        notes = None
+    if notes is None:
+        api.publish(release_id, channel, version)
+    else:
+        api.publish(release_id, channel, version, notes_body=render_body(notes))
     published = api.get(release_id)
     check_release_identity(published, tag, draft=False)
     require_remote(expected, remote_descriptions(published), exact=True)

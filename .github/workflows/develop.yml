@@ -15,6 +15,7 @@ env:
 
 permissions:
   contents: write
+  pull-requests: read
 
 jobs:
   prepare:
@@ -104,6 +105,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 50
       - name: Use crates.io (skip China mirror on GitHub runners)
         shell: bash
         run: |
@@ -139,6 +141,10 @@ jobs:
             --max-prev 5 \
             --jobs 4
           test -f dist/deltas/update-manifest.json
+          python3 scripts/release_notes.py generate --manifest dist/deltas/update-manifest.json \
+            --channel "${{ env.RELEASE_CHANNEL }}" --version "${{ needs.prepare.outputs.version }}" \
+            --sha "$GITHUB_SHA" --repo "${{ github.repository }}" --body-file dist/release-notes.md \
+            || echo "::warning::中文更新日志暂不可用；继续已有更新发布。"
       - name: Push release tag
         shell: bash
         run: |
@@ -172,10 +178,7 @@ jobs:
               --data-binary "@${f}" \
               "https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
           done
-          NOTES=$(gh api -X POST "repos/${REPO}/releases/generate-notes" \
-            -f tag_name="$TAG" \
-            --jq '.body' 2>/dev/null || true)
-          env NOTES="$NOTES" python3 -c 'import json, os; print(json.dumps({"draft": False, "prerelease": True, "body": os.environ.get("NOTES", "")}))' \
+          python3 -c 'import json; from pathlib import Path; p=Path("dist/release-notes.md"); print(json.dumps({"draft": False, "prerelease": True, "body": p.read_text(encoding="utf-8") if p.exists() else "本版本暂无可核实的中文更新说明。"}))' \
             | gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" --input - --jq '.html_url'
       - name: Keep only the 10 most recent ${{ env.RELEASE_CHANNEL }} releases
         shell: bash
@@ -322,6 +325,10 @@ jobs:
             --max-prev 5 \
             --jobs 4
           test -f dist/deltas/update-manifest.json
+          python3 scripts/release_notes.py copy --manifest dist/deltas/update-manifest.json \
+            --channel "${RELEASE_CHANNEL}" --version "$VER" --sha "$GITHUB_SHA" --repo "$REPO" \
+            --platform linux --body-file dist/release-notes.md \
+            || echo "::warning::主版本中文更新日志暂不可用；继续已有 Linux 发布。"
           RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
             -f tag_name="$PLATFORM_TAG" \
             -f target_commitish="${GITHUB_SHA}" \
@@ -342,7 +349,7 @@ jobs:
               --data-binary "@${f}" \
               "https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
           done
-          env NOTES="Linux ${RELEASE_CHANNEL} v${VER}" python3 -c 'import json, os; print(json.dumps({"draft": False, "prerelease": True, "body": os.environ["NOTES"]}))' \
+          python3 -c 'import json; from pathlib import Path; p=Path("dist/release-notes.md"); print(json.dumps({"draft": False, "prerelease": True, "body": p.read_text(encoding="utf-8") if p.exists() else "本版本暂无可核实的中文更新说明。"}))' \
             | gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" --input - --jq '.html_url'
 
   build-macos:
@@ -473,5 +480,8 @@ jobs:
             --github-repo "$REPO" \
             --max-prev 5 \
             --jobs 4
+          python3 scripts/release_notes.py copy --manifest "${ADDON_DIST}/deltas/update-manifest.json" \
+            --channel develop --version "$VER" --sha "$GITHUB_SHA" --repo "$REPO" --platform macos \
+            || echo "::warning::主版本中文更新日志暂不可用；继续已有 macOS 发布。"
           python3 scripts/macos_release_guard.py publish --root "$ADDON_DIST" \
             --version "$VER" --sha "$GITHUB_SHA" --channel develop --repo "$REPO"

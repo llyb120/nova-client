@@ -12,6 +12,8 @@
 //! Release 布局：Windows 使用主 tag（`v*` / `dev-v*`）；Linux/macOS 迟到产物发布到独立 tag
 //! （`linux-v*` / `linux-dev-v*` / `macos-v*` / `macos-dev-v*`），已发布的不可变主 Release 不再追加。
 
+mod release_notes;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -55,6 +57,9 @@ pub struct UpdateInfo {
     pub full_size: Option<u64>,
     pub delta_size: Option<u64>,
     pub is_delta: bool,
+    /// 可选的中文用户更新说明；旧客户端忽略，缺失不影响更新。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<release_notes::ReleaseNotesView>,
 }
 
 /// 更新下载/校验/安装进度（`update:progress` 事件载荷，与前端 `UpdateProgress` 对齐）。
@@ -78,9 +83,15 @@ struct ManifestCacheKey {
     release_id: String,
 }
 
+#[derive(Clone)]
+struct CachedManifest {
+    manifest: nova_delta::UpdateManifest,
+    notes: Option<release_notes::History>,
+}
+
 #[derive(Clone, Default)]
 struct ManifestCache {
-    inner: Arc<Mutex<HashMap<ManifestCacheKey, Option<nova_delta::UpdateManifest>>>>,
+    inner: Arc<Mutex<HashMap<ManifestCacheKey, Option<CachedManifest>>>>,
 }
 
 impl ManifestCache {
@@ -88,11 +99,11 @@ impl ManifestCache {
         Self::default()
     }
 
-    fn get(&self, key: &ManifestCacheKey) -> Option<Option<nova_delta::UpdateManifest>> {
+    fn get(&self, key: &ManifestCacheKey) -> Option<Option<CachedManifest>> {
         self.inner.lock().ok()?.get(key).cloned()
     }
 
-    fn insert(&self, key: ManifestCacheKey, value: Option<nova_delta::UpdateManifest>) {
+    fn insert(&self, key: ManifestCacheKey, value: Option<CachedManifest>) {
         if let Ok(mut map) = self.inner.lock() {
             if map.len() >= 32 && !map.contains_key(&key) {
                 map.clear();
@@ -1864,6 +1875,16 @@ async fn fetch_update_release(
     Ok((select_release(Value::Array(candidates), channel), client))
 }
 
+fn manifest_cache_key(repo: &str, channel: &str, release: &Value, latest: &str) -> ManifestCacheKey {
+    let release_id = release["tag_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(latest)
+        .to_string();
+    ManifestCacheKey { repo: repo.to_string(), channel: channel.to_string(), release_id }
+}
+
 async fn fetch_manifest_cached(
     cache: &ManifestCache,
     repo: &str,
@@ -1871,18 +1892,8 @@ async fn fetch_manifest_cached(
     release: &Value,
     latest: &str,
     user_agent: Option<&str>,
-) -> Option<nova_delta::UpdateManifest> {
-    let release_id = release["tag_name"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(latest)
-        .to_string();
-    let key = ManifestCacheKey {
-        repo: repo.to_string(),
-        channel: channel.to_string(),
-        release_id,
-    };
+) -> Option<CachedManifest> {
+    let key = manifest_cache_key(repo, channel, release, latest);
     if let Some(cached) = cache.get(&key) {
         return cached;
     }
@@ -1955,8 +1966,13 @@ async fn fetch_manifest_cached(
         return None;
     }
 
-    cache.insert(key, Some(manifest.clone()));
-    Some(manifest)
+    // Optional notes are parsed separately, only after the original installer
+    // manifest has passed its existing validation. A bad note field can
+    // never turn a usable full/delta manifest into a failure.
+    let notes = release_notes::from_manifest(&bytes, channel, latest);
+    let cached = CachedManifest { manifest, notes };
+    cache.insert(key, Some(cached.clone()));
+    Some(cached)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1989,6 +2005,7 @@ where
             full_size: None,
             delta_size: None,
             is_delta: false,
+            release_notes: None,
         },
         full: None,
         delta: None,
@@ -2014,6 +2031,17 @@ where
 
     let has_update = compute_has_update(&latest, current);
     let staged = has_update && is_already_staged(&latest, channel);
+    // Normal REST release metadata already carries the optional history.
+    // Staged checks preserve their existing no-manifest-network behavior.
+    let mut history = if has_update {
+        release["body"].as_str().and_then(|body| release_notes::from_body(body, channel, &latest))
+    } else { None };
+    if staged {
+        if let Some(notes) = manifest_cache.get(&manifest_cache_key(repo, channel, release, &latest))
+            .flatten().and_then(|cached| cached.notes) {
+            history = Some(notes);
+        }
+    }
 
     let mut full_manifest_meta: Option<nova_delta::FullAsset> = None;
     let mut full_zip_size = full_asset.size;
@@ -2026,7 +2054,11 @@ where
                 .await;
         let platform_key = nova_delta::current_platform_key();
         let asset_prefix = update_channel();
-        if let Some(manifest) = manifest.as_ref() {
+        if let Some(cached) = manifest.as_ref() {
+            // Canonical manifest metadata is preferred; release body also
+            // handles already staged/restored updates without another request.
+            if let Some(notes) = cached.notes.as_ref() { history = Some(notes.clone()); }
+            let manifest = &cached.manifest;
             if let Some(platform) =
                 nova_delta::select_platform(manifest, platform_key, Some(asset_prefix))
             {
@@ -2076,6 +2108,7 @@ where
         None => (false, None, full_zip_size, full_asset.url.clone()),
     };
 
+    let release_notes = history.as_ref().and_then(|notes| release_notes::view(notes, current, &latest));
     UpdatePlan {
         info: UpdateInfo {
             channel: channel.to_string(),
@@ -2088,6 +2121,7 @@ where
             full_size: full_zip_size,
             delta_size,
             is_delta,
+            release_notes,
         },
         full: Some(ResolvedFullPlan {
             asset_name: full_asset.name,
@@ -3681,6 +3715,7 @@ mod tests {
             full_size: Some(60_000_000),
             delta_size: Some(123_456),
             is_delta: true,
+            release_notes: None,
         };
         let v = serde_json::to_value(&info).unwrap();
         assert_eq!(v["channel"], "release");
@@ -3769,6 +3804,49 @@ mod tests {
         );
         assert_eq!(manifest.size, Some(1024));
         assert!(resolve_release_asset(&api_release, "unlisted.patch").is_none());
+    }
+
+    #[tokio::test]
+    async fn release_notes_actual_update_plan_optional_and_offline_staged() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let fx = build_delta_fixture("1.0.0", "1.0.1");
+        let notes = serde_json::json!({"schemaVersion":1,"channel":"release","version":"1.0.1","sourceSha":"b".repeat(40),
+            "entries":[{"version":"1.0.1","sourceSha":"b".repeat(40),"fromVersion":"1.0.0","fromSha":"a".repeat(40),
+                "rangeComplete":true,"missingPrs":1,"unknownCommits":0,"omittedPrs":0,
+                "summaries":[{"pr":42,"lines":["修复更新界面"]}]}]});
+        let body = format!("## 更新日志\n<!-- nova-release-notes-v1:{} -->", STANDARD.encode(serde_json::to_vec(&notes).unwrap()));
+        for valid in [true, false] {
+            let mut manifest = serde_json::to_value(&fx.manifest).unwrap();
+            manifest["releaseNotes"] = if valid { notes.clone() } else { serde_json::json!({"wrong": true}) };
+            let mut routes = HashMap::new();
+            routes.insert(format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+                (200, serde_json::to_vec(&manifest).unwrap()));
+            let server = MockHttpServer::start(routes).await;
+            let mut release = make_api_release_json(&server.base_url, "v1.0.1", &fx.zip_name,
+                fx.zip_bytes.len() as u64, Some((&fx.patch_name, fx.patch_bytes.len() as u64)), true);
+            let mc = ManifestCache::new();
+            let ec = LocalExeHashCache::new();
+            let plan = plan_update_for_release(Some(&release), "test/release-notes", "release", "1.0.0",
+                |latest, cur| latest != cur, |_, _| false, Some(&fx.old_exe_path), None, &mc, &ec, false).await;
+            assert!(plan.info.has_update && plan.info.is_delta);
+            assert_eq!(plan.info.delta_size, Some(fx.patch_bytes.len() as u64));
+            assert_eq!(plan.info.release_notes.is_some(), valid);
+            if valid {
+                let view = plan.info.release_notes.unwrap();
+                assert!(view.covers_installed_version);
+                assert_eq!(view.entries[0].summaries, ["修复更新界面"]);
+                assert_eq!(view.entries[0].missing_prs, 1);
+            }
+            assert_eq!(server.recorded_requests().len(), 1);
+            // An already-staged client gets the same notes from existing release
+            // metadata, without downloads or a warm manifest cache.
+            release["body"] = serde_json::json!(body);
+            let staged = plan_update_for_release(Some(&release), "test/release-notes", "release", "1.0.0",
+                |latest, cur| latest != cur, |_, _| true, None, None, &ManifestCache::new(), &ec, false).await;
+            assert!(staged.info.staged);
+            assert_eq!(staged.info.release_notes.unwrap().entries[0].summaries, ["修复更新界面"]);
+            assert_eq!(server.recorded_requests().len(), 1);
+        }
     }
 
     #[tokio::test]
