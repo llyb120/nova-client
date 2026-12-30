@@ -1246,6 +1246,10 @@ pub fn read_ranges(
     decode(&path, bytes, line_numbers, None, None, Some(ranges))
 }
 
+pub(crate) fn decode_captured_text(name:&str,bytes:Vec<u8>,offset:Option<usize>,limit:Option<usize>,ranges:Option<&[(usize,usize)]>)->Result<Vec<Value>,String>{
+    decode(Path::new(name),bytes,true,offset,limit,ranges)
+}
+
 fn decode(
     path: &Path,
     bytes: Vec<u8>,

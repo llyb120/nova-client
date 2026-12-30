@@ -6,7 +6,8 @@ use sha2::{Digest,Sha256};
 pub(super) fn block_code(host_reason: &str) -> &'static str {
     // Called only on the host's admission refusal, never classify stdout as a gate error.
     if host_reason.starts_with("尚无当前已完成的真实规划") { "needs_plan" }
-    else if host_reason.starts_with("当前用户明确只读") { "read_only" }
+    else if host_reason.starts_with("已配置规划器；先补一次") { "deferred_advisor_once" }
+    else if host_reason.starts_with("当前用户明确只读") || host_reason.starts_with("用户当前明确要求不要修改") { "read_only" }
     else if host_reason.starts_with("实际执行工作区与明确选择的根不一致")
         || host_reason.starts_with("当前工作区根身份不可核实") { "workspace_unverified" }
     else if host_reason.starts_with("用户补充了新要求") { "superseded" }
@@ -16,7 +17,7 @@ pub(super) fn block_code(host_reason: &str) -> &'static str {
 }
 fn block_label(code: Option<&str>) -> Option<&'static str> {
     Some(match code? {
-        "needs_plan"=>"须先取得规划；此操作未执行", "read_only"=>"用户要求只读；此操作未执行",
+        "needs_plan"=>"须先取得规划；此操作未执行", "deferred_advisor_once"=>"先补一次规划咨询；此操作未执行", "read_only"=>"用户要求只读；此操作未执行",
         "workspace_unverified"=>"不能核实已授权工作区；此操作未执行", "fixed_root"=>"不能切换本事项的工作区",
         "superseded"=>"用户补充了新要求；旧操作未执行", "detached"=>"验证未结束；不能脱离运行",
         "not_admitted"=>"宿主未准许此操作", _=>return None,
