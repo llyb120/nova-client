@@ -3,9 +3,15 @@
 // Never launches AGY, touches credentials, or makes a commercial model request.
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createConnection } from 'node:net';
+import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+let delayedMaterial,partialTail;
 import { basename, dirname, join } from 'node:path';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, closeSync } from 'node:fs';
 const args=process.argv.slice(2);
+const stagedFixture=args.includes('--context-staged')||basename(process.argv[1]||'').includes('agy-context-stage-fixture');
 let accountModel;
 if(args.includes('agents')||args.includes('login')||args.includes('acp')){
   const home=process.env.HOME;
@@ -41,6 +47,8 @@ const lines=createInterface({input:process.stdin,crlfDelay:Infinity});
 const session='fixture-session';
 let server, chosen='model-a', promptCount=0, requestId=100;
 let replies=new Map();
+let stagedRecords=new Map(),stagedAcks=[],stagedTotal=0;
+const sha=b=>createHash('sha256').update(b).digest('hex');
 const send=(value)=>process.stdout.write(JSON.stringify(value)+'\n');
 const respond=(id,result)=>send({jsonrpc:'2.0',id,result});
 const notify=(sessionUpdate,text)=>send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate,content:{type:'text',text}}}});
@@ -109,6 +117,146 @@ async function projectPrompt(id,readonly){
 async function prompt(id,params) {
   assert.equal(params.sessionId,session);
   promptCount++;
+  if(stagedFixture){
+    const blocks=params.prompt;
+    const wireText=blocks.filter(p=>p.type==='text').map(p=>p.text).join('');
+    assert.ok(Buffer.byteLength(wireText)<=191968);
+    if(blocks[0].text.startsWith('Nova is loading exact recorded conversation material')){
+      const ack=blocks[0].text.match(/NOVA_MATERIAL_ACK [a-f0-9]+ (\d+)\/(\d+) [a-f0-9]{64}/);
+      assert.ok(ack);
+      const index=Number(ack[1]),total=Number(ack[2]);
+      assert.equal(index,stagedAcks.length+1);stagedTotal=total;
+      let expectedImages=0,actualImages=0;
+      for(const p of blocks.slice(1,-1)){
+        if(p.type==='image'){
+          assert.equal(p.data,'AQID');actualImages++;continue;
+        }
+        const prefix=p.text.match(/^<NOVA_RECORD_FRAGMENT index=(\d+) role=(\w+) offset=(\d+) bytes=(\d+) whole_bytes=(\d+) sha256=([a-f0-9]{64}) final_images=(\d+)>\n/);
+        assert.ok(prefix,p.text.slice(0,100));
+        const body=Buffer.from(p.text.slice(prefix[0].length, -'\n</NOVA_RECORD_FRAGMENT>\n'.length));
+        assert.equal(body.length,Number(prefix[4]));
+        let record=stagedRecords.get(prefix[1])||{parts:[],size:0,sha:prefix[6],whole:Number(prefix[5])};
+        assert.equal(Number(prefix[3]),record.size);
+        assert.equal(prefix[6],record.sha);
+        record.parts.push(body);record.size+=body.length;
+        stagedRecords.set(prefix[1],record);
+        expectedImages+=Number(prefix[7]);
+      }
+      assert.equal(expectedImages,actualImages);
+      if(index===2){
+        if(process.argv.includes('--stage-permission')){
+          const result=await permissionCall({name:'mcp_'+server.name+'_read',title:'Read test'});
+          assert.equal(result.outcome,'cancelled');
+        }
+        if(process.argv.includes('--stage-tool-event'))send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',name:'manage_task',status:'in_progress'}}});
+        if(process.argv.includes('--stage-bridge-attempt')){
+          const blocked=await mcp(880,'tools/call',{name:'read',arguments:{path:'a.txt'}});
+          assert.equal(blocked.isError,true);
+        }
+        if(process.argv.includes('--stage-switch'))send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate:'config_option_update',configOptions:[{category:'model',currentValue:'model-other'}]}}});
+        if(process.argv.includes('--stage-foreign'))send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'foreign-session',update:{sessionUpdate:'usage_update',used:1,size:1048576}}});
+        if(process.argv.includes('--stage-cancel')){respond(id,{stopReason:'cancelled'});return;}
+      }
+      if(index===total && process.argv.includes('--stage-delayed-http')){
+        const url=new URL(server.url), socket=createConnection({host:url.hostname,port:Number(url.port)});
+        await once(socket,'connect');
+        const body=JSON.stringify({jsonrpc:'2.0',id:991,method:'tools/call',params:{name:'read',arguments:{path:'a.txt'}}});
+        let response='';socket.setEncoding('utf8');socket.on('data',part=>response+=part);
+        const done=new Promise((resolve,reject)=>{socket.once('end',()=>resolve(response));socket.once('error',reject);});
+        socket.write('POST '+url.pathname+' HTTP/1.1\r\nHost: '+url.host+'\r\nContent-Type: application/json\r\nContent-Length: '+Buffer.byteLength(body)+'\r\nConnection: close\r\n\r\n'+body.slice(0,1));
+        delayedMaterial={socket,remaining:body.slice(1),done};
+        await sleep(250);
+      }
+      const reply=index===2&&process.argv.includes('--stage-bad-ack')?'Unexpected material reply':ack[0];
+      notify('agent_message_chunk',reply);
+      if(index===2&&process.argv.includes('--stage-no-usage')){respond(id,{stopReason:'end_turn'});return;}
+      send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate:'usage_update',used:18000*index,size:1048576}}});
+      if(index===total&&process.argv.includes('--stage-reverse-eof')){
+        // After the actual material ACK, the agent's reverse permission
+        // request cannot receive a denial: its stdin pipe is already closed.
+        lines.close();process.stdin.pause();process.stdin.on('error',()=>{});
+        closeSync(0);
+        const result={jsonrpc:'2.0',id,result:{stopReason:'end_turn',usage:{inputTokens:18000*index,outputTokens:8}}};
+        const reverse={jsonrpc:'2.0',id:779,method:'session/request_permission',params:{sessionId:session,toolCall:{name:'mcp_'+server.name+'_read',title:'Read test'},options:choices}};
+        process.stdout.write(JSON.stringify(result)+'\n'+JSON.stringify(reverse)+'\n');
+        setTimeout(()=>{},1000);
+      }else if(index===total&&(process.argv.includes('--stage-response-tail-tool')||process.argv.includes('--stage-response-partial-tool'))){
+        const result={jsonrpc:'2.0',id,result:{stopReason:'end_turn',usage:{inputTokens:18000*index,outputTokens:8}}};
+        const tail=JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',toolCallId:'late-material',name:'manage_task',status:'pending'}}})+'\n';
+        if(process.argv.includes('--stage-response-partial-tool')){
+          partialTail=tail.slice(1);
+          process.stdout.write(JSON.stringify(result)+'\n'+tail.slice(0,1));
+        }else{
+          // One write: both the terminal response and old-prompt tool
+          // notification have entered stdio before the peer waits for BEGIN.
+          process.stdout.write(JSON.stringify(result)+'\n'+tail);
+        }
+      }else{
+        respond(id,{stopReason:'end_turn',usage:{inputTokens:18000*index,outputTokens:8}});
+      }
+      stagedAcks.push(ack[0]);return;
+    }
+    assert.ok(blocks[0].text.startsWith('Nova BEGIN transfer'));
+    assert.equal(stagedAcks.length,stagedTotal);
+    if(process.argv.includes('--stage-final-rpc-error')){
+      send({jsonrpc:'2.0',id,error:{code:-32603,message:'fixture genuine final execution overflow',data:{reason:'CONTEXT_LENGTH_EXCEEDED'}}});
+      return;
+    }
+    for(const record of stagedRecords.values()){
+      const whole=Buffer.concat(record.parts);
+      assert.equal(whole.length,record.whole);
+      assert.equal(sha(whole),record.sha);
+      const restored=JSON.parse(whole.toString('utf8'));
+      assert.equal(restored.role,'user');
+      assert.equal(restored.content[0].text,'NOVA_STAGE_RECORD_START'+'中'.repeat(95000)+'A'.repeat(150000)+'NOVA_STAGE_RECORD_END');
+    }
+    if(process.argv.includes('--stage-delayed-http')){
+      assert.ok(delayedMaterial,'earlier material HTTP request entered before BEGIN');
+      delayedMaterial.socket.write(delayedMaterial.remaining);
+      const late=await delayedMaterial.done;
+      assert.match(late,/HTTP\/1\.1 200/);assert.match(late,/Material loading only; no Nova tools may execute/);assert.match(late,/"isError":true/);
+      notify('agent_message_chunk','BEGIN_OBSERVED_AFTER_MATERIAL_INGRESS_THEN_REJECTED_CALL');
+      respond(id,{stopReason:'end_turn',usage:{inputTokens:54000,outputTokens:8}});return;
+    }
+    if(process.argv.includes('--stage-response-tail-tool')||process.argv.includes('--stage-response-partial-tool')){
+      if(partialTail)process.stdout.write(partialTail);
+      notify('agent_message_chunk','BEGIN_OBSERVED_AFTER_MATERIAL_STDOUT_TOOL');
+      respond(id,{stopReason:'end_turn',usage:{inputTokens:54000,outputTokens:8}});return;
+    }
+    const allow=await permissionCall({name:'mcp_'+server.name+'_read',title:'Read test'});
+    assert.equal(allow.outcome,'selected');
+    const actual=await mcp(881,'tools/call',{name:'read',arguments:{path:'a.txt'}});
+    assert.equal(actual.isError,false);
+    assert.ok(actual.content.some(p=>p.text?.includes('1729')));
+    notify('agent_message_chunk','staged-native-receipt:1729');
+    respond(id,{stopReason:'end_turn',usage:{inputTokens:54000,outputTokens:8}});return;
+  }
+  if(process.argv.includes('--context-compat')){
+    const records=params.prompt.filter(p=>p.type==='text').slice(1).map(p=>JSON.parse(p.text));
+    const joined=records.map(r=>JSON.stringify(r)).join('');
+    if(joined.includes('NOVA_CONTEXT_PROOF_BEGIN')){
+      assert.equal(records.length,1);
+      assert.equal(records[0].content[0].text,'NOVA_CONTEXT_PROOF_BEGIN'+'中'.repeat(60_000)+'NOVA_CONTEXT_PROOF_END');
+      assert.ok(params.prompt.some(p=>p.type==='image'&&p.mimeType==='image/png'&&p.data==='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZfwAAAABJRU5ErkJggg=='));
+      send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate:'usage_update',used:60000,size:1048576}}});
+      notify('agent_message_chunk','context-proof-done');
+    }else if(joined.includes('NOVA_CONTEXT_PROOF_WARM')){
+      assert.equal(records.length,1);
+      assert.ok(!joined.includes('NOVA_CONTEXT_PROOF_BEGIN'));
+      notify('agent_message_chunk','context-proof-warm-ok');
+    }else if(joined.includes('NOVA_CONTEXT_RECOVERED')){
+      assert.ok(joined.includes('NOVA_ORIGINAL_REQUIREMENT')&&joined.includes('ORIGINAL_TAIL')&&joined.includes('actual recent receipt'));
+      assert.ok(params.prompt.some(p=>p.type==='image'&&p.data==='AQID'));
+      notify('agent_message_chunk','context-proof-recovered');
+    }else if(joined.includes('NOVA_CONTEXT_RPC_ERROR')){
+      send({jsonrpc:'2.0',id,error:{code:-32603,message:'fixture upstream failure',data:{reason:'CONTEXT_LENGTH_EXCEEDED',confidential:'do not leak'}}});
+      return;
+    }else if(joined.includes('NOVA_CONTEXT_WARNING_TEXT')){
+      notify('agent_message_chunk','\n⚠ agent executor error: generating and executing: Error 400, Message: context length exceeded Status: INVALID_ARGUMENT, Details: [map[reason:CONTEXT_LENGTH_EXCEEDED]]\n');
+    }else throw Error('unknown context fixture prompt');
+    respond(id,{stopReason:'end_turn',usage:{inputTokens:60000,outputTokens:4}});
+    return;
+  }
   const project=params.prompt.find(p=>p.text?.includes('nova-project-wrapper-fixture'));
   if(project) return projectPrompt(id,project.text.includes('readonly-project-wrapper-fixture'));
   if(process.argv.includes('--noauth')) throw Error('fixture should not prompt without authentication');
@@ -174,13 +322,17 @@ lines.on('line',(line)=>{
     assert.equal(msg.params.protocolVersion,1);
     assert.equal(msg.params.clientCapabilities.terminal,false);
     assert.equal(msg.params.clientCapabilities.fs.readTextFile,false);
-    respond(msg.id,{protocolVersion:1,agentCapabilities:{},agentInfo:{name:'mock-acp',version:'fixture'}});
+    const agentInfo=(process.argv.includes('--context-compat')||stagedFixture)?{name:'Antigravity ACP Server',version:'1.6.5'}:{name:'mock-acp',version:'fixture'};
+    respond(msg.id,{protocolVersion:1,agentCapabilities:{},agentInfo});
   }else if(msg.method==='session/new'){
     if(process.argv.includes('--noauth')){
       send({jsonrpc:'2.0',id:msg.id,error:{code:-32000,message:'Authentication required (fixture secret: must never escape)'}});
       return;
     }
     assert.ok(msg.params._meta.antigravity.systemPrompt.append.includes('Nova owns the actual tools'));
+    if(process.argv.includes('--context-compat')&&msg.params._meta.antigravity.systemPrompt.append.includes('NOVA_SYSTEM_PROOF_BEGIN')){
+      assert.ok(msg.params._meta.antigravity.systemPrompt.append.includes('NOVA_SYSTEM_PROOF_BEGIN'+'S'.repeat(220000)+'NOVA_SYSTEM_PROOF_END'));
+    }
     assert.ok(msg.params.mcpServers.length===1||accountModel&&msg.params.mcpServers.length===0);
     server=msg.params.mcpServers[0];
     assert.deepEqual(msg.params._meta.antigravity.eagerMcpServers,server?[server.name]:[]);

@@ -763,7 +763,9 @@ async fn run_inner(
             requests += 1;
             stream_chat(
                 http, target, &model.api_key, effort, system, &messages, &[],
-                Some(&scope.0), Some(&scope.0), cancelled, &mut |event| {
+                Some(&scope.0), Some(crate::lyra::provider::StreamChatOptions {
+                    cache_key: Some(&scope.0), ..Default::default()
+                }), cancelled, &mut |event| {
                     if let StreamEvent::ThinkingDelta(text) = event {
                         thinking_chars += text.chars().count();
                     }

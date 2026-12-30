@@ -982,6 +982,12 @@ pub fn resolve_model(
     }
     if agy {
         extra_options = agy_provider_options(provider)?.as_object().cloned().unwrap_or_default();
+        // Preserve a configured model context ceiling when the actual CLI
+        // subsequently reports its model window. This internal key is not a
+        // connection option, never sent to another provider.
+        if let Some(limit)=super::presets::output_tokens(&model["limit"]["context"]) {
+            extra_options.insert("novaAgyContextBudget".into(),json!(limit));
+        }
     }
     // clear_thinking 清除先前轮次，不免除当前工具调用链的 reasoning_content 回传要求。
     let requires_reasoning_content = requires_reasoning_content || clear_thinking == Some(false);
@@ -1454,6 +1460,21 @@ mod agy_provider_config_tests {
         assert!(agy_provider_options(&json!({"preset":"agy-acp","api":"openai-responses"})).is_err());
         assert!(agy_provider_options(&json!({"api":"agy-acp","options":{"agyAccount":42}})).is_err());
         assert!(agy_provider_options(&json!({"api":"agy-acp","options":{"agyAccount":"../other"}})).is_err());
+    }
+
+    #[test]
+    fn agy_context_explicit_config_ceiling_is_kept_for_actual_cli_window() {
+        let cfg=json!({"model":"native/m","provider":{"native":{"api":"agy-acp","models":{
+            "m":{"name":"Actual model","limit":{"context":64000}},
+            "n":{"name":"Unknown context"}
+        }}}});
+        let m=resolve_model(&cfg,None,&HashMap::new()).unwrap();
+        assert_eq!(m.model.context_window,64000);
+        assert_eq!(m.model.extra_options["novaAgyContextBudget"],64000);
+        let n=resolve_model(&cfg,Some("native/n"),&HashMap::new()).unwrap();
+        assert_eq!(n.model.context_window,200_000);
+        assert!(n.model.extra_options.get("novaAgyContextBudget").is_none(),"runtime CLI metadata can replace a guessed fallback, not an explicit user limit");
+        assert!(agy_provider_options(&cfg["provider"]["native"]).unwrap().get("novaAgyContextBudget").is_none());
     }
 
     #[test]

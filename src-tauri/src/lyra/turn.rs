@@ -1720,6 +1720,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         }
         let mut retries = 0;
         let mut context_recoveries = 0;
+        // One staged fallback per native turn, only after ordinary safe
+        // overflow recovery cannot release more history.
+        let mut stage_next=false;
+        let mut staging_attempted=false;
         let mut output_recovery = s.context.take_output_exhausted(&exhaustion_key(&s.model))
             .then(|| if s.bot_work { s.model.clone() } else { output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()) });
         let mut tool_rounds: usize = 0;
@@ -1973,6 +1977,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let mut speculative = SpeculativePool::default();
             let mut protocol_gate=crate::lyra::protocol_text::Gate::new(
                 !brain && output_recovery.is_none() && printed_work.allows_provider_envelope(s));
+            let mut actual_context_window = None;
+            let stage_request=std::mem::take(&mut stage_next);
             let (result, recovery_timed_out) = {
                 let http = s.http();
                 let model = output_recovery.as_ref().unwrap_or(&s.model);
@@ -1988,7 +1994,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     wire_messages,
                     &s.tools,
                     Some(&s.session_id),
-                    s.cache_key.as_deref(),
+                    Some(crate::lyra::provider::StreamChatOptions {
+                        cache_key: s.cache_key.as_deref(),
+                        allow_material_staging: stage_request,
+                    }),
                     &s.cancelled,
                     &mut |event| match event {
                         StreamEvent::TextDelta(delta) => {
@@ -1997,6 +2006,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                             if !visible.is_empty(){on_event(TurnEvent::TextDelta(visible));}
                         }
                         StreamEvent::ThinkingDelta(delta) => on_event(TurnEvent::ThinkingDelta(delta)),
+                        StreamEvent::ContextWindow(size) => actual_context_window=Some(size),
+                        StreamEvent::MaterialProgress { loaded,total } => {
+                            if loaded<total { on_event(TurnEvent::Waiting(Some("正在分段载入超长材料（尚未执行）"))); }
+                            else { on_event(TurnEvent::Waiting(None)); }
+                        },
                         StreamEvent::ToolCallStart => {
                             actionable_flag.store(true, Ordering::SeqCst);
                         }
@@ -2013,6 +2027,13 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     (request.await, false)
                 }
             };
+            if stage_request{on_event(TurnEvent::Waiting(None));}
+            if s.model.model.api == "agy-acp" && output_recovery.as_ref().is_none_or(|r| r.model.provider==s.model.model.provider && r.model.id==s.model.model.id) {
+                if let Some(size)=actual_context_window{
+                    let configured=s.model.model.extra_options.get("novaAgyContextBudget").and_then(Value::as_u64);
+                    s.context.set_window(configured.map_or(size,|cap|cap.min(size)));
+                }
+            }
             let final_only=protocol_gate.final_only();
             let held=protocol_gate.take();
             let released=protocol_gate.take_released_thought();
@@ -2083,6 +2104,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         continue;
                     }
                     if output_recovery.is_none() && is_context_window_error(&error) {
+                        let can_stage=!staging_attempted && s.model.model.api=="agy-acp"
+                            && error==crate::lyra::agy_acp_provider::PROMPT_CLI_INPUT_LIMIT_ERROR;
                         if context_recoveries < MAX_CONTEXT_RECOVERIES {
                             context_recoveries += 1;
                             match compact(s, Trigger::Overflow, on_event).await {
@@ -2097,6 +2120,13 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         } else {
                             error.push_str(&format!("；已达到 {MAX_CONTEXT_RECOVERIES} 次上下文恢复上限"));
                         }
+                        if can_stage{
+                            staging_attempted=true;
+                            stage_next=true;
+                            on_event(TurnEvent::Retry{attempt:context_recoveries,error:"AGY 单次用户输入超过 CLI 实测范围，已无更多安全历史可释放；将分段载入原材料后再执行。".into(),context_recovery:true});
+                            on_event(TurnEvent::Waiting(Some("正在分段载入超长材料（尚未执行）")));
+                            continue;
+                        }
                     } else if output_recovery.is_none() && retries < MAX_RETRIES
                         && (is_retryable_provider_error(&error) || is_retryable_stream_error(&error))
                     {
@@ -2105,7 +2135,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         tokio::time::sleep(backoff(retries)).await;
                         continue;
                     }
-                    if error != REPETITIVE_OUTPUT_ERROR && crate::lyra::scene::fallback(s) {
+                    if !error.starts_with(crate::lyra::agy_acp_provider::MATERIAL_STAGE_FAILED_PREFIX) &&
+                        error != REPETITIVE_OUTPUT_ERROR && crate::lyra::scene::fallback(s) {
                         retries = 0;
                         context_recoveries = 0;
                         output_recovery = None;
@@ -4421,7 +4452,12 @@ async fn compact(s: &mut Session, trigger: Trigger, on_event: Sink<'_>) -> Optio
             reason => Err(result.error_message.unwrap_or_else(|| format!("摘要未完成（stop_reason={reason}）"))),
         }
     };
-    match s.context.compact(s.history.items(), active, trigger, summarize).await {
+    let result = if s.model.model.api == "agy-acp" && trigger == Trigger::Overflow {
+        s.context.compact_preserving_user(s.history.items(), active, trigger, summarize).await
+    } else {
+        s.context.compact(s.history.items(), active, trigger, summarize).await
+    };
+    match result {
         Ok(receipt) => {
             if receipt.status != "noop" {
                 on_event(TurnEvent::Compacted(receipt.clone()));

@@ -122,6 +122,41 @@ mod tests {
         assert!(now.elapsed()>=MIN_FOREGROUND);
     }
 
+    #[tokio::test]
+    async fn peer_only_scope_preserves_contract_and_isolated_held_call() {
+        use super::super::bash_dependency;
+        use std::{collections::VecDeque, sync::Arc};
+        let calls = vec![
+            ("a".into(), "read".into(), json!({"path":"a.txt"})),
+            ("b".into(), "bash".into(), json!({"command":"echo b"})),
+        ];
+        let tools = crate::lyra::tools::tool_set(false,false,false);
+        let plan = bash_dependency::Plan::new(&calls,&[Ok(vec![]),Ok(vec![])],&tools);
+        let mut held_calls = calls;
+        held_calls.push(("c".into(),"read".into(),json!({"path":"c.txt","_after":[2]})));
+        let held = bash_dependency::Plan::new(&held_calls,&[Ok(vec![]),Ok(vec![]),Ok(vec![1])],&tools);
+        let steer = Arc::new(Mutex::new(VecDeque::from([json!({"content":"new user steer"})])));
+        plan.enable_peer_yield(1);
+        plan.observe_peer(1);
+        let started = Instant::now()-MIN_FOREGROUND;
+        plan.scope(1,&steer,None,async {
+            assert!(!bash_dependency::await_exit()&&!bash_dependency::yield_for_steer());
+            assert!(bash_dependency::stale_after_permission().is_none());
+            assert!(!bash_dependency::terminal_contract());
+            assert!(bash_dependency::completed_poll("unrelated",123).is_none());
+            tokio::time::timeout(Duration::from_secs(2),bash_dependency::wait_for_peer_yield(started)).await.unwrap();
+            held.scope(1,&steer,None,async {
+                assert!(bash_dependency::await_exit()&&bash_dependency::yield_for_steer());
+                assert!(!bash_dependency::terminal_contract());
+                assert!(tokio::time::timeout(Duration::from_millis(40),bash_dependency::wait_for_peer_yield(started)).await.is_err(),
+                    "a held completion dependency must not inherit another scoped peer's early handoff");
+            }).await;
+            assert!(!bash_dependency::await_exit()&&!bash_dependency::terminal_contract());
+        }).await;
+        assert!(!bash_dependency::await_exit()&&!bash_dependency::terminal_contract());
+        assert!(tokio::time::timeout(Duration::from_millis(30),bash_dependency::wait_for_peer_yield(started)).await.is_err());
+    }
+
     #[test]
     fn dynamic_shell_binding_is_not_an_adaptive_resource_identity() {
         assert_eq!(literal_bash_command(&json!({"command":"echo ordinary"})),Some("echo ordinary"));
