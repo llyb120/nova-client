@@ -3,6 +3,7 @@ use super::config::ResolvedModel;
 use crate::threads::{file_uri_to_local_path, PromptImage};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use sha2::{Digest,Sha256};
 use std::{fs, io::Read, path::Path};
 
 const FILE_BYTES: usize = 20 * 1024 * 1024;
@@ -17,6 +18,8 @@ fn media(name: &str) -> Option<(&'static str, &'static str)> {
         "pptx" => ("file", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
         "txt" | "log" => ("file", "text/plain"), "md" => ("file", "text/markdown"),
         "csv" => ("file", "text/csv"), "json" => ("file", "application/json"),
+        "html" | "htm" => ("file", "text/html"),
+        "temp" if name.to_ascii_lowercase().ends_with(".html.temp") || name.to_ascii_lowercase().ends_with(".htm.temp") => ("file", "text/html"),
         "mp3" => ("audio", "audio/mpeg"), "wav" => ("audio", "audio/wav"),
         "flac" => ("audio", "audio/flac"), "ogg" => ("audio", "audio/ogg"), "m4a" => ("audio", "audio/mp4"),
         "mp4" => ("video", "video/mp4"), "mov" => ("video", "video/quicktime"), "webm" => ("video", "video/webm"),
@@ -49,11 +52,55 @@ pub(super) fn capture(item: &PromptImage) -> Option<Value> {
     { use std::os::unix::fs::PermissionsExt; builder.permissions(fs::Permissions::from_mode(0o700)); }
     let dir = builder.tempdir().ok()?;
     let path = dir.path().join(format!("input.{ext}"));
+    let digest=format!("{:x}",Sha256::digest(&bytes));
     fs::write(&path, bytes).ok()?;
     let key = dir.keep();
     let fallback = source.filter(|_| item.data.is_none()).unwrap_or_else(|| path.to_string_lossy().into_owned());
     Some(json!({"type":"attached_file", "text":format!("Attached file: {name} (local path; contents not sent): {fallback}"),
-        "novaAttachment":{"key":key.file_name()?.to_str()?, "name":name}}))
+        "novaAttachment":{"key":key.file_name()?.to_str()?, "name":name, "readPath":fallback,"sha256":digest}}))
+}
+
+/// Match only the displayed path of a trusted, source-bound attachment.
+pub(super) fn capture_read_path(block: &Value) -> Option<&str> {
+    let reference=block.get("novaAttachment")?;
+    if let Some(path)=reference["readPath"].as_str(){return Some(path);}
+    let name=reference["name"].as_str()?;
+    let prefix=format!("Attached file: {name} (local path; contents not sent): ");
+    block["text"].as_str()?.strip_prefix(&prefix)
+}
+pub(super) fn same_attachment_path(a:&str,b:&str)->bool{
+    if a==b{return true;}
+    // Windows drive paths may use either separator as displayed by the frontend.
+    let drive=|s:&str|s.as_bytes().get(1)==Some(&b':')&&s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    drive(a)&&drive(b)&&a.replace('\\',"/").eq_ignore_ascii_case(&b.replace('\\',"/"))
+}
+/// Never reopen the selected external source or a caller-supplied path.
+/// A conflicting duplicate path is not an authority to choose unknown bytes.
+pub(super) fn captured_text(blocks:&[&Value],path:&str)->Option<Result<(String,Vec<u8>),String>>{
+    let mut found:Option<&Value>=None;
+    for block in blocks{
+        if !capture_read_path(block).is_some_and(|p|same_attachment_path(p,path)){continue;}
+        if let Some(previous)=found{
+            if previous["novaAttachment"]!=block["novaAttachment"]{return Some(Err("同一路径关联多份附件快照，请明确选择当前资料".into()));}
+        }
+        found=Some(block);
+    }
+    let reference=found?.get("novaAttachment")?;
+    let result=(||{
+        // Legacy media remains available through the old provider path, but
+        // a new "original snapshot" read needs an exact host-selected path and
+        // capture-time fingerprint. A prose path is not such a receipt.
+        if !reference["readPath"].as_str().is_some_and(|p|same_attachment_path(p,path))
+            ||!reference["sha256"].as_str().is_some_and(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit())){
+            return Err("此旧附件缺少原件快照指纹或路径凭据，请重新附上完整当前资料".into());
+        }
+        let name=reference["name"].as_str().ok_or("无法核实原附件名称")?;
+        let (_,mime)=media(name).ok_or("附件类型未获支持")?;
+        if !mime.starts_with("text/")&&mime!="application/json"{return Err("此附件不是可通过 read 读取的文本；请使用附件本身或相应工具".into());}
+        let bytes=payload(reference,FILE_BYTES).ok_or("已授权附件快照缺失或超出读取上限，请重新附上该文件")?;
+        Ok((name.to_owned(),bytes))
+    })();
+    Some(result)
 }
 
 // Never open a history-supplied pathname; derive it from the opaque snapshot key and a known extension.
@@ -64,10 +111,22 @@ fn payload(reference: &Value, budget: usize) -> Option<Vec<u8>> {
     let name = reference["name"].as_str()?;
     media(name)?;
     let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
-    let dir = std::env::temp_dir().join(key);
-    let path = dir.join(format!("input.{ext}"));
-    if !fs::symlink_metadata(dir).ok()?.is_dir() || !fs::symlink_metadata(&path).ok()?.is_file() { return None; }
-    bounded_read(&path, FILE_BYTES.min(budget))
+    // Never follow replacement symlinks/reparse points between inspecting
+    // the snapshot and opening it. The original source is not read here.
+    use cap_fs_ext::{DirExt,FollowSymlinks,OpenOptionsFollowExt,MetadataExt};
+    #[cfg(unix)] use cap_fs_ext::OpenOptionsSyncExt as _;
+    let base=cap_std::fs::Dir::open_ambient_dir(std::env::temp_dir(),cap_std::ambient_authority()).ok()?;
+    let dir=base.open_dir_nofollow(key).ok()?;
+    let mut opts=cap_std::fs::OpenOptions::new();opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)] opts.nonblock(true);
+    let file=dir.open_with(format!("input.{ext}"),&opts).ok()?;
+    let meta=file.metadata().ok()?;
+    let max=FILE_BYTES.min(budget);
+    if !meta.is_file()||meta.nlink()!=1||meta.dev()!=dir.dir_metadata().ok()?.dev()||meta.len()>max as u64{return None;}
+    let mut bytes=Vec::new();file.take(max as u64+1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty()||bytes.len()>max{return None;}
+    if let Some(digest)=reference["sha256"].as_str(){if digest!=format!("{:x}",Sha256::digest(&bytes)){return None;}}
+    Some(bytes)
 }
 
 /// Recover only captured user blocks from the bound same-session task.
@@ -128,6 +187,32 @@ pub(super) fn text_or_native(block: &Value, model: &ResolvedModel, remaining: &m
 mod tests {
     use super::*;
     use crate::lyra::config::resolve_model;
+
+    #[test]
+    fn exact_snapshot_text_requires_capture_time_digest_and_path_but_legacy_media_still_works(){
+        let item=PromptImage{name:"example.html.temp".into(),mime_type:"text/html".into(),data:Some("YWJj".into()),uri:None,size:None};
+        let part=capture(&item).unwrap();
+        let path=part["novaAttachment"]["readPath"].as_str().unwrap();
+        let key=part["novaAttachment"]["key"].as_str().unwrap();
+        let snap=std::env::temp_dir().join(key);
+        assert_eq!(captured_text(&[&part],path).unwrap().unwrap().1,b"abc");
+        let mut no_hash=part.clone();
+        no_hash["novaAttachment"].as_object_mut().unwrap().remove("sha256");
+        assert!(captured_text(&[&no_hash],path).unwrap().is_err());
+        let mut no_path=part.clone();
+        no_path["novaAttachment"].as_object_mut().unwrap().remove("readPath");
+        assert!(captured_text(&[&no_path],path).unwrap().is_err());
+        let mut legacy=no_hash;
+        legacy["novaAttachment"].as_object_mut().unwrap().remove("readPath");
+        assert!(captured_text(&[&legacy],path).unwrap().is_err());
+        // Existing media compatibility is deliberate; only the new verified
+        // text-read surface refuses to call this old reference an exact original.
+        assert_eq!(advisor_prompt_image(&legacy,&mut 3).unwrap().data.as_deref(),Some("YWJj"));
+        fs::write(snap.join("input.temp"),b"changed").unwrap();
+        assert!(captured_text(&[&part],path).unwrap().is_err());
+        assert!(captured_text(&[&legacy],path).unwrap().is_err());
+        fs::remove_dir_all(snap).unwrap();
+    }
 
     #[test]
     fn media_snapshots_follow_current_protocol_and_capabilities() {

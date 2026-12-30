@@ -23,6 +23,7 @@ pub(super) fn starter(
     let spec_parent_cancel = s.cancelled.clone();
     let spec_ctf = s.ctf_enabled;
     let spec_root=advisor_gate::selected_root(s);
+    let attachment_paths=advisor_gate::attachment_read_paths(s);
     let protected_workspace=!matches!(&spec_root,Ok(None));
     let spec_owner = spec_archive
         .as_ref()
@@ -90,6 +91,10 @@ pub(super) fn starter(
                 return;
             }
         }
+        // A selected attachment is immutable user material rather than an
+        // ambient file path. Use the final exact-source dispatcher, not prefetch.
+        if name=="read"&&arguments["path"].as_str().is_some_and(|path|
+            attachment_paths.iter().any(|p|crate::lyra::attachments::same_attachment_path(p,path))){return;}
         // A protected workspace may prefetch exact native reads through
         // the same held root. Other potentially ambient observations defer
         // to the actual admitted dispatcher; ordinary sessions are unchanged.
@@ -166,6 +171,7 @@ pub(super) fn starter(
                 handle,
                 cancel: call_cancel,
                 scoped_identity,
+                cwd: spec_cwd.clone(),
             },
         );
     }

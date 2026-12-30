@@ -4187,8 +4187,23 @@ async fn execute_inner(
                     return ToolOutcome::error(format!("创建目录失败：{e}"));
                 }
             }
+            let changed=match tokio::fs::symlink_metadata(&target).await{
+                Ok(meta) if meta.is_file()&&meta.len()!=content.len() as u64=>Some(true),
+                Ok(meta) if meta.is_file()&&meta.len()<=8*1024*1024=>{
+                    use tokio::io::AsyncReadExt as _;
+                    match tokio::fs::File::open(&target).await{
+                        Ok(file)=>{let mut bytes=Vec::new();file.take(content.len() as u64+1).read_to_end(&mut bytes).await.ok().map(|_|bytes!=content.as_bytes())},
+                        Err(_)=>None,
+                    }
+                },
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Some(true),
+                _=>None,
+            };
             match tokio::fs::write(&target, content).await {
-                Ok(()) => ToolOutcome::text(format!("已写入 {}（{} 字节）", path, content.len())),
+                Ok(()) => {
+                    let mut out=ToolOutcome::text(format!("已写入 {}（{} 字节）", path, content.len()));
+                    out.details=Some(json!({"hostChanged":changed}));out
+                },
                 Err(e) => ToolOutcome::error(format!("写入 {path} 失败：{e}")),
             }
         }

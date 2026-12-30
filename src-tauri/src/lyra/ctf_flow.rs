@@ -1037,7 +1037,10 @@ fn record_transaction_remainder(
     restored: bool,
 ) {
     if restored { return; }
-    let Some(root)=root else{return;};
+    let Some(root)=root else{
+        let uncertain=backups.iter().take(attempted).map(|(path,_,_)|path.clone()).collect::<Vec<_>>();
+        crate::lyra::turn::advisor_gate::unsettled_transaction(s,&[],&uncertain);return;
+    };
     let mut changed=Vec::new();
     let mut uncertain=Vec::new();
     for (rel,_,original) in backups.iter().take(attempted){
@@ -1157,7 +1160,7 @@ async fn run_transact_edit(
         for (rel,path,bytes) in backups.iter().take(touched){
             if let Some(root)=scoped_root.as_ref(){
                 if native_edit::write_verified(root,rel,bytes,false).is_err(){restored=false;}
-            }else{let _=std::fs::write(path,bytes);}
+            }else if std::fs::write(path,bytes).is_err(){restored=false;}
         }
         restored
     };
@@ -1190,7 +1193,8 @@ async fn run_transact_edit(
         let edits = item["edits"].clone();
         let cwd = s.cwd.clone();
         let scoped=scoped_root.clone();
-        let attempted=!scoped.as_ref().is_some_and(|root|!crate::lyra::turn::advisor_gate::transaction_still_current(s,root));
+        let attempted=crate::lyra::turn::advisor_gate::native_transaction_still_authorized(s)
+            &&!scoped.as_ref().is_some_and(|root|!crate::lyra::turn::advisor_gate::transaction_still_current(s,root));
         let res=if !attempted{
             Err("当前真实授权已变化；未执行其余事务修改".into())
         }else{
