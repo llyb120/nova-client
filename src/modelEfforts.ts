@@ -112,12 +112,21 @@ export function watchAltWheel(
 /** agy 的显示名与 ID 同时标明档位才折叠；例如 Orchestrator (Neon) 不是强度。 */
 export function acpVariants(choices: readonly { value: string; name: string }[]) {
   const variants = new Map<string, [string, string]>();
+  const names = new Map(choices.map(c => [c.value, c.name]));
+  const stems = new Map<string, string>();
+  const ambiguous = new Set<string>();
   for (const { value, name } of choices) {
     const effort = /\s+\((\w+)\)$/.exec(name)?.[1].toLowerCase();
     if (!effort || !EFFORT_RANK.includes(effort) || !value.endsWith(`-${effort}`)) continue;
     const base = value.slice(0, -(effort.length + 1));
-    if (base) variants.set(value, [base, effort]);
+    if (!base) continue;
+    const stem = name.replace(/\s+\(\w+\)$/, "");
+    const expected = stems.get(base) ?? names.get(base);
+    if (expected !== undefined && expected !== stem) ambiguous.add(base);
+    stems.set(base, stem);
+    variants.set(value, [base, effort]);
   }
+  for (const [value, [base]] of variants) if (ambiguous.has(base)) variants.delete(value);
   return variants;
 }
 
@@ -130,10 +139,13 @@ export function foldEfforts(
   favoriteId: (value: string) => string,
   defaultEfforts: ReadonlyMap<string, string> = new Map(),
   nativeVariants: ReadonlyMap<string, [string, string]> = new Map(),
+  nativeIds: ReadonlySet<string> = new Set(),
 ): SelectOption[] {
-  const parts = (raw: string) => nativeVariants.get(raw) ?? splitEffort(raw, lyra);
+  const parts = (raw: string) => nativeVariants.get(raw) ?? (nativeIds.has(raw) ? null : splitEffort(raw, lyra));
   const out: SelectOption[] = [];
   const bareSeen = new Set<string>();
+  const actual = new Map<string, SelectOption>();
+  if (nativeVariants.size) for (const o of flat) actual.set(o.title!, o);
   const parents = new Map<string, SelectOption>();
   const effortSets = new Map<string, Set<string>>();
   for (const option of flat) {
@@ -149,12 +161,13 @@ export function foldEfforts(
     }
     const [base, effort] = split;
     const cut = option.label.lastIndexOf(" · ");
+    const baseLabel = option.effortBaseLabel ?? (cut > 0 ? option.label.slice(0, cut) : option.label);
     let parent = parents.get(base);
     if (!parent) {
       parent = {
         ...option,
         value: encode(base),
-        label: cut > 0 ? option.label.slice(0, cut) : option.label,
+        label: baseLabel,
         title: base,
         favoriteId: favoriteId(base),
         efforts: [],
@@ -171,16 +184,18 @@ export function foldEfforts(
     const effortKey = effort.toLowerCase();
     if (seenEfforts.has(effortKey)) continue;
     seenEfforts.add(effortKey);
-    if (effort === "default") parent.value = option.value;
+    if (effort === "default" && !nativeIds.has(base)) parent.value = option.value;
     // 行在第二屏展开显示，label 必须自带强度后缀才能区分同一模型的各档
-    parent.efforts!.push({ ...option, label: cut > 0 ? option.label : `${option.label} · ${effort}` });
+    parent.efforts!.push({ ...option, label: option.label !== baseLabel ? option.label : `${option.label} · ${effort}` });
   }
   for (const [base, parent] of parents) {
     const rankOf = (o: SelectOption) => effortRank(parts(o.title!)?.[1] ?? "");
     parent.efforts!.sort((a, b) => rankOf(a) - rankOf(b));
     const effort = defaultEfforts.get(base);
     const selected = parent.efforts!.find((o) => parts(o.title!)?.[1] === effort);
-    if (nativeVariants.has(parent.efforts![0].title!) && !flat.some(o => o.title === base)) {
+    const nativeFamily = nativeVariants.has(parent.efforts![0].title!);
+    if (nativeFamily && nativeIds.has(base)) parent.nativeBase = actual.get(base);
+    if (nativeFamily && !actual.has(base)) {
       // agy 常常只返回具体档位：基础名只用于分组，不能作为可提交的 ID。
       const pick = selected ?? parent.efforts![0];
       parent.value = pick.value;

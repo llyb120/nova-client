@@ -43,6 +43,31 @@ test("agy folds variant-only catalogs without inventing selectable IDs", () => {
   assert.equal(stepEffort('gemini-4-neon-high', options, 1), 'gemini-4-neon-xhigh');
 });
 
+test("native folding respects exact provider IDs, consistent catalog names and opaque paths", () => {
+  const choices = [
+    {value:"a/same-high", name:"Sky (High)"}, {value:"a/same-low", name:"Land (Low)"},
+    {value:"a/other", name:"Original"}, {value:"a/other-high", name:"Different (High)"},
+    {value:"b/same-high", name:"Sky (High)"}, {value:"a/team/variant/high", name:"Opaque ID"},
+  ];
+  const variants = acpVariants(choices);
+  assert.deepEqual([...variants], [["b/same-high", ["b/same","high"]]]);
+  const options = foldEfforts(choices.map(c=>({title:c.value,value:c.value,label:c.name})),
+    true,v=>v,v=>v,new Map(),variants,new Set(choices.map(c=>c.value)));
+  assert.deepEqual(options.map(o=>o.value), choices.map(c=>c.value));
+  assert.equal(options.at(-1).efforts, undefined);
+});
+
+test("a declared display base survives separators in providers, models and custom effort labels", () => {
+  const base = "Route / EU · Team / Writer / Alpha · Classic";
+  const flat = [
+    {value:"p/m/variant/special", title:"p/m/variant/special", label:base+" · Pro · Fast", effortBaseLabel:base},
+    {value:"p/m/variant/low", title:"p/m/variant/low", label:base, effortBaseLabel:base},
+  ];
+  const [model] = foldEfforts(flat,true,v=>v,v=>v);
+  assert.equal(model.label,base);
+  assert.deepEqual(model.efforts.map(v=>v.label),[base+" · low",base+" · Pro · Fast"]);
+});
+
 const effort = (name) => ({ value: `p/m/variant/${name}`, label: `M · ${name}`, title: `p/m/variant/${name}` });
 const model = (selectedLabel) => ({
   value: "p/m",

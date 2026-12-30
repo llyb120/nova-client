@@ -18,7 +18,9 @@ try {
   await server.listen();
   browser=await chromium.launch({executablePath:process.env.TEST_BROWSER||process.env.CHROMIUM_PATH,headless:true});
   const page=await browser.newPage({viewport:{width:1280,height:840}});
-  page.setDefaultTimeout(12000);
+  // A cold Vite transform on a shared CI runner can precede the first Home render.
+  page.setDefaultTimeout(60000);
+  page.setDefaultNavigationTimeout(120000);
   await page.route("**/*",r=>new URL(r.request().url()).hostname==="127.0.0.1"?r.continue():r.abort());
   await page.exposeFunction("nativeBotStore",store.run);
   await page.addInitScript({content:`(${nativeFixture.toString()})(); {

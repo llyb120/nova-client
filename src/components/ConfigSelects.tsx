@@ -8,7 +8,7 @@ import {
   resolveAvailableModel,
   state,
 } from "../store";
-import { isSupportedAgentKind, type AgentKind, type ModelOptions, type TerminalMenuItem } from "../types";
+import { isSupportedAgentKind, type AgentKind, type ModelChoice, type ModelOptions, type TerminalMenuItem } from "../types";
 import { agentLabel, terminalCliLabel } from "../utils";
 import { acpVariants, foldEfforts as foldModelEfforts, splitEffort, stepEffort } from "../modelEfforts";
 import { recentModelRank, rememberModelPick } from "../modelRecency";
@@ -17,20 +17,26 @@ import { SearchSelect, type SelectOption } from "./SearchSelect";
 /** 模型/模式选项来源：漫游时返回对端（host）的列表；返回 undefined 表示用本机全局列表。 */
 export type ModelOptionsSource = (agentKind: AgentKind) => ModelOptions | null | undefined;
 
-/** `供应商 / 模型全名 · 强度` 拆成 [供应商, 模型全名]（供应商名本身可能带 " / "，从右往左找）；
- *  没有 " / " 时供应商为空。 */
-function splitVendor(name: string): [string, string] {
-  const cut = name.lastIndexOf(" · ");
-  const base = cut > 0 ? name.slice(0, cut) : name;
-  const i = base.lastIndexOf(" / ");
-  return i > 0 ? [base.slice(0, i), base.slice(i + 3)] : ["", base];
+/** Names are display text, not IDs. New hosts supply both parts, so even model/provider
+ *  names containing " / " or " · " stay intact. For older peers, only a variant wire
+ *  value can introduce an effort suffix, and only after the provider boundary. */
+function pickerParts(choice: ModelChoice, lyra: boolean) {
+  const { name, value, _meta } = choice;
+  const provider = _meta?.["nova.ai/pickerProvider"];
+  const model = _meta?.["nova.ai/pickerModel"];
+  if (typeof provider === "string" && typeof model === "string") {
+    const base = `${provider} / ${model}`;
+    return { vendor: provider, model, tail: name.startsWith(base + " · ") ? name.slice(base.length) : "",
+      native: _meta?.["nova.ai/nativeAcp"] === true && name === base };
+  }
+  const boundary = lyra ? name.lastIndexOf(" / ") : -1;
+  const vendor = boundary >= 0 ? name.slice(0, boundary) : "";
+  const short = boundary >= 0 ? name.slice(boundary + 3) : name;
+  const cut = splitEffort(value, lyra) ? short.lastIndexOf(" · ") : -1;
+  return { vendor, model: cut > 0 ? short.slice(0, cut) : short, tail: cut > 0 ? short.slice(cut) : "", native: false };
 }
 
-/** 模型短名：取模型部分并去掉思考强度后缀；作为选择器左栏的分组。不同供应商的同一模型写法不一
- *  （Kimi-K3.1-Pro / Kimi K3.1 Pro），把连字符当空格合并成同一组。 */
-function modelNameOf(name: string): string {
-  return splitVendor(name)[1].replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
-}
+const modelGroup = (name: string) => name.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
 
 /** 不改变型号身份的修饰词：等级（Pro/Max/Plus）与包装形式（1M 上下文 / Thinking / Preview / latest）。
  *  带不带都算同一个模型的不同版本。Flash / Fast / Mini / Lite / Code 这类是另一条产品线，不在此列。 */
@@ -76,10 +82,12 @@ export function latestModels(options: SelectOption[], keep?: string): SelectOpti
   return parsed
     .filter(
       ({ o, core, version }) =>
+        o.nativeCatalog ||
         !version ||
         pinned(o) ||
         !parsed.some(
           (other) =>
+            !other.o.nativeCatalog &&
             other.core === core &&
             other.version !== null &&
             higher(other.version, version),
@@ -152,7 +160,7 @@ export function modelOptionsOf(
       });
     }
   }
-  const uniqueChoices = [...byValue.values()];
+  const uniqueChoices = [...byValue.values()].map(c => ({ ...c, ...pickerParts(c, agentKind === "lyra") }));
   const choices = (() => {
     if (agentKind !== "lyra") return uniqueChoices;
     const stripSnap = (id: string): string | null => {
@@ -190,6 +198,8 @@ export function modelOptionsOf(
     };
     const baseMap = new Map<string, BaseInfo>();
     for (const c of uniqueChoices) {
+      // The native catalog uses exact, case-sensitive IDs; HTTP alias heuristics do not apply.
+      if (c.native) continue;
       const base = baseOf(c.value);
       const slash = base.indexOf("/");
       if (slash <= 0) continue;
@@ -198,14 +208,14 @@ export function modelOptionsOf(
       if (modelId === "codebuddy" || modelId === "workbuddy") continue;
       let info = baseMap.get(base);
       if (!info) {
-        const rawModelName = splitVendor(c.name)[1].trim();
+        const rawModelName = c.model.trim();
         const hasHumanName = Boolean(rawModelName) && rawModelName.toLowerCase() !== modelId.toLowerCase();
         info = {
           base,
           provider,
           modelId,
           canon: canonKey(modelId),
-          normName: modelNameOf(c.name).toLowerCase(),
+          normName: modelGroup(c.model).toLowerCase(),
           hasHumanName,
           dated: stripSnap(modelId) !== null,
           count: 0,
@@ -250,26 +260,25 @@ export function modelOptionsOf(
         droppedBases.add(info.base);
       }
     }
-    const keptChoices = droppedBases.size ? uniqueChoices.filter((c) => !droppedBases.has(baseOf(c.value))) : uniqueChoices;
+    const keptChoices = droppedBases.size ? uniqueChoices.filter((c) => c.native || !droppedBases.has(baseOf(c.value))) : uniqueChoices;
     const baseNameMap = new Map<string, string>();
     for (const c of keptChoices) {
       const base = baseOf(c.value);
-      if (!baseNameMap.has(base)) baseNameMap.set(base, splitVendor(c.name)[1].trim());
+      if (!c.native && !baseNameMap.has(base)) baseNameMap.set(base, c.model.trim());
     }
     return keptChoices.map((c) => {
       const base = baseOf(c.value);
-      if (!base.endsWith("-paid")) return c;
+      if (c.native || !base.endsWith("-paid")) return c;
       const siblingBase = base.slice(0, -5);
       const siblingName = baseNameMap.get(siblingBase);
-      const [vendor, mName] = splitVendor(c.name);
-      if (!siblingName || siblingName.toLowerCase() !== mName.trim().toLowerCase() || /paid/i.test(mName)) return c;
-      const cut = c.name.lastIndexOf(" · ");
-      const effortTail = cut > 0 ? c.name.slice(cut) : "";
-      const prefix = vendor ? `${vendor} / ` : "";
-      return { ...c, name: `${prefix}${mName.trim()} (Paid)${effortTail}` };
+      if (!siblingName || siblingName.toLowerCase() !== c.model.trim().toLowerCase() || /paid/i.test(c.model)) return c;
+      const model = c.model.trim() + " (Paid)";
+      return { ...c, model, name: `${c.vendor ? c.vendor + " / " : ""}${model}${c.tail}` };
     });
   })();
-  const nativeVariants = agentKind === "lyra" ? undefined : acpVariants(choices);
+  const nativeChoices = choices.filter(c => c.native || agentKind !== "lyra");
+  const nativeVariants = acpVariants(nativeChoices.map(c => ({ value: c.value, name: c.model })));
+  const nativeIds = new Set(choices.filter(c => c.native).map(c => c.value));
   // 有 DeepSeek V4.1 Flash 时，旧的 V4 Flash / V4 Pro 都已被取代，不再列出。
   const retiredDeepSeek = choices.some((m) => /deepseek.*v4\.1[-_\s]*flash/i.test(`${m.name} ${m.value}`));
   const flat = choices
@@ -278,7 +287,7 @@ export function modelOptionsOf(
     .filter((m) => !/默认模型）|gpt-?5[.-]5|gpt-?(?:live|image)|grok[\s_-]*imagine/i.test(m.name) || m.value === keep)
     .filter((m) => !retiredDeepSeek || m.value === keep || !/deepseek.*v4(?!\.\d)[-_\s]*(?:flash|pro)/i.test(`${m.name} ${m.value}`))
     .map((m): SelectOption => {
-    const variant = nativeVariants?.get(m.value);
+    const variant = nativeVariants.get(m.value);
     const label = variant ? m.name.replace(/\s+\((\w+)\)$/, " · $1") : m.name;
     const effort = m._meta?.["nova.ai/defaultReasoningEffort"] ?? acpEffort;
     if (typeof effort === "string" && effort) {
@@ -291,9 +300,12 @@ export function modelOptionsOf(
     return {
       value: encode(m.value),
       label,
+      effortBaseLabel: variant ? m.name.replace(/\s+\(\w+\)$/, "")
+        : m.tail ? m.name.slice(0, -m.tail.length) : m.name,
+      nativeCatalog: m.native,
       title: m.value,
-      group: modelNameOf(label),
-      vendor: agentKind === "lyra" ? splitVendor(m.name)[0] : agentLabel(agentKind),
+      group: modelGroup(variant ? m.model.replace(/\s+\(\w+\)$/, "") : m.model),
+      vendor: agentKind === "lyra" ? m.vendor : agentLabel(agentKind),
       detail: credits,
       detailTitle: credits && m.description ? `积分倍率：${m.description.trim()}` : undefined,
       vision: typeof metaVision === "boolean" ? metaVision : false,
@@ -302,7 +314,7 @@ export function modelOptionsOf(
   });
   if (!foldEfforts) return sortModelOptions(latestModels(flat, keep));
   return sortModelOptions(latestModels(
-    foldModelEfforts(flat, agentKind === "lyra", encode, (v) => `${agentKind}:${encodeURIComponent(v)}`, defaultEfforts, nativeVariants),
+    foldModelEfforts(flat, agentKind === "lyra", encode, (v) => `${agentKind}:${encodeURIComponent(v)}`, defaultEfforts, nativeVariants, nativeIds),
     keep,
   ));
 }
