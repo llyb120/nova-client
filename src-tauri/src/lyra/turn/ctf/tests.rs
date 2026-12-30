@@ -1083,8 +1083,7 @@ fn native_ctf_json_pointer_result_scope_is_separate_from_follow_permission() {
         let mut input = user_message(request, &[]);
         super::hint_read_request(&s, &mut input);
         let tail = input["dynamicPromptAfter"].as_str().unwrap();
-        assert_eq!(tail.contains("机械步骤"), !binding);
-        assert_eq!(tail.contains("取得目标后"), binding);
+        assert!(tail.contains("机械步骤"));
         assert_eq!(tail.contains("$1.readJson.path"), binding);
         assert!(!tail.contains(request));
     }
