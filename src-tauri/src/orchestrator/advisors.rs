@@ -121,7 +121,7 @@ impl SessionDelegateConfig {
     pub(super) fn advisor_rule(&self) -> String {
         let has = |role| self.targets.iter().any(|t| t.advisor_role == Some(role));
         let plan = if has(AdvisorRole::Planner) {
-            "先用 worker=\"planner\" 将需求、约束和必要上下文交给规划器，取得最简单完整的实现方案与验收标准后再实现。需要调整方案时以“修订当前方案”开始说明真实变化；已有当前有效方案无需重复规划。"
+            "先用 worker=\"planner\" 将需求、约束和必要上下文交给规划器，取得最简单完整的实现方案与验收标准后再实现。需要调整时向它追问。已有当前有效方案无需重复规划。"
         } else {
             "由你自行规划。"
         };
@@ -132,7 +132,7 @@ impl SessionDelegateConfig {
         } else {
             "由你自行验证。"
         };
-        format!("真实代码实施及可能修改工作区的命令受宿主规划/验证门禁；普通只读查询无需调用规划器或验证器。只读任务不能被模型自行升级为实施。{plan}本轮用户附带的图片由 Nova 随委派转交，同一会话可沿用已收到的图片。你是主模型，必须亲自实现、运行测试和修复，禁止把实现委派出去。{verify}根据实际证据汇报结果，说明未验证项。")
+        format!("已明确配置的规划器和验证器只用于对应的真实编码工作，普通只读查询无需额外调用。{plan}本轮用户附带的图片由 Nova 随委派转交，同一会话可沿用已收到的图片。你是主模型，必须亲自实现、运行测试和修复，禁止把实现委派出去。{verify}根据实际证据汇报结果，说明未验证项。")
     }
 }
 

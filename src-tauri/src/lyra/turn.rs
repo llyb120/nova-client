@@ -8,6 +8,7 @@ mod early;
 mod printed_work;
 pub(super) mod advisor_gate;
 mod advisor_evidence;
+pub(crate) mod advisor_context;
 pub(super) mod bash_dependency;
 #[cfg(test)]
 mod native_turn_tests;
@@ -1635,7 +1636,9 @@ impl Session {
             return;
         }
         self.history.close_pending_calls(CANCELLED_TEXT);
-        self.history.record(user_message(TURN_ABORTED_NOTE, &[]));
+        let mut note=user_message(TURN_ABORTED_NOTE,&[]);
+        advisor_context::stamp(&mut note,TURN_ABORTED_NOTE,"host",false);
+        self.history.record(note);
     }
 }
 
@@ -2261,6 +2264,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         Err(error)=>return TurnOutcome{error:Some(error),..Default::default()},
                     }
                 }
+                if !was_active&&normal_stop&&!stream_failed{advisor_gate::close_without_additional_advisors(s);}
                 if !stream_failed && text_chars > 0 {
                     if let Some(g) = guide.take() { g.commit(s).await; }
                 }
@@ -2597,7 +2601,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 crate::lyra::provider::reset_response_state(&s.session_id);
                 return TurnOutcome { cancelled: false, error: Some(reason), pending_confirmation: None };
             }
-            if advisor_gate::active(s)&&!s.cancelled.load(Ordering::SeqCst)&&s.steer.lock().unwrap().is_empty(){
+            if (advisor_gate::active(s)||advisor_gate::protected(s))&&!s.cancelled.load(Ordering::SeqCst)&&s.steer.lock().unwrap().is_empty(){
                 if let Some(error)=advisor_gate::configuration_error(s){return TurnOutcome{error:Some(error),..Default::default()};}
             }
             if needs_plan && !s.cancelled.load(Ordering::SeqCst)&&s.steer.lock().unwrap().is_empty(){

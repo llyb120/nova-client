@@ -70,6 +70,26 @@ fn payload(reference: &Value, budget: usize) -> Option<Vec<u8>> {
     bounded_read(&path, FILE_BYTES.min(budget))
 }
 
+/// Recover only captured user blocks from the bound same-session task.
+pub(super) fn advisor_prompt_image(block:&Value,remaining:&mut usize)->Option<PromptImage>{
+    if block["type"]=="image"{
+        let mime=block["mimeType"].as_str()?.to_owned();
+        if !mime.starts_with("image/"){return None;}
+        let data=block["data"].as_str()?;
+        if data.len()>remaining.div_ceil(3)*4{return None;}
+        let bytes=STANDARD.decode(data).ok()?;
+        if bytes.is_empty()||bytes.len()>*remaining{return None;}
+        *remaining-=bytes.len();
+        return Some(PromptImage{name:"reference-image".into(),mime_type:mime,uri:None,data:Some(data.to_owned()),size:Some(bytes.len() as u64)});
+    }
+    let reference=block.get("novaAttachment")?;
+    let name=reference["name"].as_str()?;
+    let (_,mime)=media(name)?;
+    let bytes=payload(reference,*remaining)?;
+    *remaining-=bytes.len();
+    Some(PromptImage{name:name.to_owned(),mime_type:mime.into(),uri:None,data:Some(STANDARD.encode(&bytes)),size:Some(bytes.len() as u64)})
+}
+
 pub(super) fn text_or_native(block: &Value, model: &ResolvedModel, remaining: &mut usize, protocol: &str) -> Value {
     let mut native = || -> Option<Value> {
         let reference = block.get("novaAttachment")?;

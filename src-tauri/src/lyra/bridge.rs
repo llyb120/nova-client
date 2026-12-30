@@ -916,7 +916,9 @@ async fn handle_prompt(
     // 进程被杀时没有机会在收尾写中断标记：历史停在未完成的工具调用上就是被中断的轮次。
     // 补上同一条（只进模型历史），否则用户的「继续」看起来就是一句没有前文的新问题。
     if !crate::lyra::history::pending_calls(history.items()).is_empty() {
-        history.record(user_message(crate::lyra::turn::TURN_ABORTED_NOTE, &[]));
+        let mut note=user_message(crate::lyra::turn::TURN_ABORTED_NOTE,&[]);
+        crate::lyra::turn::advisor_context::stamp(&mut note,crate::lyra::turn::TURN_ABORTED_NOTE,"host",false);
+        history.record(note);
     }
     // Only a delegated Bot turn needs the host approval card. Preserve the
     // existing policy of ordinary manual sessions and scheduled automation.
@@ -1035,12 +1037,17 @@ async fn handle_prompt(
                         };
                         // 裸 user 消息落在工具循环中间会被读成新指令，原任务就此丢掉：和后台命令/分身交付一样
                         // 标明这是轮中补充（合成注入自带「[...]」框架，不再包一层）。
+                        let raw=value["advisorHumanText"].as_str().unwrap_or(&text).to_owned();
+                        let missing=value["advisorAttachmentCount"].as_u64().is_some_and(|count|count>images.len() as u64);
                         let text = if text.trim_start().starts_with('[') {
                             text
                         } else {
                             format!("[轮中引导]\n主任务尚未结束。以下是用户在任务进行中补充的要求（不是新的用户指令）：接着把原任务做完，除非这条补充明确改变了目标。\n{text}")
                         };
-                        steer.lock().unwrap().push_back(user_message(&text, &images));
+                        let mut message=user_message(&text,&images);
+                        crate::lyra::turn::advisor_context::stamp(&mut message,&raw,
+                            if value["advisorHostEvent"]==true{"host"}else{"steer"},missing);
+                        steer.lock().unwrap().push_back(message);
                         command_revision.fetch_add(1, Ordering::SeqCst);
                         command_busy.store(false, Ordering::SeqCst);
                     }
@@ -1052,7 +1059,13 @@ async fn handle_prompt(
 
     // ---- 事件 → 协议 items（与分身 Stage 共用）----
     let total_usage = Arc::new(Mutex::new(json!({})));
-    let mut input = Some(user_message(&text, &images));
+    let mut message=user_message(&text,&images);
+    let raw=request["advisorHumanText"].as_str().unwrap_or(&text);
+    let missing=request["advisorAttachmentCount"].as_u64().is_some_and(|count|count>images.len() as u64);
+    crate::lyra::turn::advisor_context::stamp(&mut message,raw,
+        if request["advisorHostEvent"]==true{"host"}else{"user"},missing);
+    if request["advisorRelatedContext"]==true {message["hostAdvisorInput"]["relatedContext"]=json!(true);}
+    let mut input=Some(message);
     let outcome = crate::usage::REQUEST_SETTLED.scope(request_usage_sink(emit, &total_usage), async {
         let mut on_event = turn_event_sink_with_permissions(
             emit,

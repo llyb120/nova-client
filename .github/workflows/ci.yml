@@ -169,6 +169,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::turn::advisor_gate
+          cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::turn::advisor_context
           cargo test --manifest-path src-tauri/Cargo.toml --lib orchestrator::delegate::bound_advisor_tests
           cargo test --manifest-path src-tauri/Cargo.toml --lib native_ctf_json_pointer
 
