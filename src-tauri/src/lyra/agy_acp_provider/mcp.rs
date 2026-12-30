@@ -33,7 +33,14 @@ impl Catalog {
         let dispatch=json!({"name":DISPATCH,"description":"Invoke one exact tool from the current Nova tool catalog. Use list_nova_tools for its schema if needed. The Nova caller approves and executes it.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"]}});
         let mut wire=vec![lookup,dispatch];
         let mut used=serde_json::to_vec(&wire).map_or(0,|v|v.len());
-        for tool in tools {
+        // Keep the common project operations directly discoverable before
+        // optional browser/desktop/agent schemas consume the bounded budget.
+        // This is presentation/order only; the caller's catalog still grants
+        // precisely the original tool set, including read-only exclusions.
+        let project=["polaris","read","edit","write","bash","bash_poll","change_working_directory"];
+        let mut ordered:Vec<_>=tools.iter().collect();
+        ordered.sort_by_key(|tool|project.iter().position(|name|*name==tool.name).unwrap_or(project.len()));
+        for tool in ordered {
             let value=json!({"name":tool.name,"description":tool.description,"inputSchema":tool.parameters});
             entries.insert(tool.name.to_owned(),value.clone());
             let valid=!tool.name.is_empty() && tool.name.len()<=64 && tool.name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
@@ -48,6 +55,16 @@ impl Catalog {
     }
     pub(super) fn wire_names(&self) -> impl Iterator<Item=&str> {
         self.tools.iter().filter_map(|v|v["name"].as_str())
+    }
+    fn route_prompt(&self,server:&str)->String {
+        // AGY custom agents suppress the default tool/system sections. The
+        // official MCP wrapper is the only native tool we enable. Give the
+        // model enough bootstrap information without native file/schema reads.
+        let names=self.entries.keys().collect::<Vec<_>>();
+        let direct=self.wire_names().collect::<Vec<_>>();
+        format!("\nNova MCP transport for this exact session:\nUse the enabled AGY built-in call_mcp_tool with ServerName={server}, ToolName and Arguments (an object). Never call a bare Nova tool name as an AGY native tool.\nTo list enabled Nova names, use ToolName={LOOKUP}, Arguments={{}}. For a schema, use ToolName={LOOKUP}, Arguments={{\"name\":\"<exact Nova name>\"}}. To invoke ANY enabled Nova tool, use ToolName={DISPATCH}, Arguments={{\"name\":\"<exact Nova name>\",\"arguments\":{{...}}}}. This works even for tools outside the direct schema budget. Do not read MCP schema files with native AGY file tools.\nEnabled Nova names (exact, no prefixes): {}\nAdvertised direct MCP wire names (use as ToolName in the wrapper): {}\nOnly this server and these names are authorized. Nova remains responsible for permission and workspace checks; absence from the direct list does not disable an enabled Nova tool.\n",
+            serde_json::to_string(&names).unwrap_or_else(|_|"[]".into()),
+            serde_json::to_string(&direct).unwrap_or_else(|_|"[]".into()))
     }
     fn allows_wire(&self,name:&str)->bool { matches!(name,LOOKUP|DISPATCH) || self.direct.contains_key(name) }
     pub(super) fn permission_allowed(&self, server:&str, tool:&Value) -> bool {
@@ -83,7 +100,7 @@ impl Catalog {
     }
     fn lookup(&self,args:&Value)->Value {
         match args["name"].as_str() {
-            Some(n)=>match self.entries.get(n) {Some(v)=>result_text(v.to_string(),false),None=>result_text("Tool is not enabled in this Nova turn.",true)},
+            Some(n)=>match self.entries.get(n) {Some(v)=>result_text(v.to_string(),false),None=>result_text("This exact Nova tool name is not enabled. Use list_nova_tools without a name to see the current allowed catalog; do not use native AGY tools or another server.",true)},
             None=>result_text(self.entries.keys().map(String::as_str).collect::<Vec<_>>().join("\n"),false)
         }
     }
@@ -93,7 +110,7 @@ impl Catalog {
             let a=args.get("arguments").cloned().unwrap_or_else(||json!({}));
             (n,a)
         } else {
-            (self.direct.get(name).cloned().ok_or("Tool not enabled")?,args)
+            (self.direct.get(name).cloned().ok_or("MCP wire name not advertised. Use list_nova_tools then call_nova_tool with the exact enabled Nova name.")?,args)
         };
         if !self.entries.contains_key(&canonical) || !arguments.is_object() {
             return Err("Tool or arguments not allowed in current Nova catalog".into());
@@ -102,24 +119,27 @@ impl Catalog {
     }
 }
 fn protocol_tool_identity(value:&str)->bool {
-    value=="call_mcp_tool" || matches!(value,"command"|"read_file"|"write_file"|"execute_url")
+    value=="call_mcp_tool" || matches!(value,"command"|"run_command"|"read_file"|"write_file"|"edit_file"|"execute_url")
         || value.starts_with("mcp_")&&value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))
 }
 /// Neither spelling can mask another explicitly supplied value. In particular
 /// JSON null, numbers, objects and empty/whitespace-only IDs are not absent.
-fn agreed_string<'a>(value:&'a Value, first:&str, second:&str)->Option<&'a str>{
-    match (value.get(first),value.get(second)) {
-        (Some(a),Some(b))=>{
-            let a=a.as_str().filter(|s|!s.trim().is_empty())?;
-            let b=b.as_str().filter(|s|!s.trim().is_empty())?;
-            (a==b).then_some(a)
+fn agreed_string<'a>(value:&'a Value, aliases:&[&str])->Option<&'a str>{
+    let mut agreed=None;
+    for alias in aliases {
+        if let Some(field)=value.get(alias) {
+            let text=field.as_str().filter(|s|!s.trim().is_empty())?;
+            if agreed.is_some_and(|previous|previous!=text){return None;}
+            agreed=Some(text);
         }
-        (Some(a),None)|(None,Some(a))=>a.as_str().filter(|s|!s.trim().is_empty()),
-        (None,None)=>None,
     }
+    agreed
 }
 fn mcp_target(raw:&Value)->Option<(&str,&str)>{
-    Some((agreed_string(raw,"ServerName","serverName")?,agreed_string(raw,"ToolName","toolName")?))
+    // Current AGY uses ServerName/ToolName; prior ACP notifications use
+    // server/tool. Every explicitly provided spelling must still agree.
+    Some((agreed_string(raw,&["ServerName","serverName","server"])?,
+        agreed_string(raw,&["ToolName","toolName","tool"])?))
 }
 
 pub(super) struct Invocation {
@@ -213,6 +233,7 @@ impl Bridge {
         });
         Ok(Self{catalog,server_name,url,incoming,state,stop,task})
     }
+    pub(super) fn route_prompt(&self)->String {self.catalog.route_prompt(&self.server_name)}
     pub(super) fn spec(&self)->Value { json!({"name":self.server_name,"type":"http","url":self.url,"headers":[]}) }
     pub(super) fn set_active(&self,v:bool) {
         let mut g=self.state.gate.lock().unwrap_or_else(|e|e.into_inner());
@@ -364,6 +385,36 @@ mod tests {
             assert!(!c.permission_allowed(server,&negative),"conflicting permission identity accepted: {negative}");
         }
     }
+    #[test]
+    fn project_routes_preserve_budget_and_exact_scope(){
+        let mut tools:Vec<_>=(0..40).map(|i|tool(Box::leak(format!("other_{i}").into_boxed_str()))).collect();
+        tools.extend([tool("polaris"),tool("read"),tool("edit")]);
+        let catalog=Catalog::new(&tools);
+        assert!(catalog.wire_names().count()<=DIRECT_MAX);
+        assert!(serde_json::to_vec(&catalog.tools).unwrap().len()<=SCHEMA_BUDGET);
+        for name in ["polaris","read","edit"] { assert!(catalog.direct.contains_key(name)); }
+        let route=catalog.route_prompt("nova_abc");
+        assert!(route.contains("ServerName=nova_abc"));
+        assert!(route.contains("call_mcp_tool")&&route.contains("call_nova_tool")&&route.contains("list_nova_tools"));
+        let (name,_)=catalog.resolve(DISPATCH,json!({"name":"other_39","arguments":{}})).unwrap();
+        assert_eq!(name,"other_39");
+        assert!(catalog.resolve("other_39",json!({})).is_err());
+        let readonly=Catalog::new(&[tool("read")]);
+        assert!(!readonly.route_prompt("nova_ro").contains("\"edit\""));
+        assert!(readonly.resolve(DISPATCH,json!({"name":"edit","arguments":{}})).is_err());
+        for positive in [json!({"title":"call_mcp_tool","rawInput":{"server":"nova_ro","tool":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":"nova_ro","server":"nova_ro","ToolName":"read","tool":"read"},"args":{"serverName":"nova_ro","toolName":"read"}})] {
+            assert!(readonly.permission_allowed("nova_ro",&positive));
+        }
+        for negative in [json!({"title":"call_mcp_tool","rawInput":{"server":"nova_ro","tool":"edit"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"server":"nova_other","tool":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"ServerName":"nova_ro","server":"other","ToolName":"read"}}),
+            json!({"title":"call_mcp_tool","rawInput":{"server":"nova_ro","tool":"read","ToolName":"edit"}}),
+            json!({"name":"call_mcp_tool","title":"run_command","rawInput":{"server":"nova_ro","tool":"read"}})] {
+            assert!(!readonly.permission_allowed("nova_ro",&negative));
+        }
+    }
+
     #[tokio::test]
     async fn delayed_http_body_cannot_cross_prompt_epoch(){
         use tokio::io::{AsyncReadExt,AsyncWriteExt};
