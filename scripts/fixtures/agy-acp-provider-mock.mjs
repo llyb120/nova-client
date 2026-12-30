@@ -23,7 +23,7 @@ if(args.includes('agents')||args.includes('login')||args.includes('acp')){
     assert.equal(process.env.HTTPS_PROXY,'http://127.0.0.1:8088');
     assert.equal(process.env.http_proxy,process.env.HTTPS_PROXY);
   }
-  assert.ok(readFileSync(join(gemini,'config/agents/nova-lyra-provider.md'),'utf8').includes('tools: []'));
+  assert.ok(readFileSync(join(gemini,'config/agents/nova-lyra-provider.md'),'utf8').includes('tools: [call_mcp_tool]'));
   if(args.includes('agents')||args.includes('login')){
     assert.ok(args.includes('--gemini_dir='+gemini));
     if(args.includes('agents')) console.log('nova-lyra-provider');
@@ -56,9 +56,52 @@ const permissionCall=async(toolCall,options=choices)=>{
   return answer.result.outcome;
 };
 const permission=(name)=>permissionCall({toolCallId:name,title:name});
+async function projectPrompt(id,readonly){
+  const list=await mcp(20,'tools/call',{name:'list_nova_tools',arguments:{}});
+  const names=list.content[0].text.split('\n');
+  assert.ok(names.includes('read')&&names.includes('polaris'));
+  assert.equal(names.includes('edit'),!readonly);
+  const invoke=async(n,name,args)=>{
+    // AGY's actual wrapper capability uses the exact current MCP server, not
+    // the plain Nova project-tool names or an inherited foreign server.
+    const target={ServerName:server.name,ToolName:'call_nova_tool',Arguments:{name,arguments:args}};
+    assert.equal((await permissionCall({name:'call_mcp_tool',title:'call_mcp_tool',rawInput:target})).outcome,'selected');
+    return mcp(n,'tools/call',{name:'call_nova_tool',arguments:target.Arguments});
+  };
+  assert.equal((await permissionCall({name:'call_mcp_tool',title:'call_mcp_tool',rawInput:{server:'foreign',tool:'call_nova_tool'}})).outcome,'cancelled');
+  assert.equal((await permission('run_command')).outcome,'cancelled');
+  assert.equal((await permission('read_file')).outcome,'cancelled');
+  assert.equal((await permission('write_file')).outcome,'cancelled');
+  const unknown=await invoke(21,'native_shell',{command:'never'});
+  assert.equal(unknown.isError,true);
+  for(const name of ['read','polaris',...(readonly?[]:['edit'])]){
+    const schema=await mcp(22,'tools/call',{name:'list_nova_tools',arguments:{name}});
+    assert.equal(schema.isError,false);
+    assert.equal(JSON.parse(schema.content[0].text).name,name);
+  }
+  const original=await invoke(23,'read',{path:'entry.rs'});
+  assert.equal(original.isError,false);assert.match(original.content[0].text,/fixture_symbol.*1729/);
+  const outside=await invoke(24,'read',{path:'../must-not-read.rs'});
+  assert.equal(outside.isError,true);
+  if(readonly){
+    const denied=await invoke(25,'edit',{path:'entry.rs',edits:[{oldText:'1729',newText:'wrong'}]});
+    assert.equal(denied.isError,true);
+  }else{
+    const changed=await invoke(25,'edit',{path:'entry.rs',edits:[{oldText:'1729',newText:'1730'}]});
+    assert.equal(changed.isError,false);
+    const denied=await invoke(26,'edit',{path:'../must-not-edit.rs',edits:[{oldText:'1',newText:'2'}]});
+    assert.equal(denied.isError,true);
+  }
+  const found=await invoke(27,'polaris',{task:'Locate exact fixture_symbol',keywords:['fixture_symbol'],files:['entry.rs']});
+  assert.equal(found.isError,false);assert.ok(found.content.some(p=>p.text?.includes('fixture_symbol')));
+  notify('agent_message_chunk',readonly?'readonly fixture done':'project fixture done');
+  respond(id,{stopReason:'end_turn',usage:{inputTokens:23,outputTokens:9}});
+}
 async function prompt(id,params) {
   assert.equal(params.sessionId,session);
   promptCount++;
+  const project=params.prompt.find(p=>p.text?.includes('nova-project-wrapper-fixture'));
+  if(project) return projectPrompt(id,project.text.includes('readonly-project-wrapper-fixture'));
   if(process.argv.includes('--noauth')) throw Error('fixture should not prompt without authentication');
   if(promptCount>1){
     assert.equal(chosen,'model-b');
@@ -80,6 +123,9 @@ async function prompt(id,params) {
   assert.equal((await permissionCall({title:machine},[{optionId:'once',kind:'allow_once'},{optionId:null,kind:'reject_once'}])).outcome,'cancelled');
   assert.equal((await permissionCall({title:'call_mcp_tool',rawInput:{ServerName:server.name,serverName:'foreign',ToolName:'read'}})).outcome,'cancelled');
   assert.equal((await permissionCall({title:'call_mcp_tool',rawInput:{ServerName:server.name,serverName:server.name,ToolName:'read',toolName:'read'},args:{serverName:server.name,toolName:'read'}})).outcome,'selected');
+  assert.equal((await permissionCall({title:'call_mcp_tool',rawInput:{server:server.name,tool:'read'}})).outcome,'selected');
+  assert.equal((await permissionCall({title:'call_mcp_tool',rawInput:{server:server.name,tool:'bash'}})).outcome,'cancelled');
+  assert.equal((await permissionCall({title:'call_mcp_tool',rawInput:{server:server.name,ServerName:'foreign',tool:'read'}})).outcome,'cancelled');
 
   const init=await mcp(1,'initialize',{protocolVersion:'2025-03-26'});
   assert.equal(init.protocolVersion,'2025-03-26');
@@ -98,8 +144,10 @@ async function prompt(id,params) {
   const half=frame.length>>1;
   process.stdout.write(frame.slice(0,half));
   await new Promise(r=>setTimeout(r,40));
-  const actual=await mcp(4,'tools/call',{name:'read',arguments:{path:'a.txt'}});
-  const dup=await mcp(4,'tools/call',{name:'read',arguments:{path:'a.txt'}});
+  const lookup=await mcp(5,'tools/call',{name:'list_nova_tools',arguments:{name:'read'}});
+  assert.equal(lookup.isError,false);assert.equal(JSON.parse(lookup.content[0].text).inputSchema.properties.path.type,'string');
+  const actual=await mcp(4,'tools/call',{name:'call_nova_tool',arguments:{name:'read',arguments:{path:'a.txt'}}});
+  const dup=await mcp(4,'tools/call',{name:'call_nova_tool',arguments:{name:'read',arguments:{path:'a.txt'}}});
   assert.equal(dup.isError,true);
   assert.equal(actual.isError,false);
   assert.ok(actual.content.some(p=>p.text?.includes('1729')));
@@ -125,6 +173,13 @@ lines.on('line',(line)=>{
     assert.ok(msg.params._meta.antigravity.systemPrompt.append.includes('Nova owns the actual tools'));
     assert.ok(msg.params.mcpServers.length===1||accountModel&&msg.params.mcpServers.length===0);
     server=msg.params.mcpServers[0];
+    if(server){
+      const guide=msg.params._meta.antigravity.systemPrompt.append;
+      assert.ok(guide.includes('ServerName='+server.name));
+      assert.ok(guide.includes('ToolName=list_nova_tools'));
+      assert.ok(guide.includes('ToolName=call_nova_tool'));
+      assert.ok(guide.includes('Do not read MCP schema files'));
+    }
     if(server) assert.match(server.url,/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]+$/);
     respond(msg.id,{sessionId:session,models:{currentModelId:'model-a',availableModels:[{modelId:'model-a',name:'A'},{modelId:'model-b',name:'B'},...(accountModel?[{modelId:accountModel,name:'isolated fixture account'}]:[])]}});
   }else if(msg.method==='session/set_model'){

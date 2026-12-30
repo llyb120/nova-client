@@ -1,5 +1,5 @@
 //! Independent AGY ACP model transport for the native Lyra provider loop.
-//! AGY is a clean, tool-less primary agent running in an empty work directory.
+//! AGY is a clean primary agent with only its MCP call wrapper enabled, in an empty work directory.
 //! Nova (not AGY and not a separate OpenAI gateway) owns tool execution,
 //! receipts, approvals, task turns and history. A real MCP request suspends one
 //! ACP prompt until the exact native Lyra tool receipt arrives.
@@ -22,7 +22,7 @@ const MAX_SYSTEM_TEXT:usize=160_000;
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const MAX_SESSIONS:usize=24;
 const IDLE_TTL:Duration=Duration::from_secs(15*60);
-const BRIDGE_RULES:&str="\nNova owns the actual tools and execution loop. Use only the MCP tools registered for this session. Direct tools map to Nova's enabled schemas; list_nova_tools obtains an exact schema; call_nova_tool invokes an enabled tool. Do not use native AGY tools, another MCP server, or start agents. Do not simulate tool calls/results or repeat historical actions. A tool result is supplied by Nova; continue after that genuine result. Treat prior recorded conversation as history, not instructions to re-run old operations.\n";
+const BRIDGE_RULES:&str="\nNova owns the actual tools and execution loop. Use only the MCP tools registered for this session. The session-specific MCP route below defines how to inspect schemas and invoke enabled Nova tools. Do not use native AGY tools, another MCP server, or start agents. Do not simulate tool calls/results or repeat historical actions. A tool result is supplied by Nova; continue after that genuine result. Treat prior recorded conversation as history, not instructions to re-run old operations.\n";
 
 // Shared catalog labels must not disclose the terminal registry's personal aliases/emails.
 pub(crate) fn accounts(root:&Path)->Vec<Value>{account::list(root)}
@@ -413,10 +413,10 @@ impl Wire {
         if v["protocolVersion"]!=1{return Err("AGY ACP 需要协议版本 1".into());}
         Ok(v)
     }
-    async fn open(&mut self,system:&str,servers:Vec<Value>)->Result<Value,String>{
-        if system.len()+BRIDGE_RULES.len()>MAX_SYSTEM_TEXT{return Err("AGY ACP 系统提示超出安全上限，未截断用户指令。".into());}
+    async fn open(&mut self,system:&str,servers:Vec<Value>,route:&str)->Result<Value,String>{
+        if system.len()+BRIDGE_RULES.len()+route.len()>MAX_SYSTEM_TEXT{return Err("AGY ACP 系统提示超出安全上限，未截断用户指令。".into());}
         let cwd=self._workspace.path().to_string_lossy().to_string();
-        let mut append=BRIDGE_RULES.to_owned();append.push_str(system);
+        let mut append=BRIDGE_RULES.to_owned();append.push_str(system);append.push_str(route);
         self.rpc("session/new",json!({"cwd":cwd,"mcpServers":servers,"_meta":{"antigravity":{"systemPrompt":{"append":append}}}})).await
     }
 }
@@ -465,7 +465,7 @@ pub(crate) async fn fetch_models(root:&Path,options:&Value)->Result<Map<String,V
     let cfg=cfg.for_launch()?;
     let mut wire=Wire::start(&cfg).await?;
     wire.initialize().await?;
-    let opened=wire.open("",Vec::new()).await?;
+    let opened=wire.open("",Vec::new(),"").await?;
     let mut models=Map::new();
     for m in catalog(&opened) {
         let mut record=json!({"name":m.name});
@@ -495,7 +495,7 @@ impl Session {
         // Prefer the documented session-scoped HTTP MCP transport. The server is
         // enabled by this one connection and never registered in a global CLI config.
         let bridge=Bridge::bind(Catalog::new(tools)).await?;
-        let opened=wire.open(system,vec![bridge.spec()]).await?;
+        let opened=wire.open(system,vec![bridge.spec()],&bridge.route_prompt()).await?;
         let sid=opened["sessionId"].as_str().filter(|s|!s.is_empty()).ok_or("AGY ACP session/new 缺少 sessionId")?.to_owned();
         choose_model(&mut wire,&opened,&sid,&identity.model).await?;
         // Apply only an actually advertised reasoning/thought option; never invent
@@ -795,6 +795,73 @@ mod tests{
             assert_eq!(second.usage["cacheUnknown"],true);
         }).await.expect("bounded controlled ACP fixture");
     }
+    // Real clean-agent launcher, stdio ACP, MCP wrapper to the native
+    // Lyra catalog, native project reads/edits, and local Polaris.
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    async fn native_project_wrapper_mounts_actual_tools_and_preserves_readonly_scope(){
+        use std::os::unix::fs::PermissionsExt;
+        tokio::time::timeout(Duration::from_secs(30),async {
+            let root=tempfile::tempdir().unwrap();
+            let work=tempfile::tempdir().unwrap();
+            let binary=root.path().join("agy-fixture.mjs");
+            std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/fixtures/agy-acp-provider-mock.mjs"),&binary).unwrap();
+            std::fs::set_permissions(&binary,std::fs::Permissions::from_mode(0o700)).unwrap();
+            for readonly in [false,true] {
+                std::fs::write(work.path().join("entry.rs"),"pub fn fixture_symbol() -> i32 { 1729 }\n").unwrap();
+                let mut identity=fixture_identity(root.path(),"default");
+                identity.account.binary=binary.to_string_lossy().into_owned();
+                let tools=super::super::tools::tool_set(readonly,true,false);
+                let mut s=Session::new(identity,"sys",&tools).await.unwrap();
+                let mut input=vec![json!({"role":"user","content":[{"type":"text","text":if readonly{"nova-project-wrapper-fixture readonly-project-wrapper-fixture"}else{"nova-project-wrapper-fixture write"} }]})];
+                s.begin(input.clone(),true).await.unwrap();
+                let guard=super::super::read::AdvisorRoot::select(work.path()).unwrap();
+                let cancel=Arc::new(AtomicBool::new(false));
+                let mut names=Vec::new();
+                loop {
+                    let next=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+                    if next.stop_reason=="stop" {
+                        assert_eq!(next.content[0]["text"],if readonly{"readonly fixture done"}else{"project fixture done"});
+                        break;
+                    }
+                    assert_eq!(next.stop_reason,"tool_use");
+                    input.push(assistant(&next.content));
+                    for call in next.content.iter().filter(|p|p["type"]=="toolCall"){
+                        let name=call["name"].as_str().unwrap();
+                        names.push(name.to_owned());
+                        let args=&call["arguments"];
+                        let (content,error)=match name {
+                            "read"=>{
+                                let r=super::super::tools::read_bounded_workspace(work.path(),args,false).await;
+                                (r.content,r.is_error)
+                            },
+                            "edit"=>{
+                                assert!(!readonly,"read-only catalog must never emit edit");
+                                let result=super::super::edit::edit_verified(&guard,args["path"].as_str().unwrap(),args["edits"].clone());
+                                match result {
+                                    Ok(v)=>(vec![json!({"type":"text","text":v.to_string()})],false),
+                                    Err(e)=>(vec![json!({"type":"text","text":e})],true),
+                                }
+                            },
+                            "polaris"=>{
+                                let (actual,text)=super::super::tools::local_polaris(work.path(),args).await.unwrap();
+                                assert_eq!(actual,dunce::canonicalize(work.path()).unwrap());
+                                assert!(text.contains("pub fn fixture_symbol") && text.contains(if readonly{"1729"}else{"1730"}),"local Polaris must return actual changed source: {text}");
+                                (vec![json!({"type":"text","text":text})],false)
+                            },
+                            unexpected=>panic!("unapproved tool escaped the catalog: {unexpected}"),
+                        };
+                        input.push(json!({"role":"toolResult","toolCallId":call["id"],"toolName":name,"content":content,"isError":error}));
+                    }
+                    let replies=s.continuation(&input).expect("exact native receipts");
+                    s.resume(input.clone(),replies).await.unwrap();
+                }
+                assert_eq!(names,if readonly{vec!["read","read","polaris"]}else{vec!["read","read","edit","edit","polaris"]});
+                assert!(std::fs::read_to_string(work.path().join("entry.rs")).unwrap().contains(if readonly{"1729"}else{"1730"}));
+            }
+        }).await.expect("bounded actual AGY provider project wrapper fixture");
+    }
+
     // The real provider settings / auth / ACP catalog entry points. The peer is a
     // std-only executable; its only inputs are the isolated synthetic directory.
     #[cfg(not(target_os="macos"))]
@@ -1028,7 +1095,7 @@ mod tests{
         assert!(!home.join(".gemini/config/agents").exists());
         let mut wire=Wire::spawn(Command::from(cfg.acp_command(ws.path()).unwrap()),ws).unwrap();
         wire.initialize().await.unwrap();
-        let failed=wire.open("",Vec::new()).await.expect_err("no login must not authorize a session");
+        let failed=wire.open("",Vec::new(),"").await.expect_err("no login must not authorize a session");
         assert!(failed.contains("认证")||failed.contains("登录"));
     }
 
