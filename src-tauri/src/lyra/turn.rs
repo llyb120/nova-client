@@ -1984,7 +1984,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 let mut start_native = early::starter(s, http.clone(), !brain && output_recovery.is_none());
                 let actionable = Arc::new(AtomicBool::new(false));
                 let actionable_flag = actionable.clone();
-                let request = async { crate::lyra::provider::stream_chat_mode(
+                let request = async { stream_chat(
                     &http,
                     &model.model,
                     &model.api_key,
@@ -1993,7 +1993,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     wire_messages,
                     &s.tools,
                     Some(&s.session_id),
-                    s.cache_key.as_deref(),
+                    Some(crate::lyra::provider::StreamChatOptions {
+                        cache_key: s.cache_key.as_deref(),
+                        allow_material_staging: stage_request,
+                    }),
                     &s.cancelled,
                     &mut |event| match event {
                         StreamEvent::TextDelta(delta) => {
@@ -2016,7 +2019,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         }
                         _ => {}
                     },
-                    stage_request,
                 ).await };
                 if output_recovery.is_some() {
                     await_recovery_request(request, actionable, OUTPUT_RECOVERY_TIMEOUT, s.model.model.max_output_tokens).await

@@ -3601,6 +3601,15 @@ fn local_auth_model(model: &ResolvedModel, headers: Map<String, Value>) -> Resul
     Ok(model)
 }
 
+/// Optional per-request routing. Ordinary callers use None; an explicit AGY
+/// material-stage attempt is owned by the turn's bounded overflow recovery.
+#[derive(Default)]
+pub(crate) struct StreamChatOptions<'a> {
+    /// OpenAI completions/responses cache routing key. None uses session_id.
+    pub(crate) cache_key: Option<&'a str>,
+    pub(super) allow_material_staging: bool,
+}
+
 /// 一次流式模型调用，不在此重试：重试统一由 turn 循环按退避处理。取消时返回 stop_reason = aborted。
 pub async fn stream_chat(
     http: &reqwest::Client,
@@ -3611,28 +3620,11 @@ pub async fn stream_chat(
     messages: &[Value],
     tools: &[Tool],
     session_id: Option<&str>,
-    // 仅 OpenAI 系协议（completions/responses）的有效缓存路由键；None = 用 session_id。
-    cache_key: Option<&str>,
+    options: Option<StreamChatOptions<'_>>,
     cancel: &Arc<AtomicBool>,
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<StreamResult, String> {
-    stream_chat_mode(http,model,api_key,thinking_level,system_prompt,messages,tools,session_id,cache_key,cancel,on_event,false).await
-}
-
-pub(super) async fn stream_chat_mode(
-    http: &reqwest::Client,
-    model: &ResolvedModel,
-    api_key: &str,
-    thinking_level: Option<&str>,
-    system_prompt: &str,
-    messages: &[Value],
-    tools: &[Tool],
-    session_id: Option<&str>,
-    cache_key: Option<&str>,
-    cancel: &Arc<AtomicBool>,
-    on_event: &mut (dyn FnMut(StreamEvent) + Send),
-    allow_material_staging: bool,
-) -> Result<StreamResult, String> {
+    let StreamChatOptions { cache_key, allow_material_staging } = options.unwrap_or_default();
     // Local subscription transports never participate in stored HTTP continuation.
     if model.local_auth.is_some() || cancel.load(Ordering::SeqCst) { response_state::reset(session_id); }
     // 每次调用读取 CLI 当前登录，工具往返和长会话不会持有已经被 CLI 轮换的 token。
@@ -4709,6 +4701,43 @@ mod tests {
         model.base_url = "https://relay.example/cc".into();
         model.command_code = true;
         assert_eq!(completions_body(&model, "test", &[], &[], Some("off"), None)["reasoning_effort"], "off");
+    }
+
+    #[tokio::test]
+    async fn agy_context_canonical_provider_routing_preserves_cache_and_meter() {
+        use crate::lyra::turn::tests::{capturing_server, text_reply};
+        let (url, bodies) = capturing_server(vec![text_reply("Done"); 4]).await;
+        let mut model = test_model("openai-completions");
+        model.base_url = url;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let settled = Arc::new(std::sync::Mutex::new(Vec::<crate::usage::UsageBucket>::new()));
+        let captured = settled.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(10),
+            crate::usage::REQUEST_SETTLED.scope(Arc::new(move |r| captured.lock().unwrap().push(r)), async {
+                for options in [
+                    None,
+                    Some(StreamChatOptions::default()),
+                    Some(StreamChatOptions { cache_key: Some("parent-cache"), ..Default::default() }),
+                    Some(StreamChatOptions { cache_key: Some("parent-cache"), allow_material_staging: true }),
+                ] {
+                    let result = stream_chat(&http, &model, "fixture-key", None, "sys", &[], &[],
+                        Some("child-session"), options, &cancel, &mut |_| {}).await.unwrap();
+                    assert_eq!(result.stop_reason, "stop");
+                    assert_eq!(result.usage["input"], 10);
+                    assert_eq!(result.usage["output"], 2);
+                }
+            })).await.expect("bounded loopback provider routing");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        let bodies = bodies.iter().map(|b| serde_json::from_str::<Value>(b).unwrap()).collect::<Vec<_>>();
+        assert_eq!(bodies[0]["prompt_cache_key"], "child-session");
+        assert_eq!(bodies[0], bodies[1], "explicit default options must not change the wire body");
+        assert_eq!(bodies[2]["prompt_cache_key"], "parent-cache");
+        assert_eq!(bodies[2], bodies[3], "only native AGY may enter material staging");
+        let settled = settled.lock().unwrap();
+        assert_eq!(settled.len(), 4);
+        assert!(settled.iter().all(|r| r.input == 10 && r.output == 2 && r.total == 12));
     }
 
     #[tokio::test]
