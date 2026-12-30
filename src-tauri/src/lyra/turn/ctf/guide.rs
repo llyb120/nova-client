@@ -82,7 +82,7 @@ fn paths() -> &'static regex::Regex {
 
 // Tail hints belong to the current human request only. Never interpolate
 // user prose, enqueue reads or bypass the explicit native batch proof.
-const JSON_READ_HINT: &str = r#"[CTF·本次请求] 读取顶层 path 所指文件时，同批两个 read 即可。第一项只传 JSON 相对路径，第二项只传 {"path":"$1.readJson.path","_after":[1]}。只限本批，已读过就用实际路径。"#;
+const JSON_READ_HINT: &str = r#"[CTF·本次请求] 若目标是读取 JSON 顶层 path 所指文件，请首轮同批发出两次原生 read。第一项只传 JSON 相对路径，第二项只传 {"path":"$1.readJson.path","_after":[1]}。若已读过源，则直接用实际路径，禁止跨轮引用。"#;
 const DIRECT_RESULT_HINT: &str = "查值、转写、拼接等机械步骤拿到结果就按指定格式输出，不重复核对。复杂问题正常分析。";
 
 fn json_read_request(text: &str, lower: &str) -> bool {

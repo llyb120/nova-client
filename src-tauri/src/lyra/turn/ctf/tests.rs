@@ -1064,6 +1064,7 @@ async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_o
     let next = requests[1]["messages"].as_array().unwrap();
     assert!(next.starts_with(first));
     assert!(first.last().unwrap().to_string().contains("$1.readJson.path"));
+    assert!(first.last().unwrap().to_string().contains("首轮同批"));
     assert!(!next[first.len()..].iter().any(|m| m.to_string().contains("$1.readJson.path")));
 }
 
