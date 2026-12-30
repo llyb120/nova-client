@@ -1000,7 +1000,7 @@ fn native_ctf_json_pointer_focus_only_for_the_current_user_goal() {
     let request = "读 cfg/manifest.json 内 path 指向的文件，给出版本";
     let untouched = |s: &crate::lyra::turn::Session, mut input: Value| {
         let original = input.clone();
-        super::hint_read_dependency(s, &mut input);
+        super::hint_read_request(s, &mut input);
         assert_eq!(input, original);
     };
     for text in [
@@ -1065,4 +1065,23 @@ async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_o
     assert!(next.starts_with(first));
     assert!(first.last().unwrap().to_string().contains("$1.readJson.path"));
     assert!(!next[first.len()..].iter().any(|m| m.to_string().contains("$1.readJson.path")));
+}
+
+#[test]
+fn native_ctf_json_pointer_result_scope_is_separate_from_follow_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = json_pointer_session(String::new(), dir.path(), true);
+    for (request, binding) in [
+        ("只返回 manifest.json 里 path 的值，不打开它指向的文件", false),
+        ("对比 a.toml 和 b.toml，只输出差异", false),
+        ("只回复清单 manifest.json 中 path 所指文件的版本", true),
+        ("Return just the file referenced by path in docs/index.json", true),
+    ] {
+        let mut input = user_message(request, &[]);
+        super::hint_read_request(&s, &mut input);
+        let tail = input["dynamicPromptAfter"].as_str().unwrap();
+        assert!(tail.contains("机械步骤"));
+        assert_eq!(tail.contains("$1.readJson.path"), binding);
+        assert!(!tail.contains(request));
+    }
 }

@@ -1710,7 +1710,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             if s.ctf_enabled {
                 guide = ctf::Guide::begin(s, &mut input).await;
-                ctf::hint_read_dependency(s, &mut input);
+                ctf::hint_read_request(s, &mut input);
             }
             s.history.record(input);
             if s.ctf_enabled {
