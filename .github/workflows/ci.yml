@@ -76,6 +76,15 @@ jobs:
           node --test scripts/process-display.test.mjs scripts/bot-work-reply.test.mjs scripts/agy-legacy-retirement.test.mjs
           node --experimental-strip-types --test scripts/lyra-config.test.ts
 
+      - name: Model picker groups and native effort identities (real UI)
+        if: runner.os == 'Linux'
+        env:
+          TEST_BROWSER: /usr/bin/google-chrome
+        run: |
+          npm run test:model-efforts
+          node scripts/agy-model-picker.ui.test.mjs
+          node scripts/model-effort-eco.ui.test.mjs
+
       - name: Python delta generator unit tests
         run: python -m unittest discover -s scripts -p "test_generate_deltas.py" -v
 
@@ -93,6 +102,9 @@ jobs:
 
       - name: Cargo check tests (cross-platform gate)
         run: cargo check --manifest-path src-tauri/Cargo.toml --tests
+
+      - name: Model picker native catalog metadata (cross-platform)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib actual_native_model_ids_not_inferred_or_boosted
 
       - name: Retired Lyra setting migration (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib settings::tests::retired_interleaved_setting_is_ignored_and_dropped_on_save

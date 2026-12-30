@@ -11,6 +11,12 @@ export interface SelectOption {
   label: string;
   /** 触发器文案；模型列表保留短名，默认档位在这里显示实际强度。 */
   selectedLabel?: string;
+  /** Full display label without the verified effort suffix (names may contain separators). */
+  effortBaseLabel?: string;
+  /** An exact native SKU, not an alias subject to HTTP provider version filtering. */
+  nativeCatalog?: boolean;
+  /** Real, independently selectable bare SKU alongside a native catalog's effort SKUs. */
+  nativeBase?: SelectOption;
   title?: string;
   /** 分组名（模型名）；任一选项带分组时整个下拉切换为二级面板 */
   group?: string;
@@ -94,7 +100,8 @@ export function SearchSelect(props: {
   const isGrouped = createMemo(() => props.options.some((o) => o.group));
 
   /** 含下一级强度项的全部可选值 */
-  const flatOptions = createMemo(() => props.options.flatMap((o) => [o, ...(o.efforts ?? [])]));
+  const allChoices = (o: SelectOption) => [...(o.nativeBase ? [o.nativeBase] : []), o, ...(o.efforts ?? [])];
+  const flatOptions = createMemo(() => props.options.flatMap(allChoices));
   const currentOption = createMemo(() => flatOptions().find((o) => o.value === props.value));
   /** 该行被选中（第二屏的行已按强度拆开，逐行精确比较） */
   const isActive = (o: SelectOption) => o.value === activeValue();
@@ -126,11 +133,11 @@ export function SearchSelect(props: {
   const isFavorite = (o: SelectOption) =>
     !!o.favoriteId && modelFavoriteIds().includes(o.favoriteId);
   /** 收藏夹按模型名归组：该模型下有任一强度被收藏就列出 */
-  const hasFavorite = (o: SelectOption) => [o, ...(o.efforts ?? [])].some(isFavorite);
+  const hasFavorite = (o: SelectOption) => allChoices(o).some(isFavorite);
   const toggleFavorite = (o: SelectOption, parent: SelectOption = o) => {
     if (!o.favoriteId) return;
     // 旧版收藏记在模型本身（无强度）上，点任一强度时换成这一档，免得收藏夹残留无法取消的模型项
-    if (parent.favoriteId && parent.favoriteId !== o.favoriteId && modelFavoriteIds().includes(parent.favoriteId)) {
+    if (!parent.nativeCatalog && parent.favoriteId && parent.favoriteId !== o.favoriteId && modelFavoriteIds().includes(parent.favoriteId)) {
       toggleModelFavorite(parent.favoriteId);
     }
     toggleModelFavorite(o.favoriteId);
@@ -170,7 +177,7 @@ export function SearchSelect(props: {
   const drilledRows = createMemo(() => {
     const rows = drilledItems().flatMap((o) =>
       o.efforts?.length
-        ? o.efforts.map((effort) => ({ option: effort, parent: o }))
+        ? [...(o.nativeBase ? [o.nativeBase] : []), ...o.efforts].map((option) => ({ option, parent: o }))
         : [{ option: o, parent: o }],
     );
     // 同一模型名下的行按供应商分段：换供应商的第一行上方加分界线（第一家不加，返回行已经隔开）

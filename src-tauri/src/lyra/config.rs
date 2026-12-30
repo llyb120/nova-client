@@ -545,10 +545,8 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or(&model_id);
             let value = format!("{provider_id}/{model_id}");
-            let name = format!(
-                "{} / {model_name}",
-                provider.get("name").and_then(Value::as_str).unwrap_or(provider_id),
-            );
+            let provider_name = provider.get("name").and_then(Value::as_str).unwrap_or(provider_id);
+            let name = format!("{provider_name} / {model_name}");
             let supports_images = model
                 .pointer("/modalities/input")
                 .and_then(Value::as_array)
@@ -558,6 +556,10 @@ pub fn model_options(config: &Value) -> Vec<Value> {
             let meta = json!({
                 "codex.ai/supportsImages": supports_images,
                 "contextWindow": context_window,
+                // Display components only. Names may contain either UI separator; native IDs remain opaque.
+                "nova.ai/pickerProvider": provider_name,
+                "nova.ai/pickerModel": model_name,
+                "nova.ai/nativeAcp": agy,
                 "nova.ai/defaultReasoningEffort": model.pointer("/options/reasoningEffort")
                     .or_else(|| provider.pointer("/options/reasoningEffort"))
                     .and_then(Value::as_str).unwrap_or(""),
@@ -1456,7 +1458,7 @@ mod agy_provider_config_tests {
 
     #[test]
     fn actual_native_model_ids_not_inferred_or_boosted() {
-        let cfg=json!({"model":"native/Gemini","provider":{"native":{"api":"agy-acp","models":{
+        let cfg=json!({"model":"native/Gemini","provider":{"native":{"api":"agy-acp","name":"AGY · demo (one)","models":{
             "Gemini":{"name":"Gemini","api":"agy-acp"},
             "gemini":{"name":"Gemini","api":"agy-acp"},
             "deepseek-flash":{"name":"Native label","api":"agy-acp"}
@@ -1465,6 +1467,11 @@ mod agy_provider_config_tests {
         let values:Vec<_>=options.iter().filter_map(|row|row["value"].as_str()).collect();
         assert!(values.contains(&"native/Gemini") && values.contains(&"native/gemini") && values.contains(&"native/deepseek-flash"));
         assert_eq!(values.len(),3);
+        let gemini = options.iter().find(|o| o["value"] == "native/Gemini").unwrap();
+        assert_eq!(gemini["name"], "AGY · demo (one) / Gemini");
+        assert_eq!(gemini["_meta"]["nova.ai/pickerProvider"], "AGY · demo (one)");
+        assert_eq!(gemini["_meta"]["nova.ai/pickerModel"], "Gemini");
+        assert_eq!(gemini["_meta"]["nova.ai/nativeAcp"], true);
         assert!(resolve_model(&cfg,Some("native/deepseek-flash/variant/legend"),&Default::default()).is_err());
     }
 }
