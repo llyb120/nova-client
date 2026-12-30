@@ -67,6 +67,8 @@ export function takeWarmImage(src: string): HTMLImageElement | undefined {
   return el;
 }
 
+export const ATTACHMENTS_READING_MESSAGE = "附件读取中，请稍候再发送";
+
 /** 附件状态：粘贴/选择文件/HTML5 拖入走 base64，Tauri 原生拖入按配置走路径或内嵌读取。 */
 export function createImageAttachments(
   options: {
@@ -91,8 +93,24 @@ export function createImageAttachments(
   const [reading, setReading] = createSignal(false);
   let disposed = false;
   let pendingReads = 0;
+  let pendingOperations = 0;
+  let readEpoch = 0;
   let dragDepth = 0;
+  const updateReading = () => setReading(pendingReads > 0 || pendingOperations > 0);
+  const readCurrent = (epoch: number) => !disposed && epoch === readEpoch;
+  const cancelPendingReads = () => {
+    if (pendingReads === 0 && pendingOperations === 0) return;
+    // Replacing a draft (including switching sessions) must not let an
+    // obsolete async read append to its replacement. Cancel visibly rather
+    // than send a partial draft or attach the bytes to another conversation.
+    readEpoch++;
+    pendingReads = 0;
+    pendingOperations = 0;
+    updateReading();
+    showToast("已取消尚未读取完成的附件，请重新添加");
+  };
   onCleanup(() => {
+    cancelPendingReads();
     disposed = true;
   });
 
@@ -151,12 +169,14 @@ export function createImageAttachments(
     }
 
     if (accepted.length > 0) {
+      const epoch = readEpoch;
       pendingReads += accepted.length;
-      setReading(true);
+      updateReading();
       try {
         const added: PromptImage[] = [];
         const failed: string[] = [];
         for (const file of accepted) {
+          if (!readCurrent(epoch)) return;
           try {
             added.push(await fileToAttachment(file));
           } catch (error) {
@@ -164,12 +184,14 @@ export function createImageAttachments(
             failed.push(`${label}（${error instanceof Error ? error.message : String(error)}）`);
           }
         }
-        if (disposed) return;
+        if (!readCurrent(epoch)) return;
         if (added.length > 0) add(added);
         if (failed.length > 0) notices.push(`部分附件读取失败：${failed.join("；")}`);
       } finally {
-        pendingReads = Math.max(0, pendingReads - accepted.length);
-        if (!disposed && pendingReads === 0) setReading(false);
+        if (readCurrent(epoch)) {
+          pendingReads = Math.max(0, pendingReads - accepted.length);
+          updateReading();
+        }
       }
     }
 
@@ -191,24 +213,28 @@ export function createImageAttachments(
       notices.push(`最多添加 ${options.maxCount} 个附件，已忽略超出部分`);
     }
 
+    const epoch = readEpoch;
     pendingReads += accepted.length;
-    setReading(true);
+    updateReading();
     try {
       const added: PromptImage[] = [];
       const failed: string[] = [];
       for (const path of accepted) {
+        if (!readCurrent(epoch)) return;
         try {
           added.push(await api.readLocalAttachment(path));
         } catch (error) {
           failed.push(`${fileName(path)}（${error instanceof Error ? error.message : String(error)}）`);
         }
       }
-      if (disposed) return;
+      if (!readCurrent(epoch)) return;
       if (added.length > 0) add(added);
       if (failed.length > 0) notices.push(`部分附件读取失败：${failed.join("；")}`);
     } finally {
-      pendingReads = Math.max(0, pendingReads - accepted.length);
-      if (!disposed && pendingReads === 0) setReading(false);
+      if (readCurrent(epoch)) {
+        pendingReads = Math.max(0, pendingReads - accepted.length);
+        updateReading();
+      }
     }
 
     if (!disposed && notices.length > 0) showToast(notices.join("；"));
@@ -246,25 +272,37 @@ export function createImageAttachments(
     }
     if (plainText) return;
 
+    if (checkBusy()) return;
+    const epoch = readEpoch;
+    pendingOperations++;
+    updateReading();
     void (async () => {
       try {
-        const paths = await api.clipboardFilePaths();
-        if (disposed) return;
-        if (Array.isArray(paths) && paths.length > 0) {
-          await addPaths(paths);
-          return;
+        try {
+          const paths = await api.clipboardFilePaths();
+          if (!readCurrent(epoch)) return;
+          if (Array.isArray(paths) && paths.length > 0) {
+            await addPaths(paths);
+            return;
+          }
+        } catch {
+          // 忽略原生剪贴板路径探测异常，继续尝试位图截图
         }
-      } catch {
-        // 忽略原生剪贴板路径探测异常，继续尝试位图截图
-      }
-      try {
-        const img = await api.clipboardImage();
-        if (disposed) return;
-        if (img && typeof img === "object" && (img.data || img.uri)) {
-          addClipboardImage(img);
+        if (!readCurrent(epoch)) return;
+        try {
+          const img = await api.clipboardImage();
+          if (!readCurrent(epoch)) return;
+          if (img && typeof img === "object" && (img.data || img.uri)) {
+            addClipboardImage(img);
+          }
+        } catch {
+          // 忽略原生剪贴板图片探测异常
         }
-      } catch {
-        // 忽略原生剪贴板图片探测异常
+      } finally {
+        if (readCurrent(epoch)) {
+          pendingOperations--;
+          updateReading();
+        }
       }
     })();
   };
@@ -406,9 +444,13 @@ export function createImageAttachments(
 
   const remove = (index: number) =>
     setImages((prev) => prev.filter((_, i) => i !== index));
-  const clear = () => setImages([]);
+  const clear = () => {
+    cancelPendingReads();
+    setImages([]);
+  };
   /** 用已有附件初始化（编辑历史消息时复制一份，避免引用 store 节点） */
   const set = (imgs: PromptImage[]) => {
+    cancelPendingReads();
     prewarmAttachmentImages(imgs);
     setImages(imgs.map((img) => ({ ...img })));
   };
@@ -416,12 +458,24 @@ export function createImageAttachments(
   /** 通过系统文件对话框选择本地文件，读取为内嵌附件（不限图片类型）。 */
   const pickFiles = async () => {
     if (checkBusy()) return;
-    const picked = await openDialog({ multiple: true, title: "选择要附加的文件" });
-    const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter(
-      (item): item is string => typeof item === "string" && item.length > 0,
-    );
-    if (disposed || paths.length === 0) return;
-    await readPathsInline(paths);
+    const epoch = readEpoch;
+    pendingOperations++;
+    updateReading();
+    try {
+      const picked = await openDialog({ multiple: true, title: "选择要附加的文件" });
+      if (!readCurrent(epoch)) return;
+      const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter(
+        (item): item is string => typeof item === "string" && item.length > 0,
+      );
+      await readPathsInline(paths);
+    } catch (error) {
+      if (readCurrent(epoch)) showToast(`附件选择失败：${String(error)}`);
+    } finally {
+      if (readCurrent(epoch)) {
+        pendingOperations--;
+        updateReading();
+      }
+    }
   };
 
   return {

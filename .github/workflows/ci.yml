@@ -75,6 +75,7 @@ jobs:
           node --test scripts/thread-history-paging.test.mjs scripts/session-switch.test.mjs scripts/thread-snapshot-cache.test.mjs scripts/fork-thread.test.mjs scripts/session-export.test.mjs
           node --test scripts/process-display.test.mjs scripts/bot-work-reply.test.mjs scripts/agy-legacy-retirement.test.mjs scripts/background-tasks.test.mjs
           node --experimental-strip-types --test scripts/lyra-config.test.ts
+          node --test scripts/composer-attachment-race.test.mjs
 
       - name: Model picker groups and native effort identities (real UI)
         if: runner.os == 'Linux'
@@ -90,6 +91,12 @@ jobs:
         env:
           TEST_BROWSER: /usr/bin/google-chrome
         run: node scripts/background-tasks.ui.test.mjs
+
+      - name: Composer attachment ownership and pending reads (real UI)
+        if: runner.os == 'Linux'
+        env:
+          TEST_BROWSER: /usr/bin/google-chrome
+        run: node scripts/composer-attachment-race.ui.test.mjs
 
       - name: Input cache hit ratio (real usage panel)
         if: runner.os == 'Linux'
@@ -184,6 +191,7 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::agy_acp_provider::tests::native_stdio_mock_and_real_nova_read_suspend_and_resume_same_prompt
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::agy_acp_provider::tests::native_project_wrapper_mounts_actual_tools_and_preserves_readonly_scope
           cargo test --manifest-path src-tauri/Cargo.toml --lib agy_context_
+          cargo test --manifest-path src-tauri/Cargo.toml --lib acp_attachment_
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::presets::native_agy_catalog_tests
 
       - name: Native coding advisor gate and scoped CTF feedback (macOS)

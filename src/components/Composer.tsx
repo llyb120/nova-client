@@ -52,7 +52,7 @@ import { MobileChatSheet } from "./MobileChatSheet";
 import { SessionDelegateBar } from "./SessionDelegateBar";
 import { isMobileViewport, isTouchDevice } from "../responsive";
 import { IconChevron, IconFile, IconPaperclip, IconSend, IconStop, IconUndo, IconX } from "./icons";
-import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
+import { ATTACHMENTS_READING_MESSAGE, createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { splitEffort, watchAltWheel } from "../modelEfforts";
 import { createNoteFlow } from "./NoteFlow";
 import { fitSlashMenuHeight } from "./slashMenuLayout";
@@ -484,6 +484,10 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
   // Stage 独立启动，无需等待当前会话结束；普通提示词仍在运行中默认排队。
   const shouldQueue = (value: string) => running() && !STAGE_COMMAND_PATTERN.test(value);
   const submit = () => {
+    if (attach.reading()) {
+      showToast(ATTACHMENTS_READING_MESSAGE);
+      return;
+    }
     const value = text().trim();
     if (empty() || !backendAvailable()) return;
     const images = attach.images().map((image) => ({ ...image }));
@@ -637,6 +641,10 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
       // 手机/平板软键盘缺少 Shift+Enter，回车默认换行，改由发送按钮或 Ctrl/Cmd+Enter 提交。
       if (isTouchDevice() && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
+      if (attach.reading()) {
+        showToast(ATTACHMENTS_READING_MESSAGE);
+        return;
+      }
       const firstQueued = currentQueuedPrompts()[0];
       if (empty() && firstQueued) {
         sendQueuedPromptNow(firstQueued, true);
@@ -987,9 +995,9 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
           </span>
           <button
             class="composer-btn send"
-            disabled={empty() || !backendAvailable()}
+            disabled={empty() || !backendAvailable() || attach.reading()}
             onClick={submit}
-            title={!backendAvailable() ? "后端未识别或迁移未完成：先在模型选择器选择 Lyra 模型" : shouldQueue(text().trim()) ? "加入提示词队列" : "发送"}
+            title={attach.reading() ? ATTACHMENTS_READING_MESSAGE : !backendAvailable() ? "后端未识别或迁移未完成：先在模型选择器选择 Lyra 模型" : shouldQueue(text().trim()) ? "加入提示词队列" : "发送"}
           >
             <IconSend size={16} />
           </button>

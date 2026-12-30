@@ -253,9 +253,37 @@ mod native_integration_tests {
             crate::lyra::prompt::ShellKind::Bash=>
                 "printf 'launch\\n' >> started.txt; while [ ! -f release ]; do sleep 0.05; done; printf 'B_NATIVE_FAILURE\\n'; exit 7",
             crate::lyra::prompt::ShellKind::PowerShell=>
-                "Add-Content -LiteralPath started.txt -Value launch; while (!(Test-Path release)) { Start-Sleep -Milliseconds 50 }; Write-Output B_NATIVE_FAILURE; exit 7",
+                "Add-Content -LiteralPath started.txt -Value launch -Encoding ascii; while (!(Test-Path release)) { Start-Sleep -Milliseconds 50 }; Write-Output B_NATIVE_FAILURE; exit 7",
         }
     }
+    // A handoff means the OS child is registered, not that the shell has
+    // reached an instruction that writes an observable effect. Certify this
+    // fixture's actual append, when a test needs it, before cancelling or
+    // counting independently launched commands. The callback is synchronous:
+    // the child writes this latch independently of the Tokio event loop.
+    fn launch_marker(root: &Path) -> String {
+        match std::fs::read_to_string(root.join("started.txt")) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => panic!("cannot read real shell launch marker: {error}"),
+        }
+    }
+
+    fn wait_for_first_launch(root: &Path) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let marker = launch_marker(root);
+            if marker == "launch\n" || marker == "launch\r\n" {
+                return;
+            }
+            assert!("launch\n".starts_with(&marker) || "launch\r\n".starts_with(&marker),
+                "unexpected or duplicate native launch marker: {marker:?}");
+            assert!(std::time::Instant::now() < until,
+                "real shell never acknowledged its first effect: {marker:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn background_failure(body:&str)->bool{
         serde_json::from_str::<Value>(body).unwrap()["messages"].as_array().unwrap().iter().any(|m|
             m["role"]=="user" && m["content"].to_string().contains("[后台命令交付]")
@@ -361,7 +389,7 @@ mod native_integration_tests {
                         assert!(outcome["details"]["jobId"].is_null() && outcome["details"]["exitCode"].is_null());
                         assert!(outcome["content"].to_string().contains("本次未执行"));
                         assert!(!release.exists());
-                        assert_eq!(std::fs::read_to_string(dir.path().join("started.txt")).unwrap().lines().count(),1);
+                        wait_for_first_launch(dir.path());
                         duplicate = true;
                         std::fs::write(&release,"release only original").unwrap();
                     }
@@ -397,7 +425,7 @@ mod native_integration_tests {
         let duplicate = super::super::run_tools(&mut s,&repeated("dup"),&mut |_|{}).await;
         assert_eq!(duplicate[0]["details"]["existingJobId"],id);
         assert_eq!(duplicate[0]["details"]["executed"],false);
-        assert_eq!(std::fs::read_to_string(dir.path().join("started.txt")).unwrap().lines().count(),1);
+        wait_for_first_launch(dir.path());
 
         // A real different working directory in the same owner session may
         // run the literal command independently; it is not the original job.
@@ -481,12 +509,31 @@ mod native_integration_tests {
         assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
     }
 
-    #[tokio::test]
-    async fn native_multiline_cancel_handed_off_job_never_replays_or_misreports_exit() {
+    #[derive(Clone, Copy, Debug)]
+    enum CancelAt {
+        ObservedLaunch,
+        Handoff,
+        BeforeMarkerGate,
+    }
+
+    async fn cancel_handed_off_case(at: CancelAt) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "REAL_INDEPENDENT_READ").unwrap();
         let mut s = native_session("http://127.0.0.1:1".into(), dir.path());
         let command = gated_failure_command(&s);
+        let command = if matches!(at, CancelAt::BeforeMarkerGate) {
+            // Deterministically keep the shell from writing even its first
+            // effect until the test grants it permission. No clock guess.
+            let gate = match &s.shell.as_ref().unwrap().kind {
+                crate::lyra::prompt::ShellKind::Bash =>
+                    "while [ ! -f allow-start ]; do sleep 0.05; done; ",
+                crate::lyra::prompt::ShellKind::PowerShell =>
+                    "while (!(Test-Path allow-start)) { Start-Sleep -Milliseconds 50 }; ",
+            };
+            format!("{gate}{command}")
+        } else {
+            command.to_owned()
+        };
         let calls = vec![
             call("a", "read", json!({"path":"a.txt"})),
             call("b", "bash", json!({"command":command,"timeout":8})),
@@ -499,26 +546,93 @@ mod native_integration_tests {
         s.model.model.base_url = url.clone();
         s.summarizer.model.base_url = url;
         let cancelled = s.cancelled.clone();
-        let mut handed_off = false;
+        let session_id = s.session_id.clone();
+        let mut handed_off = None;
+        let mut starts = 0;
         let outcome = tokio::time::timeout(Duration::from_secs(15), run_turn(
             &mut s, Some(user_message("执行两条线", &[])), &mut |e| {
-                if let TurnEvent::ToolEnd{id,outcome} = e {
-                    if id == "b" && outcome["details"]["jobId"].is_u64() {
-                        handed_off = true;
+                match e {
+                    TurnEvent::ToolStart { id, .. } if id == "b" => starts += 1,
+                    TurnEvent::ToolEnd { id, outcome } if id == "b" => {
+                        let job = outcome["details"]["jobId"].as_u64().expect("real handoff");
+                        assert_eq!(outcome["isError"], false);
+                        assert!(outcome["details"]["exitCode"].is_null());
+                        assert_eq!(crate::lyra::tools::pending_bash_all(&session_id), vec![job]);
+                        assert!(handed_off.replace(job).is_none(), "duplicate handoff");
+                        match at {
+                            CancelAt::ObservedLaunch => wait_for_first_launch(dir.path()),
+                            CancelAt::BeforeMarkerGate => {
+                                assert!(!dir.path().join("started.txt").exists());
+                            }
+                            CancelAt::Handoff => {}, // No assumption about shell startup.
+                        }
                         cancelled.store(true, Ordering::SeqCst);
                     }
+                    _ => {}
                 }
             },
         )).await.unwrap();
-        assert!(handed_off && outcome.cancelled, "{outcome:?}");
+        let job = handed_off.expect("one real registered child");
+        assert_eq!(starts, 1, "the native turn must not replay the Bash call");
+        assert!(outcome.cancelled, "{outcome:?}");
         // Same existing cancellation/cleanup boundary used by the next native turn.
-        crate::lyra::tools::await_stopped_bash(&s.session_id).await;
+        tokio::time::timeout(Duration::from_secs(15),
+            crate::lyra::tools::await_stopped_bash(&s.session_id)
+        ).await.expect("native stop must settle");
         assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
+        assert!(!crate::lyra::tools::unsettled_detached_bash(&s.session_id));
+        assert!(crate::lyra::tools::take_finished_bash(&s.session_id).await.is_none());
+
+        // Inspect the exact registered job once, through the real native tool,
+        // after settlement. This is fixture-only inspection, never a model
+        // poll or a manufactured exit code.
+        let terminal = crate::lyra::tools::execute(
+            dir.path(), "bash_poll", &json!({"job_id":job}),
+            s.shell.as_ref(), None, "cancel-terminal-witness", None, &s.session_id, None,
+        ).await;
+        assert!(terminal.is_error);
+        assert!(terminal.details.as_ref().map_or(true, |d| d["exitCode"].is_null() && d["jobId"].is_null()));
+        let text = crate::lyra::history::text_content(&json!(terminal.content));
+        assert!(text.contains("命令已被取消，已终止"), "actual cancelled receipt required: {text}");
+        assert!(!text.contains("B_NATIVE_FAILURE"));
+
+        let marker = launch_marker(dir.path());
+        match at {
+            CancelAt::ObservedLaunch => assert!(marker == "launch\n" || marker == "launch\r\n",
+                "one physically witnessed launch, no replay: {marker:?}"),
+            CancelAt::BeforeMarkerGate => assert!(!dir.path().join("started.txt").exists(),
+                "no effect before the unopened start gate"),
+            CancelAt::Handoff => {
+                // Zero complete effects, one complete effect, or an append
+                // interrupted mid-write are legitimate; a second is not.
+                // Never infer success from the handoff or a partial marker.
+                assert!("launch\n".starts_with(&marker) || "launch\r\n".starts_with(&marker),
+                    "unexpected or duplicate native launch marker: {marker:?}");
+            }
+        }
+        std::fs::write(dir.path().join("allow-start"), "too late").unwrap();
         std::fs::write(dir.path().join("release"), "too late").unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join("started.txt")).unwrap().lines().count(), 1);
-        assert!(s.history.items().iter().all(|r| !(r["role"] == "user" && r["content"].to_string().contains("[后台命令交付]") && r["content"].to_string().contains("B_NATIVE_FAILURE"))));
+        assert_eq!(launch_marker(dir.path()), marker, "stopped job must not resume");
+        assert!(s.history.items().iter().all(|r| !(r["role"] == "user" &&
+            r["content"].to_string().contains("[后台命令交付]"))));
         // Cancellation before the model gets a new decision does not poll it.
         assert_eq!(bodies.lock().unwrap().len(), 1);
+        eprintln!("NOVA_MULTILINE_CANCEL {at:?} job={job} starts={starts} marker={marker:?} cancelled=true posts=1");
+    }
+
+    #[tokio::test]
+    async fn native_multiline_cancel_handed_off_job_never_replays_or_misreports_exit() {
+        cancel_handed_off_case(CancelAt::ObservedLaunch).await;
+    }
+
+    #[tokio::test]
+    async fn native_multiline_cancel_handed_off_job_without_assuming_launch() {
+        cancel_handed_off_case(CancelAt::Handoff).await;
+    }
+
+    #[tokio::test]
+    async fn native_multiline_cancel_handed_off_job_before_marker_gate() {
+        cancel_handed_off_case(CancelAt::BeforeMarkerGate).await;
     }
 
     #[tokio::test]

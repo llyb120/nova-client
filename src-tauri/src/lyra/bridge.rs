@@ -199,7 +199,15 @@ pub(crate) fn prompt_input(parts: &[Value]) -> (String, Vec<Value>) {
                 let data = part.get("data").and_then(Value::as_str).unwrap_or_default();
                 let mime = part.get("mime").and_then(Value::as_str).unwrap_or("image/png");
                 let engine = base64::engine::general_purpose::STANDARD;
-                let fitted = engine.decode(data).ok().and_then(|bytes| fit_image(&bytes));
+                let Ok(bytes)=engine.decode(data) else {
+                    texts.push(format!("Attachment unavailable: {} (invalid image data; please attach the original again).",part["name"].as_str().unwrap_or("image")));
+                    continue;
+                };
+                if bytes.is_empty() {
+                    texts.push(format!("Attachment unavailable: {} (empty image data; please attach the original again).",part["name"].as_str().unwrap_or("image")));
+                    continue;
+                }
+                let fitted = fit_image(&bytes);
                 images.push(match fitted {
                     Some((bytes, mime)) => json!({ "type": "image", "data": engine.encode(bytes), "mimeType": mime }),
                     None => json!({ "type": "image", "data": data, "mimeType": mime }),
@@ -222,7 +230,10 @@ pub(crate) fn prompt_input(parts: &[Value]) -> (String, Vec<Value>) {
                         continue;
                     }
                 }
-                texts.push(format!("Attached file: {path}"));
+                // Preserve the exact selected-path line used by the advisor
+                // missing-material resolver; never count a path-only failure
+                // as successfully received binary content.
+                texts.push(format!("Attached file: {path}\n[Contents not embedded; use an applicable authorized Nova tool on this selected path, or ask the user to reattach if it cannot be read.]"));
             }
             _ => {}
         }

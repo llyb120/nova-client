@@ -129,6 +129,27 @@ fn payload(reference: &Value, budget: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The ACP binary resource is exactly the user's captured PDF, not a
+/// read of the displayed original pathname. Never synthesize a resource
+/// from an arbitrary tool result, a legacy missing digest or a local link.
+pub(super) fn acp_pdf_resource(block:&Value)->Result<Option<Value>,String>{
+    let Some(reference)=block.get("novaAttachment") else{return Ok(None)};
+    let Some(name)=reference["name"].as_str() else{return Ok(None)};
+    if !media(name).is_some_and(|(_,mime)|mime=="application/pdf"){return Ok(None);}
+    let fingerprint=reference["sha256"].as_str().filter(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit()))
+        .ok_or("PDF 附件缺少原件快照指纹，请重新附上该文件。")?;
+    if !reference["readPath"].as_str().is_some_and(|p|!p.is_empty()){
+        return Err("PDF 附件缺少原件快照路径凭据，请重新附上该文件。".into());
+    }
+    let bytes=payload(reference,FILE_BYTES).ok_or("PDF 原件快照已缺失、变化或超出附件上限，请重新附上完整文件。")?;
+    Ok(Some(json!({"type":"resource","resource":{
+        "uri":format!("nova-attachment://sha256/{fingerprint}"),
+        "mimeType":"application/pdf","blob":STANDARD.encode(bytes)}})))
+}
+pub(super) fn is_pdf_attachment(block:&Value)->bool{
+    block["novaAttachment"]["name"].as_str().and_then(media).is_some_and(|(_,mime)|mime=="application/pdf")
+}
+
 /// Recover only captured user blocks from the bound same-session task.
 pub(super) fn advisor_prompt_image(block:&Value,remaining:&mut usize)->Option<PromptImage>{
     if block["type"]=="image"{

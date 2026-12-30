@@ -117,6 +117,30 @@ async function projectPrompt(id,readonly){
 async function prompt(id,params) {
   assert.equal(params.sessionId,session);
   promptCount++;
+  if(process.argv.includes('--attachment-wire')){
+    const blocks=params.prompt;
+    const text=blocks.filter(b=>b.type==='text').map(b=>b.text).join('');
+    const media=blocks.filter(b=>b.type==='image'||b.type==='resource');
+    if(text.includes('NOVA_ATTACHMENT_WARM_ONLY') && !text.includes('NOVA_ATTACHMENT_ORIGINAL')){
+      assert.equal(media.length,0,'warm prompt must not resend prior attachment bytes');
+      notify('agent_message_chunk','attachment-warm-delta-ok');
+    }else{
+      assert.ok(text.includes('NOVA_ATTACHMENT_ORIGINAL'));
+      assert.ok(text.includes('report.html.temp')&&text.includes('Attachment contents were NOT embedded'));
+      assert.ok(!text.includes('SYNTHETIC_HTML_SOURCE_731'));
+      assert.equal(media.length,3);
+      const hashes=media.map(p=>sha(Buffer.from(p.type==='image'?p.data:p.resource.blob,'base64')));
+      assert.deepEqual(hashes,[
+        'b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640',
+        '0815f066e362b9c8117c30fad317be93603b78cbc596892aed59691b4da30983',
+        'fce481932ea5d07a91c7991c09fdadb4bf78f9b4cc8f927188384231f9d12679']);
+      assert.equal(media[1].type,'resource');
+      assert.equal(media[1].resource.mimeType,'application/pdf');
+      assert.equal(media[1].resource.uri,'nova-attachment://sha256/'+hashes[1]);
+      notify('agent_message_chunk','attachment-exact-wire-ok');
+    }
+    respond(id,{stopReason:'end_turn',usage:{inputTokens:1000,outputTokens:5}});return;
+  }
   if(stagedFixture){
     const blocks=params.prompt;
     const wireText=blocks.filter(p=>p.type==='text').map(p=>p.text).join('');
@@ -131,7 +155,15 @@ async function prompt(id,params) {
         if(p.type==='image'){
           assert.equal(p.data,'AQID');actualImages++;continue;
         }
-        const prefix=p.text.match(/^<NOVA_RECORD_FRAGMENT index=(\d+) role=(\w+) offset=(\d+) bytes=(\d+) whole_bytes=(\d+) sha256=([a-f0-9]{64}) final_images=(\d+)>\n/);
+        if(p.type==='resource'){
+          assert.ok(process.argv.includes('--stage-pdf'));
+          assert.equal(p.resource.mimeType,'application/pdf');
+          const digest=sha(Buffer.from(p.resource.blob,'base64'));
+          assert.equal(digest,'0815f066e362b9c8117c30fad317be93603b78cbc596892aed59691b4da30983');
+          assert.equal(p.resource.uri,'nova-attachment://sha256/'+digest);
+          actualImages++;continue;
+        }
+        const prefix=p.text.match(/^<NOVA_RECORD_FRAGMENT index=(\d+) role=(\w+) offset=(\d+) bytes=(\d+) whole_bytes=(\d+) sha256=([a-f0-9]{64}) final_media=(\d+)>\n/);
         assert.ok(prefix,p.text.slice(0,100));
         const body=Buffer.from(p.text.slice(prefix[0].length, -'\n</NOVA_RECORD_FRAGMENT>\n'.length));
         assert.equal(body.length,Number(prefix[4]));
@@ -322,8 +354,8 @@ lines.on('line',(line)=>{
     assert.equal(msg.params.protocolVersion,1);
     assert.equal(msg.params.clientCapabilities.terminal,false);
     assert.equal(msg.params.clientCapabilities.fs.readTextFile,false);
-    const agentInfo=(process.argv.includes('--context-compat')||stagedFixture)?{name:'Antigravity ACP Server',version:'1.6.5'}:{name:'mock-acp',version:'fixture'};
-    respond(msg.id,{protocolVersion:1,agentCapabilities:{},agentInfo});
+    const agentInfo=process.argv.includes('--attachment-wire')?{name:'Antigravity ACP Server',version:'1.6.6'}:(process.argv.includes('--context-compat')||stagedFixture)?{name:'Antigravity ACP Server',version:'1.6.5'}:{name:'mock-acp',version:'fixture'};
+    respond(msg.id,{protocolVersion:1,agentCapabilities:{promptCapabilities:{image:!process.argv.includes("--no-image-capability"),embeddedContext:true}},agentInfo});
   }else if(msg.method==='session/new'){
     if(process.argv.includes('--noauth')){
       send({jsonrpc:'2.0',id:msg.id,error:{code:-32000,message:'Authentication required (fixture secret: must never escape)'}});
