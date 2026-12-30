@@ -2,6 +2,7 @@ import { createMemo, createSignal, Show } from "solid-js";
 import { openBotIdsForUpdate } from "../bots/runtime";
 import { applyStagedUpdate, state } from "../store";
 import type { UpdateProgressPhase } from "../types";
+import { UpdateReleaseNotesView } from "./UpdateReleaseNotesView";
 
 function fmtSize(bytes?: number | null): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "";
@@ -235,6 +236,9 @@ export function UpdateModal(props: { show: boolean; onClose: () => void }) {
                         </span>
                       </p>
                     )}
+                  </Show>
+                  <Show when={u().hasUpdate}>
+                    <UpdateReleaseNotesView notes={u().releaseNotes} />
                   </Show>
                 </>
               )}

@@ -1,0 +1,54 @@
+name: Update release notes
+
+on:
+  pull_request:
+    branches: [develop, master]
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-notes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  notes-contract:
+    name: Chinese update notes (Git, updater, actual UI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Suggest author-written user summary (nonblocking)
+        if: github.event_name == 'pull_request'
+        run: python scripts/release_notes.py check-pr --event "$GITHUB_EVENT_PATH"
+      - name: Actual Git and release manifest regressions
+        run: |
+          python -m unittest discover -s scripts -p 'test_release_notes.py' -v
+          python -m unittest discover -s scripts -p 'test_macos_release_guard.py' -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Actual update dialog
+        env:
+          TEST_BROWSER: /usr/bin/google-chrome
+        run: node scripts/update-release-notes.ui.test.mjs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Use crates.io (skip China mirror on GitHub runners)
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libclang-dev
+      - name: Native updater metadata and staged/offline regressions
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib release_notes_

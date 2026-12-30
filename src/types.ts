@@ -1036,6 +1036,23 @@ export interface Status {
   agent: { name?: string; title?: string; version?: string } | null;
 }
 
+/** 仅展示发布时已经登记的中文摘要，非完整源代码差异清单。 */
+export interface UpdateVersionNotes {
+  version: string;
+  fromVersion?: string;
+  rangeComplete: boolean;
+  missingPrs: number;
+  unknownCommits: number;
+  omittedPrs: number;
+  summaries: string[];
+  sameSource: boolean;
+}
+
+export interface UpdateReleaseNotes {
+  coversInstalledVersion: boolean;
+  entries: UpdateVersionNotes[];
+}
+
 /** 更新检查结果 */
 export interface UpdateInfo {
   channel?: string;
@@ -1053,6 +1070,8 @@ export interface UpdateInfo {
   deltaSize?: number | null;
   /** 是否命中增量补丁更新 */
   isDelta?: boolean;
+  /** 可选中文更新说明；旧后端或旧发布版本可能不存在 */
+  releaseNotes?: UpdateReleaseNotes;
 }
 
 export type UpdateProgressPhase =
