@@ -41,12 +41,12 @@ fn main(){
     if expected.is_some(){assert!(env::var("NO_PROXY").unwrap().contains("local.test"));}
     let dir=home.clone();
     let data=format!("--app_data_dir={}",PathBuf::from(".gemini").join("antigravity-cli").display());
-    // The clean provider may use only AGY's official MCP dispatcher. Its
+    // The clean provider mounts only its session's eager MCP schemas. Its
     // native file, shell, extra components and subagent tools remain disabled.
     let profile=fs::read_to_string(dir.join("config/agents/nova-lyra-provider.md")).unwrap();
     let frontmatter=profile.strip_prefix("---\n").and_then(|body|body.split_once("\n---\n")).map(|(header,_)|header)
         .expect("clean agent YAML frontmatter");
-    for (key,expected) in [("tools:","[call_mcp_tool]"),("excludeDefaultComponents:","true"),("commandExecutionPolicy:","off"),("subagent:","false")] {
+    for (key,expected) in [("tools:","[]"),("excludeDefaultComponents:","true"),("commandExecutionPolicy:","off"),("subagent:","false")] {
         let values=frontmatter.lines().filter_map(|line|line.trim().strip_prefix(key)).map(str::trim).collect::<Vec<_>>();
         assert_eq!(values,[expected],"unexpected clean agent field {key}");
     }
