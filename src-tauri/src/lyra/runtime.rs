@@ -198,13 +198,10 @@ impl LyraRuntime {
                 if thread.bot_brain {
                     thread.title = "Bot 大脑".into();
                 } else if thread.bot_work.is_some() {
-                    // Keep delegated input out of the optional title provider.
-                    let goal = if options.display_text.is_some() {
-                        ui_text
-                    } else {
-                        ui_text.lines().nth(1).unwrap_or(ui_text)
-                    };
-                    thread.title = format!("Bot · {}", derive_title(goal, !images.is_empty()));
+                    // Older/unfinished Bot reservations may lack the host's
+                    // safe initial label. Never derive metadata from their raw
+                    // user text, and never send it to the title provider.
+                    thread.title = crate::personal_bot::BOT_WORK_FALLBACK_TITLE.into();
                     let _ = self.app.emit(EV_THREADS, json!({}));
                 } else {
                     let fallback = derive_title(ui_text, !images.is_empty());

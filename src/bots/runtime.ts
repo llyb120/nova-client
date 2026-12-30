@@ -1,6 +1,6 @@
 import { analyzeRecipients, recipientIntent, resumesNamed, standaloneBody, isMixedPlan, mixedCandidates, confirmMixedPlan, mixedChildAuthorized, createJournal, boundChild, reserveChild, settleChild, recoverChildren, type CompoundChild, type DraftChild } from "./compound";
 import { answerDiscussion, checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
-import { privateForAutomation } from "./privacy.ts";
+import { privateForAutomation, botWorkSessionTitle } from "./privacy.ts";
 import { isDirectStop, stopIntent } from "./stopIntent";
 import { forbidsDelegation } from "./quickTurn";
 import { hostStore, type Summary, type BotCreation } from "./hostStore";
@@ -941,7 +941,10 @@ async function launchWorkSession(params: {
           const threadId = await startNewSession(
             profile,
             { text: workText, images, displayText },
-            { botId: id, requestId: request, ...(allowSubagents ? { allowSubagents: true } : {}) },
+            { botId: id, requestId: request,
+              ...(profile.agentKind === "lyra" && !profile.terminalMenuId
+                ? { safeTitle: botWorkSessionTitle(input, workText, displayText, images.length > 0) } : {}),
+              ...(allowSubagents ? { allowSubagents: true } : {}) },
             () => {
               checkStopped();
               if (stoppingWorkers.has(request)) throw Error("创建期间已停止");

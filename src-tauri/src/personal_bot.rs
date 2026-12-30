@@ -705,6 +705,19 @@ pub struct SessionLink {
     request_id: String,
     #[serde(default)]
     allow_subagents: bool,
+    // Host-derived public metadata, never raw prompt text. Older clients omit it.
+    #[serde(default)]
+    safe_title: Option<String>,
+}
+
+pub(crate) const BOT_WORK_FALLBACK_TITLE: &str = "Bot · 工作任务";
+
+fn native_bot_title(label: Option<&str>) -> String {
+    let label = label.unwrap_or("").trim();
+    if label.is_empty() || label.chars().count() > 40 || label.chars().any(char::is_control) {
+        return BOT_WORK_FALLBACK_TITLE.into();
+    }
+    format!("Bot · {label}")
 }
 
 impl SessionLink {
@@ -829,6 +842,14 @@ pub fn insert_session(
     };
     if store.get(&thread.id).is_some() {
         return Err("该请求已经创建会话，未重复启动".into());
+    }
+    // Initialize only a newly claimed ordinary Lyra Bot's own default title.
+    // No title provider or raw prompt-derived fallback is needed. Existing
+    // names, terminal presets, roaming labels and Bot brain titles are intact.
+    if thread.agent_kind == AgentKind::Lyra && !thread.terminal_thread
+        && thread.terminal_config.is_none() && !thread.bot_brain && thread.title == "新会话"
+    {
+        thread.title = native_bot_title(link.safe_title.as_deref());
     }
     claim(
         store,
@@ -1255,6 +1276,7 @@ mod tests {
             bot_id: uuid::Uuid::new_v4().to_string(),
             request_id: uuid::Uuid::new_v4().to_string(),
             allow_subagents: false,
+            safe_title: None,
         };
         let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
         thread.terminal_config = Some(cfg);
@@ -1461,6 +1483,53 @@ mod tests {
         drop(db);
         let restored=crate::ThreadStore::load_runtime(dir.path().to_path_buf()).unwrap();
         (dir, restored, id, after)
+    }
+
+    #[test]
+    fn delegated_receipt_safe_title_survives_reopen_without_rewriting_user_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::ThreadStore::load_runtime(dir.path().to_path_buf()).unwrap();
+        let raw = "技术文档 token=synthetic-native-title-fixture <think>literal example</think>";
+        let long = "x".repeat(41);
+        let mut expected_rows = Vec::new();
+        for (label, expected) in [
+            (Some("工作任务"), "Bot · 工作任务"),
+            (Some("正常索引核查"), "Bot · 正常索引核查"),
+            (None, BOT_WORK_FALLBACK_TITLE),
+            (Some("bad\nlabel"), BOT_WORK_FALLBACK_TITLE),
+            (Some(long.as_str()), BOT_WORK_FALLBACK_TITLE),
+        ] {
+            // Exercise optional-field decoding, including an older client.
+            let mut wire = json!({
+                "botId": uuid::Uuid::new_v4().to_string(),
+                "requestId": uuid::Uuid::new_v4().to_string(),
+            });
+            if let Some(label) = label { wire["safeTitle"] = json!(label); }
+            let mut link: SessionLink = serde_json::from_value(wire).unwrap();
+            let mut thread = Thread::new(
+                ".".into(), AgentKind::Lyra, Some("local/worker".into()), None, None, false,
+            );
+            link.identify(&mut thread).unwrap();
+            insert_session(&mut store, &mut thread, Some(&link)).unwrap();
+            assert_eq!(thread.title, expected);
+            let t = store.get_mut(&link.request_id).unwrap();
+            assert_eq!(t.title, expected);
+            t.push_user(raw.into(), vec![]);
+            store.save_thread(&link.request_id);
+            link.safe_title = Some("重命名尝试".into());
+            assert!(insert_session(&mut store, &mut thread, Some(&link)).is_err(),
+                "a repeated request cannot rename an existing session");
+            expected_rows.push((link.request_id, expected));
+        }
+        crate::ThreadStore::write_persist_snapshot(&mut store.take_persist_snapshot().unwrap()).unwrap();
+        drop(store);
+        let restored = crate::ThreadStore::load_runtime(dir.path().to_path_buf()).unwrap();
+        for (id, expected) in expected_rows {
+            let item = restored.get(&id).unwrap();
+            assert_eq!(item.title, expected);
+            assert!(!item.title.contains("synthetic-native-title-fixture"));
+            assert!(matches!(item.items.last(), Some(Item::User { text, .. }) if text == raw));
+        }
     }
 
     #[test]

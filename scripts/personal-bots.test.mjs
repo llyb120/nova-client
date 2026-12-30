@@ -8,7 +8,8 @@ import {
   formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket,
 } from "../src/bots/matterTime.ts";
 
-import { buildRouting, clarificationReference, latestVisibleHumanTurn } from "../src/bots/routing.ts";
+import { buildRouting, clarificationReference, latestVisibleHumanTurn, routePacket } from "../src/bots/routing.ts";
+import { botWorkSessionTitle } from "../src/bots/privacy.ts";
 
 const settings = { name: "test", model: "local/light", worker: { agentKind: "lyra", model: "local/work/variant/high" }, cwd: "", remember: true };
 const packet = bot => JSON.parse(bot.context.at(-1).content);
@@ -647,4 +648,26 @@ test("only verified current human input is kept verbatim; automatic context and 
   appendInput(b, "新的普通问题", "ordinary");
   assert.doesNotMatch(JSON.stringify(packet(b).recap), /synthetic-fixture|literal fixture/);
   assert.equal(b.memory.length,0);
+});
+
+test("Bot native safe metadata separates raw user input from immediate and queued labels", () => {
+  const examples = [
+    "token=synthetic-title-fixture",
+    "请解释 <think>literal-private-fixture</think> 标签",
+    "请解释 <|DSML|function_calls>literal-private-fixture</|DSML|function_calls>",
+    "安全标题\npassword=synthetic-title-fixture",
+    "前".repeat(45) + " secret=synthetic-title-fixture",
+  ];
+  for (const input of examples) {
+    const workText = "用户本次任务：\n" + input;
+    assert.equal(botWorkSessionTitle(input,workText,input), "工作任务");
+    assert.equal(botWorkSessionTitle(input,workText,undefined), "工作任务");
+    const b = newBot(settings);
+    b.tasks.push({ ...task(), title:"Bot · "+botWorkSessionTitle(input,workText,input) });
+    assert.doesNotMatch(JSON.stringify(routePacket(buildRouting(b,"继续"))), /synthetic-title-fixture|literal-private-fixture/);
+    assert.ok(workText.endsWith(input));
+  }
+  assert.equal(botWorkSessionTitle("正常索引核查","用户本次任务：\n正常索引核查","正常索引核查"),"正常索引核查");
+  assert.equal(botWorkSessionTitle("正常索引核查","用户本次任务：\n正常索引核查"),"正常索引核查");
+  assert.equal(botWorkSessionTitle("字".repeat(51),"用户本次任务：\n"+"字".repeat(51),"字".repeat(51)), "字".repeat(40));
 });

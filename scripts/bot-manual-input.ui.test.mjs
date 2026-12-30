@@ -20,11 +20,12 @@ try {
   await page.goto(server.resolvedUrls.local[0],{waitUntil:"domcontentloaded"});
   const result=await page.evaluate(async()=>{
     const rt=await import("/src/bots/runtime.ts");
-    const bot=await rt.prepareBotCreate(),chatId=crypto.randomUUID(),holdId=crypto.randomUUID(),remoteId=crypto.randomUUID(),workerId=crypto.randomUUID(),queueId=crypto.randomUUID(),denyId=crypto.randomUUID(),followId=crypto.randomUUID(),quoteId=crypto.randomUUID();
+    const bot=await rt.prepareBotCreate(),chatId=crypto.randomUUID(),holdId=crypto.randomUUID(),remoteId=crypto.randomUUID(),workerId=crypto.randomUUID(),immediateId=crypto.randomUUID(),queueId=crypto.randomUUID(),denyId=crypto.randomUUID(),followId=crypto.randomUUID(),quoteId=crypto.randomUUID();
     const chat="解释文档里的 token=synthetic-manual-fixture 和 <think>literal-example-only</think> 标签，不执行操作。";
     const hold="请介绍测试状态";
     const remote="请解释 password=synthetic-paired-fixture 的数据格式。";
     const worker="持续运行索引检查";
+    const immediate="请新建独立文档核查，使用 token=synthetic-immediate-fixture 这个测试占位。";
     const queue="等索引检查完成后，执行独立的日志核查，使用 token=synthetic-queued-fixture 这个测试占位。";
     const denied="等索引检查完成后，再做独立审计，使用 token=synthetic-denied-fixture 这个测试占位。";
     const quote="请解释上面的文档用途，不做任何工作。";
@@ -51,6 +52,7 @@ try {
         const push=item=>t.items.push({id:t.items.length+1,...item});push({type:"user",text:a.text});
         brainTurns.push({input,text:a.text,model:t.model});
         const proposal=input===worker?{action:"start",title:"索引检查",step_title:"检查索引"}
+          :input===immediate?{action:"start",title:"文档核查",step_title:"核查文档"}
           :input===queue?{action:"start",title:"日志核查",step_title:"核查日志",wait_for:[workerId]}
           :input===denied?{action:"start",title:"独立审计",step_title:"审计",wait_for:[workerId]}
           :input===follow?{action:"continue",matter_id:workerId}:null;
@@ -75,6 +77,8 @@ try {
       const queuedDuringHold=stored.bot.inbox?.some(q=>q.id===remoteId&&q.text===remote);
       release.resolve();await wait(held,"held turn did not complete");
       await until(()=>state().lines.some(l=>l.id===remoteId)&&!state().pending&&!state().inbox?.length,"accepted paired input did not replay");
+      const directWork=await rt.send(bot,immediate,undefined,immediateId);
+      await until(()=>state().tasks.some(t=>t.id===immediateId&&t.linked),"private immediate worker missing");
       const first=await rt.send(bot,worker,undefined,workerId);
       await until(()=>state().tasks.some(t=>t.id===workerId&&t.linked&&t.phase==="running"),"primary worker missing");
       const queued=await rt.send(bot,queue,undefined,queueId);
@@ -100,9 +104,12 @@ try {
       // guard didn't turn all memory extraction off.
       await until(()=>summaries.length>0,"safe automatic memory extraction did not run");
       const calls=window.calls;
-      const prompts=calls.filter(c=>c.cmd==="send_prompt"&&[workerId,queueId].includes(c.threadId));
+      const prompts=calls.filter(c=>c.cmd==="send_prompt"&&[workerId,queueId,immediateId].includes(c.threadId));
       const quoteTurn=brainTurns.find(t=>t.input===quote);
-      const info={accepted,paired,first,queued,followUp,queuedDuringHold,
+      const info={accepted,paired,directWork,first,queued,followUp,queuedDuringHold,
+        nativeMetadataSafe:calls.filter(c=>c.cmd==="create_thread"&&c.botLink?.botId===bot).every(c=>
+          c.botLink.requestId===workerId?c.botLink.safeTitle===worker:
+          c.botLink.safeTitle==="工作任务"),
         lostSourceBlocked:state().tasks.some(t=>t.id===denyId&&t.phase==="interrupted"),
         labelsSafe:state().tasks.every(t=>!JSON.stringify([t.title,t.stepTitle,t.matter]).includes("synthetic-")),
         newBrainNoPrivateHistory:quoteTurn?.model==="test/light"&&!quoteTurn.text.includes("synthetic-manual-fixture")&&!quoteTurn.text.includes("literal-example-only"),
@@ -110,20 +117,20 @@ try {
         pairedExact:brainTurns.some(t=>t.input===remote&&t.model==="test/manual"),
         privateModelReplyRemoved:!state().lines.some(l=>l.role==="assistant"&&l.text.includes("assistant-private-example")),
         rawUserStored:state().lines.some(l=>l.id===chatId&&l.text===chat),
-        rawPrivateWork:prompts.some(c=>c.threadId===workerId&&c.text.includes(follow))&&prompts.some(c=>c.threadId===queueId&&c.text.includes(queue)),
+        rawPrivateWork:prompts.some(c=>c.threadId===workerId&&c.text.includes(follow))&&prompts.some(c=>c.threadId===queueId&&c.text.includes(queue))&&prompts.some(c=>c.threadId===immediateId&&c.text.includes(immediate)),
         workerCreates:calls.filter(c=>c.cmd==="create_thread"&&c.botLink?.botId===bot).map(c=>c.botLink.requestId),
         workerCorrectModels:calls.filter(c=>c.cmd==="create_thread"&&c.botLink?.botId===bot).every(c=>c.model==="test/worker"),
         claims:calls.filter(c=>c.cmd==="claim_bot_input"&&c.threadId===workerId).map(c=>c.requestId),
-        autoSafe:summaries.every(t=>!t.includes("synthetic-manual-fixture")&&!t.includes("synthetic-paired-fixture")&&!t.includes("synthetic-followup-fixture")&&!t.includes("synthetic-queued-fixture")&&!t.includes("literal-example-only")&&!t.includes("assistant-private-example")&&!t.includes("synthetic-denied-fixture")),
-        safeMemoryCount:summaries.length,workerId,queueId,followId,
+        autoSafe:summaries.every(t=>!t.includes("synthetic-manual-fixture")&&!t.includes("synthetic-paired-fixture")&&!t.includes("synthetic-followup-fixture")&&!t.includes("synthetic-queued-fixture")&&!t.includes("literal-example-only")&&!t.includes("assistant-private-example")&&!t.includes("synthetic-denied-fixture")&&!t.includes("synthetic-immediate-fixture")),
+        safeMemoryCount:summaries.length,workerId,queueId,immediateId,followId,
         taskCount:state().tasks.length,privateMemory:state().memory.some(m=>JSON.stringify(m).includes("synthetic-"))};
       return info;
     }finally{release.resolve();api.invoke=base;}
   });
-  for(const k of ["accepted","paired","first","queued","followUp","queuedDuringHold","manualExact","pairedExact","privateModelReplyRemoved","rawUserStored","rawPrivateWork","workerCorrectModels","autoSafe","lostSourceBlocked","newBrainNoPrivateHistory","labelsSafe"])assert.equal(result[k],true,k+":"+JSON.stringify(result));
+  for(const k of ["accepted","paired","directWork","nativeMetadataSafe","first","queued","followUp","queuedDuringHold","manualExact","pairedExact","privateModelReplyRemoved","rawUserStored","rawPrivateWork","workerCorrectModels","autoSafe","lostSourceBlocked","newBrainNoPrivateHistory","labelsSafe"])assert.equal(result[k],true,k+":"+JSON.stringify(result));
   assert.equal(result.privateMemory,false);
-  assert.deepEqual(result.workerCreates.sort(),[result.workerId,result.queueId].sort());
+  assert.deepEqual(result.workerCreates.sort(),[result.workerId,result.queueId,result.immediateId].sort());
   assert.deepEqual(result.claims,[result.followId]);
-  assert.equal(result.taskCount,3);
+  assert.equal(result.taskCount,4);
   console.log("PASS actual manual/paired durable send; same worker and dependency queue; automatic memory isolation",process.env.BOT_STORE_FIXTURE?"compiled SQLite":"synthetic Map",JSON.stringify(result));
 }finally{store.close();await browser?.close();await server.close();}
