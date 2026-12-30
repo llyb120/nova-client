@@ -23,7 +23,7 @@ if(args.includes('agents')||args.includes('login')||args.includes('acp')){
     assert.equal(process.env.HTTPS_PROXY,'http://127.0.0.1:8088');
     assert.equal(process.env.http_proxy,process.env.HTTPS_PROXY);
   }
-  assert.ok(readFileSync(join(gemini,'config/agents/nova-lyra-provider.md'),'utf8').includes('tools: [call_mcp_tool]'));
+  assert.ok(readFileSync(join(gemini,'config/agents/nova-lyra-provider.md'),'utf8').includes('tools: []'));
   if(args.includes('agents')||args.includes('login')){
     assert.ok(args.includes('--gemini_dir='+gemini));
     if(args.includes('agents')) console.log('nova-lyra-provider');
@@ -61,14 +61,23 @@ async function projectPrompt(id,readonly){
   const names=list.content[0].text.split('\n');
   assert.ok(names.includes('read')&&names.includes('polaris'));
   assert.equal(names.includes('edit'),!readonly);
+  const init=await mcp(18,'initialize',{protocolVersion:'2025-03-26'});
+  assert.equal(init.protocolVersion,'2025-03-26');
+  const schemas=await mcp(19,'tools/list');
+  assert.ok(schemas.tools.every(t=>t._meta?.['antigravity/alwaysLoad']===true));
+  const advertised=new Set(schemas.tools.map(t=>t.name));
   const invoke=async(n,name,args)=>{
-    // AGY's actual wrapper capability uses the exact current MCP server, not
-    // the plain Nova project-tool names or an inherited foreign server.
-    const target={ServerName:server.name,ToolName:'call_nova_tool',Arguments:{name,arguments:args}};
-    assert.equal((await permissionCall({name:'call_mcp_tool',title:'call_mcp_tool',rawInput:target})).outcome,'selected');
-    return mcp(n,'tools/call',{name:'call_nova_tool',arguments:target.Arguments});
+    // Match the official eager AGY ACP envelope observed on 1.6.1:
+    // a qualified tool name, a human-readable Run title, and toolSummary.
+    const direct=advertised.has(name);
+    const wire=direct?name:'call_nova_tool';
+    const machine='mcp_'+server.name+'_'+wire;
+    const arguments_=direct?args:{name,arguments:args};
+    const rawInput={...arguments_,toolSummary:'Synthetic project tool'};
+    assert.equal((await permissionCall({name:machine,title:'Run '+machine,rawInput,args:rawInput})).outcome,'selected');
+    return mcp(n,'tools/call',{name:wire,arguments:arguments_});
   };
-  assert.equal((await permissionCall({name:'call_mcp_tool',title:'call_mcp_tool',rawInput:{server:'foreign',tool:'call_nova_tool'}})).outcome,'cancelled');
+  assert.equal((await permissionCall({name:'mcp_foreign_call_nova_tool',title:'Run mcp_foreign_call_nova_tool'})).outcome,'cancelled');
   assert.equal((await permission('run_command')).outcome,'cancelled');
   assert.equal((await permission('read_file')).outcome,'cancelled');
   assert.equal((await permission('write_file')).outcome,'cancelled');
@@ -131,6 +140,7 @@ async function prompt(id,params) {
   assert.equal(init.protocolVersion,'2025-03-26');
   const schemas=await mcp(2,'tools/list');
   assert.ok(schemas.tools.some(t=>t.name==='read'));
+  assert.ok(schemas.tools.every(t=>t._meta?.['antigravity/alwaysLoad']===true));
   assert.ok(!schemas.tools.some(t=>t.name==='bash'));
   const denied=await mcp(3,'tools/call',{name:'bash',arguments:{command:'must not run'}});
   assert.equal(denied.isError,true);
@@ -173,11 +183,13 @@ lines.on('line',(line)=>{
     assert.ok(msg.params._meta.antigravity.systemPrompt.append.includes('Nova owns the actual tools'));
     assert.ok(msg.params.mcpServers.length===1||accountModel&&msg.params.mcpServers.length===0);
     server=msg.params.mcpServers[0];
+    assert.deepEqual(msg.params._meta.antigravity.eagerMcpServers,server?[server.name]:[]);
+    assert.equal(msg.params._meta.antigravity.forceAllToolsEager,undefined);
     if(server){
       const guide=msg.params._meta.antigravity.systemPrompt.append;
-      assert.ok(guide.includes('ServerName='+server.name));
-      assert.ok(guide.includes('ToolName=list_nova_tools'));
-      assert.ok(guide.includes('ToolName=call_nova_tool'));
+      assert.ok(guide.includes('mcp_'+server.name+'_list_nova_tools'));
+      assert.ok(guide.includes('mcp_'+server.name+'_call_nova_tool'));
+      assert.ok(!guide.includes('call_mcp_tool'));
       assert.ok(guide.includes('Do not read MCP schema files'));
     }
     if(server) assert.match(server.url,/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]+$/);
