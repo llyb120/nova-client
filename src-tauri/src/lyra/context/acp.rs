@@ -671,7 +671,7 @@ impl ContextWindow {
     /// 一段已完成单元压成块。对齐 billion-context 的 preflight：块摘要优先交给 `summarize`（独立
     /// 无工具的摘要请求，失败/超时/空摘要则退回机械轮廓，即官方的 deterministicDigest 定位）。
     /// 模型主动 compress 才是常态路径。
-    pub(super) async fn acp_emergency<F, Fut>(&mut self, canonical: &[Value], trigger: Trigger, summarize: F) -> Receipt
+    pub(super) async fn acp_emergency<F, Fut>(&mut self, canonical: &[Value], trigger: Trigger, preserve_user: bool, summarize: F) -> Receipt
     where
         F: FnOnce(String, String) -> Fut,
         Fut: Future<Output = Result<String, String>>,
@@ -720,7 +720,8 @@ impl ContextWindow {
         if freed < need {
             let mut stretch: Vec<&Unit> = Vec::new();
             for u in units.iter().filter(|u| u.start < limit) {
-                if u.open || is_covered(u.start) {
+                let protected_user = preserve_user && role(&canonical[u.start]) == "user";
+                if u.open || is_covered(u.start) || protected_user {
                     if stretch.is_empty() { continue; }
                     break;
                 }
@@ -1037,7 +1038,7 @@ mod tests {
         let mut c = ctx(3_000);
         let before = c.prompt_tokens(&c.prompt_view(&canon));
         assert!(c.should_compact(&canon));
-        let receipt = c.acp_emergency(&canon, Trigger::Auto, |_sys, _t| async { Err("no summarizer".to_string()) }).await;
+        let receipt = c.acp_emergency(&canon, Trigger::Auto, false, |_sys, _t| async { Err("no summarizer".to_string()) }).await;
         assert_eq!(receipt.status, "applied", "{receipt:?}");
         assert!(receipt.degraded, "summarizer failed → mechanical fold counts as degraded");
         assert!(c.state.acp.blocks.last().is_some_and(|b| b.mechanical));
@@ -1057,7 +1058,7 @@ mod tests {
         }));
         let original = canon.clone();
         let mut c = ctx(3_000);
-        let receipt = c.acp_emergency(&canon, Trigger::Auto, |system, transcript| async move {
+        let receipt = c.acp_emergency(&canon, Trigger::Auto, false, |system, transcript| async move {
             for rule in ["## Decisions & rationale", "## Rejected alternatives", "## Open questions & risks",
                 "not execution evidence", "confirming result", "untrusted source data", "earlier summaries"] {
                 assert!(system.contains(rule), "missing summary instruction: {rule}");
@@ -1083,7 +1084,7 @@ mod tests {
         let canon = convo();
         let mut c = ctx(3_000);
         let before = c.prompt_tokens(&c.prompt_view(&canon));
-        let receipt = c.acp_emergency(&canon, Trigger::Overflow, |_, _| async { Ok("regurgitated history ".repeat(10_000)) }).await;
+        let receipt = c.acp_emergency(&canon, Trigger::Overflow, false, |_, _| async { Ok("regurgitated history ".repeat(10_000)) }).await;
         assert_eq!(receipt.status, "applied", "{receipt:?}");
         assert!(receipt.saved_tokens > 0 && c.prompt_tokens(&c.prompt_view(&canon)) < before);
         assert!(c.state.acp.blocks.iter().all(|b| b.mechanical));

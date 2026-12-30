@@ -53,6 +53,10 @@ pub enum StreamEvent {
     RetryBoundary,
     /// 订阅端点可能把别名解析为真正发送的模型 ID。
     ActualModel(String),
+    /// Authoritative context capacity reported by the actual native AGY CLI.
+    ContextWindow(u64),
+    /// A real ACK from a material-only prompt; not a reply or tool result.
+    MaterialProgress { loaded:usize, total:usize },
     TextDelta(String),
     ThinkingDelta(String),
     /// 模型开始输出工具调用参数（早于 ToolCallDone），用于区分思考阶段与有效输出阶段。
@@ -452,6 +456,10 @@ fn read_image_base64_cached(path: &str) -> Option<(&'static str, Arc<String>)> {
 const RECENT_TOOL_IMAGES: usize = 3;
 
 pub(crate) fn is_payload_too_large(error: &str) -> bool {
+    use super::agy_acp_provider::{PROMPT_FRAME_LIMIT_ERROR, PROMPT_PAYLOAD_LIMIT_ERROR};
+    if matches!(error, PROMPT_FRAME_LIMIT_ERROR | PROMPT_PAYLOAD_LIMIT_ERROR) {
+        return true;
+    }
     let message = error.to_lowercase();
     ["http 413", "payload too large", "request entity too large", "request_too_large"].iter().any(|f| message.contains(f))
 }
@@ -3608,6 +3616,23 @@ pub async fn stream_chat(
     cancel: &Arc<AtomicBool>,
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<StreamResult, String> {
+    stream_chat_mode(http,model,api_key,thinking_level,system_prompt,messages,tools,session_id,cache_key,cancel,on_event,false).await
+}
+
+pub(super) async fn stream_chat_mode(
+    http: &reqwest::Client,
+    model: &ResolvedModel,
+    api_key: &str,
+    thinking_level: Option<&str>,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Tool],
+    session_id: Option<&str>,
+    cache_key: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+    allow_material_staging: bool,
+) -> Result<StreamResult, String> {
     // Local subscription transports never participate in stored HTTP continuation.
     if model.local_auth.is_some() || cancel.load(Ordering::SeqCst) { response_state::reset(session_id); }
     // 每次调用读取 CLI 当前登录，工具往返和长会话不会持有已经被 CLI 轮换的 token。
@@ -3650,8 +3675,15 @@ pub async fn stream_chat(
         tokio::select! {
             biased;
             _ = repetition.notified() => Err(REPETITIVE_OUTPUT_ERROR.into()),
-            result = stream_chat_once(http, model, api_key, thinking_level, system_prompt,
-                messages, tools, session_id, cache_key, cancel, &mut guarded) => result,
+            result = async {
+                if allow_material_staging && model.api=="agy-acp" {
+                    response_state::reset(session_id);
+                    let effort=thinking_level.map(|level|super::config::boosted_effort(level).unwrap_or(level));
+                    super::agy_acp_provider::stream_staged(model,effort,system_prompt,messages,tools,session_id,cancel,&mut guarded).await
+                }else{
+                    stream_chat_once(http,model,api_key,thinking_level,system_prompt,messages,tools,session_id,cache_key,cancel,&mut guarded).await
+                }
+            } => result,
         }
     };
     if let (Ok(result),Some(m)) = (&result,meter.as_mut()) {

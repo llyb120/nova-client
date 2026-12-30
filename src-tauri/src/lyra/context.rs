@@ -1031,8 +1031,40 @@ impl ContextWindow {
         F: FnOnce(String, String) -> Fut,
         Fut: Future<Output = Result<String, String>>,
     {
+        self.compact_impl(canonical, active, trigger, false, summarize).await
+    }
+
+    // A CLI-rejected cold replay must keep every still-visible user unit,
+    // including attachments, rather than silently replace a long request.
+    // Other providers and ordinary compaction retain their existing policy.
+    pub(super) async fn compact_preserving_user<F, Fut>(
+        &mut self,
+        canonical: &[Value],
+        active: Option<usize>,
+        trigger: Trigger,
+        summarize: F,
+    ) -> Result<Receipt, String>
+    where
+        F: FnOnce(String, String) -> Fut,
+        Fut: Future<Output = Result<String, String>>,
+    {
+        self.compact_impl(canonical, active, trigger, true, summarize).await
+    }
+
+    async fn compact_impl<F, Fut>(
+        &mut self,
+        canonical: &[Value],
+        active: Option<usize>,
+        trigger: Trigger,
+        preserve_user: bool,
+        summarize: F,
+    ) -> Result<Receipt, String>
+    where
+        F: FnOnce(String, String) -> Fut,
+        Fut: Future<Output = Result<String, String>>,
+    {
         if self.acp_enabled {
-            return Ok(self.acp_emergency(canonical, trigger, summarize).await);
+            return Ok(self.acp_emergency(canonical, trigger, preserve_user, summarize).await);
         }
         if self.window == 0 {
             return Ok(self.receipt("noop", trigger, "no context window declared"));
@@ -1072,7 +1104,12 @@ impl ContextWindow {
         }
 
         let region = &visible[head..start];
-        let keep = self.keep_indexes(region, active.filter(|a| (head..start).contains(a)).map(|a| a - head), &visible[start..]);
+        let mut keep = self.keep_indexes(region, active.filter(|a| (head..start).contains(a)).map(|a| a - head), &visible[start..]);
+        if preserve_user {
+            for (i, message) in region.iter().enumerate() {
+                if role(message) == "user" { keep[i] = true; }
+            }
+        }
         let mut kept = Vec::new();
         let mut fold = Vec::new();
         for (message, keep) in region.iter().zip(&keep) {

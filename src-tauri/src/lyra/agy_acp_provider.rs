@@ -16,9 +16,53 @@ use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,HashMap,HashSet},path::Path,process::Stdio,sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tokio::{io::{AsyncBufRead,AsyncBufReadExt,AsyncWriteExt,BufReader},process::{Child,ChildStdin,ChildStdout,Command},sync::Mutex as AsyncMutex};
 
+mod material;
+
 const MAX_FRAME_BYTES:usize=16*1024*1024;
-const MAX_PROMPT_TEXT:usize=176_000;
-const MAX_SYSTEM_TEXT:usize=160_000;
+// ACP model context comes from the selected CLI catalog / actual upstream
+// errors. Only the existing transport frame bound belongs to Nova.
+pub(super) const PROMPT_FRAME_LIMIT_ERROR:&str="AGY ACP 本轮实际请求（含附件）超过 Nova 的 16 MiB 协议帧上限；原消息未截断。";
+pub(super) const PROMPT_CONTEXT_LIMIT_ERROR:&str="AGY CLI 返回本轮模型上下文超限；原消息未截断。";
+pub(super) const PROMPT_PAYLOAD_LIMIT_ERROR:&str="AGY CLI 返回本轮请求体超限；原消息未截断。";
+pub(super) const PROMPT_CLI_INPUT_LIMIT_ERROR:&str="当前 AGY CLI 1.6.5 单次用户输入约 192 KB（含 CLI 包络）会静默截断；Nova 未发送截断请求，尝试释放已完成的历史空间。";
+pub(super) const PROMPT_UNKNOWN_INPUT_LIMIT_ERROR:&str="当前 AGY CLI 未声明单次用户输入字节能力，已触发未知版本兼容保护；原消息未截断。";
+pub(super) const MATERIAL_STAGE_FAILED_PREFIX:&str="AGY 超长材料分段载入未完成，未开始本次执行：";
+const VERIFIED_165_CONTENT_BYTES:usize=192_000-"<USER_REQUEST>\n".len()-"\n</USER_REQUEST>\n".len();
+fn text_bytes(blocks:&[Value])->usize{
+    blocks.iter().filter(|b|b["type"]=="text")
+        .filter_map(|b|b["text"].as_str()).fold(0usize,|sum,t|sum.saturating_add(t.len()))
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptInputBudget {
+    Verified165,
+    // Older / unknown CLI versions do not negotiate this *message* bound.
+    // Retain the prior compatibility protection only for those versions.
+    Unknown,
+}
+impl PromptInputBudget {
+    fn from_initialize(initialized:&Value)->Self {
+        if initialized["agentInfo"]["version"]=="1.6.5" && initialized["agentInfo"]["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("Antigravity ACP Server")) {
+            Self::Verified165
+        }else{Self::Unknown}
+    }
+    fn check(self,blocks:&[Value])->Result<(),String>{
+        // AGY 1.6.5 joins text blocks before wrapping the user message.
+        // Official 1.6.5 concatenates blocks with no inter-block separator.
+        // Reserve the complete USER_REQUEST envelope (including its LF).
+        // CLI-generated metadata after the user envelope is dynamic and
+        // the CLI does not report truncation of that metadata. Images are
+        // independent media parts. The user/history bytes themselves and
+        // envelope must fit, not merely a token estimate.
+        let bytes=text_bytes(blocks);
+        match self {
+            Self::Verified165 if bytes>VERIFIED_165_CONTENT_BYTES=>Err(PROMPT_CLI_INPUT_LIMIT_ERROR.into()),
+            Self::Unknown if bytes>176_000=>Err(PROMPT_UNKNOWN_INPUT_LIMIT_ERROR.into()),
+            _=>Ok(())
+        }
+    }
+}
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const MAX_SESSIONS:usize=24;
 const IDLE_TTL:Duration=Duration::from_secs(15*60);
@@ -233,11 +277,14 @@ fn canonical_all(messages:&[Value])->Vec<Value>{messages.iter().map(canonical).c
 fn assistant(parts:&[Value])->Value {json!({"role":"assistant","content":parts})}
 fn prompt_blocks(messages:&[Value],cold:bool)->Result<Vec<Value>,String>{
     let mut blocks=Vec::new();
-    let mut length=0usize;
     let header=if cold { "Nova recorded conversation (earlier entries are history; do not repeat their actions).\n" } else {"New Nova conversation entries.\n"};
-    blocks.push(json!({"type":"text","text":header}));length+=header.len();
-    for message in messages {
-        let clean=canonical(message);let mut text_message=clean.clone();
+    blocks.push(json!({"type":"text","text":header}));
+    for message in messages {blocks.extend(message_blocks(message)?);}
+    Ok(blocks)
+}
+fn message_blocks(message:&Value)->Result<Vec<Value>,String>{
+    let mut blocks=Vec::new();
+    let clean=canonical(message);let mut text_message=clean.clone();
         let mut media=Vec::new();
         if let Some(content)=text_message.get_mut("content").and_then(Value::as_array_mut) {
             for p in content.iter_mut(){
@@ -250,11 +297,8 @@ fn prompt_blocks(messages:&[Value],cold:bool)->Result<Vec<Value>,String>{
             }
         }
         let line=serde_json::to_string(&text_message).map_err(|_|"AGY ACP 会话编码失败")?;
-        length=length.saturating_add(line.len()+1);
-        if length>MAX_PROMPT_TEXT{return Err("AGY ACP 本轮文字上下文超过安全上限，请先压缩 Nova 会话；没有截断用户需求。".into());}
         blocks.push(json!({"type":"text","text":format!("{line}\n")}));
         blocks.extend(media);
-    }
     Ok(blocks)
 }
 fn append_part(content:&mut Vec<Value>,kind:&str,text:&str) {
@@ -301,6 +345,21 @@ async fn frame(reader:&mut (impl AsyncBufRead+Unpin),bytes:&mut Vec<u8>)->Result
         }
     }
 }
+// Use exactly the JSON-RPC line that will be written, including its LF.
+// This counts JSON escaping, the envelope, text, and base64 attachments.
+fn encode_frame(message:&Value)->Result<Vec<u8>,String>{
+    let mut bytes=serde_json::to_vec(message).map_err(|_|"AGY ACP 请求编码失败")?;
+    if bytes.len()>=MAX_FRAME_BYTES{
+        let error=match message["method"].as_str(){
+            Some("session/prompt")=>PROMPT_FRAME_LIMIT_ERROR,
+            Some("session/new")=>"AGY ACP 新会话系统提示及配置超过 Nova 的 16 MiB 协议帧上限；原指令未截断。",
+            _=>"AGY ACP 请求超过安全字节上限"
+        };
+        return Err(error.into());
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
 fn safe_rpc_error(result:&Value)->String {
     match result["error"]["code"].as_i64() {
         Some(-32000) if result["error"]["message"].as_str().is_some_and(|m|m.to_ascii_lowercase().contains("auth")||m.to_ascii_lowercase().contains("login"))=>"AGY ACP 账号未登录或认证失败，请选择该 Provider 的账号并完成官方 AGY 登录。".into(),
@@ -308,6 +367,38 @@ fn safe_rpc_error(result:&Value)->String {
         Some(-32602)=>"当前 AGY CLI 拒绝 ACP 参数，请检查版本与所选模型。".into(),
         _=>"AGY ACP 上游请求失败（原始错误及认证数据未记录）。".into()
     }
+}
+
+// Only an actual prompt JSON-RPC error envelope authorizes automatic
+// recovery. The CLI may also print an error-looking ordinary message and
+// return end_turn; never infer an overflow from model-generated text.
+fn safe_prompt_error(result:&Value)->String {
+    let ordinary=safe_rpc_error(result);
+    let error=&result["error"];
+    if !error.is_object() || ordinary!="AGY ACP 上游请求失败（原始错误及认证数据未记录）。" {
+        return ordinary;
+    }
+    let codes=[&error["code"],&error["data"]["code"],&error["data"]["reason"],&error["data"]["error"]["code"],&error["data"]["error"]["reason"]];
+    if codes.iter().any(|v|v.as_str().is_some_and(|s| matches!(s,"context_length_exceeded"|"CONTEXT_LENGTH_EXCEEDED"))){
+        return PROMPT_CONTEXT_LIMIT_ERROR.into();
+    }
+    if codes.iter().any(|v|v.as_str().is_some_and(|s|matches!(s,"request_too_large"|"REQUEST_TOO_LARGE"))){
+        return PROMPT_PAYLOAD_LIMIT_ERROR.into();
+    }
+    if let Some(message)=error["message"].as_str(){
+        let lower=message.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(),"payload too large"|"request_too_large"|"request entity too large")
+            || lower.starts_with("http 413 ") || lower.starts_with("error 413, message:"){
+            return PROMPT_PAYLOAD_LIMIT_ERROR.into();
+        }
+        if matches!(lower.as_str(),"context_length_exceeded"|"context length exceeded"|"context window exceeded"|"prompt is too long"|"input is too long"|"too many tokens")
+            || lower.starts_with("your input exceeds the context window")
+            || ((lower.starts_with("the input token count") || lower.starts_with("error 400, message: the input token count"))
+                && lower.contains("exceeds") && lower.contains("maximum number of tokens allowed")){
+            return PROMPT_CONTEXT_LIMIT_ERROR.into();
+        }
+    }
+    ordinary
 }
 
 fn once_permission_option(options:&Value)->Option<&str>{
@@ -326,6 +417,8 @@ fn once_permission_option(options:&Value)->Option<&str>{
 struct Wire {
     child:Child,stdin:ChildStdin,stdout:BufReader<ChildStdout>,id:u64,frame_bytes:Vec<u8>,
     _workspace:tempfile::TempDir,
+    observed_context:Option<(String,u64,u64)>,
+    setup_activity:bool,
 }
 impl Wire {
     async fn start(account:&AccountConfig)->Result<Self,String>{
@@ -367,19 +460,25 @@ impl Wire {
         #[cfg(windows)] crate::acp::assign_to_agent_job(&child);
         let stdin=child.stdin.take().ok_or("AGY ACP 缺少 stdin")?;
         let stdout=BufReader::new(child.stdout.take().ok_or("AGY ACP 缺少 stdout")?);
-        Ok(Self{child,stdin,stdout,id:0,frame_bytes:Vec::new(),_workspace:workspace})
+        Ok(Self{child,stdin,stdout,id:0,frame_bytes:Vec::new(),_workspace:workspace,observed_context:None,setup_activity:false})
     }
-    async fn send(&mut self,message:Value)->Result<(),String>{
-        let mut bytes=serde_json::to_vec(&message).map_err(|_|"AGY ACP 请求编码失败")?;
-        if bytes.len()>MAX_FRAME_BYTES{return Err("AGY ACP 请求超过安全字节上限".into());}
-        bytes.push(b'\n');
-        self.stdin.write_all(&bytes).await.map_err(|_|"AGY ACP stdin 已关闭")?;
+    async fn send_encoded(&mut self,bytes:&[u8])->Result<(),String>{
+        self.stdin.write_all(bytes).await.map_err(|_|"AGY ACP stdin 已关闭")?;
         self.stdin.flush().await.map_err(|_|"AGY ACP stdin 已关闭".into())
     }
-    async fn request(&mut self,method:&str,params:Value)->Result<u64,String>{
+    async fn send(&mut self,message:Value)->Result<(),String>{
+        let bytes=encode_frame(&message)?;
+        self.send_encoded(&bytes).await
+    }
+    fn prepare_request(&mut self,method:&str,params:Value)->Result<(u64,Vec<u8>),String>{
         self.id=self.id.checked_add(1).ok_or("AGY ACP 请求编号溢出")?;
         let id=self.id;
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
+        let bytes=encode_frame(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        Ok((id,bytes))
+    }
+    async fn request(&mut self,method:&str,params:Value)->Result<u64,String>{
+        let (id,bytes)=self.prepare_request(method,params)?;
+        self.send_encoded(&bytes).await?;
         Ok(id)
     }
     async fn reverse(&mut self,msg:&Value,allow:bool)->Result<(),String>{
@@ -393,13 +492,24 @@ impl Wire {
             self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client operation not available in clean Nova AGY provider"}})).await
         }
     }
+    fn observe_context(&mut self,msg:&Value){
+        if msg["method"]!="session/update" || msg["params"]["update"]["sessionUpdate"]!="usage_update"{return;}
+        let update=&msg["params"]["update"];
+        if let (Some(sid),Some(used),Some(size))=(msg["params"]["sessionId"].as_str(),update["used"].as_u64(),super::presets::output_tokens(&update["size"])){
+            if used<=size{self.observed_context=Some((sid.to_owned(),used,size));}
+        }
+    }
     async fn rpc(&mut self,method:&str,params:Value)->Result<Value,String>{
         let id=self.request(method,params).await?;
         tokio::time::timeout(RPC_TIMEOUT,async {
             loop{
                 let msg=frame(&mut self.stdout,&mut self.frame_bytes).await?;
                 if msg["method"].is_string(){
-                    if msg.get("id").is_some(){self.reverse(&msg,false).await?;}
+                    self.observe_context(&msg);
+                    if msg["method"]=="session/update" && matches!(msg["params"]["update"]["sessionUpdate"].as_str(),Some("tool_call"|"tool_call_update")){
+                        self.setup_activity=true;
+                    }
+                    if msg.get("id").is_some(){self.setup_activity=true;self.reverse(&msg,false).await?;}
                     continue;
                 }
                 if msg["id"].as_u64()!=Some(id){return Err("AGY ACP RPC 响应编号不匹配".into());}
@@ -414,7 +524,6 @@ impl Wire {
         Ok(v)
     }
     async fn open(&mut self,system:&str,servers:Vec<Value>,route:&str)->Result<Value,String>{
-        if system.len()+BRIDGE_RULES.len()+route.len()>MAX_SYSTEM_TEXT{return Err("AGY ACP 系统提示超出安全上限，未截断用户指令。".into());}
         let cwd=self._workspace.path().to_string_lossy().to_string();
         let mut append=BRIDGE_RULES.to_owned();append.push_str(system);append.push_str(route);
         // ACP 1.5.26+ defaults to lazy client MCP schemas. The generic lazy
@@ -483,8 +592,23 @@ pub(crate) async fn fetch_models(root:&Path,options:&Value)->Result<Map<String,V
 
 #[derive(PartialEq,Eq)]
 struct Identity {account:AccountConfig,account_revision:String,provider:String,model:String,system:String,tools:String,effort:Option<String>}
+fn selection(options:&Value)->Option<(String,Option<String>)>{
+    let opts=options.as_array()?;
+    let model=opts.iter().find(|v|v["category"]=="model")?["currentValue"].as_str()?.to_owned();
+    let effort=opts.iter().find(|v|v["category"]=="thought_level").and_then(|v|v["currentValue"].as_str()).map(str::to_owned);
+    Some((model,effort))
+}
+fn selection_matches(identity:&Identity,selected:&(String,Option<String>))->bool{
+    let (base,effort)=selected;
+    let combined=effort.as_ref().map(|e|format!("{base}-{e}"));
+    (identity.model==*base || combined.as_ref()==Some(&identity.model))
+        && identity.effort.as_ref().is_none_or(|e|effort.as_ref()==Some(e))
+}
 struct Session {
     identity:Identity,wire:Wire,bridge:Bridge,sid:String,
+    input_budget:PromptInputBudget,
+    cli_selection:Option<(String,Option<String>)>,
+    material_usage:Option<(u64,u64)>,
     prefix:Vec<Value>,expected:Vec<Value>,pending:Vec<Invocation>,
     prompt_id:Option<u64>,last_used:Instant,prompt_meter:Option<crate::usage::RequestMeter>,
 }
@@ -495,12 +619,15 @@ impl Session {
         Self::from_wire(identity,system,tools,wire).await
     }
     async fn from_wire(identity:Identity,system:&str,tools:&[Tool],mut wire:Wire)->Result<Self,String>{
-        wire.initialize().await?;
+        let initialized=wire.initialize().await?;
+        let input_budget=PromptInputBudget::from_initialize(&initialized);
         // Prefer the documented session-scoped HTTP MCP transport. The server is
         // enabled by this one connection and never registered in a global CLI config.
         let bridge=Bridge::bind(Catalog::new(tools)).await?;
         let opened=wire.open(system,vec![bridge.spec()],&bridge.route_prompt()).await?;
         let sid=opened["sessionId"].as_str().filter(|s|!s.is_empty()).ok_or("AGY ACP session/new 缺少 sessionId")?.to_owned();
+        let initial_selection=selection(&opened["configOptions"]).filter(|s|selection_matches(&identity,s));
+        if opened["models"]["currentModelId"]!=identity.model && initial_selection.is_none(){wire.observed_context=None;}
         choose_model(&mut wire,&opened,&sid,&identity.model).await?;
         // Apply only an actually advertised reasoning/thought option; never invent
         // a model ID or silently change a requested model.
@@ -512,7 +639,7 @@ impl Session {
                 }
             }
         }
-        Ok(Self{identity,wire,bridge,sid,prefix:Vec::new(),expected:Vec::new(),pending:Vec::new(),prompt_id:None,last_used:Instant::now(),prompt_meter:None})
+        Ok(Self{identity,wire,bridge,sid,input_budget,cli_selection:initial_selection,material_usage:None,prefix:Vec::new(),expected:Vec::new(),pending:Vec::new(),prompt_id:None,last_used:Instant::now(),prompt_meter:None})
     }
     fn continuation(&self,messages:&[Value])->Option<BTreeMap<String,Value>>{
         if self.pending.is_empty() || !messages.starts_with(&self.expected){return None;}
@@ -535,12 +662,22 @@ impl Session {
     async fn begin(&mut self,messages:Vec<Value>,cold:bool)->Result<(),String>{
         let from=if cold{0}else{self.expected.len()};
         let blocks=prompt_blocks(&messages[from..],cold)?;
+        self.input_budget.check(&blocks)?;
+        self.send_prompt(messages,blocks,true).await
+    }
+    async fn send_prompt(&mut self,messages:Vec<Value>,blocks:Vec<Value>,execution:bool)->Result<(),String>{
+        // Serialize the exact frame before metering or making MCP active.
+        // Local rejections cannot reach the CLI or generate request usage.
+        let (id,bytes)=self.wire.prepare_request("session/prompt",json!({"sessionId":self.sid,"prompt":blocks}))?;
         self.prefix=messages;
-        self.bridge.set_active(true);
+        self.bridge.set_active(execution);
+        self.material_usage=None;
         // One real upstream ACP prompt can yield several native Nova streams
         // around tool receipts. Count its actual usage once, never per resume.
+        // An uncertain partial stdio write still settles as unknown, as before.
         self.prompt_meter=Some(crate::usage::RequestMeter::for_model(&self.identity.provider,&self.identity.model));
-        self.prompt_id=Some(self.wire.request("session/prompt",json!({"sessionId":self.sid,"prompt":blocks})).await?);
+        self.wire.send_encoded(&bytes).await?;
+        self.prompt_id=Some(id);
         Ok(())
     }
     async fn resume(&mut self,messages:Vec<Value>,mut replies:BTreeMap<String,Value>)->Result<(),String>{
@@ -552,7 +689,181 @@ impl Session {
         self.prefix=messages;
         Ok(())
     }
+    async fn await_idle_cli_window(&mut self)->Result<Option<u64>,String>{
+        // Official 1.6.5 may send its initial usage_update after session/new.
+        // Only a staged request that needs the window waits briefly for it;
+        // ordinary small calls acquire no extra latency. Require the exact
+        // current model selection before using that initial metadata.
+        let observed=tokio::time::timeout(Duration::from_millis(400),async {
+            loop{
+                let msg=frame(&mut self.wire.stdout,&mut self.wire.frame_bytes).await?;
+                if msg.get("id").is_some(){
+                    if msg["method"].is_string(){self.wire.reverse(&msg,false).await?;}
+                    return Err(material::failure("材料载入前出现意外RPC活动"));
+                }
+                if msg["method"]!="session/update"{continue;}
+                if msg["params"]["sessionId"]!=self.sid{return Err(material::failure("材料载入前出现其他会话通知"));}
+                let update=&msg["params"]["update"];
+                match update["sessionUpdate"].as_str(){
+                    Some("config_option_update")=>{
+                        let selected=selection(&update["configOptions"]).ok_or_else(||material::failure("无法确认CLI模型身份"))?;
+                        if !selection_matches(&self.identity,&selected)||self.cli_selection.as_ref().is_some_and(|old|old!=&selected){
+                            return Err(material::failure("CLI模型身份变更"));
+                        }
+                        self.cli_selection=Some(selected);
+                    }
+                    Some("usage_update") if self.cli_selection.is_some()=>{
+                        if update["used"].as_u64()==Some(0) {
+                            if let Some(size)=super::presets::output_tokens(&update["size"]){return Ok(Some(size));}
+                        }
+                    }
+                    Some("tool_call"|"tool_call_update")=>return Err(material::failure("材料载入前已有工具活动")),
+                    _=>{}
+                }
+            }
+        }).await;
+        observed.unwrap_or(Ok(None))
+    }
+    async fn stage_then_begin(&mut self,messages:Vec<Value>,system:&str,tools:&[Tool],model:&ResolvedModel,cancel:&Arc<AtomicBool>,invalidated:&Arc<AtomicBool>,on_event:&mut(dyn FnMut(StreamEvent)+Send))->Result<bool,String>{
+        // One pre-BEGIN failure boundary, including unexpected I/O from a
+        // reverse permission denial. Cancellation remains Ok(false). The
+        // actual execution read_step AFTER this function is unchanged.
+        self.stage_then_begin_inner(messages,system,tools,model,cancel,invalidated,on_event).await.map_err(material::terminal_error)
+    }
+    async fn stage_then_begin_inner(&mut self,messages:Vec<Value>,system:&str,tools:&[Tool],model:&ResolvedModel,cancel:&Arc<AtomicBool>,invalidated:&Arc<AtomicBool>,on_event:&mut(dyn FnMut(StreamEvent)+Send))->Result<bool,String>{
+        if self.input_budget!=PromptInputBudget::Verified165 || self.wire.setup_activity || self.prompt_id.is_some() || !self.prefix.is_empty() || !self.pending.is_empty(){
+            return Err(material::failure("不支持此 CLI 版本或不是全新、无工具活动的独立载入会话"));
+        }
+        self.bridge.start_material_only();
+        let plan=material::plan(&messages,&self.sid)?;
+        let configured=model.extra_options.get("novaAgyContextBudget").and_then(Value::as_u64);
+        let bound=|window:u64|material::context_target(configured.map_or(window,|cap|cap.min(window)),model.max_output_tokens);
+        let counter=super::tokens::TokenCounter::default();
+        let fixed=counter.count_text(system).saturating_add(counter.count_text(BRIDGE_RULES)).saturating_add(counter.count_text(&self.bridge.route_prompt()))
+            .saturating_add(tools.iter().map(|t|counter.count_text(t.name).saturating_add(counter.count_text(&t.description)).saturating_add(counter.count_json(&t.parameters))).sum::<u64>());
+        let mut early_window=self.wire.observed_context.as_ref().filter(|(id,_,_)|id==&self.sid&&self.cli_selection.is_some()).map(|(_,_,n)|*n).unwrap_or(model.context_window);
+        if fixed.saturating_add(plan.tokens)>bound(early_window){
+            if let Some(declared)=self.await_idle_cli_window().await?{early_window=declared;on_event(StreamEvent::ContextWindow(declared));}
+        }
+        if fixed.saturating_add(plan.tokens)>bound(early_window)||self.bridge.material_attempted(){return Err(material::failure("材料总量超过当前已知模型窗口或出现材料阶段工具尝试"));}
+        let mut previous_usage=None::<(u64,u64)>;
+        let total=plan.segments.len();
+        let mut remaining=plan.tokens;
+        for (index,segment) in plan.segments.into_iter().enumerate(){
+            if cancel.load(Ordering::SeqCst)||invalidated.load(Ordering::SeqCst){return Ok(false);}
+            if let Some((used,window))=previous_usage{
+                if used.saturating_add(segment.tokens)>bound(window){return Err(material::failure("CLI实际上下文不足以载入下一段"));}
+            }
+            self.send_prompt(Vec::new(),segment.prompt,false).await.map_err(|_|material::failure("发送材料段失败"))?;
+            let out=self.read_step_mode(cancel,invalidated,true,&mut |event|match event {
+                StreamEvent::Activity|StreamEvent::ContextWindow(_)=>on_event(event),
+                _=>{}
+            }).await.map_err(|_|material::failure("材料段出现工具调用、会话变更或协议错误"))?;
+            if out.stop_reason=="aborted"||cancel.load(Ordering::SeqCst)||invalidated.load(Ordering::SeqCst){return Ok(false);}
+            if out.stop_reason=="stop"{self.drain_material_boundary(on_event).await?;}
+            let ack=out.content.iter().filter(|p|p["type"]=="text").filter_map(|p|p["text"].as_str()).collect::<String>();
+            let actual_usage=out.usage.is_object() && out.usage["output"].as_u64().is_some_and(|n|n>0)
+                && out.usage["input"].as_u64().unwrap_or(0).saturating_add(out.usage["cacheRead"].as_u64().unwrap_or(0))>0;
+            let Some((used,window))=self.material_usage else{return Err(material::failure("CLI 未报告材料载入后的真实上下文用量"));};
+            remaining=remaining.saturating_sub(segment.tokens.saturating_add(counter.count_text(&segment.ack)));
+            if out.stop_reason!="stop" || ack.trim()!=segment.ack || !actual_usage || self.bridge.material_attempted()
+                || previous_usage.is_some_and(|(last,size)|window!=size||used<=last) || used.saturating_add(remaining)>bound(window) {
+                return Err(material::failure("材料确认、工具隔离或上下文连续性未通过"));
+            }
+            previous_usage=Some((used,window));
+            on_event(StreamEvent::MaterialProgress{loaded:index+1,total});
+        }
+        if cancel.load(Ordering::SeqCst)||invalidated.load(Ordering::SeqCst){return Ok(false);}
+        // Re-check the ready stdio boundary immediately before opening the
+        // material-only HTTP gate. Include any genuine final usage update.
+        self.drain_material_boundary(on_event).await?;
+        if cancel.load(Ordering::SeqCst)||invalidated.load(Ordering::SeqCst){return Ok(false);}
+        let Some((used,window))=self.material_usage else{return Err(material::failure("没有真实材料确认"));};
+        if previous_usage.is_none_or(|(last,size)|used<last||window!=size){
+            return Err(material::failure("最终执行前CLI上下文发生变更"));
+        }
+        let execute_tokens=plan.execute.iter().filter_map(|p|p["text"].as_str()).map(|t|counter.count_text(t)).sum::<u64>();
+        if used.saturating_add(execute_tokens)>bound(window)||!self.bridge.finish_material_only(){
+            return Err(material::failure("最终执行前的上下文或工具隔离未通过"));
+        }
+        // Only this final BEGIN can acquire ordinary MCP execution authority.
+        // Preserve the canonical Nova history (not transport-only ACKs).
+        self.send_prompt(messages,plan.execute,true).await.map_err(|_|material::failure("最终执行请求未确认发送"))?;
+        Ok(true)
+    }
+    fn validate_material_update(&mut self,update:&Value,after_response:bool)->Result<(),String>{
+        let kind=update["sessionUpdate"].as_str().unwrap_or("");
+        match kind{
+            "config_option_update"=>{
+                let selected=selection(&update["configOptions"]).ok_or_else(||material::failure("无法确认CLI模型身份"))?;
+                if !selection_matches(&self.identity,&selected)||self.cli_selection.as_ref().is_some_and(|old|old!=&selected){
+                    return Err(material::failure("CLI模型或思考档位变更"));
+                }
+                self.cli_selection=Some(selected);
+            }
+            "usage_update"|"available_commands_update"|"session_info_update"=>{}
+            "agent_message_chunk"|"agent_thought_chunk"|"user_message_chunk" if !after_response=>{}
+            // No tool/permission/subagent/plan/compaction/mode changes or
+            // unrecognized work notifications can be admitted during materials.
+            _=>return Err(material::failure("材料阶段出现工具动作、未确认的会话变化或终点后正文")),
+        }
+        Ok(())
+    }
+    fn observe_prompt_context(&mut self,update:&Value,material_loading:bool,on_event:&mut(dyn FnMut(StreamEvent)+Send))->Result<(),String>{
+        if let (Some(used),Some(size))=(update["used"].as_u64(),super::presets::output_tokens(&update["size"])){
+            if used>0&&used<=size{
+                if material_loading&&self.material_usage.is_some_and(|(prior,window)|used<prior||window!=size){
+                    return Err(material::failure("材料阶段CLI上下文发生变更"));
+                }
+                self.material_usage=Some((used,size));
+                on_event(StreamEvent::ContextWindow(size));
+            }else if material_loading&&(used>size||self.material_usage.is_some()){
+                return Err(material::failure("材料阶段CLI上下文用量不可确认"));
+            }
+        }else if material_loading{
+            return Err(material::failure("材料阶段CLI未报告合法上下文用量"));
+        }
+        Ok(())
+    }
+    async fn drain_material_boundary(&mut self,on_event:&mut(dyn FnMut(StreamEvent)+Send))->Result<(),String>{
+        // ACP v1's end_turn denotes completion with no pending tool calls
+        // for a conforming peer (protocol/v1/prompt-turn). Still process every
+        // already-readable notification before releasing execution authority.
+        // Do not sleep or presume that an unresolved partial frame is safe.
+        // v1 notifications lack prompt IDs: arbitrarily future, nonconforming
+        // late notifications cannot be attributed by this boundary.
+        for _ in 0..128{
+            let ready=tokio::select!{
+                biased;
+                result=frame(&mut self.wire.stdout,&mut self.wire.frame_bytes)=>Some(result),
+                _=std::future::ready(())=>None,
+            };
+            let Some(result)=ready else{
+                if !self.wire.frame_bytes.is_empty(){
+                    return Err(material::failure("材料终点仍有未分类的ACP协议半帧"));
+                }
+                return Ok(());
+            };
+            let msg=result.map_err(|_|material::failure("材料终点协议消息不完整或连接断开"))?;
+            if msg.get("id").is_some(){
+                if msg["method"].is_string(){self.wire.reverse(&msg,false).await?;}
+                return Err(material::failure("材料终点仍有反向权限或RPC请求"));
+            }
+            if msg["method"]!="session/update"||msg["params"]["sessionId"]!=self.sid{
+                return Err(material::failure("材料终点出现其他会话或未确认协议通知"));
+            }
+            let update=&msg["params"]["update"];
+            self.validate_material_update(update,true)?;
+            if update["sessionUpdate"]=="usage_update"{
+                self.observe_prompt_context(update,true,on_event)?;
+            }
+        }
+        Err(material::failure("材料终点通知持续未清空"))
+    }
     async fn read_step(&mut self,cancel:&Arc<AtomicBool>,invalidated:&Arc<AtomicBool>,on_event:&mut (dyn FnMut(StreamEvent)+Send))->Result<StreamResult,String>{
+        self.read_step_mode(cancel,invalidated,false,on_event).await
+    }
+    async fn read_step_mode(&mut self,cancel:&Arc<AtomicBool>,invalidated:&Arc<AtomicBool>,material_loading:bool,on_event:&mut (dyn FnMut(StreamEvent)+Send))->Result<StreamResult,String>{
         let mut out=StreamResult::default();
         let prompt_id=self.prompt_id.ok_or("AGY ACP 没有活动 prompt")?;
         loop {
@@ -574,6 +885,7 @@ impl Session {
                 Next::Timeout=>return Err("AGY ACP 等待模型活动超时".into()),
                 Next::Call(None)=>return Err("AGY ACP MCP 工具桥已关闭".into()),
                 Next::Call(Some(call))=>{
+                    if material_loading{return Err(material::failure("材料阶段禁止实际 Nova 工具调用"));}
                     if !self.bridge.current(&call){continue;}
                     let mut ready=vec![call];
                     while ready.len()<16 {match self.bridge.incoming.try_recv(){Ok(x) if self.bridge.current(&x)=>ready.push(x),Ok(_)=>{},Err(_)=>break}}
@@ -593,20 +905,44 @@ impl Session {
                     let msg=msg?;on_event(StreamEvent::Activity);
                     if let Some(method)=msg["method"].as_str(){
                         if msg.get("id").is_some(){
-                            let allow=method=="session/request_permission" && msg["params"]["sessionId"]==self.sid
+                            let allow=!material_loading && method=="session/request_permission" && msg["params"]["sessionId"]==self.sid
                                 && self.bridge.catalog.permission_allowed(&self.bridge.server_name,&msg["params"]["toolCall"]);
                             self.wire.reverse(&msg,allow).await?;
+                            if material_loading{return Err(material::failure("材料阶段拒绝反向工具/权限请求"));}
                             continue;
                         }
-                        if method!="session/update" || msg["params"]["sessionId"]!=self.sid {continue;}
+                        if method!="session/update" {
+                            if material_loading{return Err(material::failure("材料阶段收到未确认的协议通知"));}
+                            continue;
+                        }
+                        if msg["params"]["sessionId"]!=self.sid {
+                            if material_loading{return Err(material::failure("材料阶段收到其他会话通知"));}
+                            continue;
+                        }
                         let update=&msg["params"]["update"];
                         let kind=update["sessionUpdate"].as_str().unwrap_or("");
+                        if material_loading{self.validate_material_update(update,false)?;}
                         match kind {
                             "agent_message_chunk"=>if update["content"]["type"]=="text"{
-                                if let Some(t)=update["content"]["text"].as_str(){append_part(&mut out.content,"text",t);on_event(StreamEvent::TextDelta(t.into()));}
+                                if let Some(t)=update["content"]["text"].as_str(){
+                                    if material_loading {
+                                        // A material acknowledgement is a bounded control
+                                        // reply, never a long model answer.
+                                        let previous=out.content.iter().filter_map(|p|p["text"].as_str()).map(str::len).sum::<usize>();
+                                        if previous.saturating_add(t.len())>512{return Err(material::failure("材料确认并非预期控制回执"));}
+                                    }
+                                    append_part(&mut out.content,"text",t);on_event(StreamEvent::TextDelta(t.into()));
+                                }
                             },
                             "agent_thought_chunk"=>if update["content"]["type"]=="text"{
-                                if let Some(t)=update["content"]["text"].as_str(){append_part(&mut out.content,"thinking",t);on_event(StreamEvent::ThinkingDelta(t.into()));}
+                                if !material_loading {
+                                    if let Some(t)=update["content"]["text"].as_str(){append_part(&mut out.content,"thinking",t);on_event(StreamEvent::ThinkingDelta(t.into()));}
+                                }
+                            },
+                            "usage_update"=>{
+                                // Only the current actual prompt's usage update, not a
+                                // guessed model id or an earlier session's notification.
+                                self.observe_prompt_context(update,material_loading,on_event)?;
                             },
                             _=>{} // Tool notifications are not execution authority. Only actual MCP requests dispatch.
                         }
@@ -614,7 +950,7 @@ impl Session {
                     }
                     if msg["id"].as_u64()!=Some(prompt_id){return Err("AGY ACP prompt 响应编号不匹配".into());}
                     self.bridge.set_active(false);self.prompt_id=None;
-                    if msg.get("error").is_some(){return Err(safe_rpc_error(&msg));}
+                    if msg.get("error").is_some(){return Err(safe_prompt_error(&msg));}
                     let result=msg.get("result").ok_or("AGY ACP prompt 缺少 result")?;
                     out.usage=actual_usage(result.get("usage"));
                     out.stop_reason=match result["stopReason"].as_str().unwrap_or("") {
@@ -693,9 +1029,22 @@ pub(super) async fn stream(
 )->Result<StreamResult,String>{
     stream_with_root(&config::nova_root(),model,effort,system,messages,tools,session_id,cancel,on_event).await
 }
+pub(super) async fn stream_staged(
+    model:&ResolvedModel,effort:Option<&str>,system:&str,messages:&[Value],tools:&[Tool],
+    session_id:Option<&str>,cancel:&Arc<AtomicBool>,on_event:&mut(dyn FnMut(StreamEvent)+Send)
+)->Result<StreamResult,String>{
+    stream_with_root_mode(&config::nova_root(),model,effort,system,messages,tools,session_id,cancel,on_event,true).await
+}
 async fn stream_with_root(
     root:&Path,model:&ResolvedModel,effort:Option<&str>,system:&str,messages:&[Value],tools:&[Tool],
     session_id:Option<&str>,cancel:&Arc<AtomicBool>,on_event:&mut(dyn FnMut(StreamEvent)+Send)
+)->Result<StreamResult,String>{
+    stream_with_root_mode(root,model,effort,system,messages,tools,session_id,cancel,on_event,false).await
+}
+async fn stream_with_root_mode(
+    root:&Path,model:&ResolvedModel,effort:Option<&str>,system:&str,messages:&[Value],tools:&[Tool],
+    session_id:Option<&str>,cancel:&Arc<AtomicBool>,on_event:&mut(dyn FnMut(StreamEvent)+Send),
+    allow_staging:bool,
 )->Result<StreamResult,String>{
     let account=AccountConfig::from_options(root,&model.extra_options)?.for_launch()?;
     let _use=AccountUse::begin(&account)?;
@@ -732,7 +1081,15 @@ async fn stream_with_root(
         let fresh=Session::new(identity,system,tools).await?;
         *guard=Some(fresh);
         let s=guard.as_mut().ok_or("AGY ACP 无活动会话")?;
-        s.begin(input,true).await?;
+        let still_too_large=allow_staging && s.input_budget==PromptInputBudget::Verified165
+            && s.input_budget.check(&prompt_blocks(&input,true)?).is_err();
+        if still_too_large{
+            if !s.stage_then_begin(input,system,tools,model,cancel,&owned.invalidated,on_event).await?{
+                return Ok(StreamResult{stop_reason:"aborted".into(),..Default::default()});
+            }
+        }else{
+            s.begin(input,true).await?;
+        }
         s.read_step(cancel,&owned.invalidated,on_event).await
     };
     let result=tokio::select!{
@@ -1213,6 +1570,324 @@ mod tests{
         assert_eq!(once_permission_option(&json!([{"optionId":"","kind":"allow_once"}])),None);
         assert_eq!(once_permission_option(&json!([{"optionId":"always","kind":"allow_always"}])),None);
     }
+
+    #[test]
+    fn agy_context_negotiated_input_and_exact_frame_limits(){
+        let verified=PromptInputBudget::from_initialize(&json!({"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.5"}}));
+        assert_eq!(verified,PromptInputBudget::Verified165);
+        for init in [json!({}),json!({"agentInfo":{"name":"other","version":"1.6.5"}}),json!({"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.6"}})] {
+            assert_eq!(PromptInputBudget::from_initialize(&init),PromptInputBudget::Unknown);
+        }
+        let blocks=vec![json!({"type":"text","text":"中".repeat(60_000)}),
+            json!({"type":"text","text":"x".repeat(11_968)}),
+            json!({"type":"image","data":"a".repeat(1024),"mimeType":"image/png"})];
+        assert!(verified.check(&blocks).is_ok(),"191968 user bytes + 32 observed wrapper bytes");
+        assert_eq!(PromptInputBudget::Unknown.check(&blocks).unwrap_err(),PROMPT_UNKNOWN_INPUT_LIMIT_ERROR);
+        let mut oversized=blocks.clone();
+        oversized.push(json!({"type":"text","text":"x"}));
+        assert_eq!(verified.check(&oversized).unwrap_err(),PROMPT_CLI_INPUT_LIMIT_ERROR);
+        assert!(super::super::prompt::is_context_window_error(PROMPT_CLI_INPUT_LIMIT_ERROR));
+        assert!(super::super::prompt::is_context_window_error(PROMPT_UNKNOWN_INPUT_LIMIT_ERROR));
+        assert!(!super::super::provider::is_payload_too_large(PROMPT_CLI_INPUT_LIMIT_ERROR));
+
+        // Real serialized bytes include JSON escaping, envelope and images.
+        let mut frame=json!({"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"\n\"中"},{"type":"image","mimeType":"image/png","data":""}]}});
+        let overhead=serde_json::to_vec(&frame).unwrap().len()+1;
+        frame["params"]["prompt"][1]["data"]=json!("A".repeat(MAX_FRAME_BYTES-overhead));
+        let encoded=encode_frame(&frame).unwrap();
+        assert_eq!(encoded.len(),MAX_FRAME_BYTES);
+        assert_eq!(encoded.last(),Some(&b'\n'));
+        frame["params"]["prompt"][1]["data"]=json!("A".repeat(MAX_FRAME_BYTES-overhead+1));
+        assert_eq!(encode_frame(&frame).unwrap_err(),PROMPT_FRAME_LIMIT_ERROR);
+        assert!(super::super::prompt::is_context_window_error(PROMPT_FRAME_LIMIT_ERROR));
+        assert!(super::super::provider::is_payload_too_large(PROMPT_FRAME_LIMIT_ERROR));
+        assert!(!super::super::prompt::is_context_window_error("AGY ACP 新会话系统提示及配置超过 Nova 的 16 MiB 协议帧上限；原指令未截断。"));
+
+        let failure=json!({"error":{"code":-32603,"message":"failed","data":{"reason":"CONTEXT_LENGTH_EXCEEDED","secret":"fixture-secret"}}});
+        assert_eq!(safe_prompt_error(&failure),PROMPT_CONTEXT_LIMIT_ERROR);
+        let gemini=json!({"error":{"code":-32603,"message":"The input token count (100001) exceeds the maximum number of tokens allowed (100000)."}});
+        assert_eq!(safe_prompt_error(&gemini),PROMPT_CONTEXT_LIMIT_ERROR);
+        assert_eq!(safe_prompt_error(&json!({"error":{"code":-32603,"message":"HTTP 413 Payload Too Large"}})),PROMPT_PAYLOAD_LIMIT_ERROR);
+        for unrelated in [json!({"error":{"code":-32603,"message":"bad parameter: user quoted context length exceeded"}}),
+            json!({"error":{"code":-32000,"message":"Authentication failed: context window exceeded"}}),
+            json!({"result":{"stopReason":"end_turn","content":"context length exceeded"}})] {
+            assert!(!super::super::prompt::is_context_window_error(&safe_prompt_error(&unrelated)));
+        }
+    }
+    #[tokio::test]
+    async fn agy_context_native_stdio_long_system_complete_input_and_explicit_window(){
+        tokio::time::timeout(Duration::from_secs(20),async {
+            let root=tempfile::tempdir().unwrap();
+            let system=format!("NOVA_SYSTEM_PROOF_BEGIN{}NOVA_SYSTEM_PROOF_END","S".repeat(220_000));
+            let mut s=Session::from_wire(fixture_identity(root.path(),"default"),&system,&[read_tool()],fixture_wire(&["--context-compat"])).await.unwrap();
+            assert_eq!(s.input_budget,PromptInputBudget::Verified165);
+            let content=format!("NOVA_CONTEXT_PROOF_BEGIN{}NOVA_CONTEXT_PROOF_END","中".repeat(60_000));
+            assert!(content.len()>176_000);
+            let image="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZfwAAAABJRU5ErkJggg==";
+            let input=vec![json!({"role":"user","content":[{"type":"text","text":content},{"type":"image","data":image,"mimeType":"image/png"}]})];
+            let mut events=Vec::new();
+            let cancel=Arc::new(AtomicBool::new(false));
+            s.begin(input.clone(),true).await.unwrap();
+            let out=s.read_step(&cancel,&cancel,&mut |e|events.push(e)).await.unwrap();
+            assert_eq!(out.stop_reason,"stop");
+            assert_eq!(out.content[0]["text"],"context-proof-done");
+            assert!(events.iter().any(|e|matches!(e,StreamEvent::ContextWindow(1_048_576))));
+            assert!(!events.iter().any(|e|matches!(e,StreamEvent::ToolCallDone{..})));
+            assert_eq!(s.prefix,input);
+            let mut warm=s.expected.clone();warm.push(json!({"role":"user","content":"NOVA_CONTEXT_PROOF_WARM"}));
+            s.begin(warm,false).await.unwrap();
+            let out=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+            assert_eq!(out.content[0]["text"],"context-proof-warm-ok");
+            assert!(s.pending.is_empty() && s.prompt_meter.is_none());
+        }).await.expect("bounded native ACP input fixture");
+    }
+    #[tokio::test]
+    async fn agy_context_native_cold_recovery_preserves_all_users_and_no_replay(){
+        use super::super::context::{ContextWindow,Trigger};
+        let root=tempfile::tempdir().unwrap();
+        let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],fixture_wire(&["--context-compat"])).await.unwrap();
+        let original=format!("NOVA_ORIGINAL_REQUIREMENT {} ORIGINAL_TAIL","user requirement ".repeat(700));
+        let input=vec![
+            json!({"role":"user","content":[{"type":"text","text":original},{"type":"image","mimeType":"image/png","data":"AQID"}]}),
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"old1","name":"read","arguments":{"path":"fixture.txt"}}]}),
+            json!({"role":"toolResult","toolCallId":"old1","toolName":"read","content":[{"type":"text","text":"old actual receipt ".repeat(14_000)}]}),
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"old2","name":"read","arguments":{"path":"fixture2.txt"}}]}),
+            json!({"role":"toolResult","toolCallId":"old2","toolName":"read","content":[{"type":"text","text":"actual recent receipt"}]}),
+            json!({"role":"user","content":"NOVA_CONTEXT_RECOVERED"})
+        ];
+        let archived=input.clone();
+        let mut context=ContextWindow::ephemeral(1_048_576,0);
+        context.enable_acp();
+        let before=context.prompt_view(&input);
+        assert_eq!(s.begin(before,true).await.unwrap_err(),PROMPT_CLI_INPUT_LIMIT_ERROR);
+        assert!(s.prompt_meter.is_none() && s.prompt_id.is_none() && s.pending.is_empty());
+        let receipt=context.compact_preserving_user(&input,Some(input.len()-1),Trigger::Overflow,
+            |_,_|async{Err("synthetic offline".into())}).await.unwrap();
+        assert_eq!(receipt.status,"applied","{receipt:?}");
+        assert!(receipt.saved_tokens>0);
+        let projection=context.prompt_view(&input);
+        assert_eq!(input,archived,"canonical history and receipts are never rewritten");
+        assert!(projection.iter().any(|m|m["role"]=="user"&&m["content"].as_array().is_some_and(|parts|parts.iter().any(|p|p["text"].as_str().is_some_and(|t|t.contains(original.as_str())))&&parts.iter().any(|p|p["type"]=="image"&&p["data"]=="AQID"))));
+        assert!(projection.iter().any(|m|m["role"]=="user" && m.to_string().contains("NOVA_CONTEXT_RECOVERED")));
+        assert!(projection.iter().any(|m|m["role"]=="toolResult" && m["toolCallId"]=="old2"));
+        s.begin(projection,true).await.unwrap();
+        let cancel=Arc::new(AtomicBool::new(false));
+        let out=s.read_step(&cancel,&cancel,&mut |e|assert!(!matches!(e,StreamEvent::ToolCallDone{..}))).await.unwrap();
+        assert_eq!(out.content[0]["text"],"context-proof-recovered");
+        assert!(s.pending.is_empty());
+        // An individually too-large user+attachment cannot be made to pass
+        // by claiming a summary of that requirement is the original.
+        let large=vec![json!({"role":"user","content":"x".repeat(210_000)})];
+        let mut isolated=ContextWindow::ephemeral(1_048_576,0);
+        isolated.enable_acp();
+        let no=isolated.compact_preserving_user(&large,Some(0),Trigger::Overflow,|_,_|async{Ok("short".into())}).await.unwrap();
+        assert_ne!(no.status,"applied");
+        assert_eq!(s.input_budget.check(&prompt_blocks(&isolated.prompt_view(&large),true).unwrap()).unwrap_err(),PROMPT_CLI_INPUT_LIMIT_ERROR);
+        assert!(isolated.prompt_view(&large)[0].to_string().contains("x".repeat(210_000).as_str()));
+    }
+    #[tokio::test]
+    async fn agy_context_native_rpc_overflow_not_model_text(){
+        let root=tempfile::tempdir().unwrap();
+        for (text,expect_error) in [("NOVA_CONTEXT_RPC_ERROR",true),("NOVA_CONTEXT_WARNING_TEXT",false)] {
+            let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],fixture_wire(&["--context-compat"])).await.unwrap();
+            s.begin(vec![json!({"role":"user","content":text})],true).await.unwrap();
+            let cancel=Arc::new(AtomicBool::new(false));
+            let out=s.read_step(&cancel,&cancel,&mut |_|{}).await;
+            if expect_error {
+                assert_eq!(out.unwrap_err(),PROMPT_CONTEXT_LIMIT_ERROR);
+            }else{
+                let out=out.unwrap();
+                assert_eq!(out.stop_reason,"stop");
+                assert!(out.content[0]["text"].as_str().unwrap().contains("CONTEXT_LENGTH_EXCEEDED"));
+            }
+        }
+    }
+
+    fn staged_fixture_model(root:&Path)->ResolvedModel{
+        let mut model=super::super::turn::tests::test_session("http://127.0.0.1:1".into(),root.into()).model.model;
+        model.api="agy-acp".into();model.id="model-b".into();model.context_window=1_048_576;
+        model
+    }
+    fn staged_fixture_input()->Vec<Value>{
+        let text=format!("NOVA_STAGE_RECORD_START{}{}NOVA_STAGE_RECORD_END","中".repeat(95_000),"A".repeat(150_000));
+        vec![json!({"role":"user","content":[{"type":"text","text":text},{"type":"image","data":"AQID","mimeType":"image/png"}]})]
+    }
+    #[tokio::test]
+    async fn agy_context_staged_actual_stdio_ack_then_one_real_project_tool(){
+        tokio::time::timeout(Duration::from_secs(30),async {
+            let root=tempfile::tempdir().unwrap();
+            let work=tempfile::tempdir().unwrap();
+            std::fs::write(work.path().join("a.txt"),"1729").unwrap();
+            let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],fixture_wire(&["--context-staged"])).await.unwrap();
+            let model=staged_fixture_model(root.path());
+            let input=staged_fixture_input();
+            let cancel=Arc::new(AtomicBool::new(false));
+            let receipts=Arc::new(Mutex::new(Vec::<crate::usage::UsageBucket>::new()));let captured=receipts.clone();
+            let mut events=Vec::new();
+            crate::usage::REQUEST_SETTLED.scope(Arc::new(move|r|captured.lock().unwrap().push(r)),async {
+                assert!(s.stage_then_begin(input.clone(),"sys",&[read_tool()],&model,&cancel,&cancel,&mut |e|events.push(e)).await.unwrap());
+                let loaded=events.iter().filter_map(|e|if let StreamEvent::MaterialProgress{loaded,total}=e{Some((*loaded,*total))}else{None}).collect::<Vec<_>>();
+                assert_eq!(loaded,vec![(1,3),(2,3),(3,3)]);
+                assert!(!events.iter().any(|e|matches!(e,StreamEvent::TextDelta(_)|StreamEvent::ToolCallDone{..})),"ACK is not a visible reply");
+                assert_eq!(receipts.lock().unwrap().len(),3,"each real material model call settles exactly once");
+                assert_eq!(s.prefix,input);
+                let result=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+                assert_eq!(result.stop_reason,"tool_use");
+                let call=result.content.iter().find(|p|p["type"]=="toolCall").unwrap();
+                assert_eq!(call["name"],"read");
+                let actual=super::super::tools::read_bounded_workspace(work.path(),&call["arguments"],false).await;
+                assert!(!actual.is_error);
+                let mut history=input;history.push(assistant(&result.content));
+                history.push(json!({"role":"toolResult","toolCallId":call["id"],"toolName":call["name"],"content":actual.content,"isError":false}));
+                let replies=s.continuation(&history).unwrap();
+                s.resume(history.clone(),replies).await.unwrap();
+                let last=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+                assert_eq!(last.content[0]["text"],"staged-native-receipt:1729");
+                assert_eq!(receipts.lock().unwrap().len(),4,"final true model call settles separately");
+                assert_eq!(s.prefix,history,"only real native assistant and receipt are canonical, not material ACKs");
+            }).await;
+        }).await.expect("bounded staged native ACP process");
+    }
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    async fn agy_context_staged_provider_cold_recovery_then_warm_receipt(){
+        use std::os::unix::fs::PermissionsExt;
+        let root=tempfile::tempdir().unwrap();
+        let work=tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("a.txt"),"1729").unwrap();
+        let file=root.path().join("agy-context-stage-fixture.mjs");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/fixtures/agy-acp-provider-mock.mjs"),&file).unwrap();
+        std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let account=create_account(root.path(),"context fixture").unwrap()["id"].as_str().unwrap().to_owned();
+        let mut model=staged_fixture_model(root.path());
+        model.extra_options=json!({"agyAccount":account,"agyBinary":file}).as_object().unwrap().clone();
+        let session=format!("agy-material-{}",uuid::Uuid::new_v4().simple());
+        let cancel=Arc::new(AtomicBool::new(false));
+        let input=staged_fixture_input();
+        let receipts=Arc::new(Mutex::new(Vec::<crate::usage::UsageBucket>::new()));let captured=receipts.clone();
+        let completed=tokio::time::timeout(Duration::from_secs(45),crate::usage::REQUEST_SETTLED.scope(Arc::new(move|r|captured.lock().unwrap().push(r)),async {
+            let tools=[read_tool()];
+            let rejected=stream_with_root_mode(root.path(),&model,None,"sys",&input,&tools,Some(&session),&cancel,&mut |_|{},false).await.unwrap_err();
+            assert_eq!(rejected,PROMPT_CLI_INPUT_LIMIT_ERROR);
+            assert!(receipts.lock().unwrap().is_empty(),"pre-send rejection does not create a model receipt");
+            let first=stream_with_root_mode(root.path(),&model,None,"sys",&input,&tools,Some(&session),&cancel,&mut |_|{},true).await.unwrap();
+            assert_eq!(first.stop_reason,"tool_use");
+            assert_eq!(receipts.lock().unwrap().len(),3);
+            let call=first.content.iter().find(|p|p["type"]=="toolCall").unwrap();
+            let outcome=super::super::tools::read_bounded_workspace(work.path(),&call["arguments"],false).await;
+            assert!(!outcome.is_error);
+            let mut messages=input.clone();
+            messages.push(assistant(&first.content));
+            messages.push(json!({"role":"toolResult","toolCallId":call["id"],"toolName":call["name"],"content":outcome.content,"isError":false}));
+            let complete=stream_with_root(root.path(),&model,None,"sys",&messages,&tools,Some(&session),&cancel,&mut |_|{}).await.unwrap();
+            assert_eq!(complete.content[0]["text"],"staged-native-receipt:1729");
+            assert_eq!(receipts.lock().unwrap().len(),4,"original staged material was not reloaded on real MCP resume");
+        })).await;
+        reset(Some(&session));
+        completed.expect("bounded native provider staged fallback");
+    }
+    #[tokio::test]
+    async fn agy_context_staged_delayed_authenticated_http_body_blocks_begin(){
+        tokio::time::timeout(Duration::from_secs(20),async {
+            let root=tempfile::tempdir().unwrap();
+            let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],fixture_wire(&["--context-staged","--stage-delayed-http"])).await.unwrap();
+            let before=s.bridge.test_ingress_count();
+            let cancel=Arc::new(AtomicBool::new(false));let mut events=Vec::new();
+            let result=s.stage_then_begin(staged_fixture_input(),"sys",&[read_tool()],&staged_fixture_model(root.path()),&cancel,&cancel,&mut |e|events.push(e)).await;
+            assert!(s.bridge.test_ingress_count()>before,"peer's real authenticated HTTP headers entered before final ACK");
+            // On the vulnerable tree the peer receives BEGIN, then completes
+            // the earlier material request. Rejecting that request is too late.
+            if matches!(result,Ok(true)){
+                let out=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+                assert_eq!(out.content[0]["text"],"BEGIN_OBSERVED_AFTER_MATERIAL_INGRESS_THEN_REJECTED_CALL");
+                panic!("final BEGIN was dispatched before material ingress was classified");
+            }
+            assert!(result.unwrap_err().starts_with(MATERIAL_STAGE_FAILED_PREFIX));
+            assert_eq!(events.iter().filter(|e|matches!(e,StreamEvent::MaterialProgress{..})).count(),3);
+            assert!(s.prefix.is_empty()&&s.pending.is_empty()&&s.bridge.incoming.try_recv().is_err());
+        }).await.expect("bounded authenticated delayed body material race");
+    }
+    #[tokio::test]
+    async fn agy_context_staged_terminal_stdout_tail_and_partial_frame_block_begin(){
+        for mode in ["--stage-response-tail-tool","--stage-response-partial-tool"]{
+            tokio::time::timeout(Duration::from_secs(20),async{
+                let root=tempfile::tempdir().unwrap();
+                let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],fixture_wire(&["--context-staged",mode])).await.unwrap();
+                let cancel=Arc::new(AtomicBool::new(false));let mut events=Vec::new();
+                let result=s.stage_then_begin(staged_fixture_input(),"sys",&[read_tool()],&staged_fixture_model(root.path()),&cancel,&cancel,&mut |e|events.push(e)).await;
+                if matches!(result,Ok(true)){
+                    let out=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+                    assert_eq!(out.content[0]["text"],"BEGIN_OBSERVED_AFTER_MATERIAL_STDOUT_TOOL");
+                    panic!("final BEGIN was dispatched before material stdout tail was classified: {mode}");
+                }
+                assert!(result.unwrap_err().starts_with(MATERIAL_STAGE_FAILED_PREFIX),"{mode}");
+                assert_eq!(events.iter().filter(|e|matches!(e,StreamEvent::MaterialProgress{..})).count(),2);
+                assert!(s.prefix.is_empty()&&s.pending.is_empty()&&s.bridge.incoming.try_recv().is_err());
+            }).await.unwrap_or_else(|_|panic!("bounded terminal stdout material race: {mode}"));
+        }
+    }
+
+    #[test]
+    fn agy_context_material_transport_error_is_terminal_not_provider_retry(){
+        for raw in ["connection reset by peer","AGY ACP stdin 已关闭","HTTP 413 Payload Too Large"]{
+            let terminal=material::terminal_error(raw.into());
+            assert!(terminal.starts_with(MATERIAL_STAGE_FAILED_PREFIX));
+            assert!(!terminal.contains(raw));
+            assert!(!super::super::prompt::is_retryable_provider_error(&terminal));
+            assert!(!super::super::prompt::is_context_window_error(&terminal));
+            assert_eq!(material::terminal_error(terminal.clone()),terminal);
+        }
+    }
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    async fn agy_context_staged_real_reverse_transport_failure_and_post_begin_error(){
+        for mode in ["--stage-reverse-eof","--stage-final-rpc-error"]{
+            tokio::time::timeout(Duration::from_secs(25),async {
+                let root=tempfile::tempdir().unwrap();
+                let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],fixture_wire(&["--context-staged",mode])).await.unwrap();
+                let cancel=Arc::new(AtomicBool::new(false));let mut events=Vec::new();
+                let result=s.stage_then_begin(staged_fixture_input(),"sys",&[read_tool()],&staged_fixture_model(root.path()),&cancel,&cancel,&mut |e|events.push(e)).await;
+                assert!(!events.iter().any(|e|matches!(e,StreamEvent::TextDelta(_)|StreamEvent::ToolCallDone{..})));
+                if mode=="--stage-reverse-eof"{
+                    // Peer closed the real stdin pipe, then wrote a tail
+                    // permission request after its final material ACK.
+                    let error=result.unwrap_err();
+                    assert!(error.starts_with(MATERIAL_STAGE_FAILED_PREFIX),"{error}");
+                    assert!(!super::super::prompt::is_retryable_provider_error(&error));
+                    assert!(!super::super::prompt::is_context_window_error(&error));
+                    assert!(s.prefix.is_empty()&&s.pending.is_empty()&&s.bridge.incoming.try_recv().is_err());
+                }else{
+                    // A genuine failure of the final execution request must
+                    // retain its ordinary provider meaning, not be mislabeled
+                    // as failed material loading.
+                    assert!(result.unwrap());
+                    let err=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap_err();
+                    assert_eq!(err,PROMPT_CONTEXT_LIMIT_ERROR);
+                    assert!(super::super::prompt::is_context_window_error(&err));
+                    assert!(!err.starts_with(MATERIAL_STAGE_FAILED_PREFIX));
+                }
+            }).await.expect("bounded real staged transport/final error fixture");
+        }
+    }
+    #[tokio::test]
+    async fn agy_context_staged_actual_stdio_fail_closed_before_begin(){
+        for mode in ["--stage-permission","--stage-tool-event","--stage-bridge-attempt","--stage-bad-ack","--stage-no-usage","--stage-switch","--stage-foreign","--stage-cancel"] {
+            tokio::time::timeout(Duration::from_secs(15),async {
+                let root=tempfile::tempdir().unwrap();
+                let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],fixture_wire(&["--context-staged",mode])).await.unwrap();
+                let model=staged_fixture_model(root.path());
+                let cancel=Arc::new(AtomicBool::new(false));
+                let input=staged_fixture_input();
+                let mut events=Vec::new();
+                let result=s.stage_then_begin(input,"sys",&[read_tool()],&model,&cancel,&cancel,&mut |e|events.push(e)).await;
+                if mode=="--stage-cancel"{assert_eq!(result.unwrap(),false);}else{assert!(result.unwrap_err().starts_with(MATERIAL_STAGE_FAILED_PREFIX),"{mode}");}
+                assert_eq!(events.iter().filter(|e|matches!(e,StreamEvent::MaterialProgress{..})).count(),1,"{mode}: only first segment confirmed");
+                assert!(!events.iter().any(|e|matches!(e,StreamEvent::TextDelta(_)|StreamEvent::ToolCallDone{..})),"{mode}: no actual task output or calls");
+                assert!(s.pending.is_empty() && s.bridge.incoming.try_recv().is_err());
+                assert!(s.prefix.is_empty(),"no canonical BEGIN was dispatched");
+            }).await.unwrap_or_else(|_|panic!("staged failure fixture timed out: {mode}"));
+        }
+    }
     #[test]
     fn actual_catalog_and_message_contract(){
         let opened=json!({"models":{"availableModels":[{"modelId":"gemini-actual","name":"Model","contextWindow":123456}]}});
@@ -1221,6 +1896,10 @@ mod tests{
         let m=canonical(&json!({"role":"toolResult","toolCallId":"x","toolName":"read","content":[{"type":"text","text":"1729"}],"time":4,"isError":false}));
         assert!(m.get("time").is_none());
         assert!(prompt_blocks(&[m],true).unwrap()[1]["text"].as_str().unwrap().contains("1729"));
-        assert!(prompt_blocks(&[json!({"role":"user","content":"x".repeat(MAX_PROMPT_TEXT)})],true).is_err());
+        let text="原始要求 \"\n".repeat(30_000);
+        assert!(text.len()>176_000);
+        let prompt=prompt_blocks(&[json!({"role":"user","content":text})],true).unwrap();
+        let decoded:Value=serde_json::from_str(prompt[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded["content"],text);
     }
 }

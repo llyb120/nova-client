@@ -181,13 +181,32 @@ pub(super) fn receipt(value:&Value)->Result<Value,String> {
     Ok(json!({"content":out,"isError":error}))
 }
 #[derive(Default)]
-struct Gate{active:bool,generation:u64,seen:HashSet<String>,prompt_calls:usize}
+struct Gate{active:bool,generation:u64,seen:HashSet<String>,prompt_calls:usize,material_only:bool,material_attempted:bool,material_unclassified:usize}
 impl Gate{
     fn admits(&self,generation:u64,id:&str)->bool {
         self.active && self.generation==generation && self.prompt_calls<MAX_PROMPT_CALL_IDS
             && self.seen.len()<MAX_CONNECTION_CALL_IDS && !self.seen.contains(id)
     }
 }
+// Count authenticated material ingress before reading untrusted request bytes.
+// Settle a classified tool call and the count together under the epoch lock.
+// A cancelled collection or failed parse must not strand the count.
+struct MaterialIngress<'a>{gate:&'a Mutex<Gate>,pending:bool}
+impl MaterialIngress<'_>{
+    fn classify(&mut self,tool_call:bool)->bool{
+        if !self.pending{return false;}
+        let mut gate=self.gate.lock().unwrap_or_else(|e|e.into_inner());
+        if tool_call{gate.material_attempted=true;}
+        if let Some(remaining)=gate.material_unclassified.checked_sub(1){
+            gate.material_unclassified=remaining;
+        }else{
+            gate.material_attempted=true;
+        }
+        self.pending=false;
+        true
+    }
+}
+impl Drop for MaterialIngress<'_>{fn drop(&mut self){self.classify(false);}}
 struct State {
     token:String,
     catalog:Catalog,
@@ -244,6 +263,7 @@ impl Bridge {
     pub(super) fn spec(&self)->Value { json!({"name":self.server_name,"type":"http","url":self.url,"headers":[]}) }
     pub(super) fn set_active(&self,v:bool) {
         let mut g=self.state.gate.lock().unwrap_or_else(|e|e.into_inner());
+        if v&&g.material_only{return;}
         if v&&!g.active {
             g.generation=g.generation.wrapping_add(1);
             // Connection-wide request IDs survive every prompt. Never make
@@ -251,6 +271,36 @@ impl Bridge {
             g.prompt_calls=0;
         }
         g.active=v;
+    }
+    pub(super) fn start_material_only(&self) {
+        let mut gate=self.state.gate.lock().unwrap_or_else(|e|e.into_inner());
+        gate.active=false;
+        // Only a fresh material phase may reset the attempt latch.
+        if gate.material_only||gate.material_unclassified!=0{
+            gate.material_attempted=true;
+            return;
+        }
+        gate.material_only=true;
+        gate.material_attempted=false;
+    }
+    pub(super) fn material_attempted(&self)->bool {
+        self.state.gate.lock().unwrap_or_else(|e|e.into_inner()).material_attempted
+    }
+    pub(super) fn finish_material_only(&self)->bool {
+        let mut gate=self.state.gate.lock().unwrap_or_else(|e|e.into_inner());
+        // An authenticated request whose HTTP body is not classified may
+        // still be a material-phase tools/call. Fail now; do not wait for
+        // arbitrary peer traffic, and never reopen the failed stage.
+        if gate.material_attempted||gate.material_unclassified!=0{
+            gate.material_attempted=true;
+            return false;
+        }
+        gate.material_only=false;
+        true
+    }
+    #[cfg(test)]
+    pub(super) fn test_ingress_count(&self)->usize{
+        self.state.ingress_count.load(std::sync::atomic::Ordering::SeqCst)
     }
     pub(super) fn can_start_prompt(&self)->bool {
         // Replace only an idle connection before the next *new* prompt if
@@ -279,15 +329,26 @@ async fn handle(st:Arc<State>,request:Request<Incoming>)->Result<Response<Full<B
     if request.headers().contains_key("origin"){return reject(StatusCode::FORBIDDEN);}
     // Capture the ingress epoch before waiting on even a single body byte.
     // A delayed HTTP request cannot acquire authority from a later prompt.
-    let ingress={
-        let gate=st.gate.lock().unwrap_or_else(|e|e.into_inner());
-        gate.active.then_some(gate.generation)
+    let (ingress,mut material_request)={
+        let mut gate=st.gate.lock().unwrap_or_else(|e|e.into_inner());
+        let material=gate.material_only;
+        if material {
+            let Some(n)=gate.material_unclassified.checked_add(1) else{
+                gate.material_attempted=true;
+                return reject(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            gate.material_unclassified=n;
+        }
+        (gate.active.then_some(gate.generation),MaterialIngress{gate:&st.gate,pending:material})
     };
     #[cfg(test)]
     st.ingress_count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
     let Ok(body)=Limited::new(request.into_body(),MAX_REQUEST).collect().await else {return reject(StatusCode::PAYLOAD_TOO_LARGE);};
     let Ok(msg)=serde_json::from_slice::<Value>(&body.to_bytes()) else {return reject(StatusCode::BAD_REQUEST);};
     let Some(method)=msg["method"].as_str() else {return reject(StatusCode::BAD_REQUEST);};
+    // Even a one-way or invalid-id tools/call latches the attempt before the
+    // in-flight count is released. Valid tools/list remains ordinary schema discovery.
+    let material_ingress=material_request.classify(method=="tools/call");
     if msg["jsonrpc"]!="2.0" {return reject(StatusCode::BAD_REQUEST);}
     let Some(id)=msg.get("id") else {return reject(StatusCode::ACCEPTED);};
     let result=match method {
@@ -298,6 +359,9 @@ async fn handle(st:Arc<State>,request:Request<Incoming>)->Result<Response<Full<B
         "ping"=>rpc(id,json!({})),
         "tools/list"=>rpc(id,json!({"tools":st.catalog.tools})),
         "tools/call"=>{
+            if material_ingress {
+                return Ok(rpc(id,result_text("Material loading only; no Nova tools may execute.",true)));
+            }
             let Some(generation)=ingress else{return Ok(rpc(id,result_text("No active Nova turn at request ingress.",true)))};
             {
                 let gate=st.gate.lock().unwrap_or_else(|e|e.into_inner());
@@ -429,6 +493,65 @@ mod tests {
             json!({"name":"call_mcp_tool","title":"run_command","rawInput":{"server":"nova_ro","tool":"read"}})] {
             assert!(!readonly.permission_allowed("nova_ro",&negative));
         }
+    }
+
+    #[tokio::test]
+    async fn agy_context_material_ingress_classifies_and_releases_without_blocking_normal_reads(){
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let b=Bridge::bind(Catalog::new(&[tool("read")])).await.unwrap();
+        let url=reqwest::Url::parse(b.spec()["url"].as_str().unwrap()).unwrap();
+        let h=reqwest::Client::builder().no_proxy().build().unwrap();
+        b.start_material_only();
+        let before=b.test_ingress_count();
+        assert_eq!(h.post(format!("http://127.0.0.1:{}/mcp/foreign",url.port().unwrap())).body("{").send().await.unwrap().status(),StatusCode::NOT_FOUND);
+        assert_eq!(h.post(url.clone()).header("origin","http://example.invalid").body("{").send().await.unwrap().status(),StatusCode::FORBIDDEN);
+        assert_eq!(b.test_ingress_count(),before);
+        let list=h.post(url.clone()).json(&json!({"jsonrpc":"2.0","id":9,"method":"tools/list"})).send().await.unwrap().json::<Value>().await.unwrap();
+        assert!(list["result"]["tools"].is_array());
+        assert_eq!(b.state.gate.lock().unwrap().material_unclassified,0);
+        assert!(!b.material_attempted());
+        assert_eq!(h.post(url.clone()).body("{broken").send().await.unwrap().status(),StatusCode::BAD_REQUEST);
+        assert_eq!(b.state.gate.lock().unwrap().material_unclassified,0);
+        let mut tcp=tokio::net::TcpStream::connect(("127.0.0.1",url.port().unwrap())).await.unwrap();
+        let headers=format!("POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 120\r\n\r\n{{",url.path());
+        tcp.write_all(headers.as_bytes()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2),async {
+            while b.state.gate.lock().unwrap().material_unclassified==0{tokio::task::yield_now().await;}
+        }).await.unwrap();
+        tcp.shutdown().await.unwrap();drop(tcp);
+        tokio::time::timeout(std::time::Duration::from_secs(2),async {
+            while b.state.gate.lock().unwrap().material_unclassified!=0{tokio::task::yield_now().await;}
+        }).await.unwrap();
+        assert!(b.finish_material_only(),"completed list and ended invalid bodies do not block BEGIN");
+
+        let attempted=Bridge::bind(Catalog::new(&[tool("read")])).await.unwrap();
+        let other=attempted.spec()["url"].as_str().unwrap().to_owned();
+        attempted.start_material_only();
+        let response=h.post(other).json(&json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"read"}})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::ACCEPTED);
+        assert_eq!(attempted.state.gate.lock().unwrap().material_unclassified,0);
+        assert!(attempted.material_attempted());
+        assert!(!attempted.finish_material_only());
+        attempted.set_active(true);
+        assert!(!attempted.state.gate.lock().unwrap().active,"failure latches the closed stage");
+
+        let list_bridge=Bridge::bind(Catalog::new(&[tool("read")])).await.unwrap();
+        let address=reqwest::Url::parse(list_bridge.spec()["url"].as_str().unwrap()).unwrap();
+        list_bridge.start_material_only();
+        let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
+        let mut socket=tokio::net::TcpStream::connect(("127.0.0.1",address.port().unwrap())).await.unwrap();
+        let headers=format!("POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",address.path(),body.len());
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(&body.as_bytes()[..1]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2),async {
+            while list_bridge.state.gate.lock().unwrap().material_unclassified==0{tokio::task::yield_now().await;}
+        }).await.unwrap();
+        socket.write_all(&body.as_bytes()[1..]).await.unwrap();
+        let mut bytes=Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2),socket.read_to_end(&mut bytes)).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"tools\""));
+        assert_eq!(list_bridge.state.gate.lock().unwrap().material_unclassified,0);
+        assert!(list_bridge.finish_material_only());
     }
 
     #[tokio::test]
