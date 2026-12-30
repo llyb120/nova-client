@@ -2243,9 +2243,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 if await_task_results(s, on_event).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
                 if let Some(error)=advisor_gate::configuration_error(s){return TurnOutcome{error:Some(error),..Default::default()};}
-                if advisor_gate::active(s)&&(stream_failed||!normal_stop||text_chars==0){
-                    return TurnOutcome{error:Some("编码事项尚无完整真实交付。".into()),..Default::default()};
-                }
                 let was_active=advisor_gate::active(s);
                 if was_active{
                     match advisor_gate::success(s).await{
@@ -2754,6 +2751,7 @@ struct SpeculativeRun {
     handle: tokio::task::JoinHandle<(ToolOutcome, u64, Option<crate::lyra::read::CtfJsonReadProof>)>,
     cancel: Arc<AtomicBool>,
     scoped_identity: Option<crate::lyra::read::AdvisorRootIdentity>,
+    cwd: PathBuf,
 }
 
 fn speculative_root_matches(s:&Session, identity:Option<crate::lyra::read::AdvisorRootIdentity>)->bool{
@@ -3897,7 +3895,7 @@ async fn run_tools_with_speculative(
                         // unstarted/rejected prediction falls through to the same
                         // native call, rather than reserving several copies of
                         // its async construction and poll temporaries.
-                        let settled = if let Some(SpeculativeRun { mut handle, cancel, scoped_identity }) = spec_run {
+                        let settled = if let Some(SpeculativeRun { mut handle, cancel, scoped_identity, cwd: prefetched_cwd }) = spec_run {
                             if advisor_gate::protected(shared){
                                 if let Some(blocked)=advisor_gate::blocked(shared,id,name,&effective_args){
                                     cancel.store(true,Ordering::SeqCst);handle.abort();
@@ -3914,7 +3912,10 @@ async fn run_tools_with_speculative(
                             };
                             match joined {
                                 Some(Ok((mut outcome, duration_ms, mut proof))) => {
-                                    if !speculative_root_matches(shared,scoped_identity){
+                                    if shared.cwd!=prefetched_cwd||!speculative_root_matches(shared,scoped_identity)||
+                                        name=="read"&&effective_args["path"].as_str().is_some_and(|p|
+                                            advisor_gate::attachment_read_paths(shared).iter().any(|q|super::attachments::same_attachment_path(q,p))){
+
                                         // Discard the old root's outcome and proof.
                                         None
                                     }else{
@@ -4182,6 +4183,7 @@ async fn call_tool(
             _=crate::lyra::provider::wait_cancelled(&s.cancelled)=>return text_outcome(CANCELLED_TEXT,true),
         };
         let lock_wait=lock_start.elapsed().as_millis() as u64;
+        if let Some(blocked)=advisor_gate::pending_readonly_block(s,name,args){return blocked;}
         let exec=std::time::Instant::now();
         let outcome=mcp.execute_with_archive(args.clone(),&s.cancelled,id,s.archive_dir.as_deref(),
             |outcome|crate::lyra::tools::govern(outcome,name,id,s.archive_dir.as_deref())).await;
@@ -4226,6 +4228,7 @@ async fn call_tool(
     if let Some(reason) = bash_dependency::stale_after_permission() {
         return text_outcome(reason, true);
     }
+    if let Some(blocked)=advisor_gate::pending_readonly_block(s,name,args){return blocked;}
     let exec_start = std::time::Instant::now();
     if crate::jianlai_tools::is_cua(name) {
         if s.read_only {
@@ -4265,6 +4268,7 @@ async fn call_tool(
     } else {
         exec_fut.await
     };
+    advisor_gate::observe_native_outcome(s,name,args,&outcome);
     let duration_ms = exec_start.elapsed().as_millis() as u64;
     record_tool_metric(name, duration_ms, lock_wait_ms, &outcome, false);
     outcome

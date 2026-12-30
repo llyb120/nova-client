@@ -230,6 +230,24 @@ pub(crate) fn prompt_input(parts: &[Value]) -> (String, Vec<Value>) {
     (texts.join("\n\n"), images)
 }
 
+// Only paths that the host actually received as selected local attachment
+// parts and rendered as a missing file reference may be resolved by a later
+// exact reattachment. Ambiguous or path-less failures remain unknown.
+fn selected_missing_paths(value:&Value,text:&str,received:usize)->Vec<String>{
+    let expected=value["advisorAttachmentCount"].as_u64().unwrap_or(received as u64);
+    let missing=expected.saturating_sub(received as u64) as usize;
+    if missing==0{return Vec::new();}
+    let mut paths=Vec::new();
+    for part in value["parts"].as_array().into_iter().flatten(){
+        if part["type"]!="local_image"{continue;}
+        let Some(path)=part["path"].as_str().filter(|p|!p.is_empty())else{continue;};
+        if text.lines().any(|line|line.strip_prefix("Attached file: ")==Some(path))&&!paths.iter().any(|p|p==path){
+            paths.push(path.to_owned());
+        }
+    }
+    if paths.len()==missing{paths}else{Vec::new()}
+}
+
 fn aggregate_tool_text(message: &Value) -> String {
     message
         .get("content")
@@ -595,16 +613,17 @@ async fn handle_prompt(
             .unwrap_or("build")
             .to_string(),
     };
-    // Preserve the host-selected path before legacy canonicalization could
-    // hide a directory symlink/reparse alias from the coding advisor gate.
-    let advisor_selected_root=std::path::absolute(&ctx.cwd).unwrap_or_else(|_|std::path::PathBuf::from(&ctx.cwd));
+    // Ordinary sessions retain their original native working-directory semantics.
+    // Only a genuine host-bound read-only worker keeps the restricted root.
+    let protected_root=ctx.mode=="plan"&&request.get("novaThreadId").and_then(Value::as_str)
+        .is_some_and(crate::orchestrator::delegate::is_bound_advisor_worker);
     let advisor_gate=crate::lyra::turn::advisor_gate::Gate::default();
-    let configured_advisor=ctx.mode!="plan"&&request["botBrain"]!=true&&request.get("novaThreadId").and_then(Value::as_str)
-        .and_then(crate::orchestrator::delegate::advisor_scope_snapshot).is_some();
-    let saved_advisor=requested_id.as_ref().and_then(|id|ContextWindow::saved_advisor_checkpoint(&sessions_root,id));
-    let protected_root=configured_advisor||saved_advisor.as_ref().is_some_and(crate::lyra::turn::advisor_gate::Gate::checkpoint_has_root);
-    if protected_root{advisor_gate.capture_initial_root(&advisor_selected_root,saved_advisor.as_ref())?;}
-    let cwd_path=if protected_root{advisor_selected_root.clone()}else{dunce::canonicalize(&ctx.cwd).unwrap_or_else(|_|std::path::PathBuf::from(&ctx.cwd))};
+    let cwd_path=if protected_root{
+        let path=std::path::absolute(&ctx.cwd).unwrap_or_else(|_|std::path::PathBuf::from(&ctx.cwd));
+        let saved=requested_id.as_ref().and_then(|id|ContextWindow::saved_advisor_checkpoint(&sessions_root,id));
+        advisor_gate.capture_initial_root(&path,saved.as_ref())?;path
+    }else{dunce::canonicalize(&ctx.cwd).unwrap_or_else(|_|std::path::PathBuf::from(&ctx.cwd))};
+    let advisor_selected_root=cwd_path.clone();
 
     let env = config::process_env();
     let config_value = roots.load_config(request.get("alkaidServerConfig").cloned())?;
@@ -975,7 +994,7 @@ async fn handle_prompt(
         confirm_policy,
         ctf_enabled: ctf,
         advisor_gate,
-        advisor_guarded_child: false,
+        advisor_guarded_child: protected_root,
     };
     if let Some(routing) = routing { routing.install(&mut session); }
     session.cache_key = session.context.memory_prompt_cache_key(&session.system_prompt, &tool_definitions);
@@ -1039,6 +1058,7 @@ async fn handle_prompt(
                         // 标明这是轮中补充（合成注入自带「[...]」框架，不再包一层）。
                         let raw=value["advisorHumanText"].as_str().unwrap_or(&text).to_owned();
                         let missing=value["advisorAttachmentCount"].as_u64().is_some_and(|count|count>images.len() as u64);
+                        let missing_paths=selected_missing_paths(&value,&text,images.len());
                         let text = if text.trim_start().starts_with('[') {
                             text
                         } else {
@@ -1047,6 +1067,7 @@ async fn handle_prompt(
                         let mut message=user_message(&text,&images);
                         crate::lyra::turn::advisor_context::stamp(&mut message,&raw,
                             if value["advisorHostEvent"]==true{"host"}else{"steer"},missing);
+                        if !missing_paths.is_empty(){message["hostAdvisorInput"]["missingPaths"]=json!(missing_paths);}
                         steer.lock().unwrap().push_back(message);
                         command_revision.fetch_add(1, Ordering::SeqCst);
                         command_busy.store(false, Ordering::SeqCst);
@@ -1064,6 +1085,8 @@ async fn handle_prompt(
     let missing=request["advisorAttachmentCount"].as_u64().is_some_and(|count|count>images.len() as u64);
     crate::lyra::turn::advisor_context::stamp(&mut message,raw,
         if request["advisorHostEvent"]==true{"host"}else{"user"},missing);
+    let missing_paths=selected_missing_paths(&request,&text,images.len());
+    if !missing_paths.is_empty(){message["hostAdvisorInput"]["missingPaths"]=json!(missing_paths);}
     if request["advisorRelatedContext"]==true {message["hostAdvisorInput"]["relatedContext"]=json!(true);}
     let mut input=Some(message);
     let outcome = crate::usage::REQUEST_SETTLED.scope(request_usage_sink(emit, &total_usage), async {

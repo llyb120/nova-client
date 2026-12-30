@@ -70,6 +70,10 @@ fn source_hash(v: &Value) -> String {
         let content=super::super::history::text_content(&v["content"]);
         h.update((content.len() as u64).to_le_bytes());h.update(content.as_bytes());
     }
+    if let Some(paths)=v["hostAdvisorInput"].get("missingPaths"){
+        let bytes=serde_json::to_vec(paths).unwrap_or_default();
+        h.update((bytes.len() as u64).to_le_bytes());h.update(bytes);
+    }
     for block in media_blocks(v) {
         let bytes=serde_json::to_vec(block).unwrap_or_default();
         h.update((bytes.len() as u64).to_le_bytes());h.update(bytes);
@@ -103,10 +107,12 @@ pub(super) struct TaskContext {
     #[serde(default)] media: Vec<Source>,
     #[serde(default)] context: Vec<Source>,
     #[serde(default)] missing: bool,
+    #[serde(default)] pending_attachments: Vec<String>,
+    #[serde(default)] unknown_missing: bool,
 }
 impl TaskContext {
     pub(super) fn start(index:usize, input:&Value)->Self {
-        let mut c=Self{anchor:Some(Source::new(index,input)),media:Vec::new(),context:Vec::new(),missing:false};
+        let mut c=Self{anchor:Some(Source::new(index,input)),media:Vec::new(),context:Vec::new(),missing:false,pending_attachments:Vec::new(),unknown_missing:false};
         c.include(index,input);c
     }
     pub(super) fn can_restate(&self,input:&Value)->bool{
@@ -117,18 +123,37 @@ impl TaskContext {
         true
     }
     pub(super) fn include(&mut self,index:usize,input:&Value) {
-        if missing_attachments(input) {self.missing=true;}
+        // Older unchecked checkpoints remain unknown; do not guess that an
+        // arbitrary new image replaces them. A host-recorded missing path can
+        // be resolved by a later trusted selection of the same attachment.
+        if self.missing&&self.pending_attachments.is_empty(){self.unknown_missing=true;}
+        if missing_attachments(input){
+            let paths=input["hostAdvisorInput"]["missingPaths"].as_array().filter(|a|!a.is_empty());
+            if let Some(paths)=paths{
+                for path in paths{
+                    if let Some(path)=path.as_str().filter(|p|!p.trim().is_empty()){
+                        if !self.pending_attachments.contains(&path.to_owned()){self.pending_attachments.push(path.to_owned());}
+                    }else{self.unknown_missing=true;}
+                }
+            }else{self.unknown_missing=true;}
+        }
+        for block in media_blocks(input){
+            if let Some(path)=super::super::attachments::capture_read_path(block){
+                self.pending_attachments.retain(|p|!super::super::attachments::same_attachment_path(p,path));
+            }
+        }
+        self.missing=self.unknown_missing||!self.pending_attachments.is_empty();
         if has_related_context(Some(input)){
             let source=Source::new(index,input);
             if !self.context.contains(&source){
-                if self.context.len()==MAX_ATTACHMENT_TURNS{self.missing=true;}
+                if self.context.len()==MAX_ATTACHMENT_TURNS{self.require_material();}
                 else{self.context.push(source);}
             }
         }
         if media_blocks(input).next().is_some() {
             let source=Source::new(index,input);
             if !self.media.contains(&source) {
-                if self.media.len()==MAX_ATTACHMENT_TURNS { self.missing=true; }
+                if self.media.len()==MAX_ATTACHMENT_TURNS { self.require_material(); }
                 else { self.media.push(source); }
             }
         }
@@ -147,7 +172,22 @@ impl TaskContext {
             &&self.media.iter().all(|source|source.get(history).is_some())
     }
     pub(super) fn incomplete(&self)->bool {self.missing}
-    pub(super) fn require_material(&mut self) {self.missing=true;}
+    pub(super) fn require_material(&mut self) {self.missing=true;self.unknown_missing=true;}
+    /// A read-only consultation or exact attachment snapshot read can use
+    /// individually verified current-matter sources even when others are absent.
+    /// The bool separately records whether the complete original is established.
+    pub(super) fn available_blocks<'a>(&self,history:&'a [Value])->(Vec<&'a Value>,bool){
+        let mut complete=!self.missing&&self.verified(history);
+        let mut blocks=Vec::new();let mut seen=std::collections::HashSet::new();
+        for source in &self.media {
+            let Some(row)=source.get(history)else{complete=false;continue;};
+            for block in media_blocks(row){
+                let digest=Sha256::digest(serde_json::to_vec(block).unwrap_or_default());
+                if seen.insert(digest){blocks.push(block);}
+            }
+        }
+        (blocks,complete)
+    }
     pub(super) fn blocks<'a>(&self,history:&'a [Value])->Result<Vec<&'a Value>,String> {
         if self.missing {return Err("原任务的引用或附件不完整，请重新提供完整需求并附上全部必要资料（例如“完整需求：……”）。".into());}
         if self.anchor.is_some()&&!self.verified(history) {return Err("原任务正文来源已无法核对，请重新说明准确需求。".into());}

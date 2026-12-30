@@ -146,6 +146,15 @@ pub(crate) fn advisor_config(thread_id: &str) -> Option<SessionDelegateConfig> {
     })
 }
 
+/// A bound advisor's running worker is a trusted host-selected read-only role.
+/// This is never inferred from the model's tool arguments or chosen role name.
+pub(crate) fn is_bound_advisor_worker(thread_id:&str)->bool{
+    GLOBAL_APP.get().and_then(|app|app.try_state::<Arc<OrchestratorRuntime>>()).is_some_and(|rt|{
+        rt.sessions.lock().ok().and_then(|sessions|sessions.get(thread_id).map(|track|
+            track.bound_advisor.is_some()&&track.signal_tx.borrow().running)).unwrap_or(false)
+    })
+}
+
 /// Current authoritative advisor scope, including worker binding identity.
 /// A process-local random namespace intentionally invalidates checkpoints
 /// from previous processes: a historical sticky transcript is not a receipt.
