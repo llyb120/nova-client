@@ -536,15 +536,31 @@ async fn advisor_gate_diagnostic_resolved_after_bind_path_not_raw_placeholder(){
             verify_receipt(q,1)
         }
     }).await;
+    // The binding transfers stdout verbatim. PowerShell's cat alias formats
+    // a line and appends CRLF even if the pointer file has no newline. Ask
+    // the actual native shell to emit the exact fixture bytes on both OSes.
+    let shell=crate::lyra::prompt::detect_shell();
+    let read_pointer=match &shell.kind {
+        crate::lyra::prompt::ShellKind::Bash=>"cat pointer.txt",
+        crate::lyra::prompt::ShellKind::PowerShell=>"[Console]::Out.Write([IO.File]::ReadAllText((Join-Path (Get-Location) 'pointer.txt')))",
+    };
     let batch=|prefix:&str|{
         let cid=format!("{prefix}-cat");let eid=format!("{prefix}-edit");
-        calls(&[(&cid,"bash",json!({"command":"cat pointer.txt"})),
+        calls(&[(&cid,"bash",json!({"command":read_pointer})),
             (&eid,"edit",json!({"path":"decoy.rs","edits":[{"oldText":OLD,"newText":NEW}],"_after":[1],"_bind":{"path":"$1.text"}}))])
     };
     let (url,_)=capturing_server(vec![batch("pre"),batch("actual"),text_reply("修改完成。"),text_reply("验证完成。")]).await;
-    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,true);advisor_gate::install_test_peer(&s,peer);
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,true);s.shell=Some(shell);
+    advisor_gate::install_test_peer(&s,peer);
     let out=task(&mut s,"修改实际指针指向的代码，value 返回 9。").await;
-    assert!(completed(&out),"{:?}",out.error);assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
+    assert!(completed(&out),"{:?}",out.error);
+    for id in ["pre-cat","actual-cat"]{
+        let r=receipt(&s,id).expect("actual native pointer stdout receipt");
+        assert_eq!(r["isError"],false,"{id}: {r}");
+        assert_eq!(r["details"]["exitCode"],0,"{id}: {r}");
+        assert_eq!(r["content"][0]["text"].as_str(),Some("sample.rs"),"{id}: {r}");
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
     assert_eq!(std::fs::read_to_string(decoy).unwrap(),OLD);
     assert!(receipt(&s,"pre-edit").is_some_and(|r|r["isError"]==true));
     assert!(receipt(&s,"actual-edit").is_some_and(|r|r["isError"]==false));
@@ -1015,7 +1031,12 @@ async fn advisor_gate_diagnostic_native_cwd_change_after_edit_preserves_real_ori
     s.tools.extend(crate::lyra::tools::tool_set(false,false,true).into_iter().filter(|t|t.name=="change_working_directory"));
     advisor_gate::install_test_peer(&s,peer);
     let out=task(&mut s,"修改原目录 sample.rs 的代码，让 value 返回 9；然后切换到另一个已授权临时目录读取同名文件。").await;
-    assert!(completed(&out),"{:?}",out.error);assert_eq!(s.cwd,dunce::canonicalize(&outside).unwrap());assert_eq!(s.advisor_selected_root,s.cwd);
+    assert!(completed(&out),"{:?}",out.error);
+    // The native switch preserves the requested spelling (Windows 8.3 names,
+    // macOS /var aliases). Compare the actual filesystem directory on both sides.
+    assert_eq!(dunce::canonicalize(&s.cwd).unwrap(),dunce::canonicalize(&outside).unwrap());
+    assert_eq!(receipt(&s,"switch").unwrap()["details"]["workingDirectory"],json!(s.cwd));
+    assert_eq!(s.advisor_selected_root,s.cwd);
     assert_eq!(receipt(&s,"actual").unwrap()["isError"],false);assert_eq!(receipt(&s,"switch").unwrap()["isError"],false);
     assert_eq!(receipt(&s,"after").unwrap()["isError"],false);assert!(receipt(&s,"after").unwrap()["content"].to_string().contains("7"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(),NEW);assert_eq!(std::fs::read_to_string(decoy).unwrap(),OLD);
@@ -1118,7 +1139,9 @@ async fn advisor_gate_diagnostic_disabled_config_after_clear_human_authorization
     let out=task(&mut s,"现在允许修改代码").await;assert!(completed(&out),"{:?}",out.error);
     assert_eq!(delegate_count(&s),0);assert_eq!(main.lock().unwrap().len(),5);
     for id in ["switch","other-edit","original-edit"]{assert_eq!(receipt(&s,id).unwrap()["isError"],false,"{id}");}
-    assert_eq!(s.cwd,dunce::canonicalize(&outside).unwrap());assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);assert_eq!(std::fs::read_to_string(other).unwrap(),NEW);
+    assert_eq!(dunce::canonicalize(&s.cwd).unwrap(),dunce::canonicalize(&outside).unwrap());
+    assert_eq!(receipt(&s,"switch").unwrap()["details"]["workingDirectory"],json!(s.cwd));
+    assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);assert_eq!(std::fs::read_to_string(other).unwrap(),NEW);
     let current=s.context.advisor_checkpoint().unwrap();assert!(old["root"].is_null()&&current["root"].is_null());assert_eq!(current["human"]["readonly"],false);
 }
 
