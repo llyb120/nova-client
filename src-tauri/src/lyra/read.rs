@@ -125,84 +125,9 @@ pub(crate) fn read_bounded_workspace(
     decode(Path::new(input), bytes, true, offset, limit, ranges)
 }
 
-// P1 is a typed feedback only for a small complete JSON source and a
-// subsequent explicit native read; it is not a new model-frame protocol.
-const CTF_JSON_MAX_BYTES: u64 = 8 * 1024;
+pub(crate) mod binding;
 
-#[derive(Clone)]
-pub(crate) struct CtfJsonReadProof {
-    cwd: PathBuf,
-    root: Arc<cap_std::fs::Dir>,
-    source: String,
-    target: String,
-    rendered_sha256: [u8;32],
-}
-impl CtfJsonReadProof {
-    pub(crate) fn target(&self) -> &str { &self.target }
-    pub(crate) fn confirms(&self,cwd:&Path,source:&str,content:&[Value])->bool {
-        self.cwd.as_path()==cwd && self.source==source && content.len()==1
-            && content[0]["type"]=="text"
-            && content[0]["text"].as_str().is_some_and(|text| {
-                let digest:[u8;32]=Sha256::digest(text.as_bytes()).into();
-                digest==self.rendered_sha256
-            })
-    }
-    pub(super) fn read_target(&self,cwd:&Path,path:&str)->Result<Vec<Value>,String> {
-        use std::io::Read as _;
-        if self.cwd.as_path()!=cwd || self.target!=path || image_mime(Path::new(path)).is_some() {
-            return Err("CTF JSON 依赖读取无法证明工作区或文本目标".into());
-        }
-        let file=open_scoped_from(&self.root,path)?;
-        let err=|_|"CTF JSON 依赖读取未完成".to_string();
-        if file.metadata().map_err(err)?.len()>BOUNDED_WORKSPACE_MAX_BYTES {
-            return Err("CTF JSON 依赖读取超过受限文件大小".into());
-        }
-        let mut bytes=Vec::new();
-        file.take(BOUNDED_WORKSPACE_MAX_BYTES+1).read_to_end(&mut bytes).map_err(err)?;
-        if bytes.len() as u64>BOUNDED_WORKSPACE_MAX_BYTES {
-            return Err("CTF JSON 依赖读取超过受限文件大小".into());
-        }
-        decode(Path::new(path),bytes,true,None,None,None)
-    }
-}
-
-tokio::task_local! {
-    static CTF_JSON_CAPTURE: std::sync::Mutex<Option<CtfJsonReadProof>>;
-    static CTF_JSON_TARGET: CtfJsonReadProof;
-}
-
-pub(crate) async fn capture_ctf_json<T>(enabled:bool,work:impl std::future::Future<Output=T>)->(T,Option<CtfJsonReadProof>) {
-    if !enabled { return (work.await,None); }
-    CTF_JSON_CAPTURE.scope(std::sync::Mutex::new(None),async {
-        let result=work.await;
-        let proof=CTF_JSON_CAPTURE.with(|slot|slot.lock().ok().and_then(|mut value|value.take()));
-        (result,proof)
-    }).await
-}
-pub(super) fn ctf_json_capture_active()->bool { CTF_JSON_CAPTURE.try_with(|_|()).is_ok() }
-pub(super) fn record_ctf_json(proof:CtfJsonReadProof) {
-    let _=CTF_JSON_CAPTURE.try_with(|slot| { if let Ok(mut value)=slot.lock(){*value=Some(proof);} });
-}
-pub(crate) async fn with_ctf_json_target<T>(proof:CtfJsonReadProof,work:impl std::future::Future<Output=T>)->T {
-    CTF_JSON_TARGET.scope(proof,work).await
-}
-pub(super) fn ctf_json_target()->Option<CtfJsonReadProof> {
-    CTF_JSON_TARGET.try_with(|proof|proof.clone()).ok()
-}
-
-fn ctf_json_plain_path(path: &str) -> bool {
-    // Ordinary read supports @alias and home expansion. A typed capability
-    // must never silently reinterpret either as a different literal filename.
-    !path.starts_with(['@', '~']) && bounded_workspace_path_allowed(path)
-}
-pub(crate) fn ctf_json_source_candidate(args:&Value)->bool {
-    args.as_object().is_some_and(|fields| fields.len()==1)
-        && args["path"].as_str().is_some_and(|path| ctf_json_plain_path(path)
-            && Path::new(path).extension().and_then(|v|v.to_str()).is_some_and(|extension|extension.eq_ignore_ascii_case("json")))
-}
-
-// Strict JSON parser: a duplicate key anywhere, invalid UTF-8 or trailing
-// input never mints a typed path. Only the top-level path string is retained.
+// Reject duplicate keys anywhere in the document.
 struct UniqueJson(Value);
 impl<'de> serde::Deserialize<'de> for UniqueJson {
     fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error> {
@@ -238,32 +163,9 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
     }
 }
 
-/// Strict syntax for already-decoded complete native source text, used only
-/// inside CTF scratch extraction. It confers no filesystem/path capability.
+/// Parsing alone confers no filesystem or path capability.
 pub(super) fn parse_complete_ctf_json(text: &str) -> Result<Value, serde_json::Error> {
     serde_json::from_str::<UniqueJson>(text).map(|value| value.0)
-}
-
-pub(super) fn read_ctf_json_source(root:&Path,path:&str)->Result<(Vec<Value>,Option<CtfJsonReadProof>),String> {
-    use std::io::Read as _;
-    // Fall back to the existing ordinary read ONLY for the source if strict
-    // proof is unavailable. This never grants a dependent target read.
-    let ordinary=||read(root,path,None,None,true).map(|content|(content,None));
-    let Ok(dir)=cap_std::fs::Dir::open_ambient_dir(root,cap_std::ambient_authority()) else{return ordinary();};
-    let Ok(file)=open_scoped_from(&dir,path) else{return ordinary();};
-    if file.metadata().ok().is_none_or(|meta|meta.len()>CTF_JSON_MAX_BYTES){return ordinary();}
-    let mut bytes=Vec::new();
-    if file.take(CTF_JSON_MAX_BYTES+1).read_to_end(&mut bytes).is_err() || bytes.len() as u64>CTF_JSON_MAX_BYTES {return ordinary();}
-    let parsed=std::str::from_utf8(&bytes).ok().filter(|text|text.split('\n').count()<=DEFAULT_MAX_LINES)
-        .and_then(|_|serde_json::from_slice::<UniqueJson>(&bytes).ok())
-        .and_then(|value|value.0.get("path").and_then(Value::as_str).filter(|target|ctf_json_plain_path(target)).map(str::to_owned));
-    let content=decode(Path::new(path),bytes,true,None,None,None)?;
-    let proof=parsed.and_then(|target|{
-        let text=content.first()?.get("text")?.as_str()?;
-        if content.len()!=1 || text.len()>crate::lyra::prompt::TOOL_OUTPUT_CONTEXT_MAX_BYTES{return None;}
-        Some(CtfJsonReadProof{cwd:root.to_owned(),root:Arc::new(dir),source:path.to_owned(),target,rendered_sha256:Sha256::digest(text.as_bytes()).into()})
-    });
-    Ok((content,proof))
 }
 
 // Advisor version/read-only contracts: only actual known relative paths

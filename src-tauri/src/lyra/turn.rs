@@ -10,6 +10,7 @@ pub(super) mod advisor_gate;
 mod advisor_evidence;
 pub(crate) mod advisor_context;
 pub(super) mod bash_dependency;
+mod data_dependencies;
 mod multiline;
 #[cfg(test)]
 mod native_turn_tests;
@@ -855,6 +856,7 @@ fn lookup_json_path<'a>(root: &'a Value, raw_path: &str) -> Option<&'a Value> {
 fn parse_step_ref_expr(expr: &str) -> Option<(usize, &str)> {
     let trimmed = expr.trim();
     let inner = if let Some(rest) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        if rest.contains(['{','}']) { return None; }
         rest.trim()
     } else {
         trimmed.strip_prefix('$')?
@@ -964,8 +966,8 @@ fn interpolate_step_bindings_with_evidence(
         // Ordinary result content/details, _bind and inline strings cannot mint it.
         // Reserve the same normalized first segment the generic lookup
         // below uses, including whitespace and empty separators.
-        if json_path_segments(path).next() == Some("readJson") {
-            return Err("readJson 仅能用于经证明的同批 CTF 依赖读取".into());
+        if matches!(json_path_segments(path).next(), Some("readJson"|"readValue")) {
+            return Err("readValue/readJson 仅能用于经证明的同批 CTF 依赖读取".into());
         }
         if step_idx >= limit {
             return Err(format!("前置引用越界（仅可引用 1..={limit}）：{expr}"));
@@ -1710,7 +1712,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             if s.ctf_enabled {
                 guide = ctf::Guide::begin(s, &mut input).await;
-                ctf::hint_read_request(s, &mut input);
+                data_dependencies::explain_once(s, &mut input);
             }
             s.history.record(input);
             if s.ctf_enabled {
@@ -2776,7 +2778,7 @@ fn idle_bash_poll(calls: &[(String, String, Value)], results: &[Value], pending:
 }
 
 struct SpeculativeRun {
-    handle: tokio::task::JoinHandle<(ToolOutcome, u64, Option<crate::lyra::read::CtfJsonReadProof>)>,
+    handle: tokio::task::JoinHandle<(ToolOutcome, u64, Option<crate::lyra::read::binding::ReadProof>)>,
     cancel: Arc<AtomicBool>,
     scoped_identity: Option<crate::lyra::read::AdvisorRootIdentity>,
     cwd: PathBuf,
@@ -3572,22 +3574,24 @@ async fn run_test_scheduler(
 
 /// 原生调用按依赖就绪即启动，长任务不阻塞无关短链；完成即上报、按原序入史。
 /// 若命中未确认的高风险操作且策略为 `ConfirmPolicy::McpPause`，安全收口剩余项并返回暂停凭证。
-// P1 is strictly an explicit, native read-only batch contract; it neither
-// interprets model reasoning text nor consumes any arbitrary tool JSON payload.
-fn ctf_json_bound_read(
+// A file-derived path is valid only in a closed, native read batch. Each
+// hop must carry its own actual receipt from this batch and directory.
+fn ctf_bound_read(
     i: usize,
     segment_start: usize,
     calls: &[(String,String,Value)],
     deps:&[Result<Vec<usize>,String>],
     results:&[Option<Value>],
-    proofs:&[Option<crate::lyra::read::CtfJsonReadProof>],
+    proofs:&[Option<crate::lyra::read::binding::ReadProof>],
+    actual_paths:&[Option<Value>],
     s:&Session,
     complete_native_stream:bool,
-) -> Option<Result<crate::lyra::read::CtfJsonReadProof,String>> {
+) -> Option<Result<crate::lyra::read::binding::ReadTarget,String>> {
     let (_,name,args)=&calls[i];
     let raw=args.get("path")?.as_str()?;
     let (source,path)=parse_step_ref_expr(raw)?;
-    if path!="readJson.path"{return None;}
+    let legacy = path=="readJson.path";
+    if !legacy && path!="readValue" && !path.starts_with("readValue.") {return None;}
     Some((|| {
         // A protected advisor root must never consume an ambient typed CTF
         // capability. Its native reads use the separately held advisor root.
@@ -3599,26 +3603,28 @@ fn ctf_json_bound_read(
         if !s.ctf_enabled || !complete_native_stream || name!="read"
             || !calls.iter().all(|(_,name,_)|name=="read")
             || source<segment_start || source>=i
-            || raw!=format!("${}.readJson.path",source+1)
-            || !args.as_object().is_some_and(|map|map.len()==2&&map.contains_key("_after"))
+            || raw!=format!("${}.{path}",source+1)
+            || !args.as_object().is_some_and(|map|map.keys().all(|k|matches!(k.as_str(),"path"|"_after")))
+            || legacy && (tool_dependencies(args,i).as_deref()!=Ok(&[source][..]) || actual_paths[source].is_some())
             || !deps[i].as_ref().is_ok_and(|list|list.as_slice()==&[source])
             || s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty()
             || !s.tools.iter().any(|tool|tool.name=="read")
-        {return Err("CTF JSON 依赖需要完整原生只读批次和明确前置 _after".into());}
-        let (source_id,source_name,source_args)=&calls[source];
-        if source_name!="read" || !crate::lyra::read::ctf_json_source_candidate(source_args) {
-            return Err("CTF JSON 依赖的来源不是完整原生 JSON 读取".into());
+        {return Err("CTF 文件依赖需要同批前置原生 read 且只含完整读取".into());}
+        let (source_id,source_name,raw_source)=&calls[source];
+        let source_args=actual_paths[source].as_ref().unwrap_or(raw_source);
+        if source_name!="read" || !crate::lyra::read::binding::source_candidate(source_args) {
+            return Err("CTF 文件依赖的来源不是完整原生文件读取".into());
         }
         let receipt=results.get(source).and_then(Option::as_ref)
             .filter(|receipt|receipt["role"]=="toolResult"&&receipt["toolName"]=="read"
                 && receipt["toolCallId"].as_str()==Some(source_id.as_str())
                 && receipt["isError"]==false && receipt.pointer("/details/skipped")!=Some(&json!(true)))
-            .ok_or("CTF JSON 依赖未取得当前真实读取回执")?;
+            .ok_or("CTF 文件依赖未取得当前真实读取回执")?;
         let proof=proofs.get(source).and_then(Option::as_ref)
             .filter(|proof|receipt["content"].as_array().is_some_and(|content|
                 proof.confirms(&s.cwd,source_args["path"].as_str().unwrap_or(""),content)))
-            .ok_or("CTF JSON 依赖缺少完整、安全、同工作区的类型证据")?;
-        Ok(proof.clone())
+            .ok_or("CTF 文件依赖缺少完整、安全、同工作区的类型证据")?;
+        proof.bind(path).ok_or_else(||"依赖字段缺失、不唯一或非受限相对路径，请依据实际回执继续".into())
     })())
 }
 
@@ -3642,10 +3648,11 @@ async fn run_tools_with_speculative_inner(
     on_event: Sink<'_>,
     allow_terminal_hold: bool,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>) {
+    let infer = s.ctf_enabled && allow_terminal_hold && !advisor_gate::protected(s);
     let deps: Vec<_> = calls
         .iter()
         .enumerate()
-        .map(|(i, (_, _, args))| tool_dependencies(args, i))
+        .map(|(i, (_, _, args))| data_dependencies::dependencies(args, i, infer))
         .collect();
     let mut bash_plan = bash_dependency::Plan::new(calls, &deps, &s.tools);
     let readonly_mcp_batch = allow_terminal_hold && multiline::readonly_mcp_batch(s, calls);
@@ -3664,7 +3671,7 @@ async fn run_tools_with_speculative_inner(
     let mut results: Vec<Option<Value>> = vec![None; calls.len()];
     // Evidence is private to this batch; never add it to tool results, UI,
     // canonical history, prompt cache keys, or the next provider request.
-    let mut read_json_proofs:Vec<Option<crate::lyra::read::CtfJsonReadProof>>=vec![None;calls.len()];
+    let mut read_proofs:Vec<Option<crate::lyra::read::binding::ReadProof>>=vec![None;calls.len()];
     let mut typed_read_paths:Vec<Option<Value>>=vec![None;calls.len()];
     let mut launched = vec![false; calls.len()];
     let mut paused_confirmation: Option<crate::lyra::tools::HighRiskAction> = None;
@@ -3755,7 +3762,7 @@ async fn run_tools_with_speculative_inner(
         }
         let (progress_tx, mut progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
-        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>, Option<crate::lyra::read::CtfJsonReadProof>)>> =
+        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>, Option<crate::lyra::read::binding::ReadProof>)>> =
             FuturesUnordered::new();
         let mut slots = 0;
         // Different raw expressions can resolve to the same job id. Serialize
@@ -3821,7 +3828,7 @@ async fn run_tools_with_speculative_inner(
                     continue;
                 }
 
-                let typed_target=match ctf_json_bound_read(i,start,calls,&deps,&results,&read_json_proofs,shared,allow_terminal_hold){
+                let typed_target=match ctf_bound_read(i,start,calls,&deps,&results,&read_proofs,&typed_read_paths,shared,allow_terminal_hold){
                     Some(Ok(proof))=>Some(proof),
                     Some(Err(error))=>{
                         on_event(TurnEvent::ToolStart{id:id.clone(),name:name.clone(),args:raw_args.clone()});
@@ -3937,7 +3944,7 @@ async fn run_tools_with_speculative_inner(
                     Vec::new()
                 };
                 let capture_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read"
-                    && crate::lyra::read::ctf_json_source_candidate(raw_args);
+                    && crate::lyra::read::binding::source_candidate(raw_args);
                 if let Some(proof)=typed_target.as_ref(){typed_read_paths[i]=Some(json!({"path":proof.target()}));}
                 let spec_run = batch_speculative[i].take();
                 let tx = progress_tx.clone();
@@ -3957,10 +3964,10 @@ async fn run_tools_with_speculative_inner(
                         // capability-bound result.
                         if let Some(spec)=spec_run{spec.cancel.store(true,Ordering::SeqCst);spec.handle.abort();}
                         if !shared.steer.lock().unwrap().is_empty(){
-                            (text_outcome("新指令已使 CTF JSON 依赖失效",true),None)
+                            (text_outcome("新指令已使 CTF 文件依赖失效",true),None)
                         }else{
-                            (crate::lyra::read::with_ctf_json_target(proof,
-                                call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,None)
+                            crate::lyra::read::binding::with_target(proof,
+                                call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await
                         }
                     } else {
                         // A valid or terminal speculative receipt is reused. Every
@@ -4007,7 +4014,7 @@ async fn run_tools_with_speculative_inner(
                         };
                         match settled {
                             Some(receipt) => receipt,
-                            None => crate::lyra::read::capture_ctf_json(capture_read,
+                            None => crate::lyra::read::binding::capture(capture_read,
                                 call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,
                         }
                     };
@@ -4043,10 +4050,11 @@ async fn run_tools_with_speculative_inner(
                 });
             }
             append_table_guidance(s, &calls[i].1, &mut outcome);
-            note_project_hit(s, &calls[i].1, typed_read_paths[i].as_ref().unwrap_or(&calls[i].2), &outcome);
-            if !outcome.is_error && calls[i].1=="read" && crate::lyra::read::ctf_json_source_candidate(&calls[i].2)
-                && read_proof.as_ref().is_some_and(|proof|proof.confirms(&s.cwd,calls[i].2["path"].as_str().unwrap_or(""),&outcome.content))
-            { read_json_proofs[i]=read_proof; }
+            let actual=typed_read_paths[i].as_ref().unwrap_or(&calls[i].2);
+            note_project_hit(s, &calls[i].1, actual, &outcome);
+            if !outcome.is_error && calls[i].1=="read" && crate::lyra::read::binding::source_candidate(actual)
+                && read_proof.as_ref().is_some_and(|proof|proof.confirms(&s.cwd,actual["path"].as_str().unwrap_or(""),&outcome.content))
+            { read_proofs[i]=read_proof; }
             // Actual ready observation; notify only calls already running
             // independently. No change to declared dependencies or receipt.
             if multiline::actionable(&calls[i].1,&calls[i].2,&outcome,shared) {

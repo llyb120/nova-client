@@ -5,7 +5,7 @@ mod projection;
 mod search;
 mod source;
 
-pub(super) use guide::{hint_read_request, Guide};
+pub(super) use guide::Guide;
 pub(super) use projection::EvidenceView;
 
 use super::Session;

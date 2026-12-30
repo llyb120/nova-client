@@ -377,6 +377,20 @@ fn json_pointer_session(url: String, cwd: &std::path::Path, ctf: bool) -> crate:
     s
 }
 
+fn use_native_scheduler_prompt(session:&mut crate::lyra::turn::Session, cwd:&std::path::Path, ctf:bool) {
+    // Use the actual native prompt/upgrade path instead of an artificial
+    // system string. The scripted peer is not a commercial-model benchmark.
+    // Both arms retain precisely the same model, effort and sampling.
+    let options = crate::lyra::prompt::SystemPromptOptions {
+        cwd: cwd.to_string_lossy().into_owned(), read_only: true,
+        fast_context: false, auto_change_project: false, shell: None,
+        skills_text: String::new(), custom_instructions: String::new(),
+        desktop: false, subagents: false, minimal_scope: None, team_skills_text: String::new(),
+    };
+    let scheduler = if ctf { crate::settings::LyraScheduler::Ctf } else { crate::settings::LyraScheduler::Default };
+    (session.system_prompt, session.dynamic_prompt) = crate::lyra::prompt::scheduler_prompt_for(&options, scheduler, false);
+}
+
 struct JsonPointerRun {
     posts: usize,
     successful_target: String,
@@ -421,17 +435,7 @@ async fn run_json_pointer_native_pair_member(
         text_reply("fixture: target receipt missing")
     }).await;
     let mut session = json_pointer_session(url, cwd, ctf);
-    // Use the actual native prompt/upgrade path instead of an artificial
-    // system string. The scripted peer is not a commercial-model benchmark.
-    // Both arms retain precisely the same model, effort and sampling.
-    let options = crate::lyra::prompt::SystemPromptOptions {
-        cwd: cwd.to_string_lossy().into_owned(), read_only: true,
-        fast_context: false, auto_change_project: false, shell: None,
-        skills_text: String::new(), custom_instructions: String::new(),
-        desktop: false, subagents: false, minimal_scope: None, team_skills_text: String::new(),
-    };
-    let scheduler = if ctf { crate::settings::LyraScheduler::Ctf } else { crate::settings::LyraScheduler::Default };
-    (session.system_prompt, session.dynamic_prompt) = crate::lyra::prompt::scheduler_prompt_for(&options, scheduler, false);
+    use_native_scheduler_prompt(&mut session, cwd, ctf);
     session.model.model.reasoning = true;
     session.model.model.supports_reasoning_effort = true;
     session.model.thinking_level = Some("high".into());
@@ -469,8 +473,8 @@ async fn run_json_pointer_native_pair_member(
     let prompt = first["messages"][0]["content"].as_str().unwrap();
     let read = first["tools"].as_array().unwrap().iter().find(|tool| tool["function"]["name"] == "read").unwrap();
     let props = &read["function"]["parameters"]["properties"];
-    assert_eq!(props["path"]["description"].as_str().unwrap().contains("$1.readJson.path"), ctf);
-    assert_eq!(prompt.contains("$1.readJson.path"), ctf);
+    assert_eq!(props["path"]["description"].as_str().unwrap().contains("$1.readValue"), ctf);
+    assert_eq!(prompt.contains("自动等待并绑定"), ctf);
     assert_eq!(props.get("ranges").is_some(), ctf);
     eprintln!("CTF native synthetic peer: ctf={ctf} posts={} wireBytes={wire_bytes} elapsedMs={} effort=high", posts.len(), began.elapsed().as_millis());
     for pair in posts.windows(2) {
@@ -992,52 +996,12 @@ async fn native_ctf_json_pointer_loopback_rejects_equivalent_forged_namespace_fr
     }
 }
 
-#[test]
-fn native_ctf_json_pointer_focus_only_for_the_current_user_goal() {
-    use crate::lyra::turn::advisor_context;
-    let root = tempfile::tempdir().unwrap();
-    let mut s = json_pointer_session(String::new(), root.path(), true);
-    let request = "读 cfg/manifest.json 内 path 指向的文件，给出版本";
-    let untouched = |s: &crate::lyra::turn::Session, mut input: Value| {
-        let original = input.clone();
-        super::hint_read_request(s, &mut input);
-        assert_eq!(input, original);
-    };
-    for text in [
-        "输出 cfg/manifest.json 中 path 的字符串",
-        "读取 cfg/manifest.json 内 release.path 指向的文件",
-        "输出来源，别读 index.json 内 path 所指文件",
-        "read the file referenced by the nested path in manifest.json",
-        "read the file pointed to by file_path in manifest.json",
-        "看一下 ../manifest.json 中 path 指向的文件",
-        "读取 a.json 和 b.json 各自 path 指向的文件",
-        "查看 a.json 中 active 对应的 file，结构未知",
-        "取出 src/index.ts 的函数",
-    ] {
-        untouched(&s, user_message(text, &[]));
-    }
-    let mut host = user_message(request, &[]);
-    advisor_context::stamp(&mut host, request, "host", false);
-    untouched(&s, host);
-    let mut enriched = user_message(request, &[]);
-    advisor_context::stamp(&mut enriched, "看看进度", "user", false);
-    untouched(&s, enriched);
-    untouched(&s, user_message(request, &[json!({"type":"image"})]));
-    s.ctf_enabled = false;
-    untouched(&s, user_message(request, &[]));
-    s.ctf_enabled = true;
-    s.advisor_guarded_child = true;
-    untouched(&s, user_message(request, &[]));
-    s.advisor_guarded_child = false;
-    s.tools.clear();
-    untouched(&s, user_message(request, &[]));
-}
-
 #[tokio::test]
 async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_or_history() {
     let dir = tempfile::tempdir().unwrap();
     let (url, bodies) = capturing_server(vec![text_reply("ok"), text_reply("ok")]).await;
     let mut s = json_pointer_session(url, dir.path(), true);
+    use_native_scheduler_prompt(&mut s,dir.path(),true);
     s.dynamic_prompt = "existing tail".into();
     let request = "Read the file referenced by the top-level path field in cfg/manifest.json";
     let user = user_message(request, &[]);
@@ -1048,7 +1012,7 @@ async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_o
     let messages = s.history.items();
     assert_eq!(messages[0]["content"], user["content"]);
     let tail = messages[0]["dynamicPromptAfter"].as_str().unwrap();
-    assert!(tail.starts_with("existing tail\n") && tail.contains("$1.readJson.path"));
+    assert!(tail.starts_with("existing tail\n") && tail.contains("$1.readValue"));
     assert!(!tail.contains("manifest.json"));
     assert_eq!(s.dynamic_prompt, "existing tail");
     let requests: Vec<Value> = bodies.lock().unwrap().iter()
@@ -1063,28 +1027,172 @@ async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_o
     let first = requests[0]["messages"].as_array().unwrap();
     let next = requests[1]["messages"].as_array().unwrap();
     assert!(next.starts_with(first));
-    assert!(first.last().unwrap().to_string().contains("$1.readJson.path"));
-    assert!(first.last().unwrap().to_string().contains("首轮同批"));
-    assert!(!next[first.len()..].iter().any(|m| m.to_string().contains("$1.readJson.path")));
+    assert!(first[0].to_string().contains("自动等待并绑定"));
+    assert!(props["path"]["description"].as_str().unwrap().contains("$1.readValue"));
+    assert!(first.last().unwrap().to_string().contains("$1.readValue"));
+    assert!(!next[first.len()..].iter().any(|m| m.to_string().contains("$1.readValue")));
+    assert!(!requests[0].to_string().contains("[CTF·本次请求]"));
+}
+
+#[tokio::test]
+async fn data_dependencies_implicit_cross_format_fanout_and_isolated_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        ("start", "release.toml\n"),
+        ("release.toml", "[build]\nindex = \"links.json\""),
+        (
+            "links.json",
+            r#"{"targets":["entry.ini","notes.txt"],"missing":null}"#,
+        ),
+        (
+            "entry.ini",
+            "[other]\nresult=wrong.txt\n[prod]\nresult=record.txt",
+        ),
+        ("record.txt", "FIRST"),
+        ("notes.txt", "SECOND"),
+        ("unrelated", "THIRD"),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    let mut s = json_pointer_session(String::new(), dir.path(), true);
+    let calls: Vec<_> = [
+        "start",
+        "$1.readValue",
+        "$2.readValue.build.index",
+        "$3.readValue.targets.0",
+        "$3.readValue.missing",
+        "$3.readValue.targets.1",
+        "$4.readValue.prod.result",
+        "$5.readValue",
+        "unrelated",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, path)| (format!("step-{i}"), "read".into(), json!({"path":path})))
+    .collect();
+    let out = crate::lyra::turn::run_tools(&mut s, &calls, &mut |_| {}).await;
+    for (i, row) in out.iter().enumerate() {
+        assert_eq!(row["isError"], matches!(i, 4 | 7), "{out:?}");
+    }
+    for (i, value) in [(6, "FIRST"), (5, "SECOND"), (8, "THIRD")] {
+        assert!(text_content(&out[i]["content"]).contains(value), "{out:?}");
+    }
+}
+
+#[tokio::test]
+async fn data_dependencies_missing_or_partial_sources_cannot_authorize_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("input.txt"), "out.txt").unwrap();
+    std::fs::write(dir.path().join("out.txt"), "DO_NOT_READ").unwrap();
+    for (ctf, args, target) in [
+        (
+            true,
+            json!({"path":"input.txt","limit":1}),
+            json!({"path":"$1.readValue"}),
+        ),
+        (
+            true,
+            json!({"path":"input.txt"}),
+            json!({"path":"$1.readValue","offset":2}),
+        ),
+        (
+            true,
+            json!({"path":"input.txt"}),
+            json!({"path":"$1.readValue","_when":{"ok":true}}),
+        ),
+        (
+            true,
+            json!({"path":"input.txt"}),
+            json!({"path":"$2.readValue"}),
+        ),
+        (
+            true,
+            json!({"path":"input.txt"}),
+            json!({"path":"$1.readValue","_after":[2]}),
+        ),
+        (
+            false,
+            json!({"path":"input.txt"}),
+            json!({"path":"$1.readValue"}),
+        ),
+    ] {
+        let mut s = json_pointer_session(String::new(), dir.path(), ctf);
+        let out = crate::lyra::turn::run_tools(
+            &mut s,
+            &[
+                ("source".into(), "read".into(), args),
+                ("target".into(), "read".into(), target),
+            ],
+            &mut |_| {},
+        )
+        .await;
+        assert!(
+            out[1]["isError"] == true && !out[1].to_string().contains("DO_NOT_READ"),
+            "{out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn data_dependencies_mixed_tools_never_accept_private_file_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = json_pointer_session(String::new(), dir.path(), true);
+    std::fs::write(dir.path().join("pointer.txt"), "hidden.txt").unwrap();
+    std::fs::write(dir.path().join("hidden.txt"), "DO_NOT_READ").unwrap();
+    let out = crate::lyra::turn::run_tools(
+        &mut s,
+        &[
+            (
+                "source".into(),
+                "read".into(),
+                json!({"path":"pointer.txt"}),
+            ),
+            (
+                "target".into(),
+                "read".into(),
+                json!({"path":"$1.readValue"}),
+            ),
+            (
+                "write".into(),
+                "write".into(),
+                json!({"path":"bad.txt","content":"$1.readValue"}),
+            ),
+        ],
+        &mut |_| {},
+    )
+    .await;
+    assert!(
+        out[1]["isError"] == true && out[2]["isError"] == true,
+        "{out:?}"
+    );
+    assert!(!out[1].to_string().contains("DO_NOT_READ"));
+    assert!(!dir.path().join("bad.txt").exists());
 }
 
 #[test]
-fn native_ctf_json_pointer_result_scope_is_separate_from_follow_permission() {
+fn data_dependencies_rule_is_independent_of_user_words_and_absent_in_protected_sessions() {
+    use crate::lyra::turn::{advisor_context, data_dependencies::explain_once};
     let dir = tempfile::tempdir().unwrap();
-    let s = json_pointer_session(String::new(), dir.path(), true);
-    for (request, binding) in [
-        ("只返回 manifest.json 里 path 的值，不打开它指向的文件", false),
-        ("仅输出路径本身，不跟随 manifest.json 中 path 指向的文件", false),
-        ("Return only the literal path without opening the file referenced by path in docs/index.json", false),
-        ("对比 a.toml 和 b.toml，只输出差异", false),
-        ("只回复清单 manifest.json 中 path 所指文件的版本", true),
-        ("Return just the file referenced by path in docs/index.json", true),
-    ] {
-        let mut input = user_message(request, &[]);
-        super::hint_read_request(&s, &mut input);
-        let tail = input["dynamicPromptAfter"].as_str().unwrap();
-        assert!(tail.contains("机械步骤"));
-        assert_eq!(tail.contains("$1.readJson.path"), binding);
-        assert!(!tail.contains(request));
-    }
+    let mut s = json_pointer_session(String::new(), dir.path(), true);
+    let mut plain = user_message("Hello", &[]);
+    let mut file = user_message("读取清单里记录的路径", &[]);
+    explain_once(&s, &mut plain);
+    explain_once(&s, &mut file);
+    assert!(plain["dynamicPromptAfter"]
+        .as_str()
+        .unwrap()
+        .contains("readValue"));
+    assert_eq!(plain["dynamicPromptAfter"], file["dynamicPromptAfter"]);
+    let mut host = user_message("Hello", &[]);
+    advisor_context::stamp(&mut host, "Hello", "host", false);
+    explain_once(&s, &mut host);
+    assert!(host["dynamicPromptAfter"].is_null());
+    let mut input = user_message("Read a file", &[]);
+    s.advisor_guarded_child = true;
+    explain_once(&s, &mut input);
+    assert!(input["dynamicPromptAfter"].is_null());
+    s.advisor_guarded_child = false;
+    s.ctf_enabled = false;
+    explain_once(&s, &mut input);
+    assert!(input["dynamicPromptAfter"].is_null());
 }

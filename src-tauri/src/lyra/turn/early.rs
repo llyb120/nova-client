@@ -156,7 +156,7 @@ pub(super) fn starter(
                     None,
                 );
                 if spec_ctf {
-                    crate::lyra::read::capture_ctf_json(name=="read" && crate::lyra::read::ctf_json_source_candidate(&clean_args),
+                    crate::lyra::read::binding::capture(name=="read" && crate::lyra::read::binding::source_candidate(&clean_args),
                         crate::lyra::tools::CTF_REFLEXIVE_SLICE.scope((),exec_fut)).await
                 } else {
                     (exec_fut.await,None)

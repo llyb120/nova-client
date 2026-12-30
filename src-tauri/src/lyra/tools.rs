@@ -164,7 +164,7 @@ pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
     if let Some(read_tool) = tools.iter_mut().find(|t| t.name == "read") {
         read_tool.description = CTF_READ_DESCRIPTION.into();
         read_tool.parameters["properties"]["path"]["description"] = json!(
-            "优先用工作区相对路径，也接受绝对路径。同批第二次 read 可用 $1.readJson.path 配 _after:[1] 引用第一项完整 JSON 的顶层 path，跨轮用实际路径。"
+            "优先相对路径。普通工作区同批纯 read 可直接引用前项完整小文件（≤8 KiB）内的相对路径，无需 _after。JSON/TOML/INI/键值用 $1.readValue.字段（如 $1.readValue.meta.file，数组从0），纯单行用 $1.readValue；可多跳。"
         );
         read_tool.parameters["properties"]["ranges"] = json!({
             "type": "array",
@@ -4136,39 +4136,42 @@ async fn execute_inner(
                 None
             };
             // A private target capability can only arise from the exact native
-            // same-batch JSON dependency dispatcher. No model argument enables it.
-            let ctf=native_read::ctf_json_capture_active() && ctf_reflexive_enabled();
-            let target=if ctf_reflexive_enabled(){native_read::ctf_json_target()}else{None};
+            // same-batch read dependency dispatcher. No model argument enables it.
+            let ctf=native_read::binding::active() && ctf_reflexive_enabled();
+            let target=if ctf_reflexive_enabled(){native_read::binding::target()}else{None};
             let complete_args=args.as_object().is_some_and(|fields|fields.keys().all(|key|
                 matches!(key.as_str(),"path"|"_hostApprovedConfirmed")));
             if let Some(proof)=target {
                 if !complete_args || offset.is_some() || limit.is_some() || ctf_ranges.is_some() {
-                    return ToolOutcome::error("CTF JSON 依赖只允许完整受限读取");
+                    return ToolOutcome::error("CTF 文件依赖只允许完整受限读取");
                 }
                 let root=root.to_path_buf();let path=path.to_owned();
                 let stop=cancelled.cloned();
                 return match tokio::task::spawn_blocking(move || {
                     if stop.as_ref().is_some_and(|flag|flag.load(Ordering::SeqCst)) {
-                        return Err("CTF JSON 依赖读取已取消".to_string());
+                        return Err("CTF 文件依赖读取已取消".to_string());
                     }
                     let result=proof.read_target(&root,&path);
                     if stop.as_ref().is_some_and(|flag|flag.load(Ordering::SeqCst)) {
-                        return Err("CTF JSON 依赖读取已取消".to_string());
+                        return Err("CTF 文件依赖读取已取消".to_string());
                     }
                     result
                 }).await {
-                    Ok(Ok(content))=>ToolOutcome{content,details:None,is_error:false},
+                    Ok(Ok((content,next)))=>{
+                        if let Some(proof)=next { native_read::binding::record(proof); }
+                        ToolOutcome{content,details:None,is_error:false}
+                    },
                     Ok(Err(error))=>ToolOutcome::error(error),
-                    Err(_)=>ToolOutcome::error("CTF JSON 依赖读取未完成"),
+                    Err(_)=>ToolOutcome::error("CTF 文件依赖读取未完成"),
                 };
             }
             let capture=ctf && complete_args && offset.is_none() && limit.is_none() && ctf_ranges.is_none()
-                && native_read::ctf_json_source_candidate(&json!({"path":path}));
+                && native_read::binding::source_candidate(&json!({"path":path}));
             let root = root.to_path_buf();
             let path = path.to_string();
             let numbered = true;
             match tokio::task::spawn_blocking(move || {
-                if capture { return native_read::read_ctf_json_source(&root,&path); }
+                if capture { return native_read::binding::read_source(&root,&path); }
                 match ctf_ranges {
                     Some(ranges) => native_read::read_ranges(&root, &path, &ranges, numbered),
                     None => native_read::read(&root, &path, offset, limit, numbered),
@@ -4177,7 +4180,7 @@ async fn execute_inner(
             .await
             {
                 Ok(Ok((content,proof))) => {
-                    if let Some(proof)=proof { native_read::record_ctf_json(proof); }
+                    if let Some(proof)=proof { native_read::binding::record(proof); }
                     ToolOutcome {content,details:None,is_error:false}
                 }
                 Ok(Err(error)) => ToolOutcome::error(error),
