@@ -1,4 +1,4 @@
-import { publicText, sensitive } from "./privacy.ts";
+import { publicText, sensitive, privateForAutomation } from "./privacy.ts";
 
 export const memoryKinds = { preference: "偏好", fact: "事实", decision: "决定", commitment: "承诺" };
 export type Kind = keyof typeof memoryKinds;
@@ -242,7 +242,7 @@ export function takeChanges(book: MemoryBook, rows: { key: string; scope?: strin
 const help = "请给出一个明确的主题和内容，例如「记住 时区：上海」或「记住 [春季活动] 决定：发布渠道：官网」。";
 export function capture(book: MemoryBook, input: string, source: string, currentWork = ""): { local?: string; learned?: boolean } {
   const command = input.match(/^(?:请|帮我|请帮我)?(记住|记下|忘记|忘掉|删除记忆|更正记忆|更新记忆|remember\b|forget\b)[\s：:,，]*(.*)$/is);
-  if (!command && !book.remember) return {};
+  if (!command && (!book.remember || privateForAutomation(input))) return {};
   const reject = (local: string) => command ? { local } : {};
   const body = (command ? command[2] : input).trim().replace(/[。.!！]$/, "");
   if (unsafe.test(body) || sensitive(body) || /[?？]|不要记|别记|日志|终端输出|工具结果|工作结果|他说|她说|别人说|转述|引用|帮我执行|先讨论/.test(body)) {

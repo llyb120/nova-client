@@ -9,3 +9,6 @@ export function stripDsml(text: string) {
 export function publicText(text: string) {
   return stripDsml(text.replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, "")).trim();
 }
+
+// The user's own explicitly sent text is not a public/automatic context.
+export const privateForAutomation = (text: string) => sensitive(text) || publicText(text) !== text.trim();

@@ -1,4 +1,5 @@
 import { analyzeRecipients, type RecipientAuthorization } from "./compound.ts";
+import { privateForAutomation } from "./privacy.ts";
 import type { Bot, Decision, ReplyTarget, Task } from "./conversation.ts";
 import { active, discussionOnly, hasWaitForCompletionIntent, isStoppedMatter, resolveBotDecision, publicText, queued, sensitive, standalone, taskMatter, workMatters, workWords } from "./conversation.ts";
 import { followUpOnly, narrowsScope, referencedId, type RoutingContext } from "./routing.ts";
@@ -520,7 +521,7 @@ export async function answerDiscussion(
   bot: Bot, request: string, input: string, topic: string | undefined,
   answer: (context: string) => Promise<string>,
 ): Promise<string | undefined> {
-  if (input.length > 4800 || sensitive(input)) return;
+  if (input.length > 4800 || privateForAutomation(input)) return;
   const task = bot.tasks.find(t => t.id === topic);
   const receipt = task && task.lastReceipt?.phase === task.phase ? task.lastReceipt : undefined;
   const line = bot.lines.find(l => l.id === request);
@@ -573,6 +574,9 @@ export async function checkNewGoal(
     ? `这件事是接着「${focus.title}」做，还是单独处理？`
     : "你希望我具体做哪件事？"};
   if (input.length > 4800) return proposed;
+  // When the existing ambiguity check would be needed, do not send the
+  // user's classified text to an auxiliary model or silently approve work.
+  if (privateForAutomation(input)) return ask;
   try {
     const raw = await check(JSON.stringify({focus, context, input}));
     const verdict = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ""));

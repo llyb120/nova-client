@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  abandonFollowUp, appendInput, applyReport, buildDependencyContext, buildMattersDigest, clearFollowUps, decide, finish, followUpReasonLabels, followUpTitle, forget, hasAdditiveAppealCue, isAbandonFollowUpInput, isSubstantiveAppeal, latestMatterTask, line, matterActivityTime, newBot, normalizeFollowUps, publicText, questionForm, remember, shouldTrackChatFollowUp, stripLiveActionFence, taskActivityTime, upsertFollowUp, workInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
+  abandonFollowUp, appendInput, applyReport, buildDependencyContext, buildMattersDigest, clearFollowUps, decide, finish, followUpReasonLabels, followUpTitle, forget, hasAdditiveAppealCue, isAbandonFollowUpInput, isSubstantiveAppeal, latestMatterTask, line, matterActivityTime, newBot, normalizeFollowUps, publicText, questionForm, remember, shouldTrackChatFollowUp, stripLiveActionFence, taskActivityTime, upsertFollowUp, workInput, userWorkInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
 import { changeBot, snapshot } from "../src/bots/exchange.ts";
 import {
@@ -629,4 +629,22 @@ test("shouldTrackChatFollowUp and followUps lifecycle cover positive/negative ch
 
   clearFollowUps(b, ["r-2"]);
   assert.equal(b.followUps, undefined);
+});
+
+test("only verified current human input is kept verbatim; automatic context and stored memory stay filtered", () => {
+  const b = newBot(settings);
+  const raw = "技术说明 token=synthetic-fixture <think>literal fixture</think>";
+  appendInput(b, raw, "private-manual");
+  assert.equal(b.lines.at(-1).text, raw);
+  assert.equal(b.lines.at(-1).privateContext, true);
+  assert.equal(packet(b).input, raw);
+  assert.throws(() => workInput(raw));
+  const prompt = userWorkInput(raw, "token=synthetic-generated", "password=synthetic-acceptance", false, "Bearer synthetic-old-context");
+  assert.ok(prompt.includes(raw));
+  assert.doesNotMatch(prompt, /synthetic-generated|synthetic-acceptance|synthetic-old-context/);
+  line(b, "assistant", "普通可见回复");
+  b.context = Array.from({length:128},()=>({role:"assistant",content:"旧"}));
+  appendInput(b, "新的普通问题", "ordinary");
+  assert.doesNotMatch(JSON.stringify(packet(b).recap), /synthetic-fixture|literal fixture/);
+  assert.equal(b.memory.length,0);
 });
