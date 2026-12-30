@@ -63,6 +63,24 @@ impl PromptInputBudget {
         }
     }
 }
+// The CLI advertises ACP block capabilities, independently of its context
+// size. PDF is allowlisted: verified official 1.6.6 forwards an opaque URI
+// and embedded PDF byte-for-byte; arbitrary blob MIME types can disappear
+// even after a successful ACP response. A different CLI/model needs explicit
+// file/PDF modality evidence in addition to the embeddedContext handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PromptMedia { image:bool, pdf:bool }
+impl PromptMedia {
+    fn from_initialize(initialized:&Value, model_pdf:Option<bool>)->Self{
+        let caps=&initialized["agentCapabilities"]["promptCapabilities"];
+        let verified_pdf=initialized["agentInfo"]["version"]=="1.6.6" &&
+            initialized["agentInfo"]["name"].as_str().is_some_and(|n|n.eq_ignore_ascii_case("Antigravity ACP Server"));
+        Self{
+            image:caps["image"]==true,
+            pdf:caps["embeddedContext"]==true && (model_pdf==Some(true) || (model_pdf!=Some(false)&&verified_pdf)),
+        }
+    }
+}
 const RPC_TIMEOUT:Duration=Duration::from_secs(30);
 const MAX_SESSIONS:usize=24;
 const IDLE_TTL:Duration=Duration::from_secs(15*60);
@@ -275,24 +293,41 @@ fn canonical(m:&Value)->Value {
 }
 fn canonical_all(messages:&[Value])->Vec<Value>{messages.iter().map(canonical).collect()}
 fn assistant(parts:&[Value])->Value {json!({"role":"assistant","content":parts})}
-fn prompt_blocks(messages:&[Value],cold:bool)->Result<Vec<Value>,String>{
+fn prompt_blocks(messages:&[Value],cold:bool,cap:PromptMedia)->Result<Vec<Value>,String>{
     let mut blocks=Vec::new();
     let header=if cold { "Nova recorded conversation (earlier entries are history; do not repeat their actions).\n" } else {"New Nova conversation entries.\n"};
     blocks.push(json!({"type":"text","text":header}));
-    for message in messages {blocks.extend(message_blocks(message)?);}
+    for message in messages {blocks.extend(message_blocks(message,cap)?);}
     Ok(blocks)
 }
-fn message_blocks(message:&Value)->Result<Vec<Value>,String>{
+fn message_blocks(message:&Value,cap:PromptMedia)->Result<Vec<Value>,String>{
     let mut blocks=Vec::new();
     let clean=canonical(message);let mut text_message=clean.clone();
+    let original_user=clean["role"]=="user";
         let mut media=Vec::new();
         if let Some(content)=text_message.get_mut("content").and_then(Value::as_array_mut) {
             for p in content.iter_mut(){
                 if p["type"]=="image" {
-                    let data=p["data"].as_str().or_else(||p["base64"].as_str()).ok_or("AGY ACP 图像没有真实数据")?;
+                    if !cap.image{return Err("当前 AGY CLI 未声明 ACP 图片读取能力；原图片仍保留，请选择支持图片的 CLI。".into());}
+                    let data=p["data"].as_str().or_else(||p["base64"].as_str()).filter(|d|!d.is_empty()).ok_or("AGY ACP 图像没有真实数据")?;
                     let mime=p["mimeType"].as_str().ok_or("AGY ACP 图像没有 MIME 类型")?;
                     media.push(json!({"type":"image","data":data,"mimeType":mime}));
                     *p=json!({"type":"text","text":"[Attached image follows this recorded message]"});
+                } else if original_user && p.get("novaAttachment").is_some() {
+                    let pdf=super::attachments::is_pdf_attachment(p);
+                    if pdf && cap.pdf {
+                        let resource=super::attachments::acp_pdf_resource(p)?
+                            .ok_or("无法核实已选择的 PDF 附件；原附件未丢弃。")?;
+                        media.push(resource);
+                        let name=p["novaAttachment"]["name"].as_str().unwrap_or("PDF");
+                        p["text"]=json!(format!("[Attached PDF {name}: exact captured PDF resource follows this recorded message.]"));
+                    } else {
+                        // The snapshot reference remains genuine and available
+                        // through already-authorized Nova tools. Do not claim
+                        // that this CLI has received opaque attachment bytes.
+                        let original=p["text"].as_str().unwrap_or("Attached file");
+                        p["text"]=json!(format!("{original}\n[Attachment contents were NOT embedded by AGY ACP. Use an applicable authorized Nova tool on the original selected attachment; do not claim it was read without a real tool result. If unsupported, ask for usable material.]"));
+                    }
                 }
             }
         }
@@ -591,7 +626,7 @@ pub(crate) async fn fetch_models(root:&Path,options:&Value)->Result<Map<String,V
 }
 
 #[derive(PartialEq,Eq)]
-struct Identity {account:AccountConfig,account_revision:String,provider:String,model:String,system:String,tools:String,effort:Option<String>}
+struct Identity {account:AccountConfig,account_revision:String,provider:String,model:String,system:String,tools:String,effort:Option<String>,model_pdf:Option<bool>}
 fn selection(options:&Value)->Option<(String,Option<String>)>{
     let opts=options.as_array()?;
     let model=opts.iter().find(|v|v["category"]=="model")?["currentValue"].as_str()?.to_owned();
@@ -607,6 +642,7 @@ fn selection_matches(identity:&Identity,selected:&(String,Option<String>))->bool
 struct Session {
     identity:Identity,wire:Wire,bridge:Bridge,sid:String,
     input_budget:PromptInputBudget,
+    prompt_media:PromptMedia,
     cli_selection:Option<(String,Option<String>)>,
     material_usage:Option<(u64,u64)>,
     prefix:Vec<Value>,expected:Vec<Value>,pending:Vec<Invocation>,
@@ -621,6 +657,7 @@ impl Session {
     async fn from_wire(identity:Identity,system:&str,tools:&[Tool],mut wire:Wire)->Result<Self,String>{
         let initialized=wire.initialize().await?;
         let input_budget=PromptInputBudget::from_initialize(&initialized);
+        let prompt_media=PromptMedia::from_initialize(&initialized,identity.model_pdf);
         // Prefer the documented session-scoped HTTP MCP transport. The server is
         // enabled by this one connection and never registered in a global CLI config.
         let bridge=Bridge::bind(Catalog::new(tools)).await?;
@@ -639,7 +676,7 @@ impl Session {
                 }
             }
         }
-        Ok(Self{identity,wire,bridge,sid,input_budget,cli_selection:initial_selection,material_usage:None,prefix:Vec::new(),expected:Vec::new(),pending:Vec::new(),prompt_id:None,last_used:Instant::now(),prompt_meter:None})
+        Ok(Self{identity,wire,bridge,sid,input_budget,prompt_media,cli_selection:initial_selection,material_usage:None,prefix:Vec::new(),expected:Vec::new(),pending:Vec::new(),prompt_id:None,last_used:Instant::now(),prompt_meter:None})
     }
     fn continuation(&self,messages:&[Value])->Option<BTreeMap<String,Value>>{
         if self.pending.is_empty() || !messages.starts_with(&self.expected){return None;}
@@ -661,7 +698,7 @@ impl Session {
     }
     async fn begin(&mut self,messages:Vec<Value>,cold:bool)->Result<(),String>{
         let from=if cold{0}else{self.expected.len()};
-        let blocks=prompt_blocks(&messages[from..],cold)?;
+        let blocks=prompt_blocks(&messages[from..],cold,self.prompt_media)?;
         self.input_budget.check(&blocks)?;
         self.send_prompt(messages,blocks,true).await
     }
@@ -735,7 +772,7 @@ impl Session {
             return Err(material::failure("不支持此 CLI 版本或不是全新、无工具活动的独立载入会话"));
         }
         self.bridge.start_material_only();
-        let plan=material::plan(&messages,&self.sid)?;
+        let plan=material::plan(&messages,&self.sid,self.prompt_media)?;
         let configured=model.extra_options.get("novaAgyContextBudget").and_then(Value::as_u64);
         let bound=|window:u64|material::context_target(configured.map_or(window,|cap|cap.min(window)),model.max_output_tokens);
         let counter=super::tokens::TokenCounter::default();
@@ -1050,7 +1087,7 @@ async fn stream_with_root_mode(
     let _use=AccountUse::begin(&account)?;
     let input=canonical_all(messages);
     let owned=slot(session_id,&account,&input)?;
-    let identity=Identity{account_revision:account.revision(),account,provider:model.provider.clone(),model:model.id.clone(),system:digest(&json!(system)),tools:key_tools(tools),effort:effort.map(str::to_owned)};
+    let identity=Identity{account_revision:account.revision(),account,provider:model.provider.clone(),model:model.id.clone(),system:digest(&json!(system)),tools:key_tools(tools),effort:effort.map(str::to_owned),model_pdf:(!model.input_modalities.is_empty()).then(||model.input_modalities.iter().any(|m|matches!(m.as_str(),"pdf"|"file")))};
     let mut guard=tokio::select!{
         g=owned.worker.lock()=>g,
         _=super::provider::wait_cancelled(cancel)=>return Ok(StreamResult{stop_reason:"aborted".into(),..Default::default()})
@@ -1082,7 +1119,7 @@ async fn stream_with_root_mode(
         *guard=Some(fresh);
         let s=guard.as_mut().ok_or("AGY ACP 无活动会话")?;
         let still_too_large=allow_staging && s.input_budget==PromptInputBudget::Verified165
-            && s.input_budget.check(&prompt_blocks(&input,true)?).is_err();
+            && s.input_budget.check(&prompt_blocks(&input,true,s.prompt_media)?).is_err();
         if still_too_large{
             if !s.stage_then_begin(input,system,tools,model,cancel,&owned.invalidated,on_event).await?{
                 return Ok(StreamResult{stop_reason:"aborted".into(),..Default::default()});
@@ -1109,7 +1146,7 @@ mod tests{
     use super::*;
     fn fixture_identity(root:&Path,account_id:&str)->Identity{
         let account=AccountConfig::from_options(root,json!({"agyAccount":account_id}).as_object().unwrap()).unwrap();
-        Identity{account,account_revision:"fixture".into(),provider:"local-agy".into(),model:"model-b".into(),system:"sys".into(),tools:"tools".into(),effort:None}
+        Identity{account,account_revision:"fixture".into(),provider:"local-agy".into(),model:"model-b".into(),system:"sys".into(),tools:"tools".into(),effort:None,model_pdf:None}
     }
     fn fixture_wire(extra:&[&str])->Wire{
         let ws=tempfile::tempdir().unwrap();
@@ -1682,7 +1719,7 @@ mod tests{
         isolated.enable_acp();
         let no=isolated.compact_preserving_user(&large,Some(0),Trigger::Overflow,|_,_|async{Ok("short".into())}).await.unwrap();
         assert_ne!(no.status,"applied");
-        assert_eq!(s.input_budget.check(&prompt_blocks(&isolated.prompt_view(&large),true).unwrap()).unwrap_err(),PROMPT_CLI_INPUT_LIMIT_ERROR);
+        assert_eq!(s.input_budget.check(&prompt_blocks(&isolated.prompt_view(&large),true,s.prompt_media).unwrap()).unwrap_err(),PROMPT_CLI_INPUT_LIMIT_ERROR);
         assert!(isolated.prompt_view(&large)[0].to_string().contains("x".repeat(210_000).as_str()));
     }
     #[tokio::test]
@@ -1888,6 +1925,144 @@ mod tests{
             }).await.unwrap_or_else(|_|panic!("staged failure fixture timed out: {mode}"));
         }
     }
+    const ATTACH_RED:&str="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const ATTACH_BLUE:&str="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+    const ATTACH_PDF:&str="JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAyMDAgMjAwXSAvUmVzb3VyY2VzIDw8IC9Gb250IDw8IC9GMSA0IDAgUiA+PiA+PiAvQ29udGVudHMgNSAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+CmVuZG9iago1IDAgb2JqCjw8IC9MZW5ndGggNTggPj4Kc3RyZWFtCkJUIC9GMSAxMiBUZiAyMCAyMCBUZCAoU1lOVEhFVElDX0FUVEFDSE1FTlRfUERGXzczMSkgVGogRVQKZW5kc3RyZWFtCmVuZG9iagp4cmVmCjAgNgowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCjAwMDAwMDAyNDEgMDAwMDAgbiAKMDAwMDAwMDMxMSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDYgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjQxOQolJUVPRgo=";
+    struct CapturedFixture { record:Value, keys:Vec<String> }
+    impl Drop for CapturedFixture {
+        fn drop(&mut self){
+            for key in &self.keys {
+                let _=std::fs::remove_dir_all(std::env::temp_dir().join(key));
+            }
+        }
+    }
+    fn attachment_fixture()->CapturedFixture{
+        use crate::threads::PromptImage;
+        use base64::Engine;
+        let html=base64::engine::general_purpose::STANDARD.encode("<html>SYNTHETIC_HTML_SOURCE_731</html>");
+        let media=[("red.png","image/png",ATTACH_RED),("report.pdf","application/pdf",ATTACH_PDF),
+            ("blue.png","image/png",ATTACH_BLUE),("report.html.temp","text/html",&html)];
+        let inputs=media.into_iter().map(|(name,mime,data)|PromptImage{name:name.into(),mime_type:mime.into(),
+            data:Some(data.into()),uri:None,size:None}).collect::<Vec<_>>();
+        // The actual runtime upload -> bridge -> canonical history entry.
+        let parts=super::super::runtime::prompt_parts("NOVA_ATTACHMENT_ORIGINAL",&inputs);
+        let (text,blocks)=super::super::bridge::prompt_input(&parts);
+        assert_eq!(text,"NOVA_ATTACHMENT_ORIGINAL");
+        assert_eq!(blocks.len(),4);
+        let keys=blocks.iter().filter_map(|p|p["novaAttachment"]["key"].as_str().map(str::to_owned)).collect();
+        CapturedFixture{record:canonical(&super::super::history::user_message(&text,&blocks)),keys}
+    }
+
+    #[tokio::test]
+    async fn agy_context_attachment_real_upload_first_warm_cold_native_wire(){
+        tokio::time::timeout(Duration::from_secs(20),async {
+            let root=tempfile::tempdir().unwrap();
+            let fixture=attachment_fixture();
+            let input=vec![fixture.record.clone()];
+            let mut s=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],
+                fixture_wire(&["--attachment-wire"])).await.unwrap();
+            assert!(s.prompt_media.image&&s.prompt_media.pdf);
+            let cancel=Arc::new(AtomicBool::new(false));
+            s.begin(input.clone(),true).await.unwrap();
+            let first=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+            assert_eq!(first.content[0]["text"],"attachment-exact-wire-ok");
+            assert_eq!(s.prefix,input);
+            let mut warm=s.expected.clone();
+            warm.push(json!({"role":"user","content":"NOVA_ATTACHMENT_WARM_ONLY"}));
+            s.begin(warm,false).await.unwrap();
+            let next=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+            assert_eq!(next.content[0]["text"],"attachment-warm-delta-ok");
+            let history=s.expected.clone();
+            drop(s);
+            let mut cold=Session::from_wire(fixture_identity(root.path(),"default"),"sys",&[read_tool()],
+                fixture_wire(&["--attachment-wire"])).await.unwrap();
+            cold.begin(history.clone(),true).await.unwrap();
+            assert_eq!(cold.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap().content[0]["text"],"attachment-exact-wire-ok");
+            assert_eq!(cold.prefix,history);
+            let html=fixture.record["content"].as_array().unwrap().iter()
+                .find(|p|p["novaAttachment"]["name"]=="report.html.temp").unwrap();
+            let path=html["novaAttachment"]["readPath"].as_str().unwrap();
+            let (name,bytes)=super::super::attachments::captured_text(&[html],path).unwrap().unwrap();
+            assert_eq!(name,"report.html.temp");
+            assert_eq!(bytes,b"<html>SYNTHETIC_HTML_SOURCE_731</html>");
+            assert!(super::super::attachments::captured_text(&[],path).is_none(),"no other task references this file");
+        }).await.expect("bounded real attachment ACP stdio fixture");
+    }
+
+    #[test]
+    fn agy_context_attachment_unreadable_input_has_explicit_non_delivery(){
+        let root=tempfile::tempdir().unwrap();
+        let items=[
+            crate::threads::PromptImage{name:"empty.pdf".into(),mime_type:"application/pdf".into(),data:None,uri:None,size:None},
+            crate::threads::PromptImage{name:"invalid.png".into(),mime_type:"image/png".into(),data:Some("not base64!".into()),uri:None,size:None},
+            crate::threads::PromptImage{name:"missing.png".into(),mime_type:"image/png".into(),data:None,
+                uri:Some(root.path().join("missing.png").to_string_lossy().into_owned()),size:None},
+        ];
+        let parts=super::super::runtime::prompt_parts("inspect original files",&items);
+        let (text,blocks)=super::super::bridge::prompt_input(&parts);
+        assert!(blocks.is_empty(),"unavailable bytes cannot masquerade as received attachments");
+        for expected in ["inspect original files","Attachment unavailable: empty.pdf",
+            "Attachment unavailable: invalid.png","Attached file:","missing.png","Contents not embedded"] {
+            assert!(text.contains(expected),"missing explicit attachment status: {expected}");
+        }
+    }
+
+    #[test]
+    fn agy_context_attachment_capabilities_and_verified_snapshot_fail_closed(){
+        let initialized=|version:&str,embedded:bool,image:bool|json!({"agentInfo":{"name":"Antigravity ACP Server","version":version},
+            "agentCapabilities":{"promptCapabilities":{"image":image,"embeddedContext":embedded}}});
+        let cap=PromptMedia::from_initialize(&initialized("1.6.6",true,true),None);
+        assert!(cap.image&&cap.pdf);
+        assert!(!PromptMedia::from_initialize(&initialized("1.6.6",false,true),None).pdf);
+        assert!(!PromptMedia::from_initialize(&initialized("1.6.6",true,true),Some(false)).pdf);
+        assert!(!PromptMedia::from_initialize(&initialized("1.6.5",true,true),None).pdf);
+        assert!(PromptMedia::from_initialize(&initialized("1.6.5",true,true),Some(true)).pdf);
+        let fixture=attachment_fixture();let input=vec![fixture.record.clone()];
+        let legacy=prompt_blocks(&input,true,PromptMedia{image:true,pdf:false}).unwrap();
+        assert_eq!(legacy.iter().filter(|p|p["type"]=="image").count(),2);
+        assert!(!legacy.iter().any(|p|p["type"]=="resource"));
+        assert!(legacy[1]["text"].as_str().unwrap().contains("Attachment contents were NOT embedded"));
+        assert!(prompt_blocks(&input,true,PromptMedia{image:false,pdf:true}).is_err());
+        let pdf=fixture.record["content"].as_array().unwrap().iter().find(|p|p["novaAttachment"]["name"]=="report.pdf").unwrap();
+        let mut untrusted=fixture.record.clone();
+        untrusted["role"]=json!("toolResult");
+        assert!(!message_blocks(&untrusted,cap).unwrap().iter().any(|p|p["type"]=="resource"),"a tool result cannot forge authorization to inject a user attachment");
+        let snapshot=std::env::temp_dir().join(pdf["novaAttachment"]["key"].as_str().unwrap()).join("input.pdf");
+        std::fs::write(snapshot,b"changed after capture").unwrap();
+        let err=prompt_blocks(&input,true,cap).unwrap_err();
+        assert!(err.contains("PDF 原件快照已缺失、变化"),"{err}");
+    }
+
+    #[tokio::test]
+    async fn agy_context_attachment_declared_pdf_staged_read_and_resume(){
+        tokio::time::timeout(Duration::from_secs(30),async{
+            let root=tempfile::tempdir().unwrap();
+            let work=tempfile::tempdir().unwrap();
+            std::fs::write(work.path().join("a.txt"),"1729").unwrap();
+            let fixture=attachment_fixture();
+            let pdf=fixture.record["content"].as_array().unwrap().iter().find(|p|p["novaAttachment"]["name"]=="report.pdf").unwrap().clone();
+            let mut identity=fixture_identity(root.path(),"default");
+            identity.model_pdf=Some(true); // explicit model modality in this synthetic CLI session.
+            let mut s=Session::from_wire(identity,"sys",&[read_tool()],fixture_wire(&["--context-staged","--stage-pdf"])).await.unwrap();
+            let model=staged_fixture_model(root.path());
+            let mut input=staged_fixture_input();
+            input[0]["content"].as_array_mut().unwrap().push(pdf);
+            let cancel=Arc::new(AtomicBool::new(false));
+            assert!(s.stage_then_begin(input.clone(),"sys",&[read_tool()],&model,&cancel,&cancel,&mut |_|{}).await.unwrap());
+            let result=s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap();
+            assert_eq!(result.stop_reason,"tool_use");
+            let call=result.content.iter().find(|p|p["type"]=="toolCall").unwrap();
+            let actual=super::super::tools::read_bounded_workspace(work.path(),&call["arguments"],false).await;
+            assert!(!actual.is_error);
+            let mut history=input;history.push(assistant(&result.content));
+            history.push(json!({"role":"toolResult","toolCallId":call["id"],"toolName":call["name"],"content":actual.content,"isError":false}));
+            let replies=s.continuation(&history).unwrap();
+            s.resume(history.clone(),replies).await.unwrap();
+            assert_eq!(s.read_step(&cancel,&cancel,&mut |_|{}).await.unwrap().content[0]["text"],"staged-native-receipt:1729");
+            assert_eq!(s.prefix,history);
+        }).await.expect("bounded staged complete PDF and image with real Nova tool receipt");
+    }
+
     #[test]
     fn actual_catalog_and_message_contract(){
         let opened=json!({"models":{"availableModels":[{"modelId":"gemini-actual","name":"Model","contextWindow":123456}]}});
@@ -1895,10 +2070,10 @@ mod tests{
         assert_eq!(catalog(&opened)[0].context,Some(123456));
         let m=canonical(&json!({"role":"toolResult","toolCallId":"x","toolName":"read","content":[{"type":"text","text":"1729"}],"time":4,"isError":false}));
         assert!(m.get("time").is_none());
-        assert!(prompt_blocks(&[m],true).unwrap()[1]["text"].as_str().unwrap().contains("1729"));
+        assert!(prompt_blocks(&[m],true,PromptMedia::default()).unwrap()[1]["text"].as_str().unwrap().contains("1729"));
         let text="原始要求 \"\n".repeat(30_000);
         assert!(text.len()>176_000);
-        let prompt=prompt_blocks(&[json!({"role":"user","content":text})],true).unwrap();
+        let prompt=prompt_blocks(&[json!({"role":"user","content":text})],true,PromptMedia::default()).unwrap();
         let decoded:Value=serde_json::from_str(prompt[1]["text"].as_str().unwrap()).unwrap();
         assert_eq!(decoded["content"],text);
     }

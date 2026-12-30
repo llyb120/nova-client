@@ -1773,6 +1773,9 @@ pub(crate) fn prompt_parts(text: &str, images: &[PromptImage]) -> Vec<Value> {
         if let Some(uri) = &image.uri {
             let path = file_uri_to_local_path(uri).unwrap_or_else(|| uri.clone());
             parts.push(json!({ "type": "local_image", "path": path }));
+        } else {
+            parts.push(json!({"type":"text","text":format!(
+                "Attachment unavailable: {} (original data or local file URI missing; reattach before using its contents).", image.name)}));
         }
     }
     parts
