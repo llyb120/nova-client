@@ -104,6 +104,40 @@ jobs:
       - run: npm run test:terminal
       - run: npm run build
       - run: npm run test:starlink-web
+      # Use the same pinned upstream executable for both shell fixtures.
+      # No installation into the runner's system or the application bundle.
+      - name: Prepare ripgrep for the actual Linux shell fixture
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          archive=ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz
+          install_dir="$RUNNER_TEMP/nova-ripgrep-fixture"
+          mkdir -p "$install_dir"
+          curl --fail --location --retry 2 --output "$install_dir/$archive" "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$archive"
+          (cd "$install_dir"; printf '%s  %s\n' '33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c' "$archive" | sha256sum --check --strict)
+          tar -xzf "$install_dir/$archive" -C "$install_dir"
+          rg_dir="$install_dir/${archive%.tar.gz}"
+          "$rg_dir/rg" --version
+          printf '%s\n' "$rg_dir" >> "$GITHUB_PATH"
+      - name: Prepare ripgrep for the actual Windows shell fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = 'ripgrep-15.2.0-x86_64-pc-windows-msvc.zip'
+          $installDir = Join-Path $env:RUNNER_TEMP 'nova-ripgrep-fixture'
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          $zip = Join-Path $installDir $archive
+          Invoke-WebRequest -Uri "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$archive" -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne '71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5') {
+            throw 'Unexpected ripgrep fixture archive digest'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $installDir -Force
+          $rg = @(Get-ChildItem -LiteralPath $installDir -Filter rg.exe -File -Recurse)
+          if ($rg.Count -ne 1) { throw 'Ripgrep fixture must contain exactly one executable' }
+          & $rg[0].FullName --version
+          if ($LASTEXITCODE -ne 0) { throw 'Ripgrep fixture could not execute' }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $rg[0].DirectoryName -Encoding utf8
       - name: Ripgrep empty query receipt presentation
         run: |
           node --test scripts/rg-search-presentation.test.mjs

@@ -624,17 +624,39 @@ async function run(browser, port, report, browserPath) {
       try {
         await mkdir(path.join(dir, 'docs/reference'), {recursive:true});
         await writeFile(path.join(dir, 'docs/reference/present.md'), 'present\n');
-        const shell = process.platform === 'win32' ? 'powershell.exe' : 'bash';
-        const run = command => {
-          const started = Date.now();
-          const proc=spawnSync(shell, ['-c', command], {cwd:dir,encoding:'utf8',timeout:15000,windowsHide:true});
+        const windows = process.platform === 'win32';
+        const shell = windows ? 'powershell.exe' : 'bash';
+        // Do not let a caller's ripgrep config or a PowerShell profile/alias
+        // change these isolated fixture commands or their output.
+        const fixtureEnv = {...process.env};
+        delete fixtureEnv.RIPGREP_CONFIG_PATH;
+        const spawn = (program,argv) => spawnSync(program,argv,{cwd:dir,env:fixtureEnv,encoding:'utf8',timeout:15000,windowsHide:true});
+        const verifyProc = (proc,label) => {
+          console.log('rg fixture probe', {label,code:proc.status,stdout:proc.stdout,stderr:proc.stderr,error:proc.error?.message});
           assert.ifError(proc.error);
           assert.equal(proc.signal,null);
+          assert.equal(typeof proc.status,'number',label);
+          return proc;
+        };
+        const version=verifyProc(spawn('rg',['--version']),'PATH executable');
+        assert.equal(version.status,0,'A real ripgrep executable is required on PATH');
+        assert.match(version.stdout,/^ripgrep \d+\.\d+\.\d+/,'must be upstream ripgrep');
+        const directMatch=verifyProc(spawn('rg',['-n','present','docs/reference']),'known matching file');
+        assert.equal(directMatch.status,0,'real fixture file must contain the matching text');
+        const assertKnownMatch = text => assert.match(text.replaceAll('\\','/'),/docs\/reference\/present\.md:1:present\r?\n?$/,'expected the actual file and matching line');
+        assertKnownMatch(directMatch.stdout);
+        const run = command => {
+          const started = Date.now();
+          const argv=windows?['-NoProfile','-NonInteractive','-Command',command]:['-c',command];
+          const proc=verifyProc(spawn(shell,argv),shell+': '+command);
           let text=proc.stdout||'';
           if(proc.stderr){if(text&&!text.endsWith('\n'))text+='\n';text+=proc.stderr;}
           if(proc.status!==0){if(text&&!text.endsWith('\n'))text+='\n';text+='Command exited with code '+proc.status;}
-          return {command,text:text||'(no output)',code:proc.status,started,ended:Date.now(),stderr:proc.stderr||''};
+          return {command,text:text||'(no output)',code:proc.status,started,ended:Date.now(),stdout:proc.stdout||'',stderr:proc.stderr||''};
         };
+        const shellVersion=run('rg --version');
+        assert.equal(shellVersion.code,0,'the actual shell must resolve ripgrep too');
+        assert.equal(shellVersion.stdout.split(/\r?\n/)[0],version.stdout.split(/\r?\n/)[0],'shell must resolve the same ripgrep version');
         const cases=[
           [run("rg --files -uu docs/reference -g '20261211.md' -g '业务Wiki.md' -g 'bizwiki-handoff.html' -g 'process notes.md'"),'未找到匹配文件'],
           [run("rg -n 'absent' docs/reference"),'未找到匹配内容'],
@@ -653,9 +675,20 @@ async function run(browser, port, report, browserPath) {
           [run("rg --max-count=1 'absent' docs/reference"),'未找到匹配内容'],
         ];
         assert.deepEqual(cases.slice(0,3).map(([r])=>r.code),[1,1,0]);
+        assertKnownMatch(cases[2][0].stdout);
         assert(cases[3][0].stderr.length>0&&cases[3][0].code!==0,'missing path remains a genuine diagnostic');
-        assert.equal(spawnSync('rg',['--files','docs/missing'],{cwd:dir,encoding:'utf8'}).status,2);
+        const directMissing=verifyProc(spawn('rg',['--files','docs/missing']),'actual missing path');
+        assert.equal(directMissing.status,2,'ripgrep itself must report the actual path error');
+        assert(directMissing.stderr.length>0);
         assert(cases.slice(4).every(([r])=>r.code===1));
+        for(const [result,label] of cases)if(label){
+          assert.equal(result.stdout,'','actual no-match stdout: '+result.command);
+          assert.equal(result.stderr,'','actual no-match stderr: '+result.command);
+        }
+        for(const [result] of cases.slice(7,11)){
+          assert.equal(result.stdout,'','actual zero-limit stdout: '+result.command);
+          assert.equal(result.stderr,'','actual zero-limit stderr: '+result.command);
+        }
         const item = (result,id) => ({type:'tool',id,ts:0,toolCallId:'rg-'+id,kind:'execute',title:result.command,
           status:result.code===0?'completed':'failed',locations:[],rawInput:{command:result.command},
           rawOutput:{exitCode:result.code,executionStartedAt:result.started,executionEndedAt:result.ended,
