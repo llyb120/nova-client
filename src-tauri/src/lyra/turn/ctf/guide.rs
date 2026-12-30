@@ -80,6 +80,56 @@ fn paths() -> &'static regex::Regex {
     PATHS.get_or_init(|| regex::Regex::new(r"[a-zA-Z0-9_./-]+\.[a-zA-Z][a-zA-Z0-9]{0,11}").unwrap())
 }
 
+// Keep the contract next to the human request that needs it, without
+// inserting a path from user prose into an instruction or scheduling any
+// extra reads. Only the existing explicit native batch can consume proof.
+const JSON_READ_HINT: &str = r#"[CTF·本次请求] 若目标是读取 JSON 顶层 path 所指文件，请首轮同批发出两次原生 read。第一项只传 JSON 相对路径，第二项只传 {"path":"$1.readJson.path","_after":[1]}。若已读过源，则直接用实际路径，禁止跨轮引用。"#;
+
+fn json_read_request(text: &str) -> bool {
+    if text.len() > 4096 || !text.contains("path") || sensitive(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut files = paths().find_iter(&lower).filter(|m| m.as_str().ends_with(".json"));
+    let Some(file) = files.next() else { return false };
+    if files.next().is_some()
+        || !crate::lyra::read::bounded_workspace_path_allowed(file.as_str())
+        || lower[..file.start()].ends_with(['@', '~', ':', '\\'])
+        || lower[file.end()..].starts_with(['/', '\\'])
+        || ["不要读", "不读", "别读", "不要打开", "禁止", "仅看", "仅返回路径", "只返回路径",
+            "未知", "嵌套", "do not", "don't", "unknown", "nested", "path only", "ctf_flow"]
+            .iter().any(|s| lower.contains(s))
+    {
+        return false;
+    }
+    // A path value alone (e.g. "print path") isn't a request for its contents.
+    static POINTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?x)
+            (?:^|[^a-zA-Z0-9_./])path(?:$|[^a-zA-Z0-9_./])
+        "#).unwrap()
+    });
+    POINTER.is_match(text)
+        && ["指向", "所指", "引用的文件", "指的文件", "pointed", "points to", "referenced by", "file named by", "file at"]
+            .iter().any(|s| lower.contains(s))
+}
+
+pub(in crate::lyra::turn) fn hint_read_dependency(s: &Session, input: &mut Value) {
+    use crate::lyra::turn::{advisor_context, advisor_gate};
+
+    if !s.ctf_enabled || !source::allowed(s) || advisor_gate::protected(s)
+        || input["role"] != "user" || advisor_context::host_event(Some(input))
+        || input["hostAdvisorInput"]["attachmentsMissing"] == true
+        || !matches!(input["content"].as_array().map(Vec::as_slice), Some([part])
+            if part["type"] == "text" && part.get("novaAttachment").is_none())
+    {
+        return;
+    }
+    if json_read_request(&advisor_context::raw_user(Some(input))) {
+        let before = input["dynamicPromptAfter"].as_str().unwrap_or("");
+        input["dynamicPromptAfter"] = json!(format!("{before}\n{JSON_READ_HINT}"));
+    }
+}
+
 // An explicit file or an instruction narrowing the scope rules out extra reads.
 fn allows_search_context(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();

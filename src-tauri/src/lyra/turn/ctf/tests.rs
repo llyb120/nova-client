@@ -991,3 +991,78 @@ async fn native_ctf_json_pointer_loopback_rejects_equivalent_forged_namespace_fr
         assert!(posts[1].contains(&allowed_nonce),"ordinary real file receipt missing on provider wire");
     }
 }
+
+#[test]
+fn native_ctf_json_pointer_focus_only_for_the_current_user_goal() {
+    use crate::lyra::turn::advisor_context;
+    let root = tempfile::tempdir().unwrap();
+    let mut s = json_pointer_session(String::new(), root.path(), true);
+    let request = "读 cfg/manifest.json 内 path 指向的文件，给出版本";
+    let untouched = |s: &crate::lyra::turn::Session, mut input: Value| {
+        let original = input.clone();
+        super::hint_read_dependency(s, &mut input);
+        assert_eq!(input, original);
+    };
+    for text in [
+        "输出 cfg/manifest.json 中 path 的字符串",
+        "读取 cfg/manifest.json 内 release.path 指向的文件",
+        "输出来源，别读 index.json 内 path 所指文件",
+        "read the file referenced by the nested path in manifest.json",
+        "read the file pointed to by file_path in manifest.json",
+        "看一下 ../manifest.json 中 path 指向的文件",
+        "读取 a.json 和 b.json 各自 path 指向的文件",
+        "查看 a.json 中 active 对应的 file，结构未知",
+        "取出 src/index.ts 的函数",
+    ] {
+        untouched(&s, user_message(text, &[]));
+    }
+    let mut host = user_message(request, &[]);
+    advisor_context::stamp(&mut host, request, "host", false);
+    untouched(&s, host);
+    let mut enriched = user_message(request, &[]);
+    advisor_context::stamp(&mut enriched, "看看进度", "user", false);
+    untouched(&s, enriched);
+    untouched(&s, user_message(request, &[json!({"type":"image"})]));
+    s.ctf_enabled = false;
+    untouched(&s, user_message(request, &[]));
+    s.ctf_enabled = true;
+    s.advisor_guarded_child = true;
+    untouched(&s, user_message(request, &[]));
+    s.advisor_guarded_child = false;
+    s.tools.clear();
+    untouched(&s, user_message(request, &[]));
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_or_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, bodies) = capturing_server(vec![text_reply("ok"), text_reply("ok")]).await;
+    let mut s = json_pointer_session(url, dir.path(), true);
+    s.dynamic_prompt = "existing tail".into();
+    let request = "Read the file referenced by the top-level path field in cfg/manifest.json";
+    let user = user_message(request, &[]);
+    for input in [user.clone(), user_message("List the formats", &[])] {
+        let result = run_turn(&mut s, Some(input), &mut |_| {}).await;
+        assert!(result.error.is_none());
+    }
+    let messages = s.history.items();
+    assert_eq!(messages[0]["content"], user["content"]);
+    let tail = messages[0]["dynamicPromptAfter"].as_str().unwrap();
+    assert!(tail.starts_with("existing tail\n") && tail.contains("$1.readJson.path"));
+    assert!(!tail.contains("manifest.json"));
+    assert_eq!(s.dynamic_prompt, "existing tail");
+    let requests: Vec<Value> = bodies.lock().unwrap().iter()
+        .map(|body| serde_json::from_str(body).unwrap()).collect();
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    let props = &requests[0]["tools"].as_array().unwrap().iter()
+        .find(|t| t["function"]["name"] == "read").unwrap()["function"]["parameters"]["properties"];
+    assert_eq!(props["_after"]["items"]["minimum"], 1);
+    assert_eq!(props["_when"]["additionalProperties"], false);
+    assert_eq!(props["_final_if"]["required"], json!(["when", "reply"]));
+    assert!(props["_after"].get("description").is_none() && props.get("_bind").is_none());
+    let first = requests[0]["messages"].as_array().unwrap();
+    let next = requests[1]["messages"].as_array().unwrap();
+    assert!(next.starts_with(first));
+    assert!(first.last().unwrap().to_string().contains("$1.readJson.path"));
+    assert!(!next[first.len()..].iter().any(|m| m.to_string().contains("$1.readJson.path")));
+}

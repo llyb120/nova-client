@@ -1710,6 +1710,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             if s.ctf_enabled {
                 guide = ctf::Guide::begin(s, &mut input).await;
+                ctf::hint_read_dependency(s, &mut input);
             }
             s.history.record(input);
             if s.ctf_enabled {
@@ -1808,7 +1809,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                 "description": "可选：前置调用条件守卫；不满足时安全跳过（skipped: precondition_unmet）。"
                             }));
                         }
-                    } else if is_screen {
+                    } else {
+                        // CTF explains scheduling once in the stable prompt. Keep
+                        // the typed fields (and any tool-provided help) intact.
                         properties.entry("_after").or_insert_with(|| json!({
                             "type": "array",
                             "items": { "type": "integer", "minimum": 1 },
@@ -1831,45 +1834,13 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                             },
                             "additionalProperties": false
                         }));
-                        properties.entry("_bind").or_insert_with(|| json!({
-                            "type": "object",
-                            "additionalProperties": { "type": "string" }
-                        }));
-                        properties.entry("_final_if").or_insert_with(|| json!({
-                            "type": "object",
-                            "properties": {
-                                "when": { "type": "object" },
-                                "reply": { "type": "string", "minLength": 1 }
-                            },
-                            "required": ["when", "reply"],
-                            "additionalProperties": false
-                        }));
-                    } else {
-                        properties.entry("_after").or_insert_with(|| json!({
-                            "type": "array",
-                            "items": { "type": "integer", "minimum": 1 },
-                            "maxItems": 64,
-                            "description": "可选：必须先成功完成的本轮工具调用序号（从1开始，仅限更早调用）。省略表示独立，可自动并发。依赖界面或 MCP 调用时须配 _when 条件守卫；依赖失败则本项跳过。不传给实际工具。"
-                        }));
-                        properties.entry("_when").or_insert_with(|| json!({
-                            "type": "object",
-                            "properties": {
-                                "ok": { "type": "boolean" },
-                                "handoff": { "type": ["boolean", "string"] },
-                                "changed": { "type": "boolean" },
-                                "urlContains": { "type": "string" },
-                                "windowContains": { "type": "string" },
-                                "hasClipboard": { "type": "boolean" },
-                                "exitCode": { "type": "integer" },
-                                "stdoutContains": { "type": "string" },
-                                "textContains": { "type": "string" },
-                                "notTextContains": { "type": "string" },
-                                "from": { "type": "integer", "minimum": 1 }
-                            },
-                            "additionalProperties": false,
-                            "description": "可选：前置调用条件守卫；不满足时安全跳过（skipped: precondition_unmet）。"
-                        }));
-                        if !matches!(
+                        if is_screen {
+                            properties.entry("_bind").or_insert_with(|| json!({
+                                "type": "object",
+                                "additionalProperties": { "type": "string" }
+                            }));
+                        }
+                        if is_screen || !matches!(
                             tool.name,
                             "switch_scene"
                                 | "change_working_directory"
@@ -1886,8 +1857,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                     "reply": { "type": "string", "minLength": 1 }
                                 },
                                 "required": ["when", "reply"],
-                                "additionalProperties": false,
-                                "description": "可选：条件终结契约。仅当本批工具全部零报错执行完毕、无挂起后台任务且输出严格满足非空 when 守卫（如 {\"ok\":true,\"exitCode\":0,\"stdoutContains\":\"test result: ok\"}）时，直接以 reply 作为最终回复收尾，省去尾轮往返；断言不满足时自动作废并交回模型。"
+                                "additionalProperties": false
                             }));
                         }
                     }
