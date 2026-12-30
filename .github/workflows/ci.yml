@@ -130,6 +130,9 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::provider::tests::cache_read_ratio_is_independent_of_generated_output_for_each_protocol -- --exact
           cargo test --manifest-path src-tauri/Cargo.toml --lib usage::tests::cache_hit_rate_uses_only_disjoint_input_buckets -- --exact
 
+      - name: Native independent tool lanes and early Bash handoff (cross-platform)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::turn::multiline
+
       - name: Retired Lyra setting migration (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib settings::tests::retired_interleaved_setting_is_ignored_and_dropped_on_save
 
