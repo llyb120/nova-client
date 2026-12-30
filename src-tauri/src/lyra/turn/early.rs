@@ -130,7 +130,7 @@ pub(super) fn starter(
                 let raw=advisor_gate::scoped_read_args(root,&clean_args,spec_ctf).await;
                 (crate::lyra::tools::govern(raw,&name,&id_clone,archive_dir.as_deref()),None)
             }else if spec_ctf && name == "polaris" {
-                let raw = match crate::lyra::polaris_agent::run(
+                let raw = match crate::lyra::polaris_agent::run_ctf(
                     &cwd,
                     &clean_args,
                     &summarizer,

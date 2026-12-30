@@ -509,7 +509,8 @@ fn outcome_to_scratch_value(tool: &str, outcome: &ToolOutcome) -> (Value, Value)
 fn complete_native_read(tool: &str, args: &Value, outcome: &ToolOutcome, ok: bool) -> bool {
     tool == "read" && ok && !outcome.is_error && outcome.details.is_none()
         && args.as_object().is_some_and(|fields| fields.keys().all(|k|
-            matches!(k.as_str(), "path" | "_hostApprovedConfirmed")))
+            matches!(k.as_str(), "path" | "offset" | "limit" | "_hostApprovedConfirmed")))
+        && crate::lyra::read::default_text_window(args)
         && args["path"].as_str().is_some_and(|path| !path.is_empty())
         && outcome.content.len() == 1 && outcome.content[0]["type"] == "text"
         && outcome.content[0]["text"].is_string()
@@ -2341,6 +2342,17 @@ mod tests {
         let full = payload(execute(&mut s,"complete",&parse(json!({"path":"index.json"})),&mut |_|{}).await);
         assert_eq!(full["result"]["path"],"result.txt");
         assert_eq!(full["callsUsed"],1);
+        // Some providers explicitly include the renderer defaults. Only
+        // the same complete, consecutively numbered receipt may be decoded.
+        for args in [
+            json!({"path":"index.json","limit":2000}),
+            json!({"path":"index.json","offset":1,"limit":2000}),
+            json!({"path":"index.json","offset":1}),
+        ] {
+            let got = payload(execute(&mut s,"defaults",&parse(args),&mut |_|{}).await);
+            assert_eq!(got["result"]["path"], "result.txt");
+            assert_eq!(got["callsUsed"], 1);
+        }
         let dependent=json!({"steps":[
             {"op":"parallel","calls":[{"tool":"read","args":{"path":"index.json"},"save":"r"},{"tool":"read","args":{"path":"other.txt"},"save":"unrelated"}]},
             {"op":"extract","from":"${r.text}","mode":"json","save":"doc"},
@@ -2351,7 +2363,11 @@ mod tests {
         assert_eq!(got["result"],"1|ACTUAL_CTF_FLOW_RESULT");
         assert_eq!(got["callsUsed"],3);
         assert_eq!(got["sideEffectLedger"],json!([]));
-        for args in [json!({"path":"index.json","limit":10}),json!({"path":"index.json","ranges":[[1,4]]}),
+        for args in [
+            json!({"path":"index.json","offset":2,"limit":2000}),
+            json!({"path":"truncated.json","limit":2000}),
+            json!({"path":"duplicate.json","limit":2000}),
+            json!({"path":"index.json","limit":10}),json!({"path":"index.json","ranges":[[1,4]]}),
             json!({"path":"duplicate.json"}),json!({"path":"lossy.json"}),json!({"path":"truncated.json"}),json!({"path":"missing.json"}),json!({"path":"pixel.png"})] {
             let flow=parse(args.clone());
             let invalid=payload(execute(&mut s,"invalid",&flow,&mut |_|{}).await);

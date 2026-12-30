@@ -2,8 +2,94 @@
 use super::*;
 
 impl Workspace {
-    /// Only a single, unambiguous definition lookup can bypass the selector. In particular,
-    /// don't treat a partial grep, a request about callers, or prose mentioning a name as one.
+    /// A small set of named sources can be returned in full, without a
+    /// selector guessing line ranges. Scope is the current CTF request.
+    /// More discovery, even one unresolved file or an import, takes the
+    /// regular path. Use the same workspace cache and final assembler.
+    pub(crate) fn named_sources(&self, task: &str) -> Option<Briefing> {
+        if self.scoped.is_some() || !self.notes.is_empty() || task.len() > 2048 {
+            return None;
+        }
+        let lower = task.to_ascii_lowercase();
+        let has = |terms: &[&str]| terms.iter().any(|term| lower.contains(term));
+        if !has(&["源码", "函数", "定义", "实现", "source", "definition", "function"])
+            || has(&[
+                "调用方", "调用者", "调用链", "被调用", "引用", "用法", "全仓", "全局", "所有",
+                "其他文件", "其它文件", "跨文件", "依赖链", "入口", "哪里用", "哪些地方", "测试", "回归", "提交", "历史", "追踪",
+                "caller", "call site", "call chain", "usage", "reference", "elsewhere",
+                "test", "diff", "commit", "history", "git ", "trace", "://", "\\",
+            ])
+        {
+            return None;
+        }
+        static PATH: OnceLock<Regex> = OnceLock::new();
+        let path = PATH.get_or_init(|| Regex::new(r"[A-Za-z0-9_./-]+\.[a-zA-Z][A-Za-z0-9]*").unwrap());
+        let mut names = Vec::new();
+        for m in path.find_iter(task) {
+            let file = m.as_str();
+            if !self.allowed.contains(file)
+                || !is_code_file(file)
+                || anchor_noise_path(file)
+                || is_test_or_fixture_path(file)
+                || !crate::lyra::read::bounded_workspace_path_allowed(file)
+                || task[..m.start()].ends_with(['@', '~', ':'])
+                || task[m.end()..].starts_with(['/', ':'])
+            {
+                return None;
+            }
+            if !names.contains(&file) {
+                names.push(file);
+            }
+        }
+        if names.is_empty() || names.len() > 4 {
+            return None;
+        }
+        let stripped = path.replace_all(task, " ");
+        let words: HashSet<_> = stripped
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .filter(|word| word.len() >= 3)
+            .collect();
+        let mut definitions = HashSet::new();
+        let mut budget = 8 * 1024usize;
+        let mut picks = Vec::new();
+        for file in names {
+            let lines = self.cached_lines(file).ok()?;
+            if lines.is_empty() || lines.len() > 120 {
+                return None;
+            }
+            for line in lines.iter() {
+                budget = budget.checked_sub(line.len() + 1)?;
+            }
+            let src = self.source(file, &lines);
+            if !src.entry.imports.is_empty() {
+                return None;
+            }
+            let mut found = false;
+            for (i, sym) in src.entry.syms.iter().enumerate() {
+                if words.contains(sym.name.as_str()) {
+                    if src.tests[i] || !definitions.insert(sym.name.clone()) {
+                        return None;
+                    }
+                    found = true;
+                }
+            }
+            if !found {
+                return None;
+            }
+            picks.push(Selection { file: file.to_owned(), full: true, ..Default::default() });
+        }
+        // If another named symbol might be outside that packet, keep searching.
+        if words.iter().any(|w| (w.contains('_') || w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+            && !definitions.contains(*w))
+        {
+            return None;
+        }
+        let mut picks = picks.into_iter();
+        Some(Briefing { direct: picks.next(), related: picks.collect(), ..Default::default() })
+    }
+
+    /// For an unqualified symbol only a single, unambiguous definition can bypass the selector.
+    /// Do not treat partial grep results, callers or prose mentioning a name as one.
     pub(super) fn exact_definition(&self, task: &str) -> Option<Selection> {
         static LOOKUP: OnceLock<Regex> = OnceLock::new();
         let lookup = LOOKUP.get_or_init(|| Regex::new(

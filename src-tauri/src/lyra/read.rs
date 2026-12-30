@@ -1005,6 +1005,14 @@ fn numbered(lines: &[&str], start_line: usize) -> String {
         .join("\n")
 }
 
+/// The native line renderer starts at line 1 and caps an unqualified
+/// read at DEFAULT_MAX_LINES. Spelling out those defaults cannot narrow
+/// the read. This says nothing about EOF (check the actual receipt too).
+pub(super) fn default_text_window(args: &Value) -> bool {
+    args.get("offset").is_none_or(|n| n.as_u64() == Some(1))
+        && args.get("limit").is_none_or(|n| n.as_u64() == Some(DEFAULT_MAX_LINES as u64))
+}
+
 fn text_read(
     bytes: &[u8],
     offset: Option<usize>,

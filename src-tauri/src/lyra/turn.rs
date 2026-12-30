@@ -4268,6 +4268,7 @@ async fn call_tool_inner(
     if name == "polaris" {
         let result=match advisor_gate::selected_root(s){
             Ok(Some(root))=>crate::lyra::polaris_agent::run_scoped(root,args,&s.summarizer,&s.http(),&s.cancelled).await,
+            Ok(None) if s.ctf_enabled=>crate::lyra::polaris_agent::run_ctf(&s.cwd,args,&s.summarizer,&s.http(),&s.cancelled).await,
             Ok(None)=>crate::lyra::polaris_agent::run(&s.cwd,args,&s.summarizer,&s.http(),&s.cancelled).await,
             Err(reason)=>Err(reason),
         };

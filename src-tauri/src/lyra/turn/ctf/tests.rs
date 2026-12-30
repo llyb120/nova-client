@@ -1073,6 +1073,8 @@ fn native_ctf_json_pointer_result_scope_is_separate_from_follow_permission() {
     let s = json_pointer_session(String::new(), dir.path(), true);
     for (request, binding) in [
         ("只返回 manifest.json 里 path 的值，不打开它指向的文件", false),
+        ("仅输出路径本身，不跟随 manifest.json 中 path 指向的文件", false),
+        ("Return only the literal path without opening the file referenced by path in docs/index.json", false),
         ("对比 a.toml 和 b.toml，只输出差异", false),
         ("只回复清单 manifest.json 中 path 所指文件的版本", true),
         ("Return just the file referenced by path in docs/index.json", true),
@@ -1080,7 +1082,8 @@ fn native_ctf_json_pointer_result_scope_is_separate_from_follow_permission() {
         let mut input = user_message(request, &[]);
         super::hint_read_request(&s, &mut input);
         let tail = input["dynamicPromptAfter"].as_str().unwrap();
-        assert!(tail.contains("机械步骤"));
+        assert_eq!(tail.contains("机械步骤"), !binding);
+        assert_eq!(tail.contains("取得目标后"), binding);
         assert_eq!(tail.contains("$1.readJson.path"), binding);
         assert!(!tail.contains(request));
     }

@@ -622,18 +622,24 @@ pub(crate) async fn run_with_delivery(
     cancelled: &Arc<AtomicBool>,
     compact: bool,
 ) -> Result<String, String> {
-    run_inner(cwd,args,model,http,cancelled,compact,None).await
+    run_inner(cwd,args,model,http,cancelled,compact,None,false).await
 }
 pub(crate) async fn run_scoped(
     root:Arc<crate::lyra::read::AdvisorRoot>,args:&Value,model:&Resolved,
     http:&reqwest::Client,cancelled:&Arc<AtomicBool>,
 )->Result<String,String>{
     let path=root.path().to_owned();
-    run_inner(&path,args,model,http,cancelled,false,Some(root)).await
+    run_inner(&path,args,model,http,cancelled,false,Some(root),false).await
 }
+pub(crate) async fn run_ctf(
+    cwd: &Path, args: &Value, model: &Resolved, http: &reqwest::Client, cancelled: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    run_inner(cwd, args, model, http, cancelled, false, None, true).await
+}
+
 async fn run_inner(
     cwd:&Path,args:&Value,model:&Resolved,http:&reqwest::Client,
-    cancelled:&Arc<AtomicBool>,compact:bool,scoped:Option<Arc<crate::lyra::read::AdvisorRoot>>,
+    cancelled:&Arc<AtomicBool>,compact:bool,scoped:Option<Arc<crate::lyra::read::AdvisorRoot>>, named_ctf:bool,
 )->Result<String,String>{
     if cancelled.load(Ordering::SeqCst) {
         return Err("已取消".into());
@@ -667,7 +673,12 @@ async fn run_inner(
             Some(root)=>Workspace::open_scoped(root,root_arg.as_deref(),&explicit_files)?,
             None=>Workspace::open(&cwd_owned,root_arg.as_deref(),&explicit_files)?,
         };
-        let briefing = ws.briefing(&task_for_brief, &kw_for_brief);
+        let named = if named_ctf && kw_for_brief.is_empty() && explicit_files.is_empty() && !want_tests {
+            ws.named_sources(&task_for_brief)
+        } else {
+            None
+        };
+        let briefing = named.unwrap_or_else(|| ws.briefing(&task_for_brief, &kw_for_brief));
         ws.check_scope()?;
         Ok::<_, String>((Arc::new(ws), briefing))
     })
@@ -1086,6 +1097,49 @@ mod tests {
         assert_eq!(bodies[0]["reasoning_effort"], "none");
         assert_eq!(bodies[1]["reasoning_effort"], "none");
         assert_eq!(bodies[2]["reasoning_effort"], "low");
+    }
+
+    #[tokio::test]
+    async fn native_ctf_json_pointer_named_sources_use_verified_local_files_only() {
+        let reply = text_reply(r#"{"select":[{"file":"first.ts","full":true}],"done":true}"#);
+        let (url, bodies) = capturing_server(vec![reply.clone(), reply]).await;
+        let (root, model, http) = polaris_fixture(&url, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        for (file, body) in [
+            ("first.ts", "export function computeTop() { return 17; }"),
+            ("other.ts", "export function computeLeft() { return 39; }"),
+            ("consumer.ts", "import { computeTop } from './first';\nexport function useTop() { return computeTop(); }"),
+            ("repeat.ts", "export function computeTop() { return 42; }"),
+        ] {
+            std::fs::write(root.path().join(file), body).unwrap();
+        }
+        std::fs::write(root.path().join("large.ts"), format!("export function tooLong() {{}}\n{}", "// body\n".repeat(200))).unwrap();
+        let task = "查找 first.ts 中的 computeTop 和 other.ts 中的 computeLeft 两个函数的完整源码";
+        let args = json!({"task":task});
+        let output = run_ctf(root.path(), &args, &model, &http, &cancelled).await.unwrap();
+        assert!(output.contains("模型请求=0") && output.contains("return 17;") && output.contains("return 39;"), "{output}");
+        assert!(!output.contains("return 42;"));
+        assert!(bodies.lock().unwrap().is_empty());
+
+        let ws = Workspace::open(root.path(), None, &[]).unwrap();
+        for uncertain in [
+            "查找 first.ts 文件中 computeTop 函数的调用方",
+            "查找 first.ts 和 other.ts 中 computeTop 的源码",
+            "查找 first.ts 中 computeTop 和 missingSymbol 的源码",
+            "查找 first.ts 和 repeat.ts 中 computeTop 的源码",
+            "查找 first.ts 中 computeTop 和 absent.ts 的源码",
+            "查找 consumer.ts 中 useTop 及其实现",
+            "查找 large.ts 中 tooLong 的定义",
+            "查找 ../first.ts 中 computeTop 的定义",
+            "show callers and definition of computeTop in first.ts",
+        ] {
+            assert!(ws.named_sources(uncertain).is_none(), "{uncertain}");
+        }
+        // Both ordinary mode and a broader CTF retrieval still use the selector.
+        run(root.path(), &args, &model, &http, &cancelled).await.unwrap();
+        let callers = json!({"task":"查找 first.ts 中 computeTop 函数的调用方"});
+        run_ctf(root.path(), &callers, &model, &http, &cancelled).await.unwrap();
+        assert_eq!(bodies.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
