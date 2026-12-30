@@ -2007,6 +2007,50 @@ mod tests {
     }
 
     #[test]
+    fn protocol_envelope_rg_empty_query_keeps_original_failure_receipt() {
+        use crate::lyra::{bridge::{turn_event_sink, Emit}, turn::TurnEvent};
+        use std::sync::{Arc, Mutex};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let events = captured.clone();
+        let emit: Emit = Arc::new(move |event| events.lock().unwrap().push(event.clone()));
+        let usage = Mutex::new(json!({}));
+        let mut sink = turn_event_sink(&emit, "rg-receipt-fixture", &usage);
+        let command = "rg --files -uu docs/reference -g '20261211.md'";
+        for (code, text) in [(0, "docs/reference/present.md"), (1, "Command exited with code 1"),
+                             (2, "rg: docs/reference: path not found\nCommand exited with code 2")] {
+            let id = format!("rg-{code}");
+            sink(TurnEvent::ToolStart { id: id.clone(), name: "bash".into(), args: json!({"command":command}) });
+            sink(TurnEvent::ToolEnd { id, outcome: json!({
+                "isError":code != 0, "content":[{"type":"text","text":text}],
+                "details":{"exitCode":code,"executionStartedAt":1000,"executionEndedAt":1001}
+            }) });
+        }
+        drop(sink);
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 6);
+        for (code, pair) in events.chunks_exact(2).enumerate() {
+            let ended = &pair[1]["item"];
+            assert_eq!(ended["status"], "completed");
+            let call = map_tool_call(ended);
+            assert_eq!(call.status, if code == 0 { "completed" } else { "failed" });
+            assert_eq!(call.kind, "execute");
+            assert_eq!(call.title, command);
+            assert_eq!(call.raw_input.as_ref().unwrap()["command"], command);
+            let output = call.raw_output.as_ref().unwrap();
+            assert_eq!(output["exitCode"], code);
+            assert_eq!(output["executionStartedAt"], 1000);
+            assert_eq!(output["executionEndedAt"], 1001);
+            if code != 0 { assert_eq!(output["isError"], true); }
+            if code == 1 {
+                assert_eq!(call.content[0]["content"]["text"], "Command exited with code 1");
+            }
+            let restored: ToolCall = serde_json::from_value(serde_json::to_value(&call).unwrap()).unwrap();
+            assert_eq!(restored.raw_output, call.raw_output);
+            assert_eq!(restored.status, call.status);
+        }
+    }
+
+    #[test]
     fn lyra_bridge_error_receipts_are_terminal_failures_not_successes() {
         use crate::lyra::{bridge::{turn_event_sink, Emit}, turn::TurnEvent};
         use std::sync::{Arc, Mutex};
