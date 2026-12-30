@@ -132,7 +132,7 @@ pub fn maybe_spawn(
             &messages,
             &tools,
             Some(&session_id),
-            cache_key.as_deref(),
+            Some(provider::StreamChatOptions { cache_key: cache_key.as_deref(), ..Default::default() }),
             &cancel,
             &mut |_| {},
         )

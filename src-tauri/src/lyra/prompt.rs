@@ -253,6 +253,11 @@ pub fn is_retryable_provider_error(error: &str) -> bool {
 
 /// Provider 对上下文超限的文案并不统一；单独识别后由 Reasonix 强制收缩轨迹并重试一次。
 pub fn is_context_window_error(error: &str) -> bool {
+    use super::agy_acp_provider::{PROMPT_CLI_INPUT_LIMIT_ERROR, PROMPT_CONTEXT_LIMIT_ERROR, PROMPT_FRAME_LIMIT_ERROR, PROMPT_PAYLOAD_LIMIT_ERROR, PROMPT_UNKNOWN_INPUT_LIMIT_ERROR};
+    if matches!(error, PROMPT_FRAME_LIMIT_ERROR | PROMPT_CONTEXT_LIMIT_ERROR | PROMPT_PAYLOAD_LIMIT_ERROR |
+        PROMPT_CLI_INPUT_LIMIT_ERROR | PROMPT_UNKNOWN_INPUT_LIMIT_ERROR) {
+        return true;
+    }
     let message = error.to_lowercase();
     [
         "exceeds the context window",
