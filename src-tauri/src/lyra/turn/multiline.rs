@@ -158,6 +158,35 @@ mod tests {
     }
 
     #[test]
+    fn native_dispatcher_future_boundaries_remain_boxed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::test_session("http://127.0.0.1:1".into(),dir.path().into());
+        let args = json!({"path":"fixture.txt"});
+        let leaf = super::super::call_tool(&s,"layout","read",&args,None,&[]);
+        let pointer_size = std::mem::size_of::<super::super::BoxFuture<'static,ToolOutcome>>();
+        assert_eq!(std::mem::size_of_val(&leaf),pointer_size,"native dispatch must not embed the leaf state in its call-site wrappers");
+        drop(leaf);
+        let mut pool = super::super::SpeculativePool::default();
+        let mut sink = |_|{};
+        let calls = [("layout".into(),"read".into(),args)];
+        let batch = super::super::run_tools_with_speculative(&mut s,&calls,&mut pool,&mut sink,true);
+        assert_eq!(std::mem::size_of_val(&batch),pointer_size,"turn and concurrent waits must not embed the scheduler state");
+        drop(batch);
+        // Also measure the actual run_tools helper inside the same nested
+        // timeout/join shape as the independent-session integration fixture.
+        // No large state should be embedded in this enclosing frame.
+        let fixture = async {
+            tokio::time::timeout(Duration::from_secs(1),async {
+                tokio::join!(super::super::run_tools(&mut s,&calls,&mut sink),async {})
+            }).await
+        };
+        assert!(std::mem::size_of_val(&fixture)<64*1024,
+            "nested native-tool wait unexpectedly stores a large inline dispatcher frame");
+        // Construct only: no model call or tool execution.
+        drop(fixture);
+    }
+
+    #[test]
     fn dynamic_shell_binding_is_not_an_adaptive_resource_identity() {
         assert_eq!(literal_bash_command(&json!({"command":"echo ordinary"})),Some("echo ordinary"));
         for value in [

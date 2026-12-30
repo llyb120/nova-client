@@ -3652,7 +3652,20 @@ fn ctf_json_bound_read(
     })())
 }
 
-async fn run_tools_with_speculative(
+// Box at the production scheduler boundary: callers can hold this future
+// in a turn or a concurrent wait without embedding its native tool/scope
+// states in every enclosing async frame. Poll the same body in the same task.
+fn run_tools_with_speculative<'a>(
+    s: &'a mut Session,
+    calls: &'a [(String, String, Value)],
+    speculative: &'a mut SpeculativePool,
+    on_event: Sink<'a>,
+    allow_terminal_hold: bool,
+) -> BoxFuture<'a, (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>)> {
+    Box::pin(run_tools_with_speculative_inner(s, calls, speculative, on_event, allow_terminal_hold))
+}
+
+async fn run_tools_with_speculative_inner(
     s: &mut Session,
     calls: &[(String, String, Value)],
     speculative: &mut SpeculativePool,
@@ -4177,7 +4190,21 @@ fn finish(id: &str, name: &str, outcome: ToolOutcome, on_event: Sink<'_>) -> Val
     message
 }
 
-async fn call_tool(
+// Native dispatch contains shell, MCP, CTF and UI futures. Box the leaf
+// before typed-read/progress/task-local wrappers so they store a pointer,
+// not multiple inline copies of the large dispatcher future.
+fn call_tool<'a>(
+    s: &'a Session,
+    id: &'a str,
+    name: &'a str,
+    args: &'a Value,
+    progress: Option<&'a (dyn Fn(String) + Send + Sync)>,
+    batch_suffix: &'a [Value],
+) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(call_tool_inner(s, id, name, args, progress, batch_suffix))
+}
+
+async fn call_tool_inner(
     s: &Session,
     id: &str,
     name: &str,
