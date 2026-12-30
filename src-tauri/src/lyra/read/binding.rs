@@ -91,6 +91,7 @@ fn select(source: &str, text: &str, selector: &str) -> Option<String> {
     let path = match selector {
         "readJson.path" if ext == "json" => "path", // original contract
         "readValue" => "",
+        _ if selector.starts_with("readValue[") => selector.strip_prefix("readValue")?,
         _ => selector
             .strip_prefix("readValue.")
             .filter(|s| !s.is_empty())?,
@@ -100,7 +101,7 @@ fn select(source: &str, text: &str, selector: &str) -> Option<String> {
     } else {
         path.split('.').collect()
     };
-    if parts.len() > 32 || !parts.iter().all(|s| key(s)) {
+    if parts.len() > 32 || parts.iter().any(|s| s.is_empty()) {
         return None;
     }
     let value = match ext.as_str() {
@@ -119,12 +120,36 @@ fn select(source: &str, text: &str, selector: &str) -> Option<String> {
         }
     };
     let mut cursor = &value;
-    for p in parts {
-        cursor = match cursor {
-            Value::Array(items) => items.get(p.parse::<usize>().ok()?)?,
-            Value::Object(map) => map.get(p)?,
-            _ => return None,
-        };
+    let mut depth = 0;
+    for part in parts {
+        let mut tokens = part.split('[');
+        let name = tokens.next()?;
+        if !name.is_empty() {
+            if !key(name) {
+                return None;
+            }
+            cursor = match cursor {
+                Value::Array(items) => items.get(name.parse::<usize>().ok()?)?,
+                Value::Object(map) => map.get(name)?,
+                _ => return None,
+            };
+            depth += 1;
+        } else if depth != 0 || !selector.starts_with("readValue[") {
+            return None;
+        }
+        // Brackets denote only array offsets. Never evaluate expressions,
+        // project a wildcard or reinterpret an index as an object key.
+        for token in tokens {
+            let index = token.strip_suffix(']')?;
+            if !index.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            cursor = cursor.as_array()?.get(index.parse::<usize>().ok()?)?;
+            depth += 1;
+        }
+        if depth > 32 {
+            return None;
+        }
     }
     cursor.as_str().map(str::to_owned)
 }
@@ -272,6 +297,45 @@ pub(crate) fn target() -> Option<ReadTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_offsets_accept_dotted_or_bracketed_indices_only() {
+        let raw = r#"{"outputs":[{"report":"a"},{"report":"b"}]}"#;
+        for path in ["readValue.outputs.1.report", "readValue.outputs[1].report"] {
+            assert_eq!(select("doc.json", raw, path).as_deref(), Some("b"));
+        }
+        assert_eq!(
+            select("list.json", r#"[["ok"]]"#, "readValue[0][0]").as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            select("list.toml", "rows = ['a','b']", "readValue.rows[1]").as_deref(),
+            Some("b")
+        );
+        for bad in [
+            "[2]",
+            "[-1]",
+            "[+1]",
+            "[foo]",
+            "[]",
+            "[0:1]",
+            "[*]",
+            "[1",
+            "[1]x",
+            ".[1]",
+            "[0+1]",
+            "[9999999999999999999999]",
+        ] {
+            assert_eq!(
+                select("doc.json", raw, &format!("readValue.outputs{bad}.report")),
+                None
+            );
+        }
+        assert_eq!(
+            select("doc.json", r#"{"o":{"0":"bad"}}"#, "readValue.o[0]"),
+            None
+        );
+    }
 
     #[test]
     fn scalar_and_field_bindings_are_exact_and_unambiguous() {

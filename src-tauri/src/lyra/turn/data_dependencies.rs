@@ -5,7 +5,8 @@ use serde_json::Value;
 
 // A stable protocol reminder on the first eligible human turn. There is
 // no inspection of the request, its keywords, filename or language.
-const PROTOCOL: &str = r#"[CTF·工具规则] 若要读 A 中指定字段或单行给出的文件 B，首轮必须同批发两次原生 read，不等 A 返回。第一项只传 A 相对路径，第二项只传 {"path":"$1.readValue.字段"}（换成实际字段，如 meta.file；单行用 "$1.readValue"）。多跳照此串联。只问值不跟读，提取规则未知先取证。"#;
+const PROTOCOL: &str = r#"[CTF·工具规则] 本轮按最短可验证路径执行：参数已知直接调工具。查值、原样转写、拼接等机械步骤无需推理，读到即输出；简单计算核对一次即可。不要推测数据含义或反复检查格式。复杂或有歧义时正常分析。
+若要读 A 中指定字段或单行给出的文件 B，首轮必须同批发两次原生 read，不等 A 返回。第一项只传 A 相对路径，第二项只传 {"path":"$1.readValue.字段"}（换成实际字段，如 meta.file；单行用 "$1.readValue"）。多跳照此串联。只问值不跟读，提取规则未知先取证。"#;
 
 pub(super) fn explain_once(s: &super::Session, input: &mut Value) {
     if !s.ctf_enabled

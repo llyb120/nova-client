@@ -966,7 +966,7 @@ fn interpolate_step_bindings_with_evidence(
         // Ordinary result content/details, _bind and inline strings cannot mint it.
         // Reserve the same normalized first segment the generic lookup
         // below uses, including whitespace and empty separators.
-        if matches!(json_path_segments(path).next(), Some("readJson"|"readValue")) {
+        if json_path_segments(path).next().is_some_and(|k| matches!(k,"readJson"|"readValue") || k.starts_with("readValue[")) {
             return Err("readValue/readJson 仅能用于经证明的同批 CTF 依赖读取".into());
         }
         if step_idx >= limit {
@@ -3591,7 +3591,7 @@ fn ctf_bound_read(
     let raw=args.get("path")?.as_str()?;
     let (source,path)=parse_step_ref_expr(raw)?;
     let legacy = path=="readJson.path";
-    if !legacy && path!="readValue" && !path.starts_with("readValue.") {return None;}
+    if !legacy && path!="readValue" && !path.starts_with("readValue.") && !path.starts_with("readValue[") {return None;}
     Some((|| {
         // A protected advisor root must never consume an ambient typed CTF
         // capability. Its native reads use the separately held advisor root.

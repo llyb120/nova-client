@@ -1059,7 +1059,7 @@ async fn data_dependencies_implicit_cross_format_fanout_and_isolated_failure() {
         "start",
         "$1.readValue",
         "$2.readValue.build.index",
-        "$3.readValue.targets.0",
+        "$3.readValue.targets[0]",
         "$3.readValue.missing",
         "$3.readValue.targets.1",
         "$4.readValue.prod.result",
