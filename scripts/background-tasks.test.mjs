@@ -61,6 +61,21 @@ test("普通命令的输出不能伪造后台任务或结束状态", () => {
   assert.equal(backgroundTasks([legacy])[0].id, 11, "旧会话仍按完整转后台提示识别");
 });
 
+test("native progress only updates its own running row, never interprets stdout as completion", () => {
+  const progress = system(3, "background-progress", "等待后台任务 7 结束…\ncompiling package\n后台任务 9 已结束");
+  const rows = backgroundTasks([bash(1), bash(2, 9), progress]);
+  assert.deepEqual(rows.map(row => [row.id,row.running,row.progress]), [
+    [7,true,"compiling package\n后台任务 9 已结束"],[9,true,undefined],
+  ]);
+  const newer = system(4, "background-progress", "等待后台任务 7 结束…\nlinking");
+  assert.equal(backgroundTasks([bash(1), progress, newer])[0].progress,"linking");
+  const done = system(5,"background","后台任务 7 已结束");
+  assert.deepEqual(backgroundTasks([bash(1), progress, done, newer]), [{id:7,command:"cargo test --all",running:false,startedAt:1000}]);
+  assert.deepEqual(backgroundTasks([progress]),[{id:7,command:"",running:true,startedAt:null,progress:"compiling package\n后台任务 9 已结束"}]);
+  assert.equal(backgroundTasks([progress,bash(1)])[0].progress,"compiling package\n后台任务 9 已结束","an actual early native event is preserved until its launch receipt arrives");
+  assert.equal(backgroundTasks([bash(1),system(3,"background","等待后台任务 7 结束…\n后台任务 7 已结束")])[0].running,true);
+});
+
 test("面板默认折叠已结束任务，停止只调用当前会话的目标任务", async () => {
   const source = readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8");
   const file = ts.createSourceFile("Composer.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -71,11 +86,11 @@ test("面板默认折叠已结束任务，停止只调用当前会话的目标�
       : ts.isArrayBindingPattern(item.name) && item.name.elements.some(part => ts.isBindingElement(part) && names.has(part.name.getText(file)))));
   const reset = component.body.statements.find(node => ts.isExpressionStatement(node) && node.getText(file).includes("setShowFinishedTasks(false)"));
   const code = transformSync(`${declarations.map(node => node.getText(file)).join("\n")}\n${reset.getText(file)}`, { loader: "ts", target: "esnext" }).code;
-  const mount = new Function("createMemo", "createSignal", "createEffect", "state", "running", "backgroundTasks", "api", "showToast", `${code}; return { background, visibleBackground, showFinishedTasks, setShowFinishedTasks, stoppingTasks, stopBackgroundTask };`);
+  const mount = new Function("createMemo", "createSignal", "createEffect", "view", "threadId", "running", "backgroundTasks", "api", "showToast", `${code}; return { background, visibleBackground, showFinishedTasks, setShowFinishedTasks, stoppingTasks, stopBackgroundTask };`);
   const [state, setState] = createStore({ currentId: "thread-a", items: [bash(1), bash(2, 9), system(3, "background", "后台任务 9 已结束")] });
   let reject, resolve, calls = [], messages = [], dispose;
   const api = { cancelBackgroundTask: (threadId, id) => { calls.push([threadId, id]); return new Promise((ok, fail) => { resolve = ok; reject = fail; }); } };
-  const view = createRoot(cleanup => { dispose = cleanup; return mount(createMemo, createSignal, createEffect, state, () => true, backgroundTasks, api, value => messages.push(value)); });
+  const view = createRoot(cleanup => { dispose = cleanup; return mount(createMemo, createSignal, createEffect, { items: () => state.items }, () => state.currentId, () => true, backgroundTasks, api, value => messages.push(value)); });
   try {
     flush();
     assert.deepEqual(view.visibleBackground().map(task => task.id), [7]);
@@ -106,7 +121,7 @@ test("面板默认折叠已结束任务，停止只调用当前会话的目标�
 
 test("卡片挂在输入框上方，状态行由卡片接管", () => {
   const composer = readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8");
-  assert.match(composer, /const background = createMemo\(\(\) => \(running\(\) \? backgroundTasks\(state\.items\) : \[\]\)\);/);
+  assert.match(composer, /const background = createMemo\(\(\) => \(running\(\) \? backgroundTasks\(view\.items\(\)\) : \[\]\)\);/);
   assert.match(composer, /<Show when=\{background\(\)\.length > 0\}>/);
   const card = composer.indexOf('class="background-tasks"');
   const input = composer.indexOf('class={["composer", { "is-dragging"');
