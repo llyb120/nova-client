@@ -766,7 +766,12 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
               <For each={visibleBackground()}>
                 {task => (
                   <div class={["background-tasks-row", { running: task.running }]}>
-                    <span class="background-tasks-command" title={task.command}>{task.command || "（命令未记录）"}</span>
+                    <div class="background-tasks-content">
+                      <span class="background-tasks-command" title={task.command}>{task.command || "（命令未记录）"}</span>
+                      <Show when={task.running && task.progress}>
+                        <span class="background-tasks-progress" title={task.progress}>{task.progress?.split(/\r?\n/).filter(line => line.trim()).slice(-2).join("\n")}</span>
+                      </Show>
+                    </div>
                     <span class="background-tasks-meta">{task.running
                       ? task.startedAt == null ? "运行中" : `运行 ${fmtDuration(Math.max(0, runClock() - task.startedAt)) || "0s"}` : "已结束"} · #{task.id}</span>
                     <Show when={task.running}>

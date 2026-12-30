@@ -106,6 +106,11 @@ const delivered = splitTurnBody([reply(10, "改动已完成，测试与构建通
 assert.deepEqual(delivered.conclusion.map(it => it.id), [10, 12]);
 // 后台任务/等待状态改在输入框上方的卡片里显示，会话记录不再插播这些行。
 assert.deepEqual(delivered.process.map(it => it.id), [11]);
+const outputProgress = {type:"system",id:21,level:"background-progress",text:"等待后台任务 104 结束…\nstdout"};
+const progressBody = splitTurnBody([reply(10,"短进展"),outputProgress,thought(11),reply(12,"真实结论")],true);
+assert.deepEqual(progressBody.process.map(it=>it.id),[11],"progress stays in the existing task panel");
+assert.deepEqual(progressBody.conclusion.map(it=>it.id),[10,12]);
+
 const legacy = splitTurnBody([reply(10, "改动已完成，测试与构建通过。"), {type: "system", id: 20, level: "info", text: "等待后台任务 104 结束…"}, thought(11), reply(12, "验证通过。")], true);
 assert.deepEqual(legacy.conclusion.map(it => it.id), [10, 12]);
 // 等过外部结果，交回前后的回答都是用户要读的：前一段不随折叠收起，也不受「短确认」字数限制。

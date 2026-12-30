@@ -73,7 +73,7 @@ jobs:
           node --test extensions/nova-chrome/worker.test.mjs scripts/chrome-tools.test.mjs scripts/jianlai-tools.test.mjs scripts/automation-schema.test.mjs
           node bench/automation-fixtures/run-bench.mjs --self-test
           node --test scripts/thread-history-paging.test.mjs scripts/session-switch.test.mjs scripts/thread-snapshot-cache.test.mjs scripts/fork-thread.test.mjs scripts/session-export.test.mjs
-          node --test scripts/process-display.test.mjs scripts/bot-work-reply.test.mjs scripts/agy-legacy-retirement.test.mjs
+          node --test scripts/process-display.test.mjs scripts/bot-work-reply.test.mjs scripts/agy-legacy-retirement.test.mjs scripts/background-tasks.test.mjs
           node --experimental-strip-types --test scripts/lyra-config.test.ts
 
       - name: Model picker groups and native effort identities (real UI)
@@ -84,6 +84,12 @@ jobs:
           npm run test:model-efforts
           node scripts/agy-model-picker.ui.test.mjs
           node scripts/model-effort-eco.ui.test.mjs
+
+      - name: Background command progress panel (real UI)
+        if: runner.os == 'Linux'
+        env:
+          TEST_BROWSER: /usr/bin/google-chrome
+        run: node scripts/background-tasks.ui.test.mjs
 
       - name: Input cache hit ratio (real usage panel)
         if: runner.os == 'Linux'

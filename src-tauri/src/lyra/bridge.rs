@@ -497,7 +497,8 @@ fn turn_event_sink_with_permissions<'a>(
                 format!("等待后台任务 {id} 结束…\n{output}")
             };
             emit(&json!({ "type": "item", "item": {
-                "id": format!("background-{id}"), "type": "system", "level": "background", "message": message
+                "id": format!("background-{id}"), "type": "system",
+                "level": if done {"background"} else {"background-progress"}, "message": message
             } }));
         }
         TurnEvent::MessageEnd { usage } => {

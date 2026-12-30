@@ -4966,8 +4966,8 @@ async fn cancel_background_task(
         if thread.subagent || thread.agent_kind != AgentKind::Lyra { return Err("该会话无法停止后台任务".into()); }
         thread.acp_session_id.clone().ok_or("会话尚未就绪")?
     };
-    tauri::async_runtime::spawn_blocking(move || lyra::tools::cancel_bash_job(&session, job_id))
-        .await.map_err(|error| format!("停止后台任务失败：{error}"))?
+    // The native worker owns the process and acknowledges actual termination.
+    lyra::tools::cancel_bash_job(&session, job_id).await
 }
 
 #[tauri::command]

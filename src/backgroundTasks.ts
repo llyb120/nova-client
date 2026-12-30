@@ -1,11 +1,11 @@
 import type { Item, ToolItem } from "./types";
 
 /** 后台任务：id 是 bash 的 job_id，startedAt 是命令开始时间。 */
-export type BackgroundTask = { id: number; command: string; running: boolean; startedAt: number | null };
+export type BackgroundTask = { id: number; command: string; running: boolean; startedAt: number | null; progress?: string };
 
 // 新记录优先用后端 jobId；旧记录仅识别完整的转后台提示，不能从普通命令输出里搜索片段。
 const STARTED = /^命令超过 \d+s 仍未结束，已转到后台：job_id=(\d+)(?:[。.]|$)/;
-const FINISHED = /后台任务\s*(\d+)\s*(?:已完成|已结束|未能取回结果|已停止)/g;
+const FINISHED = /^\[?后台任务\s*(\d+)\s*(?:已完成|已结束|未能取回结果|已停止)/;
 
 function output(item: ToolItem): string {
   return item.content
@@ -22,12 +22,13 @@ export function backgroundTasks(items: readonly Item[]): BackgroundTask[] {
   const tasks = new Map<number, BackgroundTask>();
   // 交付状态行可能属于上一轮起的任务：照样留一条已结束（命令未知）。
   const settle = (text: string) => {
-    for (const hit of text.matchAll(FINISHED)) {
-      const id = Number(hit[1]);
-      const task = tasks.get(id);
-      if (task) task.running = false;
-      else tasks.set(id, { id, command: "", running: false, startedAt: null });
-    }
+    const hit = text.match(FINISHED);
+    if (!hit) return;
+    const id = Number(hit[1]);
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    const task = tasks.get(id);
+    if (task) { task.running = false; delete task.progress; }
+    else tasks.set(id, { id, command: "", running: false, startedAt: null });
   };
   const start = items.map(item => item.type).lastIndexOf("turn") + 1;
   for (const item of items.slice(start)) {
@@ -38,7 +39,11 @@ export function backgroundTasks(items: readonly Item[]): BackgroundTask[] {
         const legacy = !meta || !("exitCode" in meta) ? text.match(STARTED)?.[1] : undefined;
         const id = typeof meta?.jobId === "number" ? meta.jobId : Number(legacy);
         if (item.status === "completed" && Number.isSafeInteger(id) && id > 0) {
-          tasks.set(id, { id, command: item.title, running: true, startedAt: item.ts });
+          const previous = tasks.get(id);
+          if (!previous || previous.running) {
+            tasks.set(id, { id, command: item.title, running: true, startedAt: item.ts,
+              ...(previous?.progress && { progress: previous.progress }) });
+          }
         }
       }
       if (item.title.startsWith("Lyra / bash_poll") && item.status !== "pending" && item.status !== "in_progress") {
@@ -49,6 +54,17 @@ export function backgroundTasks(items: readonly Item[]): BackgroundTask[] {
           if (task) task.running = false;
         }
       }
+    } else if (item.type === "system" && item.level === "background-progress") {
+      // The fixed host-generated first line is the identity. Output below it
+      // cannot settle a task or impersonate another task. Late progress cannot
+      // resurrect an already-ended one.
+      const match = item.text.match(/^等待后台任务 (\d+) 结束…(?:\n([\s\S]*))?$/);
+      if (!match) continue;
+      const id = Number(match[1]);
+      if (!Number.isSafeInteger(id) || id <= 0 || !match[2]?.trim()) continue;
+      const task = tasks.get(id);
+      if (task?.running) task.progress = match[2].trim();
+      else if (!task) tasks.set(id, { id, command:"", running:true, startedAt:null, progress: match[2].trim() });
     } else if (item.type === "system" && item.level === "background") {
       // 交付行可能是上一轮起的任务：交回后也要留痕，否则结果到了界面什么都没留下。
       settle(item.text);

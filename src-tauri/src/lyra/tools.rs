@@ -989,8 +989,17 @@ fn apply_powershell_utf8(command: String, shell: &crate::lyra::prompt::ShellConf
     format!("{POWERSHELL_UTF8_PREFIX}{command}")
 }
 
-fn capture_bash_pipe<R>(
+#[cfg(test)]
+fn capture_bash_pipe<R>(pipe: Option<R>) -> (Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    capture_bash_pipe_notifying(pipe, Arc::new(tokio::sync::Notify::new()))
+}
+
+fn capture_bash_pipe_notifying<R>(
     mut pipe: Option<R>,
+    changed: Arc<tokio::sync::Notify>,
 ) -> (Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -1006,7 +1015,10 @@ where
             use tokio::io::AsyncReadExt;
             match pipe.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
-                Ok(read) => captured.lock().unwrap().extend_from_slice(&chunk[..read]),
+                Ok(read) => {
+                    captured.lock().unwrap().extend_from_slice(&chunk[..read]);
+                    changed.notify_one();
+                }
             }
         }
     });
@@ -1062,42 +1074,21 @@ const BASH_YIELD_SECS: u64 = 10;
 /// 过了 timeout 之后后台记录再留一会儿，供最后一次 poll 取回输出。
 const BASH_JOB_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// 后台 bash 任务：前台等待到期后不 drop 子进程，把整棵进程树连同输出缓冲留在表里。
-/// 可交付任务由回合结束后的 watch 交回；poll 只用来看一眼。读管道的 task 本来就独立 spawn，主函数返回后仍在写缓冲。
-/// 已到 deadline 或会话取消时停止整个 job 的两个原因；poll 时据此选收尾文案。
-struct BashFlags {
-    /// 已到 timeout 被强杀，poll 时按超时收尾而不是当正常退出。
-    expired: AtomicBool,
-    /// 所在会话已取消，poll 时按取消收尾。
-    cancelled: AtomicBool,
-    /// 用户只停止了这个后台任务；结果仍须交回模型。
-    manually_stopped: AtomicBool,
-    /// job 已收尾/移除；watchdog 不得再按 pid 强杀（pid 可能已被复用）。
-    dropped: AtomicBool,
-}
-
+// The native child is owned by exactly one task, initially BashRun and after
+// yielding by a background worker. Registry readers never take or reap it.
 struct BashRun {
-    sections: Option<crate::lyra::turn::ctf::powershell::Capture>,
+    sections: Option<Arc<crate::lyra::turn::ctf::powershell::Capture>>,
     child: tokio::process::Child,
     guard: PidGuard,
     stdout: Arc<std::sync::Mutex<Vec<u8>>>,
     stderr: Arc<std::sync::Mutex<Vec<u8>>>,
     read_out: tokio::task::JoinHandle<()>,
     read_err: tokio::task::JoinHandle<()>,
+    output_changed: Arc<tokio::sync::Notify>,
     started_at: u64,
     timeout_secs: u64,
-    /// 原 timeout 的终点：转后台后仍然有效，后台任务不延长 timeout。
     deadline: std::time::Instant,
     session: String,
-    /// false = 模型显式 detach 的长驻服务：收尾时不自动等待交付。
-    waitable: bool,
-    flags: Arc<BashFlags>,
-}
-
-impl Drop for BashRun {
-    fn drop(&mut self) {
-        self.flags.dropped.store(true, Ordering::SeqCst);
-    }
 }
 
 enum Wait {
@@ -1114,18 +1105,6 @@ enum Completion {
 }
 
 impl BashRun {
-    fn remaining(&self) -> std::time::Duration {
-        self.deadline
-            .saturating_duration_since(std::time::Instant::now())
-    }
-
-    /// 进程已退出就回收并解除守卫，避免 drop 时对可能被复用的 pid 再发 kill。
-    fn reap_if_exited(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            self.guard.disarm();
-        }
-    }
-
     fn kill(&mut self) {
         if let Some(pid) = self.guard.0.take() {
             crate::acp::kill_process_tree(pid);
@@ -1273,10 +1252,87 @@ impl BashRun {
     }
 }
 
-fn bash_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<u64, BashRun>> {
-    static JOBS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, BashRun>>> =
+type BashResult = Result<(String, i32, u64, u64), String>;
+
+struct BackgroundState {
+    // Once a child has exited we reject new stop requests, even during pipe drain.
+    finalizing: bool,
+    terminal: bool,
+    stop: Option<bool>, // Some(true) = user stopped this one job
+    result: Option<BashResult>,
+    reported: String,
+}
+struct BackgroundOutput {
+    stdout: Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr: Arc<std::sync::Mutex<Vec<u8>>>,
+    sections: Option<Arc<crate::lyra::turn::ctf::powershell::Capture>>,
+}
+struct BackgroundJob {
+    session: String,
+    deadline: std::time::Instant,
+    waitable: AtomicBool,
+    state: std::sync::Mutex<BackgroundState>,
+    output: std::sync::Mutex<Option<BackgroundOutput>>,
+    changed: tokio::sync::Notify,
+    stop_requested: tokio::sync::Notify,
+    activity: Arc<tokio::sync::Notify>,
+}
+impl BackgroundJob {
+    fn tail(&self) -> String {
+        let view = self.output.lock().unwrap();
+        let Some(view) = view.as_ref() else { return String::new(); };
+        let (_, mut text) = bash_progress_tail([&view.stdout, &view.stderr]);
+        if let Some(capture) = &view.sections { capture.clean(&mut text); }
+        text
+    }
+    fn notify(&self) {
+        self.changed.notify_waiters();
+        self.activity.notify_waiters();
+    }
+    fn request_stop(&self, manual: bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.finalizing || state.stop.is_some() { return false; }
+        state.stop = Some(manual);
+        if manual { self.waitable.store(true, Ordering::SeqCst); }
+        drop(state);
+        self.stop_requested.notify_one();
+        self.notify();
+        true
+    }
+}
+fn bash_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Arc<BackgroundJob>>> {
+    static JOBS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Arc<BackgroundJob>>>> =
         std::sync::OnceLock::new();
     JOBS.get_or_init(Default::default)
+}
+
+// Session-local events: output from another session cannot wake this turn.
+pub(super) fn bash_activity(session: &str) -> Arc<tokio::sync::Notify> {
+    type Signals = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Notify>>;
+    static ACTIVITY: std::sync::OnceLock<std::sync::Mutex<Signals>> = std::sync::OnceLock::new();
+    let mut signals = ACTIVITY.get_or_init(Default::default).lock().unwrap();
+    if let Some(signal) = signals.get(session).and_then(std::sync::Weak::upgrade) { return signal; }
+    signals.retain(|_, signal| signal.strong_count() > 0);
+    let signal = Arc::new(tokio::sync::Notify::new());
+    signals.insert(session.to_owned(), Arc::downgrade(&signal));
+    signal
+}
+
+// In the unusual case the worker is dropped (runtime shutdown/panic), never
+// leave a phantom pending job or report a successful exit without a receipt.
+struct BackgroundWorker(Arc<BackgroundJob>);
+impl Drop for BackgroundWorker {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        if !state.terminal {
+            state.finalizing = true;
+            state.terminal = true;
+            state.result = Some(Err("后台命令执行器已中断，未能取回结果".into()));
+            drop(state);
+            *self.0.output.lock().unwrap() = None;
+            self.0.notify();
+        }
+    }
 }
 
 fn ensure_usable_work_dir(root: &Path) -> PathBuf {
@@ -1305,7 +1361,7 @@ fn spawn_bash(
     let timeout_secs = timeout_secs.clamp(1, 600);
     let mut command = command.to_owned();
     let sections = if shell.kind == ShellKind::PowerShell && ctf_reflexive_enabled() {
-        crate::lyra::turn::ctf::powershell::Capture::prepare(&mut command, detach)
+        crate::lyra::turn::ctf::powershell::Capture::prepare(&mut command, detach).map(Arc::new)
     } else { None };
     let command = apply_powershell_utf8(command, shell);
     let mut process = match shell.kind {
@@ -1342,8 +1398,9 @@ fn spawn_bash(
         .map_err(|e| format!("启动 shell 失败：{e}"))?;
     let started_at = crate::lyra::history::now_ms();
     let guard = PidGuard(child.id());
-    let (output_stdout, read_out) = capture_bash_pipe(child.stdout.take());
-    let (output_stderr, read_err) = capture_bash_pipe(child.stderr.take());
+    let output_changed = Arc::new(tokio::sync::Notify::new());
+    let (output_stdout, read_out) = capture_bash_pipe_notifying(child.stdout.take(), output_changed.clone());
+    let (output_stderr, read_err) = capture_bash_pipe_notifying(child.stderr.take(), output_changed.clone());
     Ok(BashRun {
         sections,
         child,
@@ -1352,17 +1409,11 @@ fn spawn_bash(
         stderr: output_stderr,
         read_out,
         read_err,
+        output_changed,
         started_at,
         timeout_secs,
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs),
         session: session.to_string(),
-        waitable: true,
-        flags: Arc::new(BashFlags {
-            expired: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            manually_stopped: AtomicBool::new(false),
-            dropped: AtomicBool::new(false),
-        }),
     })
 }
 
@@ -1380,50 +1431,80 @@ enum BashDone {
     },
 }
 
-/// 转后台：不 disarm、不 drain，读管道的 task 继续往缓冲里写；剩余 timeout 到点或所在会话被取消时
-/// 由 watchdog 强杀整棵树，避开模型起了长任务却再也不 poll 时留孤儿进程。
-// shortcut: watchdog 按 pid 强杀，与收尾存在微秒级竞态（pid 可能已被复用），与 PidGuard 同类。
+/// Transfer ownership to a worker that awaits native child exit, a single
+/// absolute deadline, and explicit stop. Output edges are coalesced; a silent
+/// command never generates progress events or reaps from a sampling loop.
 fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: bool) -> u64 {
-    run.waitable = waitable;
     let id = next_bash_job_id();
-    let flags = run.flags.clone();
-    let pid = run.guard.0;
-    let remaining = run.remaining();
+    let job = Arc::new(BackgroundJob {
+        session: run.session.clone(),
+        deadline: run.deadline,
+        waitable: AtomicBool::new(waitable),
+        state: std::sync::Mutex::new(BackgroundState {
+            finalizing: false, terminal: false, stop: None, result: None, reported: String::new(),
+        }),
+        output: std::sync::Mutex::new(Some(BackgroundOutput {
+            stdout: run.stdout.clone(),
+            stderr: run.stderr.clone(),
+            sections: run.sections.clone(),
+        })),
+        changed: tokio::sync::Notify::new(),
+        stop_requested: tokio::sync::Notify::new(),
+        activity: bash_activity(&run.session),
+    });
+    {
+        let mut jobs = bash_jobs().lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        jobs.retain(|_, job| now < job.deadline + BASH_JOB_KEEP || !job.state.lock().unwrap().terminal);
+        jobs.insert(id, job.clone());
+    }
+    let worker = BackgroundWorker(job.clone());
+    job.notify();
     tokio::spawn(async move {
-        match cancelled {
-            Some(cancel) => {
-                tokio::select! {
-                    _ = tokio::time::sleep(remaining) => flags.expired.store(true, Ordering::SeqCst),
-                    _ = crate::lyra::provider::wait_cancelled(&cancel) => {
-                        flags.cancelled.store(true, Ordering::SeqCst)
-                    }
+        let job = &worker.0;
+        let deadline = tokio::time::Instant::from_std(run.deadline);
+        let cancel = async {
+            if let Some(flag) = &cancelled { crate::lyra::provider::wait_cancelled(flag).await; }
+            else { std::future::pending::<()>().await; }
+        };
+        tokio::pin!(cancel);
+        let mut dirty = false;
+        let mut next_output = tokio::time::Instant::now();
+        let wait = loop {
+            tokio::select! {
+                // Prefer an actual exit if the child and deadline are ready
+                // together. Once reaped, there is no stray watchdog by PID.
+                biased;
+                result = run.child.wait() => break Wait::Exited(result),
+                _ = job.stop_requested.notified() => break Wait::Cancelled,
+                _ = &mut cancel => break Wait::Cancelled,
+                _ = tokio::time::sleep_until(deadline) => break Wait::TimedOut,
+                _ = tokio::time::sleep_until(next_output), if dirty => {
+                    dirty = false;
+                    next_output = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+                    if job.waitable.load(Ordering::SeqCst) { job.notify(); }
                 }
+                _ = run.output_changed.notified(), if !dirty => { dirty = true; }
             }
-            None => {
-                tokio::time::sleep(remaining).await;
-                flags.expired.store(true, Ordering::SeqCst);
-            }
+        };
+        let manual = {
+            let mut state = job.state.lock().unwrap();
+            state.finalizing = true;
+            state.stop == Some(true)
+        };
+        let mut result = run.finish(wait).await;
+        // Retain the final result, not a second copy of the raw pipe buffers.
+        *job.output.lock().unwrap() = None;
+        if manual {
+            result = result.map_err(|error| format!("{error}\n该任务由用户主动停止，不要自行重启。"));
         }
-        if flags.dropped.load(Ordering::SeqCst) {
-            return;
+        {
+            let mut state = job.state.lock().unwrap();
+            state.result = Some(result);
+            state.terminal = true;
         }
-        if let Some(pid) = pid {
-            crate::acp::kill_process_tree(pid);
-        }
+        job.notify();
     });
-    let mut jobs = bash_jobs()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = std::time::Instant::now();
-    // 惰性清理过期记录；进程已退出的先 reap 再 drop，避免对可能复用的 pid 再发 kill。
-    jobs.retain(|_, job| {
-        if now < job.deadline + BASH_JOB_KEEP {
-            return true;
-        }
-        job.reap_if_exited();
-        false
-    });
-    jobs.insert(id, run);
     id
 }
 
@@ -1498,166 +1579,148 @@ async fn bash_or_background(
 
 enum BashPoll {
     Running(String),
-    Finished(Result<(String, i32, u64, u64), String>),
+    Finished(BashResult),
+}
+
+fn consume_bash(session: &str, id: u64, automatic: bool) -> Option<BashResult> {
+    let mut jobs = bash_jobs().lock().unwrap();
+    let job = jobs.get(&id)?;
+    if job.session != session || (automatic && !job.waitable.load(Ordering::SeqCst)) { return None; }
+    let result = job.state.lock().unwrap().result.take()?;
+    let job = jobs.remove(&id).expect("job just looked up");
+    job.notify();
+    Some(result)
 }
 
 async fn poll_bash(session: &str, id: u64, wait_secs: u64, cancelled: Option<&Arc<AtomicBool>>) -> Result<BashPoll, String> {
-    let mut run = {
-        let mut jobs = bash_jobs()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let job = {
+        let jobs = bash_jobs().lock().unwrap();
         match jobs.get(&id) {
+            Some(job) if job.session == session => job.clone(),
+            Some(_) => return Err(format!("后台任务 {id} 不属于本会话")),
             None => return Err(format!("没有后台任务 {id}：可能已结束并被清理，或不属于本会话")),
-            Some(job) if job.session != session => {
-                return Err(format!("后台任务 {id} 不属于本会话"))
-            }
-            Some(_) => jobs.remove(&id).expect("job just looked up"),
         }
     };
-    if run.flags.cancelled.load(Ordering::SeqCst) {
-        let manual = run.flags.manually_stopped.load(Ordering::SeqCst);
-        let result = run.finish(Wait::Cancelled).await.map_err(|error| {
-            if manual { format!("{error}\n该任务由用户主动停止，不要自行重启。") } else { error }
-        });
-        return Ok(BashPoll::Finished(result));
-    }
-    if run.flags.expired.load(Ordering::SeqCst) {
-        return Ok(BashPoll::Finished(run.finish(Wait::TimedOut).await));
-    }
-    // wait=0 只窥探，立即返回；带等待的调用仍不超过剩余 timeout。
-    if wait_secs == 0 {
-        match run.child.try_wait() {
-            Ok(Some(status)) => return Ok(BashPoll::Finished(run.finish(Wait::Exited(Ok(status))).await)),
-            Err(error) => return Ok(BashPoll::Finished(run.finish(Wait::Exited(Err(error))).await)),
-            Ok(None) => {}
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs.min(600));
+    loop {
+        let changed = job.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let (terminal, stopping) = {
+            let state = job.state.lock().unwrap();
+            (state.terminal, state.stop.is_some())
+        };
+        if terminal {
+            return consume_bash(session, id, false).map(BashPoll::Finished)
+                .ok_or_else(|| format!("没有后台任务 {id}：结果已被取走"));
         }
-        let (_, tail) = run.progress_tail();
-        let notice = if run.waitable { "结果会自动交回，无需再 poll 或调用 wait_agent。" }
-            else { "这是 detach 的长驻任务，不会自动等待或交付。" };
-        let mut text = format!("后台任务 {id} 仍在运行。{notice}");
-        if !tail.trim().is_empty() {
-            text.push_str("\n--- 输出尾部 ---\n");
-            text.push_str(&tail);
-        }
-        bash_jobs()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id, run);
-        return Ok(BashPoll::Running(text));
-    }
-    let wait = std::time::Duration::from_secs(wait_secs.clamp(1, 600)).min(run.remaining());
-    let waited = run.wait_until(wait, wait, false, cancelled, None).await;
-    // 等待期间可能被 watchdog 按超时/取消杀捧：此时退出码无意义，按原因收尾。
-    let reason = if run.flags.cancelled.load(Ordering::SeqCst) {
-        Some(Wait::Cancelled)
-    } else if run.flags.expired.load(Ordering::SeqCst) {
-        Some(Wait::TimedOut)
-    } else if matches!(waited, Wait::TimedOut) {
-        None
-    } else {
-        Some(waited)
-    };
-    match reason {
-        Some(wait) => Ok(BashPoll::Finished(run.finish(wait).await)),
-        None => {
-            let (_, tail) = run.progress_tail();
-            let mut text = format!("后台任务 {id} 仍在运行。它自己会跑完——现在去做别的事，别连续 poll；需要结果时再 poll 一次。");
-            if !tail.trim().is_empty() {
-                text.push_str("\n--- 输出尾部 ---\n");
-                text.push_str(&tail);
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) { job.request_stop(false); }
+        // Old wait=0 stays an instant peek for a running job. Explicit stop
+        // used to synchronously kill and drain: allow its bounded finalization.
+        if !stopping && (wait_secs == 0 || tokio::time::Instant::now() >= end) { break; }
+        if stopping {
+            changed.await;
+        } else {
+            tokio::select! {
+                _ = &mut changed => {},
+                _ = tokio::time::sleep_until(end) => {},
+                _ = async {
+                    if let Some(flag) = cancelled { crate::lyra::provider::wait_cancelled(flag).await; }
+                    else { std::future::pending::<()>().await; }
+                } => { job.request_stop(false); }
             }
-            bash_jobs()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(id, run);
-            Ok(BashPoll::Running(text))
         }
     }
+    let tail = job.tail();
+    let notice = if job.waitable.load(Ordering::SeqCst) { "结果会自动交回，无需再 poll 或调用 wait_agent。" }
+        else { "这是 detach 的长驻任务，不会自动等待或交付。" };
+    let mut text = format!("后台任务 {id} 仍在运行。{notice}");
+    if !tail.trim().is_empty() { text.push_str("\n--- 输出尾部 ---\n"); text.push_str(&tail); }
+    Ok(BashPoll::Running(text))
 }
 
-/// 仅停止所属会话的一个任务，保留结果供运行时向模型交付。
-pub fn cancel_bash_job(session: &str, id: u64) -> Result<(), String> {
-    let mut jobs = bash_jobs().lock().unwrap_or_else(|e| e.into_inner());
-    let job = jobs.get_mut(&id).ok_or_else(|| format!("后台任务 {id} 已结束或不存在"))?;
-    if job.session != session { return Err(format!("后台任务 {id} 不属于本会话")); }
-    if job.flags.cancelled.load(Ordering::SeqCst) || job.flags.expired.load(Ordering::SeqCst) {
-        return Err(format!("后台任务 {id} 已在停止或已超时"));
-    }
-    match job.child.try_wait() {
-        Ok(Some(_)) => {
-            job.guard.disarm();
-            return Err(format!("后台任务 {id} 已结束"));
-        }
-        Err(error) => return Err(format!("检查后台任务 {id} 失败：{error}")),
-        Ok(None) => {}
-    }
-    job.flags.manually_stopped.store(true, Ordering::SeqCst);
-    job.flags.cancelled.store(true, Ordering::SeqCst);
-    job.flags.dropped.store(true, Ordering::SeqCst);
-    job.waitable = true;
-    job.kill();
+/// 仅停止所属会话的一个任务；worker负责实际终止并保留结果供交付。
+pub async fn cancel_bash_job(session: &str, id: u64) -> Result<(), String> {
+    let job = {
+        let jobs = bash_jobs().lock().unwrap();
+        let job = jobs.get(&id).ok_or_else(|| format!("后台任务 {id} 已结束或不存在"))?;
+        if job.session != session { return Err(format!("后台任务 {id} 不属于本会话")); }
+        if !job.request_stop(true) { return Err(format!("后台任务 {id} 已结束、正在停止或超时")); }
+        job.clone()
+    };
+    wait_bash_terminal(&job).await;
     Ok(())
 }
 
-/// 停止/错误/强杀统一终止所属命令；保留输出供显式查看，禁止恢复时自动交付旧结果。
-pub fn cancel_bash(session: &str) {
-    let mut jobs = bash_jobs().lock().unwrap_or_else(|e| e.into_inner());
-    for job in jobs.values_mut().filter(|job| job.session == session) {
-        job.flags.cancelled.store(true, Ordering::SeqCst);
-        job.waitable = false;
-        job.flags.dropped.store(true, Ordering::SeqCst);
-        job.reap_if_exited();
-        job.kill();
+async fn wait_bash_terminal(job: &BackgroundJob) {
+    loop {
+        let changed = job.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if job.state.lock().unwrap().terminal { return; }
+        changed.await;
     }
 }
 
-/// 本会话所有「该等」的后台任务（id 升序 = 起命令的顺序）：detach 的长驻服务不在其列。
+// The previous turn can be dropped without awaiting its worker. Do not start
+// new work on that workspace before the already-requested cleanup completes.
+pub(super) async fn await_stopped_bash(session: &str) {
+    let stopped: Vec<_> = bash_jobs().lock().unwrap().values()
+        .filter(|job| job.session == session && !job.waitable.load(Ordering::SeqCst) && job.state.lock().unwrap().stop.is_some())
+        .cloned().collect();
+    for job in stopped { wait_bash_terminal(&job).await; }
+}
+
+/// 停止/错误/强杀取消所属命令；禁止在后续任务里自动交付旧结果。
+pub fn cancel_bash(session: &str) {
+    let jobs = bash_jobs().lock().unwrap();
+    for job in jobs.values().filter(|job| job.session == session) {
+        job.waitable.store(false, Ordering::SeqCst);
+        job.request_stop(false);
+        job.notify();
+    }
+}
+
 pub fn pending_bash_all(session: &str) -> Vec<u64> {
-    let jobs = bash_jobs().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut ids: Vec<u64> = jobs
-        .iter()
-        .filter(|(_, job)| job.session == session && job.waitable)
-        .map(|(id, _)| *id)
-        .collect();
+    let jobs = bash_jobs().lock().unwrap();
+    let mut ids: Vec<u64> = jobs.iter()
+        .filter(|(_, job)| job.session == session && job.waitable.load(Ordering::SeqCst))
+        .map(|(id, _)| *id).collect();
     ids.sort_unstable();
     ids
 }
 
-/// Non-consuming status for the sampling loop. A job stays in the registry
-/// until normal delivery, even if a user instruction wins the race.
-pub(super) fn ready_bash(session: &str) -> Option<bool> {
-    let mut jobs = bash_jobs().lock().unwrap_or_else(|e| e.into_inner());
-    let mut ready = None;
-    for run in jobs.values_mut().filter(|run| run.session == session && run.waitable) {
-        if run.flags.expired.load(Ordering::SeqCst) || run.flags.cancelled.load(Ordering::SeqCst) {
-            return Some(true);
-        }
-        if let Ok(Some(status)) = run.child.try_wait() {
-            if !status.success() { return Some(true); }
-            ready = Some(false);
-        }
-    }
-    ready
-}
-
-/// 本会话最早一个「该等」的后台任务。
-/// A detached command is deliberately omitted from ordinary pending_bash.
-/// A coding verifier must still not certify a workspace while a detached
-/// process belonging to that native session can keep changing it.
+/// A detached command is not awaited for ordinary delivery, but remains an
+/// unsettled workspace effect until the worker records true terminal state.
 pub(crate) fn unsettled_detached_bash(session:&str)->bool{
-    let mut jobs=bash_jobs().lock().unwrap_or_else(|e|e.into_inner());
-    jobs.values_mut().filter(|j|j.session==session&&!j.waitable)
-        .any(|j|!matches!(j.child.try_wait(),Ok(Some(_))))
+    let jobs = bash_jobs().lock().unwrap();
+    jobs.values().filter(|j|j.session==session&&!j.waitable.load(Ordering::SeqCst))
+        .any(|j|!j.state.lock().unwrap().terminal)
 }
 
 pub fn pending_bash(session: &str) -> Option<u64> {
     pending_bash_all(session).first().copied()
 }
 
-/// 收尾时由运行时接手等待：模型不必用 bash_poll 空等往返。
-/// 与 session::Agents::await_pending 同构：模型停止调用工具后交付后台结果。
-/// 每秒一片地等：取消与 `interrupted`（用户插话）都能随时叫停，`progress` 把输出尾部推给界面。
-// shortcut: 一次只交付最早的一个任务，多个并发时下一轮再取，避免一轮灌入多份大输出。
+/// Progress is a bounded UI snapshot, never a model receipt or terminal proof.
+/// Only report changed text, and only for this session's awaited jobs.
+pub(super) fn take_bash_progress(session: &str) -> Vec<(u64, String)> {
+    let jobs = bash_jobs().lock().unwrap();
+    let mut output = Vec::new();
+    for (id, job) in jobs.iter().filter(|(_, job)| job.session == session && job.waitable.load(Ordering::SeqCst)) {
+        let mut state = job.state.lock().unwrap();
+        if state.finalizing { continue; }
+        let tail = job.tail();
+        if !tail.trim().is_empty() && tail != state.reported {
+            state.reported = tail.clone();
+            output.push((*id, tail));
+        }
+    }
+    output.sort_unstable_by_key(|(id, _)| *id);
+    output
+}
+
+/// Test helper: use the same state/output events as the real turn.
 #[cfg(test)]
 pub async fn await_pending_bash(
     session: &str,
@@ -1665,85 +1728,50 @@ pub async fn await_pending_bash(
     interrupted: Option<&(dyn Fn() -> bool + Send + Sync)>,
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
 ) -> Option<String> {
-    let id = pending_bash(session)?;
-    let others = pending_bash_all(session).len().saturating_sub(1);
-    let note = if others == 0 {
-        String::new()
-    } else {
-        format!("（还有 {others} 个后台任务在跑，收尾时继续交付）")
-    };
-    let mut last = String::new();
+    let signal = bash_activity(session);
     loop {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
-            || interrupted.is_some_and(|check| check())
-        {
-            return None;
-        }
-        let done = poll_bash(session, id, 1, cancelled).await;
-        // 等待期间被取消：不交付，交给 turn 的取消路径。
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            return None;
-        }
-        match done {
-            Ok(BashPoll::Running(text)) => {
-                if text != last && !text.trim().is_empty() {
-                    last = text.clone();
-                    if let Some(progress) = progress {
-                        progress(text);
-                    }
+        let changed = signal.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) || interrupted.is_some_and(|check| check()) { return None; }
+        if let Some(text) = take_finished_bash(session).await { return Some(text); }
+        pending_bash(session)?;
+        if let Some(progress) = progress { for (_, text) in take_bash_progress(session) { progress(text); } }
+        tokio::select! {
+            _ = changed => {},
+            _ = async {
+                while !cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) && !interrupted.is_some_and(|check| check()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-            }
-            Ok(BashPoll::Finished(Ok((text, code, ..)))) => {
-                return Some(format!("[后台任务 {id} 已完成] exit={code}{note}\n{text}"));
-            }
-            Ok(BashPoll::Finished(Err(error))) => {
-                return Some(format!("[后台任务 {id} 未能取回结果] {error}"));
-            }
-            Err(error) => return Some(format!("[后台任务 {id} 已结束] {error}")),
+            } => return None,
         }
     }
 }
 
 fn format_bash_delivery(id: u64, others: usize, body: String) -> String {
-    let note = if others == 0 {
-        String::new()
-    } else {
-        format!("（还有 {others} 个后台任务在跑，结束后会继续交回）")
-    };
+    let note = if others == 0 { String::new() }
+        else { format!("（还有 {others} 个后台任务在跑，结束后会继续交回）") };
     format!("[后台任务 {id} 已完成] {body}{note}")
 }
 
-/// 取走已经结束的后台任务结果，不等待仍在跑的任务。
-/// 与 poll 并发时若任务已被取走，返回 None，避免重复交付。
+/// Consume a real finalized result, in launch order among ready jobs. Never
+/// wait behind a still-running earlier job, including a job being stopped.
 pub async fn take_finished_bash(session: &str) -> Option<String> {
     let ids = pending_bash_all(session);
-    let id = {
-        let mut jobs = bash_jobs().lock().unwrap_or_else(|e| e.into_inner());
-        ids.iter().copied().find(|id| jobs.get_mut(id).is_some_and(|job| {
-            job.flags.cancelled.load(Ordering::SeqCst) || job.flags.expired.load(Ordering::SeqCst)
-                || !matches!(job.child.try_wait(), Ok(None))
-        }))?
-    };
-    let others = ids.len().saturating_sub(1);
-    match poll_bash(session, id, 0, None).await {
-        Ok(BashPoll::Finished(Ok((text, code, ..)))) => {
-            Some(format_bash_delivery(id, others, format!("exit={code}\n{text}")))
+    for id in &ids {
+        if let Some(result) = consume_bash(session, *id, true) {
+            return Some(match result {
+                Ok((text, code, ..)) => format_bash_delivery(*id, ids.len().saturating_sub(1), format!("exit={code}\n{text}")),
+                Err(error) => format!("[后台任务 {id} 未能取回结果] {error}"),
+            });
         }
-        Ok(BashPoll::Finished(Err(error))) => {
-            Some(format!("[后台任务 {id} 未能取回结果] {error}"))
-        }
-        Ok(BashPoll::Running(_)) => None,
-        Err(error) if error.contains("没有后台任务") => None,
-        Err(error) => Some(format!("[后台任务 {id} 已结束] {error}")),
     }
+    None
 }
 
-/// 取出本会话所有已结束的可交付任务（仍按开始顺序）。
 pub async fn take_finished_bash_all(session: &str) -> Vec<String> {
     let mut out = Vec::new();
-    while let Some(text) = take_finished_bash(session).await {
-        out.push(text);
-    }
+    while let Some(text) = take_finished_bash(session).await { out.push(text); }
     out
 }
 
@@ -4308,6 +4336,145 @@ mod tool_tests {
     }
 
     // 会话取消后，已转后台的命令也必须被杀捧。
+    // Native child/pipe events, not synthetic tool receipts. This test fails on
+    // the old watchdog even without the new event API: elapsed wall time after
+    // a real exit must not turn a successful retained receipt into a timeout.
+    #[tokio::test]
+    async fn overlapping_background_peeks_keep_the_same_real_job_registered() {
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+            "printf 'first\\n'; while [ ! -f release ]; do sleep 0.02; done; printf 'last\\n'"
+        } else { "Write-Output first; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }; Write-Output last" };
+        let owner = format!("concurrent-peek-{}", uuid::Uuid::new_v4());
+        let id = super::detach_bash(super::spawn_bash(root.path(), &shell, command, 15, &owner, false).unwrap(), None, true);
+        let first_owner = owner.clone();
+        let long_peek = tokio::spawn(async move { super::poll_bash(&first_owner,id,10,None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(super::pending_bash_all(&owner),[id],"a waiting peek must not remove a running child from registry");
+        assert!(matches!(super::poll_bash(&owner,id,0,None).await.unwrap(),super::BashPoll::Running(_)));
+        assert!(super::poll_bash("foreign-peek",id,0,None).await.is_err());
+        std::fs::write(root.path().join("release"),"").unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4),long_peek).await.unwrap().unwrap().unwrap();
+        match result {
+            super::BashPoll::Finished(Ok((text,code,..))) => { assert_eq!(code,0); assert!(text.contains("first")&&text.contains("last")); }
+            _ => panic!("real terminal must settle the original peek"),
+        }
+        assert!(super::pending_bash_all(&owner).is_empty());
+        assert!(super::take_finished_bash(&owner).await.is_none(),"no duplicate delivery");
+    }
+
+    #[tokio::test]
+    async fn background_exit_before_deadline_stays_successful_after_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+            "printf 'real-terminal\\n'"
+        } else { "Write-Output real-terminal" };
+        let owner = format!("retained-exit-{}", uuid::Uuid::new_v4());
+        let id = super::detach_bash(super::spawn_bash(root.path(), &shell, command, 3, &owner, false).unwrap(), None, true);
+        tokio::time::sleep(std::time::Duration::from_millis(3300)).await;
+        match super::poll_bash(&owner, id, 0, None).await.unwrap() {
+            super::BashPoll::Finished(Ok((text, code, start, end))) => {
+                assert_eq!(code, 0);
+                assert!(text.contains("real-terminal"));
+                assert!(end.saturating_sub(start) < 3000, "record the actual exit, not the later peek time");
+            }
+            _ => panic!("a completed native process must not become timed out while retained"),
+        }
+    }
+
+    #[tokio::test]
+    async fn background_native_events_show_output_without_waking_a_quiet_process() {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+            "while [ ! -f output ]; do sleep 0.02; done; printf 'stage-stdout\\n'; printf 'stage-stderr\\n' >&2; while [ ! -f release ]; do sleep 0.02; done; printf 'real-finish\\n'; exit 7"
+        } else {
+            "while (!(Test-Path output)) { Start-Sleep -Milliseconds 20 }; Write-Output stage-stdout; [Console]::Error.WriteLine('stage-stderr'); while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }; Write-Output real-finish; exit 7"
+        };
+        let owner = format!("event-output-{}", uuid::Uuid::new_v4());
+        let signal = super::bash_activity(&owner);
+        let unrelated = super::bash_activity("unrelated-output-session");
+        let id = super::detach_bash(super::spawn_bash(root.path(), &shell, command, 20, &owner, false).unwrap(), None, true);
+        // Already subscribed after the creation event. No output/timer event
+        // during actual silence. The old 50ms turn loop scans ~10 times here.
+        assert!(tokio::time::timeout(Duration::from_millis(500), signal.notified()).await.is_err());
+        let begin = Instant::now();
+        let output = tokio::time::timeout(Duration::from_secs(4), async {
+            std::fs::write(root.path().join("output"), "").unwrap();
+            let mut wakes = 0;
+            loop {
+                let changed = signal.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let rows = super::take_bash_progress(&owner);
+                if let Some((_, text)) = rows.iter().find(|(_, text)| text.contains("stage-stdout") && text.contains("stage-stderr")) {
+                    break (text.clone(), wakes);
+                }
+                changed.await;
+                wakes += 1;
+            }
+        }).await.expect("output must actively wake its session");
+        eprintln!("BASH_OUTPUT_EVENT real_output_wakes={} latency_ms={} quiet_ms=500 old_50ms_scans=10", output.1, begin.elapsed().as_millis());
+        assert!(output.0.contains("stage-stdout") && output.0.contains("stage-stderr"));
+        assert!(output.1 <= 3);
+        assert!(super::take_finished_bash(&owner).await.is_none(), "progress is not terminal evidence");
+        assert!(super::take_bash_progress(&owner).is_empty(), "identical snapshots are not repeated");
+        assert!(tokio::time::timeout(Duration::from_millis(500), unrelated.notified()).await.is_err(), "no cross-session notifications");
+        assert!(tokio::time::timeout(Duration::from_millis(500), signal.notified()).await.is_err(), "no recurring quiet event");
+        let release = Instant::now();
+        let (result, wakes) = tokio::time::timeout(Duration::from_secs(4), async {
+            std::fs::write(root.path().join("release"), "").unwrap();
+            let mut wakes = 0;
+            loop {
+                let changed = signal.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if let Some(result) = super::take_finished_bash(&owner).await { break (result, wakes); }
+                changed.await;
+                wakes += 1;
+            }
+        }).await.expect("native exit event must reach the waiter");
+        assert!(result.contains(&format!("后台任务 {id}")) && result.contains("exit=7") && result.contains("real-finish") && result.contains("stage-stderr"), "{result}");
+        assert!(wakes <= 3);
+        assert!(super::take_finished_bash(&owner).await.is_none(), "one real receipt");
+        assert!(super::poll_bash(&owner,id,0,None).await.is_err());
+        eprintln!("BASH_EXIT_EVENT wakes={wakes} latency_ms={}", release.elapsed().as_millis());
+    }
+
+    #[tokio::test]
+    async fn background_timeout_reaps_and_preserves_partial_output_with_single_consumer() {
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+            "printf 'before-deadline\\n'; sleep 30; printf 'must-not-run\\n'"
+        } else { "Write-Output before-deadline; Start-Sleep -Seconds 30; Write-Output must-not-run" };
+        let owner = format!("event-timeout-{}", uuid::Uuid::new_v4());
+        let id = super::detach_bash(super::spawn_bash(root.path(), &shell, command, 2, &owner, false).unwrap(), None, true);
+        let signal = super::bash_activity(&owner);
+        let begin = std::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let changed = signal.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if super::bash_jobs().lock().unwrap().get(&id).unwrap().state.lock().unwrap().terminal { break; }
+                changed.await;
+            }
+        }).await.expect("timeout terminal event");
+        let (auto, peek) = tokio::join!(super::take_finished_bash(&owner), super::poll_bash(&owner,id,0,None));
+        let text = match (auto, peek) {
+            (Some(text), Err(_)) => text,
+            (None, Ok(super::BashPoll::Finished(Err(text)))) => text,
+            _ => panic!("terminal result must have one consumer"),
+        };
+        assert!(text.contains("before-deadline") && text.contains("超过 2s") && !text.contains("must-not-run"), "{text}");
+        assert!(begin.elapsed() >= std::time::Duration::from_millis(1900));
+        assert!(super::pending_bash(&owner).is_none());
+    }
+
     #[tokio::test]
     async fn background_bash_job_dies_when_session_is_cancelled() {
         let root = tempfile::tempdir().unwrap();
@@ -4346,16 +4513,16 @@ mod tool_tests {
         let owner = "manual-stop-test";
         let first = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner, false).unwrap(), None, false);
         let other = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner, false).unwrap(), None, true);
-        assert!(super::cancel_bash_job("other-session", first).is_err());
+        assert!(super::cancel_bash_job("other-session", first).await.is_err());
         assert_eq!(super::pending_bash_all(owner), [other]);
-        super::cancel_bash_job(owner, first).unwrap();
+        super::cancel_bash_job(owner, first).await.unwrap();
         let delivered = super::take_finished_bash(owner).await.unwrap();
         assert!(delivered.contains(&format!("后台任务 {first}")) && delivered.contains("用户主动停止"), "{delivered}");
         assert_eq!(super::pending_bash_all(owner), [other], "不能停止同会话里的其他任务");
         assert!(matches!(super::poll_bash(owner, other, 0, None).await.unwrap(), super::BashPoll::Running(_)));
-        super::cancel_bash_job(owner, other).unwrap();
+        super::cancel_bash_job(owner, other).await.unwrap();
         assert!(super::take_finished_bash(owner).await.is_some());
-        assert!(super::cancel_bash_job(owner, first).is_err());
+        assert!(super::cancel_bash_job(owner, first).await.is_err());
     }
 
     // 转后台后仍能取回输出，且 job 只属于起它的会话。
