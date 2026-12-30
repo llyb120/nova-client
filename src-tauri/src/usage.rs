@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::threads::{Item, Thread};
 
+/// Input cache hits use disjoint input buckets only. Output and total tokens
+/// are deliberately not arguments, and cache creation is not a cache hit.
+pub(crate) fn input_cache_hit_rate(input: u64, cache_read: u64, cache_write: u64) -> f64 {
+    let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
+    if prompt == 0 { 0.0 } else { cache_read as f64 / prompt as f64 }
+}
+
 /// 一组累计值。`input` 只算未命中缓存的新增输入（缓存读写单列，与 turn 明细同一口径），
 /// 缓存命中率 = cacheRead / (input + cacheRead + cacheWrite)。
 /// 项目记忆消息和完整固定前缀均是输入的估算子集，不重复计入 `total`。
@@ -561,6 +568,21 @@ mod tests {
         assert_eq!((legacy.memory_prefix_tokens, legacy.memory_prefix_cache_read), (0, 0));
         bucket.merge(&legacy);
         assert_eq!((bucket.memory, bucket.memory_prefix_tokens, bucket.memory_prefix_cache_read), (1400, 980, 700));
+    }
+
+    #[test]
+    fn cache_hit_rate_uses_only_disjoint_input_buckets() {
+        assert_eq!(input_cache_hit_rate(0, 0, 0), 0.0);
+        assert_eq!(input_cache_hit_rate(500, 0, 500), 0.0);
+        assert_eq!(input_cache_hit_rate(300, 600, 100), 0.6);
+        // Cache writes are input but not hits. Weight by aggregate tokens,
+        // not by the number of turns or average of their individual rates.
+        let mut ledger=ledger();
+        assert!(ledger.account_turns("cache-a", "m", &[turn(1, 10, 1000, 9000, 600, 100)]));
+        assert!(ledger.account_turns("cache-b", "m", &[turn(1, 20, 100, 20000, 90, 0)]));
+        let a=ledger.stats(None).total;
+        assert_eq!((a.input,a.cache_read,a.cache_write,a.output,a.total),(310,690,100,29000,30100));
+        assert!((input_cache_hit_rate(a.input,a.cache_read,a.cache_write)-690.0/1100.0).abs()<1e-12);
     }
 
     #[test]

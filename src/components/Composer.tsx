@@ -308,10 +308,12 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
     let input = 0, read = 0, reported = false;
     const live = running() && view.liveUsage() ? [view.liveUsage()!] : [];
     for (const usage of [...view.items().filter(item => item.type === "turn"), ...live]) {
-      const total = usage.inputTokens, cached = usage.cacheReadTokens;
-      if (typeof total !== "number" || !Number.isFinite(total) || total <= 0) continue;
-      if (cached != null && (typeof cached !== "number" || !Number.isFinite(cached) || cached < 0 || cached > total)) continue;
-      input += total;
+      // inputTokens already includes the cache read/write subset. Never use
+      // totalTokens (which also includes generated output) as the denominator.
+      const totalInput = usage.inputTokens, cached = usage.cacheReadTokens;
+      if (typeof totalInput !== "number" || !Number.isFinite(totalInput) || totalInput <= 0) continue;
+      if (cached != null && (typeof cached !== "number" || !Number.isFinite(cached) || cached < 0 || cached > totalInput)) continue;
+      input += totalInput;
       if (cached != null) { read += cached; reported = true; }
     }
     if (!reported || !Number.isFinite(input)) return null;
@@ -670,7 +672,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
 
   const [more, setMore] = createSignal(false);
   const canDelegate = () => !!threadId() && !isGuest();
-  const historyCacheLabel = () => view.hasPartialHistory() ? "缓存命中率（已加载记录）" : "缓存命中率（当前会话累计）";
+  const historyCacheLabel = () => view.hasPartialHistory() ? "输入缓存命中率（已加载记录）" : "输入缓存命中率（当前会话累计）";
   const hasUsage = () => running() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0;
   createEffect(() => [threadId(), isFocused(), isMobileViewport()], () => { setMore(false); });
   const options = () => (
@@ -715,10 +717,10 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
           </Show>
           <Show when={running() || cacheUsage()}>
             <Show when={running() || contextUsage()}><span class="composer-run-sep">·</span></Show>
-            <Show when={cacheUsage()} fallback={<span title="缓存命中率尚未上报" aria-label="缓存命中率尚未上报">—%</span>}>
+            <Show when={cacheUsage()} fallback={<span title="输入缓存命中率尚未上报" aria-label="输入缓存命中率尚未上报">—%</span>}>
               {usage => (
-                <span title={`${historyCacheLabel()}：缓存读取 ${fmtTokens(usage().read)} / 输入 ${fmtTokens(usage().input)} tokens；仅统计已上报用量，未提供缓存明细时按 0 计。`}
-                  aria-label={`缓存命中率 ${usage().rate}%`}>
+                <span title={`${historyCacheLabel()}：缓存读取 ${fmtTokens(usage().read)} / 全部输入 ${fmtTokens(usage().input)} tokens（含缓存读写，不含输出）；仅统计已上报用量，未提供缓存明细时按 0 计。`}
+                  aria-label={`输入缓存命中率 ${usage().rate}%`}>
                   {usage().rate}%
                 </span>
               )}
