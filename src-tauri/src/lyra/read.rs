@@ -238,6 +238,12 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
     }
 }
 
+/// Strict syntax for already-decoded complete native source text, used only
+/// inside CTF scratch extraction. It confers no filesystem/path capability.
+pub(super) fn parse_complete_ctf_json(text: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str::<UniqueJson>(text).map(|value| value.0)
+}
+
 pub(super) fn read_ctf_json_source(root:&Path,path:&str)->Result<(Vec<Value>,Option<CtfJsonReadProof>),String> {
     use std::io::Read as _;
     // Fall back to the existing ordinary read ONLY for the source if strict

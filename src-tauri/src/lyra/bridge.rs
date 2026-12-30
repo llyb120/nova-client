@@ -795,8 +795,9 @@ async fn handle_prompt(
                 String::new()
             },
         };
+        let flow_enabled = ctf && !read_only && minimal_scope.is_none() && max_tool_rounds.is_none();
         let (mut system_prompt, mut dynamic_prompt) =
-            prompt::scheduler_prompt_for(&prompt_options, scheduler);
+            prompt::scheduler_prompt_for(&prompt_options, scheduler, flow_enabled);
         if minimal_scope.is_none() {
             dynamic_prompt.push_str(&mcp.discovery_prompt());
             if ctf&&!smart_mcp&&mcp.is_enabled(){dynamic_prompt.push_str(crate::lyra::mcp::LEGACY_CTF_MCP_DYNAMIC);}
@@ -809,7 +810,7 @@ async fn handle_prompt(
         if ctf {
             crate::lyra::tools::upgrade_tools_for_ctf(&mut tools);
         }
-        if ctf && !read_only && minimal_scope.is_none() && max_tool_rounds.is_none() {
+        if flow_enabled {
             tools.push(crate::lyra::ctf_flow::tool_definition());
         }
         tools.extend(context_tools());

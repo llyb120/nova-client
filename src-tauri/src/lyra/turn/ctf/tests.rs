@@ -110,6 +110,85 @@ fn fold_ordinary_search_and_read_only_when_original_is_still_visible() {
 }
 
 #[test]
+fn native_ctf_json_pointer_projection_focus_keeps_only_new_distant_explicit_small_read() {
+    let root=tempfile::tempdir().unwrap(); let cwd=root.path();
+    let line="important exact source material ".repeat(10);
+    let pair=|id:&str,args:Value,body:&str|[
+        json!({"role":"assistant","content":[{"type":"toolCall","name":"read","id":id,"arguments":args}]}),
+        finish(id,"read",text_outcome(body.to_owned(),false),&mut |_|{})
+    ];
+    let seed=pair("seed",json!({"path":"evidence.md"}),&format!("4|{line}"));
+    let mut raw=Vec::from(seed);
+    for n in 0..4 {
+        raw.extend(pair(&format!("spacer-{n}"),json!({"path":format!("other-{n}.md")}),"1|other evidence"));
+    }
+    let focused=pair("focus",json!({"path":"evidence.md","offset":4,"limit":1}),&format!("4|{line}"));
+    raw.extend(focused.clone());
+    let mut ledger=Default::default();let mut projector=EvidenceView::default();
+    let mut sent=raw.clone();projector.project(cwd,&mut sent,&focused,&mut ledger);
+    assert_eq!(sent.last(),raw.last(),"distant explicit read must retain the actual source");
+    let (prefix,saved)= (sent.clone(),ledger.clone());
+    let next=pair("near",json!({"path":"evidence.md","ranges":[[4,4]]}),&format!("4|{line}"));
+    raw.extend(next.clone());let mut new=raw.clone();projector.project(cwd,&mut new,&next,&mut ledger);
+    assert_eq!(&new[..prefix.len()],prefix.as_slice(),"no prefix rewrite");
+    assert!(text_content(&new.last().unwrap()["content"]).contains("[CTF Learn]"),"recent duplicate stays folded");
+    assert!(ledger.len()>saved.len());
+    for n in 4..8 {
+        raw.extend(pair(&format!("spacer-{n}"),json!({"path":format!("other-{n}.md")}),"1|other evidence"));
+    }
+    let wide=pair("wide",json!({"path":"evidence.md","offset":4,"limit":100}),&format!("4|{line}"));
+    raw.extend(wide.clone());let mut projected=raw.clone();projector.project(cwd,&mut projected,&wide,&mut ledger);
+    assert!(text_content(&projected.last().unwrap()["content"]).contains("[CTF Learn]"),"large requests remain folded");
+    // A previously frozen plan must render identically even if the same
+    // historical call now qualifies for the narrow preservation policy.
+    let old_view=projected.clone();let previous_ledger=ledger.clone();
+    let call=raw.len()-2;raw[call]["content"][0]["arguments"]["limit"]=json!(1);
+    let mut replay=raw.clone();EvidenceView::default().project(cwd,&mut replay,&[],&mut ledger);
+    assert_eq!(replay.last(),old_view.last());assert_eq!(ledger,previous_ledger);
+    let mut evicted=Vec::from(wide);let mut new_ledger=Default::default();
+    EvidenceView::default().project(cwd,&mut evicted,&[],&mut new_ledger);
+    assert!(!text_content(&evicted.last().unwrap()["content"]).contains("[CTF Learn]"));
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_projection_fresh_focus_reaches_actual_next_provider_request() {
+    use crate::lyra::turn::tests::responding_server;
+    let root=tempfile::tempdir().unwrap(); let cwd=root.path();
+    let line=format!("decisive actual source {} {}",uuid::Uuid::new_v4(),"x".repeat(180));
+    std::fs::write(cwd.join("proof.txt"),format!("first\n{line}\nlast")).unwrap();
+    for n in 0..4 {std::fs::write(cwd.join(format!("spacer-{n}.txt")),format!("spacer {n}")).unwrap();}
+    let mut step=0usize;
+    let (url,bodies)=responding_server(7,move |raw| {
+        step+=1;
+        let pair=match step {
+            1=>("initial-proof".to_owned(),json!({"path":"proof.txt"})),
+            2..=5=>(format!("spacer-{step}"),json!({"path":format!("spacer-{}.txt",step-2)})),
+            6=>("fresh-focus".to_owned(),json!({"path":"proof.txt","offset":2,"limit":1})),
+            _=>{
+                let wire:Value=serde_json::from_str(raw).ok()?;
+                let text=wire["messages"].as_array()?.iter().find(|m|m["role"]=="tool"&&m["tool_call_id"]=="fresh-focus")?.get("content")?.as_str()?;
+                return text_reply(if text.contains("2|decisive actual source") {"latest-contained"} else {"latest-folded"});
+            }
+        };
+        Some(vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":pair.0,"type":"function","function":{"name":"read","arguments":pair.1.to_string()}}]},"finish_reason":"tool_calls"}]})])
+    }).await;
+    let mut s=json_pointer_session(url,cwd,true);
+    let session_root=tempfile::tempdir().unwrap();s.sessions_root=Some(session_root.path().to_owned());
+    let out=tokio::time::timeout(std::time::Duration::from_secs(15),run_turn(&mut s,Some(user_message("Use the exact latest small source slice for the final answer.",&[])),&mut |_|{})).await.unwrap();
+    assert!(out.error.is_none()&&!out.cancelled,"{out:?}");
+    let wire=bodies.lock().unwrap();assert_eq!(wire.len(),7);
+    let posts:Vec<Value>=wire.iter().map(|r|serde_json::from_str(r).unwrap()).collect();
+    let last=posts.last().unwrap();
+    let latest=last["messages"].as_array().unwrap().iter().find(|m|m["role"]=="tool"&&m["tool_call_id"]=="fresh-focus").unwrap();
+    assert!(latest["content"].as_str().unwrap().contains(&format!("2|{line}")),"fresh decisive source was folded: {latest}");
+    assert!(s.history.items().iter().any(|m|m["role"]=="assistant"&&text_content(&m["content"])=="latest-contained"));
+    assert!(s.history.items().iter().any(|m|m["toolCallId"]=="fresh-focus"&&text_content(&m["content"]).contains(&format!("2|{line}"))));
+    for pair in posts.windows(2) {
+        assert!(pair[1]["messages"].as_array().unwrap().starts_with(pair[0]["messages"].as_array().unwrap()));
+    }
+}
+
+#[test]
 fn frozen_projection_survives_restart_and_cwd_but_cannot_reference_removed_source() {
     use crate::lyra::context::{context_path, ContextWindow};
     let root = tempfile::tempdir().unwrap();
@@ -342,6 +421,21 @@ async fn run_json_pointer_native_pair_member(
         text_reply("fixture: target receipt missing")
     }).await;
     let mut session = json_pointer_session(url, cwd, ctf);
+    // Use the actual native prompt/upgrade path instead of an artificial
+    // system string. The scripted peer is not a commercial-model benchmark.
+    // Both arms retain precisely the same model, effort and sampling.
+    let options = crate::lyra::prompt::SystemPromptOptions {
+        cwd: cwd.to_string_lossy().into_owned(), read_only: true,
+        fast_context: false, auto_change_project: false, shell: None,
+        skills_text: String::new(), custom_instructions: String::new(),
+        desktop: false, subagents: false, minimal_scope: None, team_skills_text: String::new(),
+    };
+    let scheduler = if ctf { crate::settings::LyraScheduler::Ctf } else { crate::settings::LyraScheduler::Default };
+    (session.system_prompt, session.dynamic_prompt) = crate::lyra::prompt::scheduler_prompt_for(&options, scheduler, false);
+    session.model.model.reasoning = true;
+    session.model.model.supports_reasoning_effort = true;
+    session.model.thinking_level = Some("high".into());
+    let began = std::time::Instant::now();
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(12),
         run_turn(&mut session, Some(user_message(
@@ -367,7 +461,18 @@ async fn run_json_pointer_native_pair_member(
     assert!(history.iter().any(|m| m["role"] == "assistant" && text_content(&m["content"]) == final_answer),
         "the final answer must use the actual target bytes, not a guessed result");
     assert_eq!(std::fs::read_to_string(cwd.join("pointer.json")).unwrap(), pointer_json);
-    let posts: Vec<Value> = bodies.lock().unwrap().iter().map(|raw| serde_json::from_str(raw).unwrap()).collect();
+    let wire = bodies.lock().unwrap();
+    let wire_bytes = wire.iter().map(|raw| raw.len()).sum::<usize>();
+    let posts: Vec<Value> = wire.iter().map(|raw| serde_json::from_str(raw).unwrap()).collect();
+    assert!(posts.iter().all(|request| request["reasoning_effort"] == "high" && request["model"] == "m"));
+    let first = &posts[0];
+    let prompt = first["messages"][0]["content"].as_str().unwrap();
+    let read = first["tools"].as_array().unwrap().iter().find(|tool| tool["function"]["name"] == "read").unwrap();
+    let props = &read["function"]["parameters"]["properties"];
+    assert_eq!(props["path"]["description"].as_str().unwrap().contains("$1.readJson.path"), ctf);
+    assert_eq!(prompt.contains("$1.readJson.path"), ctf);
+    assert_eq!(props.get("ranges").is_some(), ctf);
+    eprintln!("CTF native synthetic peer: ctf={ctf} posts={} wireBytes={wire_bytes} elapsedMs={} effort=high", posts.len(), began.elapsed().as_millis());
     for pair in posts.windows(2) {
         assert_eq!(pair[0]["tools"], pair[1]["tools"], "no tool-prefix rewrite");
         let before = pair[0]["messages"].as_array().unwrap();
@@ -450,6 +555,77 @@ async fn json_pointer_rejection_batch(
     assert_eq!(posts.len(), 2);
     assert!(!posts.iter().any(|post| post.contains(forbidden_nonce)),
         "a denied target's actual bytes appeared on the provider wire");
+}
+
+// The scripted provider has no access to the random target or nonce except
+// through actual Nova receipts. On the old decoder it follows the visible
+// trap with ordinary reads, documenting a real extra-round opportunity.
+#[tokio::test]
+async fn native_ctf_json_pointer_flow_extract_json_saves_real_provider_round_trips() {
+    use crate::lyra::turn::tests::responding_server;
+    let dir = tempfile::tempdir().unwrap();
+    let path = format!("record-{}.txt", uuid::Uuid::new_v4());
+    let nonce = format!("nonce-{}", uuid::Uuid::new_v4());
+    std::fs::write(dir.path().join("index.json"), json!({"path":path}).to_string()).unwrap();
+    std::fs::write(dir.path().join(&path), &nonce).unwrap();
+    fn reply_tool(name:&str,id:&str,args:Value)->Option<Vec<Value>> {
+        Some(vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":7}}})])
+    }
+    let mut stage=0;
+    let (url,bodies)=responding_server(4,move |raw| {
+        stage+=1;
+        if stage==1 {
+            return reply_tool("ctf_flow","flow-json",json!({"steps":[
+                {"op":"call","tool":"read","args":{"path":"index.json"},"save":"r"},
+                {"op":"extract","from":"$r.text","mode":"json","save":"doc"},
+                {"op":"call","tool":"read","args":{"path":"$doc.path"},"save":"target"},
+                {"op":"return","value":"$target.text"}
+            ]}));
+        }
+        let body:Value=serde_json::from_str(raw).ok()?;
+        if let Some(text)=body["messages"].as_array()?.iter().find(|row|row["role"]=="tool"&&row["tool_call_id"]=="flow-json")
+            .and_then(|row|row["content"].as_str()) {
+            if let Ok(receipt)=serde_json::from_str::<Value>(crate::lyra::history::split_acp_tag(text).1) {
+                if receipt["ok"]==true {
+                    if let Some(line)=receipt["result"].as_str().and_then(|s|s.strip_prefix("1|")) {
+                        return text_reply(&format!("receipt:{line}"));
+                    }
+                }
+            }
+        }
+        if stage==2 { return reply_tool("read","fallback-index",json!({"path":"index.json"})); }
+        if stage==3 {
+            let actual:Value=serde_json::from_str(&json_pointer_wire_line(&body,"fallback-index")?).ok()?;
+            return reply_tool("read","fallback-target",json!({"path":actual["path"]}));
+        }
+        json_pointer_wire_line(&body,"fallback-target").and_then(|text|text_reply(&format!("receipt:{text}")))
+    }).await;
+    let mut s = test_session(url, dir.path().to_path_buf());
+    s.session_id=uuid::Uuid::new_v4().to_string();
+    s.ctf_enabled=true; s.read_only=false;
+    s.tools.extend(tools::tool_set(true,false,false));
+    tools::upgrade_tools_for_ctf(&mut s.tools);
+    s.tools.push(crate::lyra::ctf_flow::tool_definition());
+    s.model.model.reasoning=true; s.model.model.supports_reasoning_effort=true;
+    s.model.thinking_level=Some("high".into());
+    let started=std::time::Instant::now();
+    let out=tokio::time::timeout(std::time::Duration::from_secs(12),run_turn(&mut s,Some(user_message("Read the named file inside this temporary workspace via the known JSON format and return the exact contents.",&[])),&mut |_|{})).await.unwrap();
+    assert!(out.error.is_none()&&!out.cancelled,"{out:?}");
+    let history=s.history.items();
+    let flow=history.iter().find(|m|m["role"]=="toolResult"&&m["toolCallId"]=="flow-json").unwrap();
+    let content=text_content(&flow["content"]);
+    let payload:Value=serde_json::from_str(crate::lyra::history::split_acp_tag(&content).1).unwrap();
+    assert!(history.iter().any(|m|m["role"]=="assistant"&&text_content(&m["content"])==format!("receipt:{nonce}")));
+    let wire=bodies.lock().unwrap();
+    let bytes=wire.iter().map(|r|r.len()).sum::<usize>();
+    eprintln!("CTF flow JSON native scripted peer: posts={} bytes={bytes} elapsedMs={} actualReceipt={}",wire.len(),started.elapsed().as_millis(),payload["ok"]);
+    assert_eq!(wire.len(),2,"old numbered JSON trap needs extra requests");
+    assert_eq!(payload["callsUsed"],2);
+    assert_eq!(payload["result"],format!("1|{nonce}"));
+    assert_eq!(payload["sideEffectLedger"],json!([]));
+    assert!(wire.iter().all(|raw|serde_json::from_str::<Value>(raw).unwrap()["reasoning_effort"]=="high"));
+    assert!(!wire[0].contains(&nonce));
+    assert!(wire[1].contains(&nonce));
 }
 
 #[tokio::test]

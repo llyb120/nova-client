@@ -17,7 +17,7 @@ static POLARIS_TOOL: std::sync::LazyLock<Value> = std::sync::LazyLock::new(||
     serde_json::from_str(include_str!("../../../scripts/polaris-tool.json")).expect("bundled Polaris definition"));
 
 const READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）分段读取；返回 `行号|内容` 格式的带行号文本与 hasMore/nextOffset 等分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
-const CTF_READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）单段读取，或传 ranges（如 [[1, 40], [180, 230]]）一次零进程开销读取同一文件的多段不连续行区间（自动排序合并重叠段）；返回 `行号|内容` 格式的带行号文本与分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
+const CTF_READ_DESCRIPTION: &str = "读取已知文件。offset/limit 单段，ranges 一次多段闭区间（1 起始，自动合并）；返回行号|内容，图片直接返回图像。原生只读批次可使用 path 中的已证 JSON 依赖。";
 const BASH_DESCRIPTION: &str = "在 shell 中执行命令并返回 stdout/stderr。命令在会话工作目录下运行；长任务请设置 timeout（秒，默认 120，最大 600）。未结束命令通常在 10 秒后转后台并返回实际 jobId；独立同批查询先返回时可提前让出前台窗口，保持真实进程和回执：发出那一轮就同轮带上不依赖它的短活，拿到 jobId 后先做别的。jobId 是命令不是分身，不要为它调用 wait_agent 或用 bash_poll 空等。没有其它工作时简述进度，不调用工具；运行时会在原任务内等结果、再续做。detach=true 表示长驻服务，不等待也不交付。（后台仍受 timeout 总时长限制，会话取消时一并终止）。编译/测试/安装等长命令不要接 Select-String/grep/findstr 等过滤管道：会吞掉进度和“等待文件锁”等提示，运行中界面只能看到空白；先用 cargo check 等快速检查确认能编译，测试按模块名过滤（如 cargo test --lib 模块名）。SSE/流式端点禁止用 Invoke-WebRequest(...).Content 等缓冲完整响应的方式探测，须有界读取流。列文件优先 `rg --files`、搜内容优先 `rg`（Windows/PowerShell 下同样在 PATH 上），比 `grep -r` / `Get-ChildItem -Recurse` 对仓库根递归快得多。";
 const BASH_POLL_DESCRIPTION: &str = "立即查看后台任务是否已结束，不会等待。可交付任务仍在跑就不要再调：本轮若只有 bash_poll 且任务仍运行，运行时在同一任务内静默等待，不产生模型请求；结果到达后继续本任务，不另开一轮。已结束则返回输出与退出码。detach 的长驻任务只返回当前输出，不会自动交回。记录在 timeout 后再保留 60 秒。";
 const EDIT_DESCRIPTION: &str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.";
@@ -158,11 +158,14 @@ pub fn tool_set(
 }
 
 /// 仅 CTF 为原生 read 开放多段范围，默认调度器保持原有工具定义。
-pub const CTF_BASH_READ_ROUTING_NOTE: &str = " 读取已知路径的当前工作区文件（无需依赖前序 shell 输出）请直接同轮并发调用独立的 `read` 工具（支持 `ranges` 一次读齐多段行区间且享 0ms 流式投机预读），不要在 bash 中用 `Get-Content` / `cat` / `sed -n` / `git show HEAD:path` 顺手切读；`git show` 仅用于读取 `HEAD^1` 等历史提交版本，依赖前序搜索定位的连续命令（如 `rg -A`）可正常留在 bash。";
+pub const CTF_BASH_READ_ROUTING_NOTE: &str = " 已知当前文件用原生 read（同轮并发、ranges 多段），勿用 Get-Content / cat / sed -n / git show HEAD:path；历史版本、依赖搜索的 rg -A 可用。";
 
 pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
     if let Some(read_tool) = tools.iter_mut().find(|t| t.name == "read") {
         read_tool.description = CTF_READ_DESCRIPTION.into();
+        read_tool.parameters["properties"]["path"]["description"] = json!(
+            "文件路径（相对 cwd 或绝对）。已知完整普通 .json（≤8 KiB）顶层 path 是所需文件时：同批第1项 read({\"path\":\"route.json\"})，第2项 read({\"path\":\"$1.readJson.path\",\"_after\":[1]})。只允许纯原生 read 批、完整源与目标、受限证明；不用于顾问工作区或未知结构。"
+        );
         read_tool.parameters["properties"]["ranges"] = json!({
             "type": "array",
             "minItems": 1,

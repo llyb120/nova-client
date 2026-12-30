@@ -10,6 +10,12 @@ use std::path::Path;
 const MAX_FOLDS: usize = 512;
 const MAX_SPANS: usize = 64;
 const INDEX_BYTES: usize = 2 * 1024 * 1024;
+// A small explicitly re-requested slice costs at most 4 KiB. Keep its
+// original line evidence near the current decision if the previous visible
+// native source is distant; ordinary duplicate compaction remains enabled.
+const FOCUS_LINES: u64 = 32;
+const FOCUS_BYTES: usize = 4 * 1024;
+const DISTANT_MESSAGES: usize = 8;
 
 type Evidence = BTreeMap<String, BTreeMap<usize, String>>;
 
@@ -193,12 +199,38 @@ fn render(body: &str, spans: &[[usize; 4]]) -> Option<(String, usize)> {
     (out.len() < body.len()).then_some((out, count))
 }
 
+fn focused_read_request(args: &Value) -> bool {
+    // Do not infer relevance from prose or a filename. Only the model's
+    // explicit narrow native read request is a focus signal.
+    let Some(raw) = args.as_object() else { return false; };
+    if !raw.keys().all(|k| matches!(k.as_str(), "path" | "offset" | "limit" | "ranges")) {
+        return false;
+    }
+    if let Some(ranges) = args.get("ranges").and_then(Value::as_array) {
+        if ranges.is_empty() || args.get("offset").is_some() || args.get("limit").is_some() {
+            return false;
+        }
+        let count = ranges.iter().try_fold(0u64, |total, r| {
+            let pair = r.as_array().filter(|p| p.len() == 2)?;
+            let first = pair[0].as_u64().filter(|&n| n > 0)?;
+            let last = pair[1].as_u64()?;
+            total.checked_add(last.checked_sub(first)?.checked_add(1)?)
+        });
+        count.is_some_and(|n| n <= FOCUS_LINES)
+    } else {
+        args.get("ranges").is_none()
+            && args.get("offset").is_none_or(|v| v.as_u64().is_some_and(|n|n>0))
+            && args["limit"].as_u64().is_some_and(|n| (1..=FOCUS_LINES).contains(&n))
+    }
+}
+
 struct Part {
     msg: usize,
     part: usize,
     key: String,
     path: Option<String>,
     fresh: bool,
+    focused_read: bool,
 }
 
 // A chain over actual visible receipts binds each plan to its source(s).
@@ -235,7 +267,7 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
                     if let (Some(id), Some(path)) =
                         (call["id"].as_str(), call["arguments"]["path"].as_str())
                     {
-                        paths.insert(id, path);
+                        paths.insert(id, (path, focused_read_request(&call["arguments"])));
                     }
                 }
             }
@@ -243,15 +275,15 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
         if msg["role"] != "toolResult" || msg["isError"] != false {
             continue;
         }
-        let path = match msg["toolName"].as_str() {
+        let (path, focused_read) = match msg["toolName"].as_str() {
             Some("read") => {
                 let file = msg["toolCallId"]
                     .as_str()
                     .and_then(|id| paths.get(id).copied());
-                let Some(file) = file else { continue };
-                Some(file)
+                let Some((file, focused)) = file else { continue };
+                (Some(file), focused)
             }
-            Some("polaris") => None,
+            Some("polaris") => (None, false),
             _ => continue,
         };
         for (j, item) in msg["content"].as_array().into_iter().flatten().enumerate() {
@@ -280,6 +312,7 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
                 key: chain.clone(),
                 path: path.map(str::to_owned),
                 fresh: new.contains(&i),
+                focused_read,
             });
         }
     }
@@ -290,6 +323,9 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
 pub(in crate::lyra::turn) struct EvidenceView {
     indexed: Option<String>,
     seen: Evidence,
+    // Keys are the existing receipt identity, not a stale absolute message
+    // index; resolve distance in this request after any compaction.
+    last_unfolded_native: BTreeMap<String, String>,
     used: usize,
 }
 
@@ -330,8 +366,14 @@ impl EvidenceView {
                 {
                     let spans = plan(body, cwd, path.as_deref(), &self.seen);
                     if !spans.is_empty() {
-                        ledger.insert(p.key.clone(), spans);
-                        added = true;
+                        let focus = p.focused_read && body.len() <= FOCUS_BYTES && body.lines().count() <= 64
+                            && path.as_ref().and_then(|file| self.last_unfolded_native.get(file))
+                                .and_then(|key| parts[start..index].iter().rfind(|old| &old.key == key))
+                                .is_some_and(|old| p.msg.saturating_sub(old.msg) >= DISTANT_MESSAGES);
+                        if !focus {
+                            ledger.insert(p.key.clone(), spans);
+                            added = true;
+                        }
                     }
                 }
                 if supported && body.len() <= INDEX_BYTES - self.used {
@@ -339,6 +381,12 @@ impl EvidenceView {
                     if let Some(file) = path {
                         if let Some((n, _)) = body.lines().next().and_then(numbered) {
                             remember(&mut self.seen, &file, n, body);
+                            // Only an actual unprojected source is recent
+                            // visible evidence. A folded old receipt still
+                            // refers back to its older raw source.
+                            if !ledger.contains_key(&p.key) {
+                                self.last_unfolded_native.insert(file, p.key.clone());
+                            }
                         }
                     } else {
                         remember_search(&mut self.seen, cwd, body);

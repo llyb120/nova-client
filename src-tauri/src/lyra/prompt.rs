@@ -730,7 +730,7 @@ fn ui_style_guidance(allow_browser: bool) -> String {
 /// 稳定段进 system；可变段随新轮次或切目录事件保存，后续原位回放。
 #[cfg(test)]
 pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
-    scheduler_prompt_for(options, crate::settings::LyraScheduler::Default)
+    scheduler_prompt_for(options, crate::settings::LyraScheduler::Default, false)
 }
 
 pub(super) const CTF_SUBAGENT_GUIDE: &str = r#"
@@ -747,6 +747,7 @@ pub(super) const CTF_SUBAGENT_GUIDE: &str = r#"
 pub(super) fn scheduler_prompt_for(
     options: &SystemPromptOptions,
     scheduler: crate::settings::LyraScheduler,
+    flow_enabled: bool,
 ) -> (String, String) {
     let ctf = scheduler == crate::settings::LyraScheduler::Ctf;
     let minimal = options.minimal_scope.as_deref();
@@ -759,6 +760,7 @@ pub(super) fn scheduler_prompt_for(
     let coding_tools = minimal.is_none();
     let polaris = coding_tools && options.fast_context;
     let read_only = options.read_only;
+    let flow_enabled = flow_enabled && ctf && !read_only && coding_tools;
     // 显式列出可用工具（按 Lyra 实际注册的工具集，只读模式无 bash/edit/write）。
     let tool_lines: Vec<&str> = [
         (coding_tools && options.auto_change_project).then_some(
@@ -791,8 +793,8 @@ pub(super) fn scheduler_prompt_for(
         } else {
             Some("- edit / write: 单文件编辑或写入")
         },
-        (ctf && !read_only && coding_tools).then_some(
-            "- ctf_flow: 跨工具编译态事务流（单轮闭环执行读取提取 / 循环分支 / 多文件原子编辑 transact_edit + 构建校验 verify，失败自动原子回滚并附带报错切片；中间大输出留瞬态内存不污染历史，仅回传副作用账本与 return 结果）",
+        flow_enabled.then_some(
+            "- ctf_flow: 把参数、提取规则和验收均已确定的多步工作一次执行；未知处先用原生工具取证",
         ),
         // 只读模式外一律列出：这行是 system 的一部分，随档位或关键词变化就会断掉整段前缀。
         // 本模型到底能不能派，写在可变段（subagent_policy_line）。
@@ -864,8 +866,12 @@ pub(super) fn scheduler_prompt_for(
                 (false, false) => "批动作接口",
             };
             if ctf {
+                let flow_hint = if flow_enabled {
+                    "- 提取/分支/验收规则已知才一次 ctf_flow；save 后用 $var.text，return 所需值。授权联动修改用 transact_edit+verify，验证失败默认尝试回滚，按实际 rolledBack 和失败详情处理；未知方案不硬编译。\n"
+                } else { "" };
+                let terminal_and_mcp_hint = "- 明确最后验收可用 _final_if({when,reply})；仅全批成功且非空守卫满足、无待处理工作才直接回复，否则回模型。已开放的 MCP 若已知准确服务和工具名，可在 mcp 的 op=call 参数中传 auto_describe=true 预检；只读仍限本地授权。\n";
                 format!(
-                    "减少模型往返、真正并发：\n- 按独立目标拆分多条依赖线；同一条线只等待当前直接前置，汇合才等待多个前置。参数已知且资源不冲突的调用同轮并发（最多 8 项），只有确需回读未知结果才下一拍；单项任务可只提交一个调用，不猜参数、不扩大授权、不为凑批次造工作。\n- 读当前工作区文件走独立 read 工具（勿用 shell 绕行）：读取当前工作区文件（含与 HEAD 一致的已跟踪文件）全文或单段直接并发调用独立工具 read({{\"path\": \"...\", \"offset\": 1, \"limit\": 200}})，同一文件的多段不连续行区间传 read({{\"path\": \"...\", \"ranges\": [[start, end], ...]}}) 一次读齐（零进程开销且享流式投机预读；注意 read 是独立工具调用而非 bash/PowerShell 命令）；不要在 bash 中用 Get-Content / cat / sed -n / Select-Object -Skip，也不要对已知路径的当前工作区文件用 git show HEAD:path 顺手切读（git show 仅用于读取 HEAD^1 等历史提交版本；需要依赖前序搜索定位的连续命令如 rg -A 可正常留在 bash）。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 跨界面工具同轮串联可配 _after + _when 守卫（handoff / urlContains / windowContains / hasClipboard）并用 `$1.路径` 绑定输出；无守卫的跨端/MCP 调用按最新返回推进；同域连续界面步骤直接用 {ui_batch_hint} 批执行。\n- 多步确定性事务流水线（读取提取 → 循环/条件批处理 → 多文件联动修改 + 编译校验）优先合并进一次 ctf_flow（多文件修改用 op=\"transact_edit\" 配 verify 自动原子回滚与报错切片）；最后一步确定性校验命令可附带 _final_if({{when, reply}})，断言成立时由运行时直接交付回复、免去尾轮空转；MCP 已知服务与工具名时可在 op=\"call\" 传 auto_describe=true 一步校验并调用。\n- 失败只处理失败分支，不重放成功项（bash 非零退出已自动附带报错行源码切片，直接据此 edit，不重复 read）。\n- 长任务不空等：编译/测试/下载等长命令与不依赖其退出结果、且不争用同一资源的操作同轮发出。独立短支线先完成时，宿主可提前把仍在运行的正常命令转后台，jobId 只表示实际进程正在继续，并不表示成功退出。此时先使用已返回结果推进对应支线；共享文件、输出目录、数据库及其余逻辑前置要等真实回执，不重复启动同一命令。各支线都在等待时简述进度而不调用工具；后台命令或分身任一实际结果回来即可继续，不循环 bash_poll。"
+                    "减少模型往返、真正并发：\n- 已核实且未失效的事实直接用；先处理当前缺口。单项/已知参数用原生工具，只有结果需判断时再回模型，不猜依赖、不扩大授权。\n- 当前文件直接 read（含已跟踪文件）；同文件多段用 read({{\"path\":\"...\",\"ranges\": [[start, end], ...]}})，不同文件同轮并发。不用 cat / Get-Content / sed -n / git show HEAD:path 绕读；历史版本 git show、依赖搜索的 rg -A 仍可用。\n- 独立调用同轮发（最多8项），不以串行命令冒充并发。后继仅等直接前置，用 _after:[2]（1起始）；共享文件/输出目录/数据库或写后验证确有依赖时等真实回执。前置失败仅跳过其依赖项，不重放已成功项。\n- 已知普通工作区完整小 JSON（≤8 KiB） 的顶层 path 是所需下个文件时，仅原生只读同批发 read({{\"path\":\"route.json\"}})、read({{\"path\":\"$1.readJson.path\",\"_after\":[1]}})。两项只传这些字段；未取得完整受限证明就按错误结果正常补证。不用于受保护顾问、混写或未知结构。\n{flow_hint}{terminal_and_mcp_hint}- 跨界面依赖用 _after+非空 _when（handoff/urlContains/windowContains/hasClipboard）与 $1.字段；同域批动作 {ui_batch_hint}。无守卫按真实回执推进。\n- 长命令与独立短线同轮发，短线先用已回结果。jobId 只是运行中，不是成功；共享资源/后继待真实回执，不重启。全在等就简述进度、不调用或循环 bash_poll。失败命令已有报错源码切片时直接使用。"
                 )
             } else {
                 format!(
@@ -1001,11 +1007,13 @@ mod tests {
         assert!(!prompt.contains("- parallel:"));
         assert!(prompt.contains("减少模型往返") && prompt.contains("_after:[2]"));
         assert!(!prompt.contains("ctf_flow") && !prompt.contains("_final_if"));
-        let (ctf, _) = scheduler_prompt_for(&options, crate::settings::LyraScheduler::Ctf);
+        let (ctf, _) = scheduler_prompt_for(&options, crate::settings::LyraScheduler::Ctf, true);
         assert!(
             ctf.contains("- ctf_flow:")
                 && ctf.contains("_final_if")
-                && ctf.contains("auto_describe=true")
+                && ctf.contains("验证失败默认尝试回滚")
+                && ctf.contains("rolledBack")
+                && ctf.contains("mcp 的 op=call 参数中传 auto_describe=true")
                 && ctf.contains("\"ranges\": [[start, end], ...]")
                 && ctf.contains("git show HEAD:path")
                 && !ctf.contains("证据收敛纪律")
@@ -1014,8 +1022,21 @@ mod tests {
         let (ctf_ro, _) = scheduler_prompt_for(
             &SystemPromptOptions { read_only: true, ..options.clone() },
             crate::settings::LyraScheduler::Ctf,
+            false,
         );
-        assert!(!ctf_ro.contains("- ctf_flow:"));
+        assert!(!ctf_ro.contains("ctf_flow") && !ctf_ro.contains("transact_edit"));
+        assert!(ctf_ro.contains("_final_if") && ctf_ro.contains("mcp 的 op=call 参数中传 auto_describe=true"));
+        let (ctf_bounded, _) = scheduler_prompt_for(&options, crate::settings::LyraScheduler::Ctf, false);
+        assert!(!ctf_bounded.contains("ctf_flow") && !ctf_bounded.contains("transact_edit"));
+        assert!(ctf_bounded.contains("_final_if") && ctf_bounded.contains("auto_describe=true"));
+        let (ctf_minimal, _) = scheduler_prompt_for(
+            &SystemPromptOptions { minimal_scope: Some("chrome".into()), ..options.clone() },
+            crate::settings::LyraScheduler::Ctf,
+            true,
+        );
+        assert!(!ctf_minimal.contains("ctf_flow") && !ctf_minimal.contains("transact_edit"));
+        assert!(ctf.contains("$1.readJson.path") && ctf_ro.contains("$1.readJson.path"));
+        assert!(!prompt.contains("readJson.path"));
         assert!(!prompt.contains("你是 Lyra") && !prompt.contains("exec_command"));
         for stable in [&prompt, &ctf] {
             assert_eq!(stable.matches(SIMPLE_CODE_RULES).count(), 1);

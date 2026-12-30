@@ -17,7 +17,7 @@ use crate::lyra::turn::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -33,7 +33,7 @@ const MAX_LOOP_ITEMS: usize = 128;
 const MAX_RETRY_ATTEMPTS: usize = 16;
 const MAX_PARALLEL_FANOUT: usize = 8;
 
-const FLOW_DESCRIPTION: &str = "跨工具编译态事务流：在单轮微内核内闭环执行 call / parallel / read_slices / for_each / if / retry_until / extract / set / transact_edit / assert / return。适合把多步确定性流水线（命令或检索输出提取 → 循环/条件批处理 → 多文件联动修改 + 构建测试校验）合并进单轮完成；多文件联动修改并跑构建/单测优先用 op=\"transact_edit\"（失败自动按原始字节原子回滚并附带报错源码切片）。中间大输出仅留瞬态变量表（$var.path 或 ${var.path}）不膨胀历史前缀，仅回传副作用账本与 return 结果。";
+const FLOW_DESCRIPTION: &str = r#"规则已知的多步工具流；save 保存中间值，用 $var.field 传参，return 只取所需结果，副作用账本自动记录。参数未知需判断时先用原生工具。示例（已知 version=数字）：{"steps":[{"op":"call","tool":"read","args":{"path":"index.txt"},"save":"r"},{"op":"extract","from":"$r.text","mode":"regex_first","pattern":"version=([0-9]+)","group":1,"save":"v"},{"op":"return","value":"$v"}]}。"#;
 
 pub fn tool_definition() -> Tool {
     Tool {
@@ -46,7 +46,7 @@ pub fn tool_definition() -> Tool {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 64,
-                    "description": "顺序执行的事务流步骤。支持 op: call(tool,args,save?,allow_error?) | parallel(calls:[{tool,args,save?}],save?) | read_slices(items:[path|{path,ranges?:[[start,end],...],offset?,limit?}],max_bytes?,save?,allow_error?) | for_each(in,item,index?,steps) | if(cond,then,else?) | retry_until(steps,until,max_attempts?,delay_ms?) | extract(from,mode:regex_all|regex_first|lines_containing|split_lines|json,pattern?,group?,unique?,save) | set(save,value) | transact_edit(files:[{path,edits}],verify?:{command,timeout?},rollback_on_fail?,save?,allow_error?) | assert(cond,message?) | return(value)。条件 cond 支持 {var,eq|ne|contains|not_contains|matches|gt|gte|lt|lte|exists|empty} 及 {all|any|not}。",
+                    "description": "顺序 steps。call(tool,args,save?,allow_error?)；parallel(calls:[{tool,args,save?}],save?)；read_slices(items:[path|{path,ranges?,offset?,limit?}],max_bytes?,save?,allow_error?)；for_each(in,item,index?,steps)；if(cond,then,else?)；retry_until(steps,until,max_attempts?,delay_ms?)；extract(from,mode,pattern?,group?,unique?,save)；set(save,value)；transact_edit(files:[{path,edits}],verify?:{command,timeout?},rollback_on_fail?,save?,allow_error?)；assert(cond,message?)；return(value)。cond={var,eq|ne|contains|not_contains|matches|gt|gte|lt|lte|exists|empty} 或 {all|any|not}。",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -65,7 +65,17 @@ pub fn tool_definition() -> Tool {
                                     "assert",
                                     "return"
                                 ]
-                            }
+                            },
+                            "tool": {"type":"string", "description":"call 的已授权原生工具名"},
+                            "args": {"type":"object", "additionalProperties":true, "description":"工具原参数；可用 $var.field"},
+                            "save": {"type":"string", "description":"变量名；读结果 r 的文本为 $r.text"},
+                            "from": {"description":"extract 来源，如 $r.text；mode=json 可直接解析已保存的完整原生 read 文本"},
+                            "mode": {"type":"string", "enum":["regex_all","regex_first","lines_containing","split_lines","json"]},
+                            "pattern": {"description":"extract 的正则或匹配字符串"},
+                            "allow_error": {"type":"boolean"},
+                            "calls": {"type":"array", "maxItems":MAX_PARALLEL_FANOUT,
+                                "items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object","additionalProperties":true},"save":{"type":"string"}},"required":["tool"],"additionalProperties":true}},
+                            "value": {"description":"set / return 的值或 $var.field"}
                         },
                         "required": ["op"],
                         "additionalProperties": true
@@ -107,6 +117,9 @@ enum Control {
 
 struct FlowState {
     vars: HashMap<String, Value>,
+    // Scratch-private provenance; do not add a second copy of source text
+    // to the return value, tool receipt, canonical history or model prefix.
+    complete_native_reads: HashSet<String>,
     ledger: Vec<Value>,
     calls_used: usize,
     max_calls: usize,
@@ -117,11 +130,23 @@ impl FlowState {
     fn new(max_calls: usize) -> Self {
         Self {
             vars: HashMap::new(),
+            complete_native_reads: HashSet::new(),
             ledger: Vec::new(),
             calls_used: 0,
             max_calls,
             last_value: Value::Null,
         }
+    }
+
+    fn save_var(&mut self, key: String, value: Value, complete_native_read: bool) {
+        if complete_native_read {
+            self.complete_native_reads.insert(key.clone());
+        } else {
+            // set, extract, loop bindings and any different tool overwrite
+            // provenance even when their value happens to equal the old text.
+            self.complete_native_reads.remove(&key);
+        }
+        self.vars.insert(key, value);
     }
 
     fn record_ledger(&mut self, entry: Value) {
@@ -477,7 +502,46 @@ fn outcome_to_scratch_value(tool: &str, outcome: &ToolOutcome) -> (Value, Value)
     (payload, as_msg)
 }
 
-fn run_extract(step: &Value, vars: &HashMap<String, Value>) -> Result<Value, String> {
+// Native read renders source as `1|...`, including every trailing empty
+// line. Only a full actual success with the original numbered form can
+// produce the scratch-private marker. This is data decoding, NOT a typed
+// path capability; all subsequent CTF tools retain their existing checks.
+fn complete_native_read(tool: &str, args: &Value, outcome: &ToolOutcome, ok: bool) -> bool {
+    tool == "read" && ok && !outcome.is_error && outcome.details.is_none()
+        && args.as_object().is_some_and(|fields| fields.keys().all(|k|
+            matches!(k.as_str(), "path" | "_hostApprovedConfirmed")))
+        && args["path"].as_str().is_some_and(|path| !path.is_empty())
+        && outcome.content.len() == 1 && outcome.content[0]["type"] == "text"
+        && outcome.content[0]["text"].is_string()
+}
+
+fn unnumber_complete_read(text: &str) -> Option<String> {
+    // The native renderer uses UTF-8 lossy decode for generic text. A
+    // replacement character, omitted ranges, truncation/footer, or non-
+    // sequential numbering is not unambiguous complete JSON evidence.
+    if text.contains('\u{fffd}') || text.len() > crate::lyra::prompt::TOOL_OUTPUT_CONTEXT_MAX_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        let (number, body) = line.split_once('|')?;
+        if number != (i + 1).to_string() { return None; }
+        if i > 0 { out.push('\n'); }
+        out.push_str(body);
+    }
+    Some(out)
+}
+
+fn saved_native_read_text<'a>(from: &'a Value, state: &FlowState) -> Option<&'a str> {
+    let token = from.as_str()?;
+    let expr = token.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+        .or_else(|| token.strip_prefix('$'))?;
+    let name = expr.strip_suffix(".text")?;
+    state.complete_native_reads.contains(name).then_some(name)
+}
+
+fn run_extract(step: &Value, state: &FlowState) -> Result<Value, String> {
+    let vars = &state.vars;
     let from_raw = step.get("from").ok_or("extract 缺少 from")?;
     let source_val = interpolate_vars(from_raw, vars)?;
     let source_text = match &source_val {
@@ -502,8 +566,18 @@ fn run_extract(step: &Value, vars: &HashMap<String, Value>) -> Result<Value, Str
         out
     };
     match mode {
-        "json" => serde_json::from_str::<Value>(&source_text)
-            .map_err(|e| format!("extract(mode=json) 解析失败：{e}")),
+        "json" => match serde_json::from_str::<Value>(&source_text) {
+            Ok(value) => Ok(value), // Existing ordinary JSON behavior unchanged.
+            Err(original) => {
+                if saved_native_read_text(from_raw, state).is_some() {
+                    if let Some(text) = unnumber_complete_read(&source_text) {
+                        return crate::lyra::read::parse_complete_ctf_json(&text)
+                            .map_err(|e| format!("extract(mode=json) 完整 read JSON 解析失败：{e}"));
+                    }
+                }
+                Err(format!("extract(mode=json) 解析失败：{original}"))
+            }
+        },
         "split_lines" => {
             let lines: Vec<Value> = source_text
                 .lines()
@@ -587,7 +661,7 @@ async fn invoke_single_subtool(
     mut effective_args: Value,
     state: &mut FlowState,
     on_event: FlowSink<'_>,
-) -> Result<(Value, ToolOutcome, bool), Control> {
+) -> Result<(Value, ToolOutcome, bool, bool), Control> {
     if s.cancelled.load(Ordering::SeqCst) {
         return Err(Control::Cancelled);
     }
@@ -713,7 +787,8 @@ async fn invoke_single_subtool(
     if takeover {
         return Err(Control::DesktopTakeover);
     }
-    Ok((scratch, outcome, ok))
+    let complete_read = complete_native_read(tool_name, &effective_args, &outcome, ok);
+    Ok((scratch, outcome, ok, complete_read))
 }
 
 const DEFAULT_READ_SLICES_MAX_BYTES: usize = 32 * 1024;
@@ -1293,7 +1368,7 @@ async fn run_transact_edit(
                 .and_then(Value::as_u64)
                 .unwrap_or(120);
             let bash_args = json!({ "command": command, "timeout": timeout });
-            let (mut verify_scratch, _, mut verify_ok) = invoke_single_subtool(
+            let (mut verify_scratch, _, mut verify_ok, _) = invoke_single_subtool(
                 s,
                 flow_call_id,
                 &format!("{step_path}.verify"),
@@ -1483,7 +1558,7 @@ fn execute_block<'a>(
                     match interpolate_vars(val_raw, &state.vars) {
                         Ok(v) => {
                             state.last_value = v.clone();
-                            state.vars.insert(key.to_string(), v);
+                            state.save_var(key.to_string(), v, false);
                         }
                         Err(reason) => {
                             return Control::Trap {
@@ -1502,10 +1577,10 @@ fn execute_block<'a>(
                             detail: Value::Null,
                         };
                     };
-                    match run_extract(step, &state.vars) {
+                    match run_extract(step, state) {
                         Ok(v) => {
                             state.last_value = v.clone();
-                            state.vars.insert(key.to_string(), v);
+                            state.save_var(key.to_string(), v, false);
                         }
                         Err(reason) => {
                             return Control::Trap {
@@ -1550,9 +1625,9 @@ fn execute_block<'a>(
                     )
                     .await
                     {
-                        Ok((scratch, _, ok)) => {
+                        Ok((scratch, _, ok, complete_read)) => {
                             if let Some(key) = save_key {
-                                state.vars.insert(key.to_string(), scratch.clone());
+                                state.save_var(key.to_string(), scratch.clone(), complete_read);
                             }
                             state.last_value = scratch.clone();
                             if !ok && !allow_error {
@@ -1682,9 +1757,9 @@ fn execute_block<'a>(
                             )
                             .await
                             {
-                                Ok((scratch, _, ok)) => {
+                                Ok((scratch, _, ok, complete_read)) => {
                                     if let Some(k) = item_save {
-                                        state.vars.insert(k, scratch.clone());
+                                        state.save_var(k, scratch.clone(), complete_read);
                                     }
                                     batch_outputs[j] = scratch.clone();
                                     if !ok && !allow_error {
@@ -1753,7 +1828,8 @@ fn execute_block<'a>(
                                 s.context.record_project_file_hit(&s.cwd, &eff_a);
                             }
                             if let Some(k) = item_save {
-                                state.vars.insert(k, scratch.clone());
+                                let complete_read = complete_native_read(&tname, &eff_a, &out, ok);
+                                state.save_var(k, scratch.clone(), complete_read);
                             }
                             if !ok && !allow_error && first_fail.is_none() {
                                 first_fail = Some((cpath, tname, scratch.clone()));
@@ -1773,7 +1849,7 @@ fn execute_block<'a>(
                     }
                     let arr_val = Value::Array(batch_outputs);
                     if let Some(key) = save_key {
-                        state.vars.insert(key.to_string(), arr_val.clone());
+                        state.save_var(key.to_string(), arr_val.clone(), false);
                     }
                     state.last_value = arr_val;
                 }
@@ -1781,7 +1857,7 @@ fn execute_block<'a>(
                     match run_read_slices(s, flow_call_id, &step_path, step, state, on_event) {
                         Ok(rs_val) => {
                             if let Some(key) = save_key {
-                                state.vars.insert(key.to_string(), rs_val.clone());
+                                state.save_var(key.to_string(), rs_val.clone(), false);
                             }
                             state.last_value = rs_val;
                         }
@@ -1793,7 +1869,7 @@ fn execute_block<'a>(
                     {
                         Ok(tx_val) => {
                             if let Some(key) = save_key {
-                                state.vars.insert(key.to_string(), tx_val.clone());
+                                state.save_var(key.to_string(), tx_val.clone(), false);
                             }
                             state.last_value = tx_val;
                         }
@@ -1904,9 +1980,9 @@ fn execute_block<'a>(
                         };
                     }
                     for (iter_idx, val) in items.into_iter().enumerate() {
-                        state.vars.insert(item_var.to_string(), val);
+                        state.save_var(item_var.to_string(), val, false);
                         if let Some(iv) = idx_var {
-                            state.vars.insert(iv.to_string(), json!(iter_idx));
+                            state.save_var(iv.to_string(), json!(iter_idx), false);
                         }
                         let sub = execute_block(
                             s,
@@ -1954,7 +2030,7 @@ fn execute_block<'a>(
                         .unwrap_or(false);
                     let mut satisfied = false;
                     for attempt in 1..=max_attempts {
-                        state.vars.insert("_attempt".into(), json!(attempt));
+                        state.save_var("_attempt".into(), json!(attempt), false);
                         let sub = execute_block(
                             s,
                             flow_call_id,
@@ -2219,6 +2295,81 @@ mod tests {
             .extend(crate::lyra::tools::tool_set(false, false, false));
         s.tools.push(tool_definition());
         s
+    }
+
+    #[tokio::test]
+    async fn native_ctf_json_pointer_documented_flow_example_is_executable_and_schema_is_shallow() {
+        let tool = tool_definition();
+        let schema = &tool.parameters["properties"]["steps"]["items"];
+        assert_eq!(schema["required"], json!(["op"]));
+        assert_eq!(schema["additionalProperties"], true);
+        assert_eq!(schema["properties"]["tool"]["type"], "string");
+        assert_eq!(schema["properties"]["args"]["type"], "object");
+        assert!(schema.get("oneOf").is_none());
+        let (_, example) = FLOW_DESCRIPTION.split_once("示例（已知 version=数字）：").unwrap();
+        let args: Value = serde_json::from_str(example.strip_suffix('。').unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.txt"), "version=4217\n").unwrap();
+        let mut session = writable_flow_session(dir.path());
+        let result = execute(&mut session, "doc-example", &args, &mut |_| {}).await;
+        assert!(!result.outcome.is_error, "{:?}", result.outcome.content);
+        let content = result.outcome.content[0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(payload["result"], "4217", "{payload:?}");
+    }
+
+    #[tokio::test]
+    async fn native_ctf_json_pointer_flow_decodes_only_complete_saved_native_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = "{\n  \"path\": \"result.txt\"\n}\n";
+        std::fs::write(dir.path().join("index.json"), raw).unwrap();
+        std::fs::write(dir.path().join("result.txt"), "ACTUAL_CTF_FLOW_RESULT").unwrap();
+        std::fs::write(dir.path().join("other.txt"), "independent").unwrap();
+        image::RgbImage::new(1,1).save(dir.path().join("pixel.png")).unwrap();
+        std::fs::write(dir.path().join("duplicate.json"), "{\"path\":\"a\",\"path\":\"b\"}").unwrap();
+        std::fs::write(dir.path().join("lossy.json"), b"{\"value\":\"\xff\"}").unwrap();
+        std::fs::write(dir.path().join("truncated.json"), format!("[\n{}0]", "0,\n".repeat(2100))).unwrap();
+        let mut s = writable_flow_session(dir.path());
+        let parse = |args: Value| json!({"steps":[
+            {"op":"call","tool":"read","args":args,"save":"r","allow_error":true},
+            {"op":"extract","from":"$r.text","mode":"json","save":"doc"},
+            {"op":"return","value":"$doc"}
+        ]});
+        let payload = |out: FlowRunResult| -> Value {
+            serde_json::from_str(out.outcome.content[0]["text"].as_str().unwrap()).unwrap()
+        };
+        let full = payload(execute(&mut s,"complete",&parse(json!({"path":"index.json"})),&mut |_|{}).await);
+        assert_eq!(full["result"]["path"],"result.txt");
+        assert_eq!(full["callsUsed"],1);
+        let dependent=json!({"steps":[
+            {"op":"parallel","calls":[{"tool":"read","args":{"path":"index.json"},"save":"r"},{"tool":"read","args":{"path":"other.txt"},"save":"unrelated"}]},
+            {"op":"extract","from":"${r.text}","mode":"json","save":"doc"},
+            {"op":"call","tool":"read","args":{"path":"$doc.path"},"save":"target"},
+            {"op":"return","value":"$target.text"}
+        ]});
+        let got=payload(execute(&mut s,"parallel",&dependent,&mut |_|{}).await);
+        assert_eq!(got["result"],"1|ACTUAL_CTF_FLOW_RESULT");
+        assert_eq!(got["callsUsed"],3);
+        assert_eq!(got["sideEffectLedger"],json!([]));
+        for args in [json!({"path":"index.json","limit":10}),json!({"path":"index.json","ranges":[[1,4]]}),
+            json!({"path":"duplicate.json"}),json!({"path":"lossy.json"}),json!({"path":"truncated.json"}),json!({"path":"missing.json"}),json!({"path":"pixel.png"})] {
+            let flow=parse(args.clone());
+            let invalid=payload(execute(&mut s,"invalid",&flow,&mut |_|{}).await);
+            assert_eq!(invalid["status"],"trapped","{args}: {invalid}");
+            assert_eq!(invalid["callsUsed"],1);
+        }
+        let overwritten=json!({"steps":[
+            {"op":"call","tool":"read","args":{"path":"index.json"},"save":"r"},
+            {"op":"set","save":"r","value":{"text":"1|{\"path\":\"invented.txt\"}"}},
+            {"op":"extract","from":"$r.text","mode":"json","save":"doc"}
+        ]});
+        let got=payload(execute(&mut s,"overwrite",&overwritten,&mut |_|{}).await);
+        assert_eq!(got["status"],"trapped","{got}");
+        let original=json!({"steps":[{"op":"call","tool":"read","args":{"path":"index.json"},"save":"r"},{"op":"return","value":"$r"}]});
+        let result=payload(execute(&mut s,"unchanged-return",&original,&mut |_|{}).await);
+        assert_eq!(result["result"]["text"],"1|{\n2|  \"path\": \"result.txt\"\n3|}\n4|");
+        assert!(result["result"].get("fileText").is_none());
+        assert!(result["result"].get("readJson").is_none());
     }
 
     #[tokio::test]

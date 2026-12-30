@@ -2927,7 +2927,7 @@ fn maybe_attach_ctf_shell_read_nudge(
     );
 
     if let Some(last) = results.last_mut() {
-        let note = "[CTF 调度纠偏] 检测到在 bash 中用 shell 命令（如 Get-Content / sed -n / git show HEAD:path）直读已知路径的当前工作区文件，这会放弃流式投机预读并增加进程启动耗时。后续读取已知路径的当前工作区文件请直接同轮并发发起独立的 `read` 工具调用（JSON 参数 `{\"path\": \"...\", \"offset\": 1, \"limit\": 200}`，同一文件多段不连续区间传 `{\"path\": \"...\", \"ranges\": [[start, end], ...]}`；注意 `read` 是独立工具而非 bash/PowerShell 命令，`git show` 仅用于读取 `HEAD^1` 等历史提交版本，依赖前序搜索定位的连续命令如 `rg -A` 可正常留在 bash）。";
+        let note = "[CTF 调度纠偏] 已成功的内容不因换工具重读；缺证据按真实结果补齐。下次读取已知当前文件用 read（独立工具而非 bash/PowerShell 命令），同文件多段传 {\"ranges\": [[start, end], ...]}；历史 git show 或依赖搜索 rg -A 可用。";
         match last.get_mut("builtinSkillHints") {
             Some(Value::Object(map)) => {
                 map.insert("ctf_nudge".into(), Value::String(note.into()));
