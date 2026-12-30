@@ -70,6 +70,7 @@ pub(super) struct Plan {
     nodes: Vec<Node>,
     ledger: Mutex<JobLedger>,
     terminal_proof: Option<TerminalContract>,
+    peer: Vec<Arc<super::multiline::PeerYield>>,
 }
 
 fn handle_source(value: &Value) -> Option<usize> {
@@ -172,8 +173,15 @@ impl Plan {
         Self { nodes, ledger: Mutex::new(JobLedger {
             sources: vec![None; calls.len()],
             terminals: HashMap::new(),
-        }), terminal_proof: None }
+        }), terminal_proof: None, peer: (0..calls.len()).map(|_| Arc::new(super::multiline::PeerYield::default())).collect() }
     }
+
+    // Resource order is not a fabricated success edge. Retain real child
+    // terminal ownership for known repeated-command order unless steered.
+    pub(super) fn hold_for_resource_order(&mut self,index:usize){self.nodes[index].hold=true;}
+
+    pub(super) fn enable_peer_yield(&self,index:usize){if !self.node(index).hold{self.peer[index].enable();}}
+    pub(super) fn observe_peer(&self,index:usize){if !self.node(index).hold{self.peer[index].observe();}}
 
     pub(super) fn hold_terminal_contract(&mut self) {
         debug_assert_eq!(self.nodes.len(), 1);
@@ -301,18 +309,29 @@ impl Plan {
 
     pub(super) async fn scope<F: Future>(&self, i: usize, steer: &Steer, terminal: Option<CompletedJob>, run: F) -> F::Output {
         let node = self.node(i);
-        if node.hold || node.follows || terminal.is_some() {
-            // Only the activated terminal at this exact call index receives
-            // the private proof slot; not any predecessor or sibling.
-            let proof = self.active_terminal(i).map(|slot| slot.proof.clone());
-            CURRENT.scope((node, steer.clone(), terminal, proof), run).await
-        } else {
-            run.await
-        }
+        let run=async {
+            if node.hold || node.follows || terminal.is_some() {
+                // Only the activated terminal at this exact call index receives
+                // the private proof slot; not any predecessor or sibling.
+                let proof = self.active_terminal(i).map(|slot| slot.proof.clone());
+                CURRENT.scope((node, steer.clone(), terminal, proof), run).await
+            } else { run.await }
+        };
+        if !node.hold && self.peer[i].enabled() {
+            PEER.scope(self.peer[i].clone(),run).await
+        } else { run.await }
     }
 }
 
-tokio::task_local! { static CURRENT: (Node, Steer, Option<CompletedJob>, Option<TerminalProof>); }
+tokio::task_local! {
+    static CURRENT: (Node, Steer, Option<CompletedJob>, Option<TerminalProof>);
+    static PEER: Arc<super::multiline::PeerYield>;
+}
+
+pub(in crate::lyra) async fn wait_for_peer_yield(started: tokio::time::Instant) {
+    if let Ok(peer)=PEER.try_with(Clone::clone){peer.wait(started).await;}
+    else {std::future::pending::<()>().await;}
+}
 
 pub(in crate::lyra) fn await_exit() -> bool {
     CURRENT.try_with(|(n, _, _, _)| n.hold).unwrap_or(false)

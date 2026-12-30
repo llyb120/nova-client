@@ -10,6 +10,7 @@ pub(super) mod advisor_gate;
 mod advisor_evidence;
 pub(crate) mod advisor_context;
 pub(super) mod bash_dependency;
+mod multiline;
 #[cfg(test)]
 mod native_turn_tests;
 
@@ -3021,8 +3022,8 @@ fn record_tool_metric(
     crate::session_diagnostics::record_metric("tool_call",metric);
 }
 
-fn is_call_barrier(call: &(String, String, Value), policy: &ConfirmPolicy) -> bool {
-    tool_barrier(&call.1)
+fn is_call_barrier(call: &(String, String, Value), policy: &ConfirmPolicy, readonly_mcp_batch: bool) -> bool {
+    (tool_barrier(&call.1) && !(readonly_mcp_batch && call.1 == "mcp"))
         || (!matches!(policy, ConfirmPolicy::Off)
             && crate::lyra::tools::detect_high_risk_action(&call.1, &call.2).is_some())
 }
@@ -3633,6 +3634,7 @@ async fn run_tools_with_speculative(
         .map(|(i, (_, _, args))| tool_dependencies(args, i))
         .collect();
     let mut bash_plan = bash_dependency::Plan::new(calls, &deps, &s.tools);
+    let readonly_mcp_batch = allow_terminal_hold && multiline::readonly_mcp_batch(s, calls);
     // Truncated/failed model output may still contain legacy executable
     // calls, but cannot opt into the new terminal-contract waiting path.
     let closed_terminal = if allow_terminal_hold
@@ -3654,7 +3656,7 @@ async fn run_tools_with_speculative(
     let mut paused_confirmation: Option<crate::lyra::tools::HighRiskAction> = None;
     let mut start = 0;
     while start < calls.len() {
-        if is_call_barrier(&calls[start], &s.confirm_policy) {
+        if is_call_barrier(&calls[start], &s.confirm_policy, readonly_mcp_batch) {
             arm_closed_read_terminal(s, closed_terminal, start, calls, &results, &bash_plan);
             let (id, name, raw_args) = &calls[start];
             on_event(TurnEvent::ToolStart {
@@ -3705,8 +3707,17 @@ async fn run_tools_with_speculative(
             continue;
         }
         let end = (start..calls.len())
-            .find(|&i| is_call_barrier(&calls[i], &s.confirm_policy))
+            .find(|&i| is_call_barrier(&calls[i], &s.confirm_policy, readonly_mcp_batch))
             .unwrap_or(calls.len());
+        // Repeated identical commands already share an ordered resource.
+        // A background acknowledgement isn't a released resource.
+        for i in start..end {
+            if calls[i].1 == "bash" && calls[i].2["detach"] != true &&
+                calls[i].2["command"].as_str().is_some_and(|command|
+                    (i+1..end).any(|j| calls[j].1 == "bash" &&
+                        calls[j].2["command"].as_str() == Some(command)))
+            { bash_plan.hold_for_resource_order(i); }
+        }
         let shared: &Session = s;
         let protected_workspace=!matches!(advisor_gate::selected_root(shared),Ok(None));
         let batch_owner = shared
@@ -3746,6 +3757,10 @@ async fn run_tools_with_speculative(
                 arm_closed_read_terminal(shared, closed_terminal, i, calls, &results, &bash_plan);
                 let immediate_err = if shared.cancelled.load(Ordering::SeqCst) {
                     Some(CANCELLED_TEXT.to_string())
+                } else if (start..i).any(|j| calls[j].1=="bash" &&
+                    results[j].as_ref().is_some_and(|receipt|receipt["details"]["jobId"].is_u64()) &&
+                    tools_conflict_for_workspace(&shared.cwd,&calls[j],&calls[i],browser_headless,protected_workspace)) {
+                    Some("共享命令仍在后台执行，本项未执行；收到真实命令回执后再决定。".into())
                 } else if let Some(why) = bash_plan.stale(i, &shared.steer) {
                     Some(why.into())
                 } else {
@@ -3887,6 +3902,18 @@ async fn run_tools_with_speculative(
                     }
                 }
                 launched[i] = true;
+                // Preserve truncated streams, scoped advisors, detach,
+                // completion edges and known resource conflicts.
+                if allow_terminal_hold && name == "bash" && effective_args["detach"] != true
+                    && !protected_workspace && !advisor_gate::active(shared) && !shared.advisor_guarded_child
+                    && shared.tools.iter().any(|tool| tool.name == "bash")
+                    && multiline::literal_bash_command(raw_args).is_some()
+                    // A later barrier does not prove a resource has been released,
+                    // and an unresolved shell binding is not a known identity.
+                    && !(0..calls.len()).any(|j| j != i &&
+                        ((calls[j].1 == "bash" && multiline::literal_bash_command(&calls[j].2).is_none())
+                        || tools_conflict_for_workspace(&shared.cwd,&calls[j],&calls[i],browser_headless,protected_workspace)))
+                { bash_plan.enable_peer_yield(i); }
                 if concurrency_slot(name) {
                     slots += 1;
                 }
@@ -4006,6 +4033,15 @@ async fn run_tools_with_speculative(
             if !outcome.is_error && calls[i].1=="read" && crate::lyra::read::ctf_json_source_candidate(&calls[i].2)
                 && read_proof.as_ref().is_some_and(|proof|proof.confirms(&s.cwd,calls[i].2["path"].as_str().unwrap_or(""),&outcome.content))
             { read_json_proofs[i]=read_proof; }
+            // Actual ready observation; notify only calls already running
+            // independently. No change to declared dependencies or receipt.
+            if multiline::actionable(&calls[i].1,&calls[i].2,&outcome,shared) {
+                for j in start..end {
+                    if j != i && launched[j] && results[j].is_none() &&
+                        !tools_conflict_for_workspace(&shared.cwd,&calls[i],&calls[j],browser_headless,protected_workspace)
+                    { bash_plan.observe_peer(j); }
+                }
+            }
             let receipt = finish(&calls[i].0, &calls[i].1, outcome, on_event);
             bash_plan.remember(i, &s.session_id, &receipt, origin);
             results[i] = Some(receipt);
