@@ -14,6 +14,7 @@ import zipfile
 
 import generate_deltas as delta
 import macos_release_guard as guard
+import release_notes as notes
 
 
 VERSION = "0.1.999"
@@ -118,12 +119,14 @@ class FakeGithub:
             # acknowledgement. A valid replay must read it back, not upload again.
             raise guard.GateError("simulated interrupted upload acknowledgement")
 
-    def publish(self, rid, channel, version):
+    def publish(self, rid, channel, version, notes_body=None):
         release = self.releases[rid]
         assert release["draft"]
         assert not any(r["id"] != rid and not r["draft"] and r["tag_name"] == release["tag_name"]
                        for r in self.releases.values()), "immutable published release already exists"
         release["draft"] = False
+        if notes_body is not None:
+            release["body"] = notes_body
         # Official GitHub behavior: an existing tag takes precedence;
         # target_commitish does not retarget an existing tag on publish.
         self.tags.setdefault(release["tag_name"], release["target_commitish"])
@@ -275,6 +278,22 @@ class MacReleaseSafety(unittest.TestCase):
         self.assertFalse(guard.preflight(api, VERSION, self.sha, "develop"))
         guard.publish(api, self.out, VERSION, self.sha, "develop")
         self.assertEqual(previous, api.writes)
+
+    def test_canonical_notes_publish_exact_verified_manifest_and_retry(self):
+        self.complete()
+        path = self.out / "deltas" / guard.MANIFEST
+        e = notes.fallback_entry(VERSION, self.sha, ("0.1.998", "a" * 40))
+        e["rangeComplete"] = True
+        e["summaries"] = [{"pr": 42, "lines": ["改善更新界面"]}]
+        history = notes.history_with("develop", e)
+        self.assertTrue(notes.attach_notes(path, "develop", VERSION, history))
+        api = FakeGithub()
+        guard.publish(api, self.out, VERSION, self.sha, "develop")
+        self.assertEqual(api.data[1][guard.MANIFEST], path.read_bytes())
+        self.assertEqual(api.releases[1]["body"], notes.render_body(history))
+        old = copy.deepcopy(api.writes)
+        guard.publish(api, self.out, VERSION, self.sha, "develop")
+        self.assertEqual(api.writes, old)
 
     def test_interrupted_upload_resumes_single_same_sha_draft(self):
         self.complete()
