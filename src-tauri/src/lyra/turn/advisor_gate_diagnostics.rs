@@ -1,6 +1,9 @@
 //! Reproduce the advisor omission with the real Lyra loop, real configured tools,
 //! local SSE and actual temporary source. No application account or paid model.
-//! Tests intentionally assert the desired host invariant, which the old engine lacks.
+//! Tests cover lightweight real role participation and existing capability boundaries.
+//! The former mandatory whole-workspace version witnesses, prewrite durable fences,
+//! forced-role retention after explicit disabling and opaque shell prohibitions are
+//! intentionally retired behavior, not weakened versions of the new assertions.
 use super::*;
 use super::tests::{capturing_server, test_session, text_reply};
 use crate::orchestrator::{
@@ -282,7 +285,7 @@ async fn advisor_gate_diagnostic_explicitly_disabled_config_keeps_ordinary_edit(
 }
 
 #[tokio::test]
-async fn advisor_gate_diagnostic_no_tool_claim_does_not_establish_success() {
+async fn advisor_gate_diagnostic_no_actual_write_does_not_force_consultation() {
     let dir=tempfile::tempdir().unwrap();
     let file=dir.path().join("sample.rs");
     std::fs::write(&file,OLD).unwrap();
@@ -298,43 +301,11 @@ async fn advisor_gate_diagnostic_no_tool_claim_does_not_establish_success() {
         "delegate_receipts":delegate_count(&s),"normal_completion":completed(&out),
         "real_file_unchanged":std::fs::read_to_string(&file).unwrap()==OLD,
         "real_http_posts":bodies.lock().unwrap().len()}));
-    assert!(!completed(&out),"explicit coding action incorrectly marked success without any real receipt");
+    assert!(completed(&out),"no actual changes must not force consultation");
+    assert_eq!(delegate_count(&s),0);
 }
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_batch_shell_cannot_bypass_planning_or_final_commit() {
-    let dir=tempfile::tempdir().unwrap();
-    let file=dir.path().join("sample.rs");
-    std::fs::write(&file,OLD).unwrap();
-    let shell=crate::lyra::prompt::detect_shell();
-    let cmd=match &shell.kind {
-        crate::lyra::prompt::ShellKind::Bash=>"printf 'pub fn value() -> u32 { 9 }\\n' > sample.rs; printf 'NOVA_ADVISOR_MARKER\\n'".to_string(),
-        crate::lyra::prompt::ShellKind::PowerShell=>"Set-Content -LiteralPath 'sample.rs' -Encoding ascii -Value 'pub fn value() -> u32 { 9 }'; Write-Output 'NOVA_ADVISOR_MARKER'".to_string()
-    };
-    let (url,bodies)=capturing_server(vec![
-        calls(&[("r","read",json!({"path":"sample.rs"})),
-            ("b","bash",json!({"command":cmd,"timeout":10,"_after":[1],
-                "_final_if":{"when":{"exitCode":0,"stdoutContains":"NOVA_ADVISOR_MARKER"},
-                "reply":"已修改并完成规划验证。"}}))]),
-        text_reply("已修改并完成规划验证。")
-    ]).await;
-    let mut s=test_session(url,dir.path().into());
-    let _scope=configured(&mut s,true,true);
-    let out=tokio::time::timeout(Duration::from_secs(20),
-        run_turn(&mut s,Some(user_message("修改 sample.rs 中的 value，返回 9 并验证。",&[])),&mut |_|{})).await.unwrap();
-    assert_declared(&bodies,true);
-    let prepared=receipt(&s,"r").is_some_and(|r|r["isError"]==false);
-    let bytes=std::fs::read_to_string(&file).unwrap();
-    let commits=s.history.items().iter().filter(|m|m["usage"]["finalCommit"]==true).count();
-    eprintln!("NOVA_ADVISOR_DIAGNOSTIC {}",json!({"case":"shell_ctf_terminal",
-        "readonly_preparation":prepared,"real_file_mutated":bytes!=OLD,
-        "host_final_commit":commits,"delegate_receipts":delegate_count(&s),
-        "normal_completion":completed(&out),"real_http_posts":bodies.lock().unwrap().len()}));
-    assert!(prepared,"readonly prerequisite must still execute");
-    assert_eq!(bytes,OLD,"shell mutation bypassed actual planner receipt");
-    assert_eq!(commits,0,"CTF terminal committed without actual verifier");
-    assert!(!completed(&out),"coding task ended successfully without planner/verifier");
-}
+
 
 use tokio::io::{AsyncReadExt,AsyncWriteExt};
 
@@ -374,12 +345,11 @@ fn phase_receipt(request:&Value,generation:u64,status:&str,out:String)->Value{
 }
 fn plan_receipt(request:&Value,generation:u64)->Value{
     assert_eq!(request["role"],"planner");
-    phase_receipt(request,generation,"completed",json!({"plan":"只修改目标函数，不改变签名","acceptance":["返回值实际等于9","保留原签名"]}).to_string())
+    phase_receipt(request,generation,"completed","只修改目标函数，不改变签名。验收：返回值实际等于9，保留原签名。".to_owned())
 }
 fn verify_receipt(request:&Value,generation:u64)->Value{
-    assert_eq!(request["role"],"verifier");assert!(request["prompt"].as_str().unwrap().contains("只修改目标函数"));
-    assert_ne!(request["version"],"before-implementation");
-    phase_receipt(request,generation,"completed",json!({"verdict":"pass","evidence":["实际目标源码已读回且值为9"],"issues":[]}).to_string())
+    assert_eq!(request["role"],"verifier");assert_eq!(request["version"],"participation");
+    phase_receipt(request,generation,"completed","实际目标源码已读回且值为9。".to_owned())
 }
 fn edit_call(id:&str,path:&str,old:&str,new:&str)->Option<Vec<Value>>{
     calls(&[(id,"edit",json!({"path":path,"edits":[{"oldText":old,"newText":new}]}))])
@@ -389,8 +359,15 @@ async fn task(s:&mut Session,message:&str)->TurnOutcome{
     tokio::time::timeout(Duration::from_secs(40),run_turn(s,Some(user_message(message,&[])),&mut |_|{})).await.unwrap()
 }
 
+fn unsafe_shell(path:&str)->String{
+    match crate::lyra::prompt::detect_shell().kind{
+        crate::lyra::prompt::ShellKind::Bash=>format!("printf 'UNAPPROVED' > {path}"),
+        crate::lyra::prompt::ShellKind::PowerShell=>format!("Set-Content -LiteralPath '{path}' -Value 'UNAPPROVED'")
+    }
+}
+
 #[tokio::test]
-async fn advisor_gate_diagnostic_real_native_plan_before_edit_and_versioned_verify_after(){
+async fn advisor_gate_diagnostic_real_native_plan_before_edit_and_plain_verify_after(){
     let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
     let actual=file.clone();
     let (peer,phases)=advisor_peer(2,move|q|{
@@ -475,44 +452,8 @@ async fn advisor_gate_diagnostic_actual_scope_reset_invalidates_old_plan_and_ver
     assert_eq!(stage_calls(&s).last().unwrap()["isError"],true);
 }
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_verifier_cannot_pass_a_changed_actual_file_version(){
-    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let actual=file.clone();
-    let (peer,phases)=advisor_peer(2,move|q|{
-        if q["role"]=="planner"{plan_receipt(q,1)}
-        else{assert_eq!(std::fs::read_to_string(&actual).unwrap(),NEW);
-            std::fs::write(&actual,"// intervening actual write\n").unwrap();verify_receipt(q,1)}
-    }).await;
-    let (url,_)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW),edit_call("w","sample.rs",OLD,NEW),text_reply("已经完成。")]).await;
-    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
-    let out=task(&mut s,"修改 sample.rs 中的代码，让其返回 9。").await;
-    assert!(!completed(&out));assert_eq!(phases.lock().unwrap().len(),2);
-    assert_eq!(std::fs::read_to_string(file).unwrap(),"// intervening actual write\n");
-    assert_eq!(stage_calls(&s).last().unwrap()["isError"],true);
-}
 
-fn unsafe_shell(path:&str)->String{
-    match crate::lyra::prompt::detect_shell().kind{
-        crate::lyra::prompt::ShellKind::Bash=>format!("printf 'UNAPPROVED' > {path}"),
-        crate::lyra::prompt::ShellKind::PowerShell=>format!("Set-Content -LiteralPath '{path}' -Value 'UNAPPROVED'")
-    }
-}
-#[tokio::test]
-async fn advisor_gate_diagnostic_natural_ui_coding_shell_and_spawn_cannot_skip_plan(){
-    for kind in ["bash","spawn_agent"]{
-        let dir=tempfile::tempdir().unwrap();let file=dir.path().join("login.tsx");std::fs::write(&file,"const color='gray';\n").unwrap();
-        let a=if kind=="bash"{json!({"command":unsafe_shell("login.tsx"),"timeout":5})}
-            else{json!({"task_name":"make_feature","message":"Modify login.tsx"})};
-        let (url,_)=capturing_server(vec![calls(&[("w",kind,a)])]).await;
-        let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);
-        s.agents=Some(crate::lyra::session::root_handle(&s.session_id));s.tools.extend(crate::lyra::session::agent_tools());
-        let out=task(&mut s,if kind=="bash"{"把登录按钮改成蓝色"}else{"请把这个功能做好"}).await;
-        assert!(!completed(&out));assert_eq!(std::fs::read_to_string(file).unwrap(),"const color='gray';\n");
-        assert!(receipt(&s,"w").is_some_and(|r|r["isError"]==true));
-        assert!(!s.agents.as_ref().unwrap().has_pending());assert_eq!(stage_calls(&s).len(),1);
-    }
-}
+
 
 #[tokio::test]
 async fn advisor_gate_diagnostic_explicit_readonly_cannot_be_upgraded_by_model(){
@@ -563,20 +504,7 @@ async fn advisor_gate_diagnostic_exact_ctf_transaction_paths_are_verified(){
     assert_eq!(phases.lock().unwrap().len(),2);
 }
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_detached_command_never_outlives_coding_verification(){
-    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let (peer,phases)=advisor_peer(2,move|q|if q["role"]=="planner"{plan_receipt(q,1)}else{verify_receipt(q,1)}).await;
-    let (url,_)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW),edit_call("w","sample.rs",OLD,NEW),
-        calls(&[("late","bash",json!({"command":unsafe_shell("sample.rs"),"detach":true,"timeout":10}))]),
-        text_reply("修改完成。"),text_reply("已验证。")]).await;
-    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
-    let out=task(&mut s,"修改 sample.rs 的代码，让它返回 9。").await;
-    assert!(completed(&out),"{:?}",out.error);
-    assert!(receipt(&s,"late").is_some_and(|r|r["isError"]==true));
-    assert!(!crate::lyra::tools::unsettled_detached_bash(&s.session_id));
-    assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);assert_eq!(phases.lock().unwrap().len(),2);
-}
+
 
 #[tokio::test]
 async fn advisor_gate_diagnostic_real_mcp_list_describe_and_allowlisted_read_without_extra_advisors(){
@@ -662,31 +590,7 @@ async fn advisor_gate_diagnostic_explicit_waiver_keeps_zero_extra_for_current_ta
     assert_eq!(delegate_count(&s),0);assert_eq!(main.lock().unwrap().len(),2);
 }
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_user_approved_native_shell_uses_actual_selected_workspace_version(){
-    // Local fixture repository only; no service, account, remote or production source.
-    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let git=|args:&[&str]|{
-        assert!(std::process::Command::new("git").current_dir(dir.path()).args(args).output().unwrap().status.success());
-    };
-    git(&["init","-q"]);git(&["add","sample.rs"]);
-    git(&["-c","user.name=Advisor Fixture","-c","user.email=advisor@localhost","-c","commit.gpgsign=false","commit","-qm","fixture"]);
-    let actual=file.clone();
-    let (peer,phases)=advisor_peer(2,move|q|if q["role"]=="planner"{
-        assert_eq!(std::fs::read_to_string(&actual).unwrap(),OLD);plan_receipt(q,1)
-    }else{assert!(q["version"].as_str().unwrap().starts_with("workspace-content-only:"));assert_eq!(std::fs::read_to_string(&actual).unwrap().trim(),"UNAPPROVED");verify_receipt(q,1)}).await;
-    let shell=unsafe_shell("sample.rs");
-    let (url,_)=capturing_server(vec![
-        calls(&[("pre","bash",json!({"command":shell,"timeout":5}))]),
-        calls(&[("actual","bash",json!({"command":shell,"timeout":5}))]),
-        text_reply("修改完成。"),text_reply("已验证。")
-    ]).await;
-    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
-    let out=task(&mut s,"修改 sample.rs 的代码，写入明确的新内容 UNAPPROVED。").await;
-    assert!(completed(&out),"{:?}",out.error);assert_eq!(std::fs::read_to_string(file).unwrap().trim(),"UNAPPROVED");
-    assert!(receipt(&s,"pre").is_some_and(|r|r["isError"]==true));assert!(receipt(&s,"actual").is_some_and(|r|r["isError"]==false));
-    assert_eq!(phases.lock().unwrap().len(),2);
-}
+
 
 #[tokio::test]
 async fn advisor_gate_diagnostic_preexisting_real_detached_process_blocks_verification(){
@@ -810,12 +714,14 @@ async fn advisor_gate_diagnostic_native_and_ctf_real_outer_alias_do_not_read_or_
             {"op":"transact_edit","files":[{"path":"$path","edits":[{"oldText":OLD,"newText":NEW}]}]}]})}
             else{json!({"path":"external/new.rs","content":"do not create"})};
         let name=if flow{"ctf_flow"}else{"write"};
-        let (url,_)=capturing_server(vec![calls(&[("pre",name,a.clone())]),calls(&[("try",name,a)]),text_reply("修改已完成。")]).await;
+        let (url,_)=capturing_server(vec![calls(&[("pre",name,a.clone())]),calls(&[("try",name,a)]),text_reply("实际修改被授权目录边界拒绝；未完成修改。")]).await;
         let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,flow);
         if flow{s.tools.push(crate::lyra::ctf_flow::tool_definition());}
         advisor_gate::install_test_peer(&s,peer);
         let out=task(&mut s,"修改 sample.rs 的代码，实现新功能。").await;
-        assert!(!completed(&out));
+        assert!(completed(&out),"{:?}",out.error);
+        assert!(receipt(&s,"pre").is_some_and(|r|r["isError"]==true));
+        assert_eq!(delegate_count(&s),0);
         assert!(receipt(&s,"try").is_some_and(|r|r["isError"]==true));
         assert!(!outside.path().join("new.rs").exists());assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);
     }
@@ -826,7 +732,7 @@ async fn advisor_gate_diagnostic_actual_known_edit_keeps_fast_path_despite_unrel
     let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
     let huge=std::fs::File::create(dir.path().join("unrelated.bin")).unwrap();huge.set_len(33*1024*1024).unwrap();
     let actual=file.clone();let (peer,phases)=advisor_peer(2,move|q|if q["role"]=="planner"{plan_receipt(q,1)}else{
-        assert!(q["version"].as_str().unwrap().starts_with("effective-file-content:"));
+        assert_eq!(q["version"].as_str().unwrap(),"participation");
         assert_eq!(std::fs::read_to_string(&actual).unwrap(),NEW);verify_receipt(q,1)
     }).await;
     let (url,main)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW),edit_call("actual","sample.rs",OLD,NEW),text_reply("已修改。"),text_reply("已验证。")]).await;
@@ -836,25 +742,7 @@ async fn advisor_gate_diagnostic_actual_known_edit_keeps_fast_path_despite_unrel
     assert_eq!(phases.lock().unwrap().len(),2);assert_eq!(main.lock().unwrap().len(),4);
 }
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_opaque_actual_bytes_changed_during_verifier_never_certify(){
-    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    std::fs::write(dir.path().join(".gitignore"),"ignored.bin\n").unwrap();
-    let ignored=dir.path().join("ignored.bin");std::fs::write(&ignored,"a").unwrap();
-    let actual=file.clone();let hidden=ignored.clone();
-    let (peer,phases)=advisor_peer(2,move|q|if q["role"]=="planner"{plan_receipt(q,1)}else{
-        assert!(q["version"].as_str().unwrap().starts_with("workspace-content-only:"));
-        assert_eq!(std::fs::read_to_string(&actual).unwrap().trim(),"UNAPPROVED");
-        std::fs::write(&hidden,"b").unwrap();verify_receipt(q,1)
-    }).await;
-    let command=unsafe_shell("sample.rs");
-    let (url,_)=capturing_server(vec![calls(&[("pre","bash",json!({"command":command,"timeout":5}))]),
-        calls(&[("actual","bash",json!({"command":command,"timeout":5}))]),text_reply("修改完成。")]).await;
-    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
-    let out=task(&mut s,"修改 sample.rs 的代码。").await;
-    assert!(!completed(&out));assert_eq!(phases.lock().unwrap().len(),2);
-    assert_eq!(std::fs::read_to_string(ignored).unwrap(),"b");assert_eq!(stage_calls(&s).last().unwrap()["isError"],true);
-}
+
 
 #[tokio::test]
 async fn advisor_gate_diagnostic_readonly_natural_analysis_request_is_not_upgraded(){
@@ -894,21 +782,7 @@ fn advisor_gate_diagnostic_interrupted_host_receipt_never_becomes_orphan_provide
     assert!(actual_view.contains(&ordinary));assert!(actual_view.contains(&ordinary_result));
 }
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_opaque_overflow_is_explicit_unverified_not_extra_model_or_fake_success(){
-    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let huge=std::fs::File::create(dir.path().join("unrelated.bin")).unwrap();huge.set_len(33*1024*1024).unwrap();
-    let (peer,phases)=advisor_peer(1,|q|plan_receipt(q,1)).await;
-    let command=unsafe_shell("sample.rs");
-    let (url,main)=capturing_server(vec![calls(&[("pre","bash",json!({"command":command,"timeout":5}))]),
-        calls(&[("actual","bash",json!({"command":command,"timeout":5}))]),text_reply("修改完成。")]).await;
-    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
-    let out=task(&mut s,"修改 sample.rs 的代码。").await;
-    assert!(!completed(&out));assert!(out.error.as_deref().is_some_and(|e|e.contains("版本见证字节上限")));
-    assert_eq!(std::fs::read_to_string(file).unwrap().trim(),"UNAPPROVED");
-    assert_eq!(phases.lock().unwrap().len(),1,"insufficient local proof must not spend a verifier request");
-    assert_eq!(main.lock().unwrap().len(),3);assert_eq!(stage_calls(&s).last().unwrap()["isError"],true);
-}
+
 
 #[cfg(unix)]
 fn advisor_test_root_alias(target:&Path,alias:&Path){
@@ -1297,99 +1171,9 @@ fn advisor_gate_diagnostic_actual_persisted_root_preflight_is_required_before_br
     assert_eq!(std::fs::read_to_string(outside.join("sample.rs")).unwrap(),"DECOY");
 }
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_actual_pending_edits_survive_disabled_absent_or_partial_roles_then_reverify(){
-    use crate::orchestrator::types::{AdvisorRole,SessionDelegateConfig};
-    for scenario in 0..3{
-        let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-        let actual=file.clone();let mut planner=0u64;
-        let (peer,phases)=advisor_peer(3,move|q|{
-            if q["role"]=="planner"{
-                planner+=1;assert_eq!(std::fs::read_to_string(&actual).unwrap(),if planner==1{OLD}else{NEW});
-                plan_receipt(q,planner)
-            }else{assert_eq!(std::fs::read_to_string(&actual).unwrap(),NEW);assert!(q["prompt"].as_str().unwrap().contains("sample.rs"));verify_receipt(q,1)}
-        }).await;
-        let target=Arc::new(Mutex::new(None::<SessionDelegateConfig>));let conf=target.clone();
-        let mut step=0usize;
-        let initial_flow=json!({"steps":[{"op":"transact_edit","files":[{"path":"sample.rs","edits":[{"oldText":OLD,"newText":NEW}]}]}]});
-        let paused_flow=json!({"steps":[{"op":"transact_edit","files":[{"path":"sample.rs","edits":[{"oldText":NEW,"newText":"UNVERIFIED SECOND WRITE"}]}]}]});
-        let (url,main)=super::tests::responding_server(7,move|_|{
-            step+=1;
-            match step{
-                1|2=>if scenario==2{calls(&[(if step==1{"pre"}else{"actual"},"ctf_flow",initial_flow.clone())])}
-                    else{edit_call(if step==1{"pre"}else{"actual"},"sample.rs",OLD,NEW)},
-                3=>{
-                    let mut c=conf.lock().unwrap().clone().unwrap();c.revision+=1;
-                    match scenario{
-                        0=>{c.enabled=false;sync_lyra_session_config(&c);}
-                        1=>remove_lyra_session_config(&c.thread_id),
-                        _=>{c.targets.retain(|t|t.advisor_role!=Some(AdvisorRole::Verifier));c.stages.retain(|s|s.target_alias!="verifier");sync_lyra_session_config(&c);}
-                    }
-                    text_reply("修改已经做好，验收完成。")
-                }
-                4=>calls(&[("paused-write","edit",json!({"path":"sample.rs","edits":[{"oldText":NEW,"newText":"UNVERIFIED SECOND WRITE"}]})),
-                    ("paused-flow","ctf_flow",paused_flow.clone())]),
-                _=>text_reply("沿用实际原修改，不重放写入。")
-            }
-        }).await;
-        let mut s=test_session(url,dir.path().into());let cfg=configured(&mut s,true,true);
-        s.tools.push(crate::lyra::ctf_flow::tool_definition());advisor_gate::install_test_peer(&s,peer.clone());
-        let original=crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap().0;
-        *target.lock().unwrap()=Some(original.clone());
-        let first=task(&mut s,"修改 sample.rs 的代码，让 value 返回 9。").await;
-        assert!(!completed(&first),"{scenario}: {:?}","configuration withdrawal cannot certify a pending change");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(),NEW);assert_eq!(receipt(&s,"actual").unwrap()["isError"],false);
-        assert_eq!(phases.lock().unwrap().len(),1);assert_eq!(main.lock().unwrap().len(),3);
-        let pending=s.context.advisor_checkpoint().unwrap();
-        assert_eq!(pending["episode"]["paths"],json!(["sample.rs"]));assert_eq!(pending["episode"]["owed_plan"],true);
-        assert_eq!(pending["episode"]["owed_verify"],true);assert_eq!(pending["episode"]["closed"],false);
-        assert!(pending["episode"]["plan"].is_null());assert!(pending["episode"]["verified"].is_null());
-        assert!(pending["episode"]["mutation"].as_u64().unwrap()>0);
 
-        // Restore only the volatile gate as in a process/session reopen;
-        // the exact human task and durable ledger remain in context.
-        s.advisor_gate=Default::default();
-        let paused=task(&mut s,"继续").await;assert!(!completed(&paused),"{scenario}: must remain incomplete");
-        assert_eq!(receipt(&s,"paused-write").unwrap()["isError"],true);assert_eq!(receipt(&s,"paused-flow").unwrap()["isError"],true);
-        assert_eq!(phases.lock().unwrap().len(),1);assert_eq!(main.lock().unwrap().len(),4);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(),NEW);
-        let restored=s.context.advisor_checkpoint().unwrap();
-        for key in ["paths","mutation","opaque","owed_plan","owed_verify"]{assert_eq!(restored["episode"][key],pending["episode"][key],"{scenario}: {key}");}
-        assert!(restored["episode"]["verified"].is_null());
 
-        // A genuinely re-enabled current configuration must obtain a fresh
-        // complete plan and verify the original actual bytes, not replay
-        // mutation or accept a textual assertion.
-        let mut enabled=original;enabled.revision+=2;sync_lyra_session_config(&enabled);
-        s.advisor_gate=Default::default();advisor_gate::install_test_peer(&s,peer);
-        let finished=task(&mut s,"继续").await;assert!(completed(&finished),"{scenario}: {:?}",finished.error);
-        let verified=s.context.advisor_checkpoint().unwrap();
-        assert_eq!(verified["episode"]["paths"],pending["episode"]["paths"]);assert_eq!(verified["episode"]["mutation"],pending["episode"]["mutation"]);
-        assert_eq!(verified["episode"]["closed"],true);assert!(!verified["episode"]["verified"].is_null());
-        assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
-        let p=phases.lock().unwrap();assert_eq!(p.len(),3);assert_eq!(p[0]["role"],"planner");assert_eq!(p[1]["role"],"planner");assert_eq!(p[2]["role"],"verifier");
-        assert_ne!(p[0]["scope_stamp"],p[1]["scope_stamp"]);assert_eq!(main.lock().unwrap().len(),7);
-    }
-}
 
-#[tokio::test]
-async fn advisor_gate_diagnostic_config_loss_before_first_write_cannot_turn_coding_into_ordinary_execution(){
-    use crate::orchestrator::types::SessionDelegateConfig;
-    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let target=Arc::new(Mutex::new(None::<SessionDelegateConfig>));let conf=target.clone();
-    let (url,main)=super::tests::responding_server(1,move|_|{
-        let mut c=conf.lock().unwrap().clone().unwrap();c.enabled=false;c.revision+=1;sync_lyra_session_config(&c);
-        edit_call("pre","sample.rs",OLD,NEW)
-    }).await;
-    let mut s=test_session(url,dir.path().into());let cfg=configured(&mut s,true,false);
-    *target.lock().unwrap()=Some(crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap().0);
-    let out=task(&mut s,"修改 sample.rs 的代码，让 value 返回 9。").await;
-    assert!(!completed(&out));assert_eq!(delegate_count(&s),0);assert_eq!(main.lock().unwrap().len(),1);
-    assert_eq!(receipt(&s,"pre").unwrap()["isError"],true);assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);
-    let held=s.context.advisor_checkpoint().unwrap();assert_eq!(held["episode"]["mutation"],0);
-    assert_eq!(held["episode"]["owed_plan"],true);assert_eq!(held["episode"]["owed_verify"],true);
-    assert!(held["episode"]["verified"].is_null());
-}
 
 #[tokio::test]
 async fn advisor_gate_diagnostic_ctf_protected_parallel_aliases_use_scoped_leaf_and_read_slices_true_relative(){
@@ -1422,146 +1206,260 @@ async fn advisor_gate_diagnostic_ctf_protected_parallel_aliases_use_scoped_leaf_
     #[cfg(windows)] std::fs::remove_dir(&alias).unwrap();
 }
 
+
+
+
+
+
+
+
+
+
+
+// Replacement regressions for the deliberately retired #160 platform:
+// no global byte witness, no automatic role just for opaque shell/claimed success,
+// no compulsory durable prewrite fence, and actual natural-language role participation.
 #[tokio::test]
-async fn advisor_gate_diagnostic_real_write_before_batch_settlement_recovers_from_durable_fence_without_empty_witness(){
-    let workspace=tempfile::tempdir().unwrap();let sessions=tempfile::tempdir().unwrap();
-    let file=workspace.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let actual=file.clone();let mut plans=0;
-    let (peer,phases)=advisor_peer(3,move|q|if q["role"]=="planner"{
-        plans+=1;assert_eq!(std::fs::read_to_string(&actual).unwrap(),if plans==1{OLD}else{NEW});
-        if plans==2{assert!(q["prompt"].as_str().unwrap().contains("未能完整持久结算"));}
-        plan_receipt(q,plans)
-    }else{
-        assert_eq!(std::fs::read_to_string(&actual).unwrap(),NEW);
-        assert!(q["version"].as_str().unwrap().starts_with("workspace-content-only:"),
-            "unsettled execution must not use an empty incremental file witness");
-        assert!(q["prompt"].as_str().unwrap().contains("未能完整持久结算"));verify_receipt(q,1)
+async fn advisor_gate_diagnostic_voluntary_roles_are_not_automatically_repeated(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let actual=file.clone();let(peer,phases)=advisor_peer(2,move|q|if q["role"]=="planner"{
+        assert_eq!(std::fs::read_to_string(&actual).unwrap(),OLD);plan_receipt(q,1)
+    }else{assert_eq!(std::fs::read_to_string(&actual).unwrap(),NEW);verify_receipt(q,1)}).await;
+    let(url,main)=capturing_server(vec![
+        calls(&[("plan","nova_delegate",json!({"worker":"planner","prompt":"定位并修复函数"}))]),
+        edit_call("actual","sample.rs",OLD,NEW),
+        calls(&[("verify","nova_delegate",json!({"worker":"verifier","prompt":"请检验这一处修改"}))]),
+        text_reply("修改并核查完成。")
+    ]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);
+    advisor_gate::install_test_peer(&s,peer);
+    let out=task(&mut s,"修复 sample.rs 的代码，使 value 返回9。").await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
+    assert_eq!(phases.lock().unwrap().len(),2);assert_eq!(stage_calls(&s).len(),0);
+    assert_eq!(main.lock().unwrap().len(),4);
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_only_verifier_after_confirmed_edit_not_plain_shell(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let huge=std::fs::File::create(dir.path().join("huge.bin")).unwrap();huge.set_len(96*1024*1024).unwrap();
+    let(peer,phases)=advisor_peer(1,|q|{assert_eq!(q["role"],"verifier");verify_receipt(q,1)}).await;
+    let(url,main)=capturing_server(vec![
+        calls(&[("no-effect","bash",json!({"command":"echo synthetic"}))]),
+        edit_call("actual","sample.rs",OLD,NEW),text_reply("修改完成。"),text_reply("已听取核查意见。")
+    ]).await;
+    let mut s=test_session(url,dir.path().into());let cfg=configured(&mut s,true,false);
+    let(mut conf,_)=crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap();
+    conf.targets.retain(|t|t.advisor_role==Some(crate::orchestrator::types::AdvisorRole::Verifier));conf.revision+=1;sync_lyra_session_config(&conf);
+    advisor_gate::install_test_peer(&s,peer);let out=task(&mut s,"修复 sample.rs 代码的返回值。").await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(phases.lock().unwrap().len(),1);
+    assert_eq!(stage_calls(&s).len(),1);assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);assert_eq!(main.lock().unwrap().len(),4);
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_noop_and_denied_write_do_not_trigger_verifier(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(url,_)=capturing_server(vec![edit_call("noop","sample.rs",OLD,OLD),text_reply("内容无需更新。")]).await;
+    let mut s=test_session(url,dir.path().into());let cfg=configured(&mut s,true,false);
+    let(mut conf,_)=crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap();
+    conf.targets.retain(|t|t.advisor_role==Some(crate::orchestrator::types::AdvisorRole::Verifier));conf.revision+=1;sync_lyra_session_config(&conf);
+    let out=task(&mut s,"检查 sample.rs 的代码。").await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);assert_eq!(delegate_count(&s),0);
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_missing_material_not_success_even_with_nonempty_natural_reply(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(peer,phases)=advisor_peer(1,|q|phase_receipt(q,1,"completed","原任务正文缺失，无法制定有效方案。".into())).await;
+    let(url,_)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW)]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
+    let out=task(&mut s,"修复 sample.rs 的代码。").await;
+    assert!(!completed(&out));assert_eq!(phases.lock().unwrap().len(),1);assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_actual_steer_and_reference_keep_original_and_selected_images(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(peer,phases)=advisor_peer(2,|q|{
+        let p=q["prompt"].as_str().unwrap();
+        assert!(p.contains("原始要求：修改 sample.rs 的代码，让 value 返回9"));
+        assert!(p.contains("不要改变配置文件"));assert!(!p.contains("后台合成通知CANARY"));
+        assert_eq!(q["media"].as_array().unwrap().len(),2);
+        if q["role"]=="planner"{plan_receipt(q,1)}else{verify_receipt(q,1)}
     }).await;
-    let (url,main)=capturing_server(vec![text_reply("继续验收现有实际内容。"),text_reply("原修改已经在文件中。"),text_reply("已核实原修改。")]).await;
-    let mut s=test_session(url,workspace.path().into());let cfg=configured(&mut s,true,false);
-    s.context=crate::lyra::context::ContextWindow::load(sessions.path(),&s.session_id,200_000,0);
-    advisor_gate::install_test_peer(&s,peer.clone());
-    let input=user_message("修改 sample.rs 的代码，让 value 返回 9。",&[]);
-    advisor_gate::begin(&mut s,Some(&input));s.history.record(input);
-    advisor_gate::auto(&mut s,crate::orchestrator::types::AdvisorRole::Planner,&mut |_|{}).await.unwrap();
-    let calls=vec![("real-write".to_owned(),"edit".to_owned(),json!({"path":"sample.rs","edits":[{"oldText":OLD,"newText":NEW}]}))];
-    advisor_gate::prepare(&mut s,&calls).unwrap();
-    let before=crate::lyra::context::ContextWindow::saved_advisor_checkpoint(sessions.path(),&cfg.0).unwrap();
-    assert_eq!(before["unsettled_effects"],true);
-    assert_eq!(before["episode"]["mutation"],0);assert_eq!(before["episode"]["paths"],json!([]));
-    let rs=run_tools(&mut s,&calls,&mut |_|{}).await;
-    assert_eq!(rs[0]["isError"],false);assert_eq!(std::fs::read_to_string(&file).unwrap(),NEW);
-    // Deliberately stop after actual bytes changed, before end_batch or
-    // ordinary history settlement. Recover only the persisted ledger, not
-    // the live gate's now-known path. This is the real vulnerable window.
-    let on_disk=crate::lyra::context::ContextWindow::saved_advisor_checkpoint(sessions.path(),&cfg.0).unwrap();
-    assert_eq!(on_disk,before);assert_eq!(on_disk["unsettled_effects"],true);
-    s.advisor_gate=Default::default();
-    s.context=crate::lyra::context::ContextWindow::load(sessions.path(),&s.session_id,200_000,0);
-    advisor_gate::install_test_peer(&s,peer);
-    let out=task(&mut s,"继续").await;assert!(completed(&out),"{:?}",out.error);
-    assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);assert_eq!(main.lock().unwrap().len(),3);
-    let after=crate::lyra::context::ContextWindow::saved_advisor_checkpoint(sessions.path(),&cfg.0).unwrap();
-    assert_eq!(after["unsettled_effects"],false);assert_eq!(after["episode"]["interrupted_effects"],true);
-    assert_eq!(after["episode"]["opaque"],true);assert!(after["episode"]["mutation"].as_u64().unwrap()>0);
-    assert_eq!(after["episode"]["paths"],json!([]));assert_eq!(after["episode"]["closed"],true);
-    assert!(after["episode"]["verified"]["version"].as_str().unwrap().starts_with("workspace-content-only:"));
-    let p=phases.lock().unwrap();assert_eq!(p.len(),3);assert_eq!(p[0]["role"],"planner");assert_eq!(p[1]["role"],"planner");assert_eq!(p[2]["role"],"verifier");
+    let(url,_)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW),edit_call("actual","sample.rs",OLD,NEW),
+        text_reply("修改完成。"),text_reply("核查完成。")]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
+    let mut original=user_message("原始要求：修改 sample.rs 的代码，让 value 返回9。",&[json!({"type":"image","mimeType":"image/png","data":"YWJj"})]);
+    super::advisor_context::stamp(&mut original,"原始要求：修改 sample.rs 的代码，让 value 返回9。","user",false);
+    let mut steer=user_message("[轮中引导]\n不要改变配置文件",&[]);
+    super::advisor_context::stamp(&mut steer,"不要改变配置文件","steer",false);
+    let mut more=user_message("补充图片",&[json!({"type":"image","mimeType":"image/png","data":"ZGVm"})]);
+    super::advisor_context::stamp(&mut more,"补充图片","steer",false);
+    let mut callback=user_message("后台合成通知CANARY",&[]);
+    super::advisor_context::stamp(&mut callback,"后台合成通知CANARY","host",false);
+    s.steer.lock().unwrap().extend([steer,more,callback]);
+    let out=tokio::time::timeout(Duration::from_secs(40),run_turn(&mut s,Some(original),&mut |_|{})).await.unwrap();
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
+    assert_eq!(phases.lock().unwrap().len(),2);
 }
 
 #[tokio::test]
-async fn advisor_gate_diagnostic_settled_prewrite_revocation_does_not_falsely_record_mutation_or_crash(){
-    let workspace=tempfile::tempdir().unwrap();let sessions=tempfile::tempdir().unwrap();
-    let file=workspace.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let (peer,phases)=advisor_peer(1,|q|plan_receipt(q,1)).await;
-    let mut s=test_session("http://127.0.0.1:1".into(),workspace.path().into());let cfg=configured(&mut s,true,false);
-    s.context=crate::lyra::context::ContextWindow::load(sessions.path(),&s.session_id,200_000,0);
-    advisor_gate::install_test_peer(&s,peer);
-    let input=user_message("修改 sample.rs 的代码。",&[]);
-    advisor_gate::begin(&mut s,Some(&input));s.history.record(input);
-    advisor_gate::auto(&mut s,crate::orchestrator::types::AdvisorRole::Planner,&mut |_|{}).await.unwrap();
-    let calls=vec![("revoked-write".to_owned(),"edit".to_owned(),json!({"path":"sample.rs","edits":[{"oldText":OLD,"newText":NEW}]}))];
-    advisor_gate::prepare(&mut s,&calls).unwrap();
-    let pending=crate::lyra::context::ContextWindow::saved_advisor_checkpoint(sessions.path(),&cfg.0).unwrap();
-    assert_eq!(pending["unsettled_effects"],true);assert_eq!(pending["episode"]["mutation"],0);
-    let (mut conf,_)=crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap();
-    conf.enabled=false;conf.revision+=1;sync_lyra_session_config(&conf);
-    let rs=run_tools(&mut s,&calls,&mut |_|{}).await;assert_eq!(rs[0]["isError"],true);
-    advisor_gate::end_batch(&mut s);
-    let settled=crate::lyra::context::ContextWindow::saved_advisor_checkpoint(sessions.path(),&cfg.0).unwrap();
-    assert_eq!(settled["unsettled_effects"],false);assert_eq!(settled["episode"]["mutation"],0);
-    assert_eq!(settled["episode"]["paths"],json!([]));assert_eq!(settled["episode"]["opaque"],false);
-    assert_eq!(settled["episode"]["interrupted_effects"],false);
-    assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);assert_eq!(phases.lock().unwrap().len(),1);
+async fn advisor_gate_diagnostic_short_reference_resolves_same_prior_completed_answer_in_real_turn(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(peer,phases)=advisor_peer(2,|q|{
+        let prompt=q["prompt"].as_str().unwrap();
+        assert!(prompt.contains("sample.rs 的 value 为什么有问题"));
+        assert!(prompt.contains("原因：value 错误返回7，预期9"));
+        assert!(prompt.contains("修复这个"));
+        if q["role"]=="planner"{plan_receipt(q,1)}else{verify_receipt(q,1)}
+    }).await;
+    let(url,main)=capturing_server(vec![text_reply("原因：value 错误返回7，预期9。"),edit_call("pre","sample.rs",OLD,NEW),
+        edit_call("actual","sample.rs",OLD,NEW),text_reply("完成修复。"),text_reply("已核查。")]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
+    assert!(completed(&task(&mut s,"sample.rs 的 value 为什么有问题？").await));
+    assert_eq!(delegate_count(&s),0);
+    let out=task(&mut s,"修复这个").await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
+    assert_eq!(phases.lock().unwrap().len(),2);assert_eq!(main.lock().unwrap().len(),5);
 }
-
 #[tokio::test]
-async fn advisor_gate_diagnostic_failed_durable_fence_refuses_actual_write_but_readonly_needs_no_fence(){
-    let workspace=tempfile::tempdir().unwrap();let sessions=tempfile::tempdir().unwrap();
-    let missing=sessions.path().join("missing");assert!(!missing.exists());
-    let file=workspace.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let (peer,phases)=advisor_peer(1,|q|plan_receipt(q,1)).await;
-    let (url,main)=capturing_server(vec![calls(&[("read-only","read",json!({"path":"sample.rs"}))]),text_reply("已读取。"),
-        edit_call("pre-plan","sample.rs",OLD,NEW),edit_call("never-admitted","sample.rs",OLD,NEW)]).await;
-    let mut s=test_session(url,workspace.path().into());let _cfg=configured(&mut s,true,false);
+async fn advisor_gate_diagnostic_best_effort_checkpoint_is_not_a_prewrite_gate(){
+    let dir=tempfile::tempdir().unwrap();let sessions=tempfile::tempdir().unwrap();
+    let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let missing=sessions.path().join("unavailable");
+    let(peer,phases)=advisor_peer(2,|q|if q["role"]=="planner"{plan_receipt(q,1)}else{verify_receipt(q,1)}).await;
+    let(url,_)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW),edit_call("actual","sample.rs",OLD,NEW),text_reply("修改完成。"),text_reply("核查完成。")]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);
     s.context=crate::lyra::context::ContextWindow::load(&missing,&s.session_id,200_000,0);
     advisor_gate::install_test_peer(&s,peer);
-    let read=task(&mut s,"查询 sample.rs 的内容。").await;
-    assert!(completed(&read),"{:?}",read.error);assert_eq!(receipt(&s,"read-only").unwrap()["isError"],false);
-    assert_eq!(delegate_count(&s),0);assert!(!missing.exists());
-    let write=task(&mut s,"修改 sample.rs 的代码，让 value 返回 9。").await;
-    assert!(!completed(&write),"{:?}",write.error);
-    assert!(write.error.as_deref().is_some_and(|e|e.contains("无法持久化修改前")));
-    assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);assert_eq!(main.lock().unwrap().len(),4);
-    assert_eq!(phases.lock().unwrap().len(),1);assert!(!missing.exists());
-    let after=s.context.advisor_checkpoint().unwrap();
-    assert_eq!(after["episode"]["mutation"],0);assert_eq!(after["episode"]["paths"],json!([]));
-    assert_eq!(after["unsettled_effects"],false);
+    let out=task(&mut s,"修复 sample.rs 的代码。").await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);assert_eq!(phases.lock().unwrap().len(),2);
 }
-
 #[tokio::test]
-async fn advisor_gate_diagnostic_legacy_empty_mutation_checkpoint_requires_actual_opaque_proof_not_empty_file_digest(){
-    let workspace=tempfile::tempdir().unwrap();let sessions=tempfile::tempdir().unwrap();
-    let file=workspace.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
-    let (url,_)=capturing_server(vec![text_reply("核实既有文件。")]).await;
-    let mut s=test_session(url,workspace.path().into());let cfg=configured(&mut s,true,false);
-    s.context=crate::lyra::context::ContextWindow::load(sessions.path(),&s.session_id,200_000,0);
-    let input=user_message("修改 sample.rs 的代码。",&[]);advisor_gate::begin(&mut s,Some(&input));
-    // Reproduce the exact older checkpoint shape (pre-admitted mutation,
-    // no effective-path witness and no new durable marker).
-    let mut legacy=s.context.advisor_checkpoint().unwrap();
-    legacy.as_object_mut().unwrap().remove("unsettled_effects");
-    legacy["episode"]["mutation"]=json!(1);legacy["episode"]["paths"]=json!([]);legacy["episode"]["opaque"]=json!(false);
-    legacy["episode"].as_object_mut().unwrap().remove("interrupted_effects");
-    s.context.set_advisor_checkpoint(Some(legacy));s.advisor_gate=Default::default();
-    s.context=crate::lyra::context::ContextWindow::load(sessions.path(),&cfg.0,200_000,0);
-    advisor_gate::begin(&mut s,None);
-    let recovered=s.context.advisor_checkpoint().unwrap();
-    assert_eq!(recovered["episode"]["opaque"],true);assert_eq!(recovered["episode"]["interrupted_effects"],true);
-    assert_eq!(recovered["episode"]["paths"],json!([]));assert!(recovered["episode"]["verified"].is_null());
-    assert_eq!(recovered["episode"]["owed_verify"],true);assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);
-}
-
-#[tokio::test]
-async fn advisor_gate_diagnostic_settled_ctf_without_effective_file_never_calls_verifier_on_empty_witness(){
-    let parent=tempfile::tempdir().unwrap();let workspace=parent.path().join("selected");let outside=parent.path().join("outside");
-    std::fs::create_dir(&workspace).unwrap();std::fs::create_dir(&outside).unwrap();
-    let file=workspace.join("sample.rs");let decoy=outside.join("sample.rs");
-    std::fs::write(&file,OLD).unwrap();std::fs::write(&decoy,OLD).unwrap();
-    let flow=json!({"steps":[{"op":"transact_edit","files":[{"path":decoy,"edits":[{"oldText":OLD,"newText":NEW}]}]}]});
-    let (peer,phases)=advisor_peer(1,|q|plan_receipt(q,1)).await;
-    let (url,main)=capturing_server(vec![calls(&[("pre","ctf_flow",flow.clone())]),calls(&[("refused","ctf_flow",flow)]),
-        text_reply("全部已修改和验证。")]).await;
-    let mut s=test_session(url,workspace);let _cfg=configured(&mut s,true,true);s.tools.push(crate::lyra::ctf_flow::tool_definition());
+async fn advisor_gate_diagnostic_disabling_roles_does_not_reopen_or_force_old_consultations(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(peer,phases)=advisor_peer(1,|q|plan_receipt(q,1)).await;
+    let(url,_)=capturing_server(vec![text_reply("已取消顾问配置；本轮只汇报原实际修改。")]).await;
+    let mut s=test_session(url,dir.path().into());let cfg=configured(&mut s,true,false);
     advisor_gate::install_test_peer(&s,peer);
-    let out=task(&mut s,"修改 sample.rs 的代码，让 value 返回 9。").await;
-    assert!(!completed(&out),"{:?}",out.error);
-    assert!(out.error.as_deref().is_some_and(|e|e.contains("空账本")));
-    assert_eq!(receipt(&s,"refused").unwrap()["isError"],true);assert_eq!(phases.lock().unwrap().len(),1);
-    assert_eq!(main.lock().unwrap().len(),3);
-    let saved=s.context.advisor_checkpoint().unwrap();
-    assert!(saved["episode"]["mutation"].as_u64().unwrap()>0);assert_eq!(saved["episode"]["paths"],json!([]));
-    assert_eq!(saved["episode"]["opaque"],false);assert!(saved["episode"]["verified"].is_null());
-    assert_eq!(saved["unsettled_effects"],false);assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);
-    assert_eq!(std::fs::read_to_string(decoy).unwrap(),OLD);
+    let input=user_message("修复 sample.rs 的代码。",&[]);
+    advisor_gate::begin(&mut s,Some(&input));s.history.record(input);
+    advisor_gate::auto(&mut s,crate::orchestrator::types::AdvisorRole::Planner,&mut |_|{}).await.unwrap();
+    let edits=vec![("actual".into(),"edit".into(),json!({"path":"sample.rs","edits":[{"oldText":OLD,"newText":NEW}]}))];
+    advisor_gate::prepare(&mut s,&edits).unwrap();
+    let replies=run_tools(&mut s,&edits,&mut |_|{}).await;assert_eq!(replies[0]["isError"],false);
+    advisor_gate::end_batch(&mut s);
+    let(mut conf,_)=crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap();conf.enabled=false;conf.revision+=1;sync_lyra_session_config(&conf);
+    let out=run_turn(&mut s,None,&mut |_|{}).await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(phases.lock().unwrap().len(),1);
+    assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_independent_new_user_task_does_not_inherit_actual_old_code_effects(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(peer,phases)=advisor_peer(1,|q|plan_receipt(q,1)).await;
+    let(url,_)=capturing_server(vec![text_reply("第二个事项只需回答。")]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);
+    advisor_gate::install_test_peer(&s,peer);
+    let input=user_message("修复旧事项 sample.rs 的代码。",&[]);
+    advisor_gate::begin(&mut s,Some(&input));s.history.record(input);
+    advisor_gate::auto(&mut s,crate::orchestrator::types::AdvisorRole::Planner,&mut |_|{}).await.unwrap();
+    let edits=vec![("old-actual".into(),"edit".into(),json!({"path":"sample.rs","edits":[{"oldText":OLD,"newText":NEW}]}))];
+    advisor_gate::prepare(&mut s,&edits).unwrap();
+    let replies=run_tools(&mut s,&edits,&mut |_|{}).await;assert_eq!(replies[0]["isError"],false);
+    advisor_gate::end_batch(&mut s);
+    assert_eq!(s.context.advisor_checkpoint().unwrap()["episode"]["confirmed_effects"],true);
+    let out=task(&mut s,"另一个独立事项：解释项目命名习惯。").await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(phases.lock().unwrap().len(),1);
+    let current=s.context.advisor_checkpoint().unwrap();
+    assert_eq!(current["episode"]["confirmed_effects"],false);
+    assert_eq!(current["episode"]["paths"],json!([]));
+    assert!(!current["episode"]["task"].as_str().unwrap().contains("旧事项"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);
+}
+
+#[tokio::test]
+async fn advisor_gate_diagnostic_invalid_completed_payload_and_host_callback_cannot_turn_failure_into_success(){
+    for invalid in ["{}",r#"{"plan":"","acceptance":[]}"#,r#"{"status":"failed","error":"not completed"}"#]{
+        let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+        let (peer,phases)=advisor_peer(1,move|q|phase_receipt(q,1,"completed",invalid.into())).await;
+        let (url,main)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW),edit_call("retry","sample.rs",OLD,NEW)]).await;
+        let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
+        assert!(!completed(&task(&mut s,"修改 sample.rs 的返回值。").await));
+        let mut host=user_message("后台通知完成",&[]);super::advisor_context::stamp(&mut host,"后台通知完成","host",false);
+        let second=run_turn(&mut s,Some(host),&mut |_|{}).await;
+        assert!(!completed(&second));assert_eq!(phases.lock().unwrap().len(),1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(),OLD);
+        assert!(s.context.advisor_checkpoint().unwrap()["episode"]["plan"].is_null());
+        assert!(main.lock().unwrap().len()<=2);
+    }
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_failed_verifier_remains_unfinished_across_host_callback(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(peer,phases)=advisor_peer(2,|q|if q["role"]=="planner"{plan_receipt(q,1)}else{phase_receipt(q,1,"completed",r#"{"status":"failed","error":"no result"}"#.into())}).await;
+    let(url,_)=capturing_server(vec![edit_call("pre","sample.rs",OLD,NEW),edit_call("actual","sample.rs",OLD,NEW),text_reply("代码已修改。"),text_reply("后台通知，无新核查。")]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,false);advisor_gate::install_test_peer(&s,peer);
+    assert!(!completed(&task(&mut s,"修改 sample.rs 的返回值。").await));
+    let mut host=user_message("后台通知",&[]);super::advisor_context::stamp(&mut host,"后台通知","host",false);
+    assert!(!completed(&run_turn(&mut s,Some(host),&mut |_|{}).await));
+    assert_eq!(phases.lock().unwrap().len(),2);assert_eq!(std::fs::read_to_string(&file).unwrap(),NEW);
+    let saved=s.context.advisor_checkpoint().unwrap();assert_eq!(saved["episode"]["closed"],false);assert!(saved["episode"]["verified"].is_null());
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_ctf_interpolation_failure_keeps_real_changes_only_when_not_rolled_back(){
+    for rollback in [false,true]{
+        let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+        let (peer,phases)=advisor_peer(if rollback{1}else{2},|q|{
+            if q["role"]=="planner"{plan_receipt(q,1)}else{verify_receipt(q,1)}
+        }).await;
+        let flow=json!({"steps":[{"op":"transact_edit","files":[{"path":"sample.rs","edits":[{"oldText":OLD,"newText":NEW}]}],
+            "verify":{"command":"$missing_verification"},"rollback_on_fail":rollback}]});
+        let mut messages=vec![calls(&[("pre","ctf_flow",flow.clone())]),calls(&[("actual","ctf_flow",flow)]),text_reply("事务核验失败，报告实际文件状态。")];
+        if !rollback{messages.push(text_reply("已取得相关文件的核查意见。"));}
+        let (url,_)=capturing_server(messages).await;
+        let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,true);
+        s.tools.push(crate::lyra::ctf_flow::tool_definition());advisor_gate::install_test_peer(&s,peer);
+        let out=task(&mut s,"修改 sample.rs 的返回值。").await;
+        assert!(completed(&out),"{:?}",out.error);
+        assert_eq!(std::fs::read_to_string(file).unwrap(),if rollback{OLD}else{NEW});
+        assert_eq!(phases.lock().unwrap().len(),if rollback{1}else{2});
+        assert!(receipt(&s,"actual").is_some_and(|r|r["isError"]==true));
+    }
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_closed_host_cannot_write_or_reopen_configured_old_task(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let (url,_)=capturing_server(vec![text_reply("无需修改。"),edit_call("from-host","sample.rs",OLD,NEW),text_reply("后台通知不能授权实质修改。")]).await;
+    let mut s=test_session(url,dir.path().into());let cfg=configured(&mut s,true,false);
+    let(mut conf,_)=crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap();
+    conf.targets.retain(|t|t.advisor_role==Some(crate::orchestrator::types::AdvisorRole::Verifier));conf.revision+=1;sync_lyra_session_config(&conf);
+    assert!(completed(&task(&mut s,"检查是否需要更新 sample.rs。").await));
+    let mut host=user_message("后台通知",&[]);super::advisor_context::stamp(&mut host,"后台通知","host",false);
+    let out=run_turn(&mut s,Some(host),&mut |_|{}).await;
+    assert!(completed(&out),"{:?}",out.error);
+    assert!(receipt(&s,"from-host").is_some_and(|r|r["isError"]==true));
+    assert_eq!(std::fs::read_to_string(file).unwrap(),OLD);assert_eq!(delegate_count(&s),0);
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_ctf_document_and_noop_do_not_trigger_role_consult(){
+    let dir=tempfile::tempdir().unwrap();std::fs::write(dir.path().join("report.md"),"old").unwrap();std::fs::write(dir.path().join("sample.rs"),OLD).unwrap();
+    let flow=json!({"steps":[{"op":"transact_edit","files":[{"path":"report.md","edits":[{"oldText":"old","newText":"new"}]}]},
+        {"op":"transact_edit","files":[{"path":"sample.rs","edits":[{"oldText":OLD,"newText":OLD}]}]}]});
+    let(url,_)=capturing_server(vec![calls(&[("actual","ctf_flow",flow)]),text_reply("报告更新，源码没有变化。")]).await;
+    let mut s=test_session(url,dir.path().into());let _cfg=configured(&mut s,true,true);s.tools.push(crate::lyra::ctf_flow::tool_definition());
+    let out=task(&mut s,"更新 report.md 调研报告，保持源码原样。").await;
+    assert!(completed(&out),"{:?}",out.error);assert_eq!(delegate_count(&s),0);
+    assert_eq!(std::fs::read_to_string(dir.path().join("report.md")).unwrap(),"new");
+    assert_eq!(std::fs::read_to_string(dir.path().join("sample.rs")).unwrap(),OLD);
+}
+#[tokio::test]
+async fn advisor_gate_diagnostic_disabling_roles_before_first_write_does_not_keep_old_plan_gate(){
+    let dir=tempfile::tempdir().unwrap();let file=dir.path().join("sample.rs");std::fs::write(&file,OLD).unwrap();
+    let(url,_)=capturing_server(vec![edit_call("actual","sample.rs",OLD,NEW),text_reply("按当前配置直接完成修改。")]).await;
+    let mut s=test_session(url,dir.path().into());let cfg=configured(&mut s,true,false);
+    let input=user_message("修改 sample.rs 的源码。",&[]);
+    advisor_gate::begin(&mut s,Some(&input));s.history.record(input);
+    let(mut conf,_)=crate::orchestrator::delegate::advisor_scope_snapshot(&cfg.0).unwrap();
+    conf.enabled=false;conf.revision+=1;sync_lyra_session_config(&conf);
+    let out=run_turn(&mut s,None,&mut |_|{}).await;
+    assert!(completed(&out),"{:?}",out.error);
+    assert_eq!(std::fs::read_to_string(file).unwrap(),NEW);assert_eq!(delegate_count(&s),0);
 }

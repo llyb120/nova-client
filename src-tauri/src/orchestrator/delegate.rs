@@ -3554,12 +3554,7 @@ async fn deliver_background_completion_callback(
                 if !rt.claim_callback_delivery(&driven_thread_id, generation) {
                     return;
                 }
-                match crate::dispatch_prompt(
-                    &app,
-                    commander_thread_id.clone(),
-                    message.clone(),
-                    Vec::new(),
-                ) {
+                match crate::dispatch_advisor_host_callback(&app,commander_thread_id.clone(),message.clone()) {
                     Ok(()) => {
                         // Hold `cmd_guard` briefly until the AI runtime registers the new run
                         // so a second queued callback waits for this turn to finish cleanly.
@@ -4736,6 +4731,7 @@ pub(crate) async fn execute_bound_advisor(
     expected_scope: &str,
     role: AdvisorRole,
     prompt: String,
+    media: Vec<crate::threads::PromptImage>,
     cancelled: Arc<AtomicBool>,
     on_progress: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<BoundAdvisorReceipt, String> {
@@ -4745,7 +4741,7 @@ pub(crate) async fn execute_bound_advisor(
     let run = rt.bound_request(thread_id, config_revision, expected_scope, role, cancelled.clone())?;
     let mut guard = BoundAdvisorCallGuard {run:run.clone(),completed:false};
     let args = json!({"worker":&run.target.alias, "prompt":prompt, "wait_sec":0, "background":false, "notify_on_complete":false});
-    let images = AdvisorImages::snapshot(&app.state::<AppState>(), thread_id, None);
+    let images=AdvisorImages::scoped(media);
     // Use the ordinary launch/role/sticky/permission machinery; only the receipt
     // path differs. No fallback to action_status and no automatic relaunch.
     let started = rt.action_run(

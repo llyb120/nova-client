@@ -87,6 +87,8 @@ pub struct PromptRunOptions {
     pub max_tool_rounds: Option<usize>,
     /// Optional sanitized user text to show in UI (`Item::User`) while sending full `text` to the model.
     pub display_text: Option<String>,
+    /// Set only by the host's delegated completion callback, not by public prompt IPC.
+    pub(crate) advisor_host_event: bool,
 }
 
 impl LyraRuntime {
@@ -156,18 +158,6 @@ impl LyraRuntime {
     ) {
         self.run_prompt_inner(thread_id, text, images, true, options)
             .await;
-    }
-
-    /// show_user=false 是宿主注入（后台交付）：模型照常推进，transcript 不新增用户消息。
-    async fn run_prompt_with(
-        self: Arc<Self>,
-        thread_id: String,
-        text: String,
-        images: Vec<PromptImage>,
-        show_user: bool,
-    ) -> bool {
-        self.run_prompt_inner(thread_id, text, images, show_user, PromptRunOptions::default())
-            .await
     }
 
     async fn run_prompt_inner(
@@ -303,6 +293,7 @@ impl LyraRuntime {
             .insert(thread_id.clone(), run_epoch);
         self.clear_pending_confirmation(&thread_id);
         self.set_running(&thread_id, true, None);
+        let related_context=context.as_ref().is_some_and(|text|!text.trim().is_empty());
         let mut parts = Vec::new();
         if let Some(context) = context {
             parts.push(json!({ "type": "text", "text": context }));
@@ -318,7 +309,11 @@ impl LyraRuntime {
             "mode": mode,
             "reasoningEffort": reasoning_effort,
             "lightweightModel": lightweight_model,
-            "parts": parts
+            "parts": parts,
+            "advisorHumanText": text,
+            "advisorHostEvent": options.advisor_host_event || !show_user,
+            "advisorRelatedContext":related_context,
+            "advisorAttachmentCount": images.len()
         });
         if bot_brain { request["botBrain"] = json!(true); }
         if bot_work { request["botWork"] = json!(true); }
@@ -436,7 +431,7 @@ impl LyraRuntime {
         text: String,
         images: Vec<PromptImage>,
     ) {
-        self.native_steer_prompt_with(thread_id, text, images, true).await;
+        self.native_steer_prompt_with(thread_id, text, images, true, false).await;
     }
 
     async fn native_steer_prompt_with(
@@ -445,6 +440,7 @@ impl LyraRuntime {
         text: String,
         images: Vec<PromptImage>,
         show_user: bool,
+        host_event: bool,
     ) {
         // set_running 早于 bridge 注册，极快的补充提示可能命中这个短窗口；稍候 bridge 就绪。
         let mut control = None;
@@ -462,9 +458,8 @@ impl LyraRuntime {
         }
         let Some(control) = control else {
             if !self.is_running(thread_id) {
-                self.clone()
-                    .run_prompt_with(thread_id.to_string(), text, images, show_user)
-                    .await;
+                self.clone().run_prompt_inner(thread_id.to_string(),text,images,show_user,
+                    PromptRunOptions{advisor_host_event:host_event,..Default::default()}).await;
             } else {
                 self.push_system(thread_id, "引导失败：运行通道尚未就绪。".into(), "error");
             }
@@ -531,7 +526,8 @@ impl LyraRuntime {
         }
 
         let parts = prompt_parts(&text, &images);
-        let mut message = json!({ "action": "steer", "parts": parts });
+        let mut message = json!({ "action": "steer", "parts": parts, "advisorHostEvent":host_event || !show_user,
+            "advisorHumanText":text,"advisorAttachmentCount":images.len() });
         // 只有本条 steer 显式引用了 /team:<name> 才附带清单：普通引导不再重复拼整段列表。
         if !requested_team.is_empty() {
             let session_team_skills = crate::team_skills::resolve_session_skills(
@@ -545,6 +541,15 @@ impl LyraRuntime {
         }
         if let Err(error) = write_control(&control, &message).await {
             self.push_system(thread_id, format!("引导发送失败：{error}"), "error");
+        }
+    }
+
+    pub(crate) async fn advisor_host_callback(self:Arc<Self>,thread_id:String,text:String) {
+        if self.is_running(&thread_id) {
+            self.native_steer_prompt_with(&thread_id,text,Vec::new(),true,true).await;
+        }else{
+            self.run_prompt_inner(thread_id,text,Vec::new(),true,
+                PromptRunOptions{advisor_host_event:true,..Default::default()}).await;
         }
     }
 

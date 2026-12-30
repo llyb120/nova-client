@@ -9,7 +9,7 @@ use crate::{
 pub(super) struct ImageTurn(u64, i64);
 
 pub(super) struct AdvisorImages {
-    turn: ImageTurn,
+    turn: Option<ImageTurn>,
     images: Vec<PromptImage>,
 }
 
@@ -32,7 +32,7 @@ impl AdvisorImages {
                 })
                 .collect::<Vec<_>>();
             return (!images.is_empty()).then_some(Self {
-                turn: ImageTurn(index as u64, ts),
+                turn: Some(ImageTurn(index as u64, ts)),
                 images,
             });
         }
@@ -61,9 +61,13 @@ impl AdvisorImages {
             .cloned()
             .collect();
         (!images.is_empty()).then_some(Self {
-            turn: ImageTurn(id, ts),
+            turn: Some(ImageTurn(id, ts)),
             images,
         })
+    }
+
+    pub(super) fn scoped(images:Vec<PromptImage>)->Option<Self>{
+        (!images.is_empty()).then_some(Self{turn:None,images})
     }
 
     pub(super) fn for_delivery(
@@ -71,7 +75,7 @@ impl AdvisorImages {
         delivered: Option<ImageTurn>,
     ) -> (Option<ImageTurn>, Vec<PromptImage>) {
         match snapshot {
-            Some(batch) if Some(batch.turn) != delivered => (Some(batch.turn), batch.images),
+            Some(batch) if batch.turn.is_none()||batch.turn != delivered => (batch.turn,batch.images),
             _ => (None, Vec::new()),
         }
     }
