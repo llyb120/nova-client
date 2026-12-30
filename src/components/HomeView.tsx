@@ -27,6 +27,7 @@ import {
   refreshSlashCommands,
   resolveAvailableModel,
   roamingPeers,
+  showToast,
   state,
   takePendingNewSessionSeed,
 } from "../store";
@@ -56,7 +57,7 @@ import {
   IconTerminalKind,
   IconX,
 } from "./icons";
-import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
+import { ATTACHMENTS_READING_MESSAGE, createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { watchAltWheel } from "../modelEfforts";
 import { createNoteFlow } from "./NoteFlow";
 import { ProjectPicker } from "./ProjectPicker";
@@ -95,7 +96,10 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
     setFileDropBlocked(true);
     return () => setFileDropBlocked(false);
   });
-  const attach = createImageAttachments({ enableFileDrop: !editor || !!editor.input, dropIgnoresBlock: !!editor?.input });
+  const attach = createImageAttachments({
+    enableFileDrop: !editor || !!editor.input, dropIgnoresBlock: !!editor?.input,
+    busyMessage: () => busy() ? "正在提交当前草稿，完成后可添加附件" : null,
+  });
   onSettled(() => { attach.set(initialDraft?.images ?? []); });
   const noteFlow = createNoteFlow();
   const [cwd, setCwd] = createSignal(
@@ -558,11 +562,15 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
   const submit = async (
     opts: StartOptions = {},
   ) => {
+    if (attach.reading()) {
+      showToast(ATTACHMENTS_READING_MESSAGE);
+      return;
+    }
     const rawText = text();
     const t = rawText.trim();
     const quoted = quote().trim();
 
-    const images = attach.images();
+    const images = attach.images().map(image => ({ ...image }));
     const terminalId = terminalTargetId();
     const simple = simpleMode();
     const target = simple ? null : roam();
@@ -651,6 +659,10 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
 
   // worktree 弹窗：Alt+Enter 触发，填「新分支名 + 基于分支」后创建 worktree 会话
   const openWorktreeDialog = () => {
+    if (attach.reading()) {
+      showToast(ATTACHMENTS_READING_MESSAGE);
+      return;
+    }
     if (!worktreeAvailable()) {
       void message(
         roaming() ? "漫游目标不可用。" : "当前目录不是 git 仓库，无法在 worktree 中执行。",
@@ -690,6 +702,10 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
     }
   };
   const confirmWorktree = () => {
+    if (attach.reading()) {
+      showToast(ATTACHMENTS_READING_MESSAGE);
+      return;
+    }
     const branch = wtBranchDraft().trim();
     const base = branchQuery().trim();
     // 新分支名可留空 = 不建新分支，直接把「基于分支」所选分支检出到 worktree
@@ -1170,12 +1186,12 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
                 disabled={
                   (!editor && !text().trim() && attach.images().length === 0) ||
                   (!cwd() && !roam() && !simpleMode()) ||
-                  busy() ||
+                  busy() || attach.reading() ||
                   (!simpleMode() && !peerReady()) ||
                   (!simpleMode() && usesPeerModels() && configAgentKinds().length === 0)
                 }
                 onClick={(e) => void submit({ ephemeral: e.ctrlKey || e.metaKey })}
-                title={terminalTargetId() !== undefined ? "打开终端（Enter）" : "发送（Enter）· Ctrl+Enter 临时会话"}
+                title={attach.reading() ? ATTACHMENTS_READING_MESSAGE : terminalTargetId() !== undefined ? "打开终端（Enter）" : "发送（Enter）· Ctrl+Enter 临时会话"}
               >
                 <Show when={editor} fallback={<IconSend size={16} />}>使用此配置</Show>
               </button>
@@ -1339,7 +1355,7 @@ export function HomeView(props: { editor?: ProfileEditor } = {}) {
               </button>
               <button
                 class="btn primary"
-                disabled={(!wtBranchDraft().trim() && !branchQuery().trim()) || busy()}
+                disabled={(!wtBranchDraft().trim() && !branchQuery().trim()) || busy() || attach.reading()}
                 onClick={confirmWorktree}
               >
                 {wtBranchDraft().trim() ? "创建并执行" : "在所选分支执行"}
