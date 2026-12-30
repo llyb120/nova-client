@@ -1484,10 +1484,23 @@ async fn advisor_gate_diagnostic_main_with_advisors_keeps_native_explicit_absolu
         ("explicit-polaris","polaris",json!({"root":another.path(),"files":["sample.rs"],"task":"find definition of explicitUserAuthorizedSymbol"})),
         ("ordinary-shell","bash",json!({"command":"pwd"}))
     ]),text_reply("已读取用户明确指定的两个临时项目资料，未修改。")]).await;
+    // Polaris really calls its lightweight model. Give that separate
+    // protocol a selection response instead of accidentally consuming the
+    // main model's final-answer response from the two-request script.
+    let(polaris_url,polaris)=capturing_server(vec![text_reply(
+        r#"{"select":[{"file":"sample.rs","symbols":["explicitUserAuthorizedSymbol"]}],"done":true}"#)]).await;
     let mut s=test_session(url,selected.path().into());let _cfg=configured(&mut s,true,false);
+    s.summarizer.model.base_url=polaris_url;
     s.tools.extend(crate::lyra::tools::tool_set(false,true,true).into_iter().filter(|t|t.name=="polaris"));
     let out=task(&mut s,&format!("只查询我明确指定的另一个已授权临时项目 {} 中的 sample.rs，不要修改。",another.path().display())).await;
     assert!(completed(&out),"{:?}",out.error);assert_eq!(delegate_count(&s),0);assert_eq!(main.lock().unwrap().len(),2);
+    {
+        let requests=polaris.lock().unwrap();
+        assert_eq!(requests.len(),1,"explicit-file Polaris must really request its selector model");
+        assert!(requests[0].contains("explicitUserAuthorizedSymbol") && requests[0].contains("sample.rs"),
+            "Polaris must select from the explicitly requested source");
+        assert!(!requests[0].contains("selectedMarker"), "the selector must not read the ambient project");
+    }
     assert!(receipt(&s,"absolute-read").is_some_and(|r|r["isError"]==false&&r["content"].to_string().contains("73129")));
     assert!(receipt(&s,"explicit-polaris").is_some_and(|r|r["isError"]==false&&r["content"].to_string().contains("73129")));
     assert!(receipt(&s,"ordinary-shell").is_some_and(|r|r["isError"]==false&&r["content"].to_string().contains(selected.path().file_name().unwrap().to_string_lossy().as_ref())));

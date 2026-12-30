@@ -1239,10 +1239,13 @@ async fn printed_recovery_control(case: PrintedRecoveryControl) {
     std::fs::write(dir.path().join("a.txt"), "fixture-A=11").unwrap();
     std::fs::write(dir.path().join("b.txt"), "fixture-B=23").unwrap();
     let shell = crate::lyra::prompt::detect_shell();
-    // Real short, read-only command, not a fabricated Bash result.
+    // The user explicitly requires read-only work. Use the real single read
+    // command the existing read-only classifier admits, not a compound shell
+    // wrapper that it conservatively rejects. The receipt must still prove
+    // actual stdout, process exit 0 and no background job.
     let command = match &shell.kind {
-        crate::lyra::prompt::ShellKind::Bash => "set -e; cat b.txt".to_string(),
-        crate::lyra::prompt::ShellKind::PowerShell => "& { $ErrorActionPreference = 'Stop'; Get-Content -Raw -LiteralPath 'b.txt'; exit 0 }".to_string(),
+        crate::lyra::prompt::ShellKind::Bash => "cat b.txt".to_string(),
+        crate::lyra::prompt::ShellKind::PowerShell => "Get-Content -Raw -LiteralPath 'b.txt'".to_string(),
     };
     let bash_args = json!({"command":command,"timeout":12});
     let printed = if case == PrintedRecoveryControl::Bash {
@@ -1350,7 +1353,7 @@ async fn printed_recovery_control(case: PrintedRecoveryControl) {
                         let second = real.iter().find(|m| m["tool_call_id"] == "native-1").unwrap();
                         let result = second["content"].to_string();
                         match case {
-                            PrintedRecoveryControl::Bash => assert!(result.contains("fixture-B=23")),
+                            PrintedRecoveryControl::Bash => assert!(result.contains("fixture-B=23"), "expected real Bash output, got {result}"),
                             PrintedRecoveryControl::DeniedWrite => assert!(result.contains("未授权工具")),
                             PrintedRecoveryControl::Skipped => assert!(result.contains("skipped: precondition_unmet")),
                             _ => unreachable!(),

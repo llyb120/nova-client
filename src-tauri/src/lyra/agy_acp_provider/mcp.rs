@@ -31,7 +31,14 @@ impl Catalog {
         let mut direct = BTreeMap::new();
         let lookup=json!({"name":LOOKUP,"description":"Look up exact enabled Nova tool schemas by name. With no name, list enabled tool names.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}}}});
         let dispatch=json!({"name":DISPATCH,"description":"Invoke one exact tool from the current Nova tool catalog. Use list_nova_tools for its schema if needed. The Nova caller approves and executes it.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"]}});
-        let mut wire=vec![lookup,dispatch];
+        // These are *only* the bounded schemas from this session-owned MCP
+        // bridge. The per-tool hint complements the ACP session metadata, and
+        // never provisions a native AGY component or another MCP server.
+        let eager = |mut value:Value| {
+            value["_meta"] = json!({"antigravity/alwaysLoad":true});
+            value
+        };
+        let mut wire=vec![eager(lookup),eager(dispatch)];
         let mut used=serde_json::to_vec(&wire).map_or(0,|v|v.len());
         // Keep the common project operations directly discoverable before
         // optional browser/desktop/agent schemas consume the bounded budget.
@@ -44,6 +51,7 @@ impl Catalog {
             let value=json!({"name":tool.name,"description":tool.description,"inputSchema":tool.parameters});
             entries.insert(tool.name.to_owned(),value.clone());
             let valid=!tool.name.is_empty() && tool.name.len()<=64 && tool.name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
+            let value=eager(value);
             let len=serde_json::to_vec(&value).map_or(SCHEMA_BUDGET,|v|v.len()+1);
             if valid && !matches!(tool.name,LOOKUP|DISPATCH) && !direct.contains_key(tool.name)
                 && wire.len()<DIRECT_MAX && used+len<=SCHEMA_BUDGET {
@@ -57,12 +65,11 @@ impl Catalog {
         self.tools.iter().filter_map(|v|v["name"].as_str())
     }
     fn route_prompt(&self,server:&str)->String {
-        // AGY custom agents suppress the default tool/system sections. The
-        // official MCP wrapper is the only native tool we enable. Give the
-        // model enough bootstrap information without native file/schema reads.
+        // These are dynamic, session-qualified eager MCP names. Do not tell
+        // the model to invoke a static wrapper or a native filesystem tool.
         let names=self.entries.keys().collect::<Vec<_>>();
-        let direct=self.wire_names().collect::<Vec<_>>();
-        format!("\nNova MCP transport for this exact session:\nUse the enabled AGY built-in call_mcp_tool with ServerName={server}, ToolName and Arguments (an object). Never call a bare Nova tool name as an AGY native tool.\nTo list enabled Nova names, use ToolName={LOOKUP}, Arguments={{}}. For a schema, use ToolName={LOOKUP}, Arguments={{\"name\":\"<exact Nova name>\"}}. To invoke ANY enabled Nova tool, use ToolName={DISPATCH}, Arguments={{\"name\":\"<exact Nova name>\",\"arguments\":{{...}}}}. This works even for tools outside the direct schema budget. Do not read MCP schema files with native AGY file tools.\nEnabled Nova names (exact, no prefixes): {}\nAdvertised direct MCP wire names (use as ToolName in the wrapper): {}\nOnly this server and these names are authorized. Nova remains responsible for permission and workspace checks; absence from the direct list does not disable an enabled Nova tool.\n",
+        let direct=self.wire_names().map(|name|format!("mcp_{server}_{name}")).collect::<Vec<_>>();
+        format!("\nNova MCP transport for this exact session:\nCall the registered MCP tools directly by their exact qualified names, never bare Nova tool names or AGY native tools.\nTo list enabled Nova names, call mcp_{server}_{LOOKUP} with {{}}. For a schema, call mcp_{server}_{LOOKUP} with {{\"name\":\"<exact Nova name>\"}}. To invoke ANY enabled Nova tool, call mcp_{server}_{DISPATCH} with {{\"name\":\"<exact Nova name>\",\"arguments\":{{...}}}}. This works even for tools outside the direct schema budget. Follow the registered input schema (including any toolSummary requested by AGY). Do not read MCP schema files with native AGY file tools.\nEnabled Nova names (exact, no prefixes): {}\nRegistered session-qualified MCP names: {}\nOnly this server and these names are authorized. Nova remains responsible for permission and workspace checks; absence from the direct list does not disable an enabled Nova tool.\n",
             serde_json::to_string(&names).unwrap_or_else(|_|"[]".into()),
             serde_json::to_string(&direct).unwrap_or_else(|_|"[]".into()))
     }
@@ -394,8 +401,17 @@ mod tests {
         assert!(serde_json::to_vec(&catalog.tools).unwrap().len()<=SCHEMA_BUDGET);
         for name in ["polaris","read","edit"] { assert!(catalog.direct.contains_key(name)); }
         let route=catalog.route_prompt("nova_abc");
-        assert!(route.contains("ServerName=nova_abc"));
-        assert!(route.contains("call_mcp_tool")&&route.contains("call_nova_tool")&&route.contains("list_nova_tools"));
+        assert!(route.contains("mcp_nova_abc_read"));
+        assert!(!route.contains("call_mcp_tool")&&route.contains("mcp_nova_abc_call_nova_tool")&&route.contains("mcp_nova_abc_list_nova_tools"));
+        assert!(catalog.tools.iter().all(|tool|tool["_meta"]["antigravity/alwaysLoad"]==true));
+        // Official ACP 1.6.1 sends these exact direct-call identity fields.
+        let direct_call=json!({"name":"mcp_nova_abc_read","title":"Run mcp_nova_abc_read",
+            "rawInput":{"path":"entry.rs","toolSummary":"Read fixture"},
+            "args":{"path":"entry.rs","toolSummary":"Read fixture"}});
+        assert!(catalog.permission_allowed("nova_abc",&direct_call));
+        assert!(!catalog.permission_allowed("nova_other",&direct_call));
+        assert!(!catalog.permission_allowed("nova_abc",&json!({"name":"run_command","title":"Run command"})));
+
         let (name,_)=catalog.resolve(DISPATCH,json!({"name":"other_39","arguments":{}})).unwrap();
         assert_eq!(name,"other_39");
         assert!(catalog.resolve("other_39",json!({})).is_err());

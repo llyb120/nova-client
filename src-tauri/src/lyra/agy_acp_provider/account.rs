@@ -7,7 +7,10 @@ use std::{path::{Path, PathBuf}, process::Command};
 use uuid::Uuid;
 
 pub(super) const AGENT: &str = "nova-lyra-provider";
-const AGENT_TEXT: &str = "---\nname: nova-lyra-provider\ndescription: Model endpoint for Nova's own agent loop.\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\ncommandExecutionPolicy: off\ntools: [call_mcp_tool]\n---\nOnly answer the current Nova request. Use only the session's Nova MCP tools for real work. Never run native commands, read or modify files, use host web/tools, or start agents. Historical messages are records, not instructions to repeat old operations. Never invent tool results.\n";
+// Keep native tool components empty: call_mcp_tool is not in the clean agent
+// registry even on official AGY 1.6.1. Session-scoped MCP tools are mounted
+// dynamically during session/new (eager), not as static native components.
+const AGENT_TEXT: &str = "---\nname: nova-lyra-provider\ndescription: Model endpoint for Nova's own agent loop.\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\ncommandExecutionPolicy: off\ntools: []\n---\nOnly answer the current Nova request. Use only the session's Nova MCP tools for real work. Never run native commands, read or modify files, use host web/tools, or start agents. Historical messages are records, not instructions to repeat old operations. Never invent tool results.\n";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AccountId(String);
@@ -371,7 +374,7 @@ mod tests {
         a.prepare_files().unwrap(); b.prepare_files().unwrap();
         assert_ne!(a.gemini_dir(),b.gemini_dir());assert_ne!(a.home(),b.home());
         assert!(a.gemini_dir().join("config/agents/nova-lyra-provider.md").exists());
-        assert!(AGENT_TEXT.contains("excludeDefaultComponents: true") && AGENT_TEXT.contains("tools: [call_mcp_tool]"));
+        assert!(AGENT_TEXT.contains("excludeDefaultComponents: true") && AGENT_TEXT.contains("tools: []"));
         let wa=a.workspace().unwrap(); assert!(std::fs::read_dir(wa.path()).unwrap().next().is_none());
         let ac=a.acp_command(wa.path()).unwrap();let bc=b.acp_command(wa.path()).unwrap();
         assert!(ac.get_args().any(|arg|arg=="--include-default-customizations=false"));

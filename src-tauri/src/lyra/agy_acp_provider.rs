@@ -417,7 +417,11 @@ impl Wire {
         if system.len()+BRIDGE_RULES.len()+route.len()>MAX_SYSTEM_TEXT{return Err("AGY ACP 系统提示超出安全上限，未截断用户指令。".into());}
         let cwd=self._workspace.path().to_string_lossy().to_string();
         let mut append=BRIDGE_RULES.to_owned();append.push_str(system);append.push_str(route);
-        self.rpc("session/new",json!({"cwd":cwd,"mcpServers":servers,"_meta":{"antigravity":{"systemPrompt":{"append":append}}}})).await
+        // ACP 1.5.26+ defaults to lazy client MCP schemas. The generic lazy
+        // wrapper is not a valid static component in this clean custom agent.
+        // Eager-load only the MCP servers Nova actually passes for this session.
+        let eager:Vec<_>=servers.iter().filter_map(|s|s["name"].as_str().map(str::to_owned)).collect();
+        self.rpc("session/new",json!({"cwd":cwd,"mcpServers":servers,"_meta":{"antigravity":{"systemPrompt":{"append":append},"eagerMcpServers":eager}}})).await
     }
 }
 impl Drop for Wire {
@@ -795,7 +799,7 @@ mod tests{
             assert_eq!(second.usage["cacheUnknown"],true);
         }).await.expect("bounded controlled ACP fixture");
     }
-    // Real clean-agent launcher, stdio ACP, MCP wrapper to the native
+    // Real clean-agent launcher, stdio ACP, eager MCP routes to the native
     // Lyra catalog, native project reads/edits, and local Polaris.
     #[cfg(target_os="linux")]
     #[tokio::test]
