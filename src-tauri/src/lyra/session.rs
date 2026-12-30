@@ -312,8 +312,8 @@ impl AgentHandle {
         Some(Value::Array(results.drain(..).collect()))
     }
 
-    pub(super) async fn changed(&self) {
-        self.registry.changed.notified().await;
+    pub(super) fn changed(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.registry.changed.notified()
     }
 
     #[cfg(test)]

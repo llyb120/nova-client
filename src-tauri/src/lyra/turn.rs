@@ -1693,6 +1693,9 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
 
 fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
+        if !s.cancelled.load(Ordering::SeqCst) {
+            crate::lyra::tools::await_stopped_bash(&s.session_id).await;
+        }
         let mut evidence_view = s.ctf_enabled.then(ctf::EvidenceView::default);
         let mut guide = None;
         let mut printed_work = printed_work::Recovery::new(input.as_ref(), s.history.items().len());
@@ -1917,6 +1920,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 record_agent_handoff(s, &report);
             }
             let _ = deliver_finished_bash(s, on_event).await;
+            emit_bash_progress(&s.session_id, on_event);
             let base_messages = if let Some(view) = evidence_view.as_mut() {
                 let fresh = s.history.items().get(published..).unwrap_or_default();
                 let mut messages = s.context.prompt_view(s.history.items());
@@ -2674,15 +2678,22 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
 
 /// 只有模型已让出执行时等待；后台结果在下一次采样前批量消费，不打断生成。
 async fn await_task_results(s: &mut Session, on_event: Sink<'_>) -> bool {
+    let signal = crate::lyra::tools::bash_activity(&s.session_id);
+    let agents = s.agents.clone();
     let mut waiting = None;
     let resume = loop {
+        // Bind before examining the registry: completion between the ready
+        // check and sleep must not be lost, even if the last job exits.
+        let changed = signal.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let agent_changed = agents.as_ref().map(|a| a.changed());
         if s.cancelled.load(Ordering::SeqCst) { break false; }
         if !s.steer.lock().unwrap().is_empty() { break true; }
-        // 先读 pending 再取 ready：最后一个子任务退出不能夹在两次读取之间丢交付。
-        let children = s.agents.as_ref().is_some_and(|a| a.has_pending());
+        let children = agents.as_ref().is_some_and(|a| a.has_pending());
         let commands = crate::lyra::tools::pending_bash(&s.session_id).is_some();
         let mut delivered = commands && deliver_finished_bash(s, on_event).await;
-        if let Some(report) = s.agents.as_ref().and_then(|a| a.take_ready()) {
+        if let Some(report) = agents.as_ref().and_then(|a| a.take_ready()) {
             record_agent_handoff(s, &report);
             delivered = true;
         }
@@ -2697,16 +2708,31 @@ async fn await_task_results(s: &mut Session, on_event: Sink<'_>) -> bool {
             waiting = Some(label);
             on_event(TurnEvent::Waiting(waiting));
         }
-        // 分身交付主动唤醒；命令退出、steer、取消仍按有界间隔复查。
-        let tick = tokio::time::sleep(Duration::from_millis(50));
-        if let Some(agents) = s.agents.as_ref().filter(|_| children) {
-            tokio::select! { _ = agents.changed() => {}, _ = tick => {} }
-        } else {
-            tick.await;
+        emit_bash_progress(&s.session_id, on_event);
+        // Only interruption still uses the existing atomic/queue compatibility
+        // check. It never re-probes a child or wakes inference on a quiet poll.
+        let interrupt = async {
+            while !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            _ = changed => {},
+            _ = async {
+                if let Some(event) = agent_changed { event.await; }
+                else { std::future::pending::<()>().await; }
+            } => {},
+            _ = interrupt => {},
         }
     };
     if waiting.is_some() { on_event(TurnEvent::Waiting(None)); }
     resume
+}
+
+fn emit_bash_progress(session: &str, on_event: Sink<'_>) {
+    for (id, output) in crate::lyra::tools::take_bash_progress(session) {
+        on_event(TurnEvent::AwaitingBackground { id: id.to_string(), output, done: false });
+    }
 }
 
 async fn deliver_finished_bash(s: &mut Session, on_event: Sink<'_>) -> bool {
@@ -3377,14 +3403,19 @@ async fn call_with_progress(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let progress = |output: String| { let _ = tx.send(output); };
     let mut call = std::pin::pin!(call_tool(s, id, name, args, Some(&progress), &[]));
-    let mut emit = |output| on_event(TurnEvent::ToolProgress { id: id.to_owned(), output });
+    let signal = crate::lyra::tools::bash_activity(&s.session_id);
     loop {
+        let changed = signal.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        emit_bash_progress(&s.session_id, on_event);
         tokio::select! {
             result = &mut call => {
-                while let Ok(output) = rx.try_recv() { emit(output); }
+                while let Ok(output) = rx.try_recv() { on_event(TurnEvent::ToolProgress { id: id.to_owned(), output }); }
                 return result;
             }
-            Some(output) = rx.recv() => emit(output),
+            Some(output) = rx.recv() => on_event(TurnEvent::ToolProgress { id: id.to_owned(), output }),
+            _ = changed => {},
         }
     }
 }
@@ -3702,9 +3733,9 @@ async fn run_tools_with_speculative(
         let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>, Option<crate::lyra::read::CtfJsonReadProof>)>> =
             FuturesUnordered::new();
         let mut slots = 0;
-        // The real registry temporarily removes a job during a poll. Different
-        // raw expressions can resolve to the same id; serialize only those
-        // live-registry reads, then resolve siblings again against the ledger.
+        // Different raw expressions can resolve to the same job id. Serialize
+        // same-job terminal consumption so the dependency ledger can reuse the
+        // authentic receipt rather than racing two consumers.
         let mut registry_polls = std::collections::HashSet::new();
         loop {
             // ponytail: 同轮调用通常很少，O(n²)扫描优先简单；大批量时改成入度/后继队列。
@@ -3942,10 +3973,16 @@ async fn run_tools_with_speculative(
                     (i,outcome,origin,read_proof)
                 })));
             }
+            let signal = crate::lyra::tools::bash_activity(&s.session_id);
             let next = loop {
+                let changed = signal.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                emit_bash_progress(&s.session_id, on_event);
                 tokio::select! {
                     next = running.next() => break next,
                     Some((p, output)) = progress_rx.recv() => on_event(TurnEvent::ToolProgress { id: calls[p].0.clone(), output }),
+                    _ = changed => {},
                 }
             };
             let Some((i, mut outcome, origin, read_proof)) = next else {
