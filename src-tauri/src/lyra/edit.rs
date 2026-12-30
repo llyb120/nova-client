@@ -457,9 +457,10 @@ fn render_edit(path:&str,edits:&[EditInput],original:&[u8])->Result<(Vec<u8>,Val
     let edited = apply_edits(&normalized, edits, path)?;
     let final_content = format!("{bom}{}", restore_line_endings(&edited, line_ending));
     let (diff, patch, first_changed_line) = generate_diff(path, &normalized, &edited);
+    let changed=raw!=final_content;
     Ok((final_content.into_bytes(),json!({
         "message": format!("Successfully replaced {} block(s) in {path}.", edits.len()),
-        "details": {"diff":diff,"patch":patch,"firstChangedLine":first_changed_line}
+        "details": {"diff":diff,"patch":patch,"firstChangedLine":first_changed_line,"hostChanged":changed}
     })))
 }
 fn parse_edit_input(edits:Value)->Result<Vec<EditInput>,String>{

@@ -4633,6 +4633,21 @@ pub(crate) fn dispatch_prompt(
     dispatch_scene_prompt(app, thread_id, text, images, None, None)
 }
 
+/// A generation-bound callback is host data, never a fresh user grant.
+pub(crate) fn dispatch_advisor_host_callback(app:&tauri::AppHandle,thread_id:String,text:String)->Result<(),String>{
+    let state=app.state::<AppState>();
+    {
+        let store=state.store.lock().unwrap();
+        let t=store.get(&thread_id).ok_or("线程不存在")?;
+        if t.subagent||t.terminal_thread||t.agent_kind!=AgentKind::Lyra||t.is_roaming_guest(){
+            return Err("该会话不能接收本地宿主回调".into());
+        }
+    }
+    let mgr=state.lyra.clone();
+    tauri::async_runtime::spawn(async move{mgr.advisor_host_callback(thread_id,text).await;});
+    Ok(())
+}
+
 /// 调度中的场景任务不能像用户的新消息一样，重新开放已停止的调度器。
 fn dispatch_scene_prompt(
     app: &tauri::AppHandle,

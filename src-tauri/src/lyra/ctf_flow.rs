@@ -1025,6 +1025,32 @@ fn run_read_slices(
     }))
 }
 
+/// A failed transaction can leave real changes behind. Inspect only the
+/// already-authorized, attempted files using their original bounded backups.
+/// Never take a whole-workspace snapshot or mistake an unknown rollback for
+/// a confirmed original/changed file.
+fn record_transaction_remainder(
+    s: &Session,
+    root: Option<&crate::lyra::read::AdvisorRoot>,
+    backups: &[(String, PathBuf, Vec<u8>)],
+    attempted: usize,
+    restored: bool,
+) {
+    if restored { return; }
+    let Some(root)=root else{return;};
+    let mut changed=Vec::new();
+    let mut uncertain=Vec::new();
+    for (rel,_,original) in backups.iter().take(attempted){
+        match crate::lyra::read::advisor_read_bytes(root,rel,original.len() as u64){
+            Ok(now) if now==*original=>{},
+            Ok(_)=>changed.push(rel.clone()),
+            Err(error) if error=="实际文件超过有界读取范围"||crate::lyra::read::advisor_path_missing(root,rel)=>changed.push(rel.clone()),
+            Err(_)=>uncertain.push(rel.clone()),
+        }
+    }
+    crate::lyra::turn::advisor_gate::unsettled_transaction(s,&changed,&uncertain);
+}
+
 async fn run_transact_edit(
     s: &mut Session,
     flow_call_id: &str,
@@ -1071,7 +1097,7 @@ async fn run_transact_edit(
     // ambient canonicalization followed by a late scope check.
     let actual_paths=files.iter().map(|item|item.get("path").and_then(Value::as_str).filter(|p|!p.trim().is_empty()).map(str::to_owned))
         .collect::<Option<Vec<_>>>().ok_or_else(||Control::Trap{step_path:step_path.to_string(),reason:"transact_edit 每项需要实际 path".into(),detail:Value::Null})?;
-    let scoped_root=crate::lyra::turn::advisor_gate::record_transaction(s,&actual_paths).map_err(|reason|Control::Trap{
+    let scoped_root=crate::lyra::turn::advisor_gate::record_transaction(s,&actual_paths,files).map_err(|reason|Control::Trap{
         step_path:step_path.to_string(),reason,detail:Value::Null
     })?;
     let mut scoped_bytes=8*1024*1024u64;
@@ -1158,12 +1184,14 @@ async fn run_transact_edit(
     // 2. Apply edits across all files; atomic rollback if any hunk fails.
     let mut touched = 0usize;
     let mut edit_messages = Vec::with_capacity(files.len());
+    let mut changed_paths=Vec::new();
     for (idx, item) in files.iter().enumerate() {
         let rel_path = backups[idx].0.clone();
         let edits = item["edits"].clone();
         let cwd = s.cwd.clone();
         let scoped=scoped_root.clone();
-        let res=if scoped.as_ref().is_some_and(|root|!crate::lyra::turn::advisor_gate::transaction_still_current(s,root)){
+        let attempted=!scoped.as_ref().is_some_and(|root|!crate::lyra::turn::advisor_gate::transaction_still_current(s,root));
+        let res=if !attempted{
             Err("当前真实授权已变化；未执行其余事务修改".into())
         }else{
             tokio::task::spawn_blocking(move||match scoped{
@@ -1174,6 +1202,7 @@ async fn run_transact_edit(
         match res {
             Ok(val) => {
                 touched = idx + 1;
+                if val["details"]["hostChanged"]==true{changed_paths.push(backups[idx].0.clone());}
                 if scoped_root.is_none()&&!crate::lyra::turn::advisor_gate::protected(s){
                     s.context.record_project_file_hit(&s.cwd, &json!({ "path": backups[idx].0 }));
                 }
@@ -1193,6 +1222,13 @@ async fn run_transact_edit(
                     crate::lyra::read::advisor_read_bytes(root,&backups[idx].0,8*1024*1024).ok().as_ref()==Some(&backups[idx].2)
                 });
                 let restored=prior_restored&&failed_unchanged;
+                if attempted {
+                    record_transaction_remainder(s,scoped_root.as_deref(),&backups,idx+1,restored);
+                }else if !prior_restored{
+                    // The rejected file was never touched; the preceding edit
+                    // results are real, but their attempted rollback is unknown.
+                    crate::lyra::turn::advisor_gate::unsettled_transaction(s,&[],&changed_paths);
+                }
                 state.record_ledger(json!({
                     "seq": tx_seq,
                     "step": step_path,
@@ -1226,6 +1262,11 @@ async fn run_transact_edit(
     if let Some(verify_raw) = step.get("verify").filter(|v| !v.is_null()) {
         let verify_val = interpolate_vars(verify_raw, &state.vars).map_err(|reason| {
             let restored=rollback_on_fail&&restore_backups(&backups,backups.len());
+            if rollback_on_fail{
+                record_transaction_remainder(s,scoped_root.as_deref(),&backups,touched,restored);
+            }else{
+                crate::lyra::turn::advisor_gate::completed_transaction(s,&changed_paths);
+            }
             Control::Trap {
                 step_path:format!("{step_path}.verify"),
                 reason,
@@ -1257,11 +1298,17 @@ async fn run_transact_edit(
                 state,
                 on_event,
             )
-            .await?;
+            .await.map_err(|error|{
+                // Subtool interrupted/trapped after already applying edits.
+                // Do not start any new file reads on cancellation/revocation.
+                crate::lyra::turn::advisor_gate::unsettled_transaction(s,&changed_paths,&changed_paths);
+                error
+            })?;
             // 若校验命令（如 cargo check / cargo test）超过 10 秒前台阈值转后台，仍在 timeout 窗口内同步轮询到真实结束。
             if let Some(job_id) = verify_scratch.get("jobId").and_then(Value::as_u64) {
                 loop {
                     if s.cancelled.load(Ordering::SeqCst) {
+                        crate::lyra::turn::advisor_gate::unsettled_transaction(s,&changed_paths,&changed_paths);
                         return Err(Control::Cancelled);
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1317,6 +1364,13 @@ async fn run_transact_edit(
                     "exitCode": verify_scratch.get("exitCode"),
                     "verifyOutput": err_text,
                 });
+                if backgrounded {
+                    crate::lyra::turn::advisor_gate::unsettled_transaction(s,&changed_paths,&changed_paths);
+                }else if rollback_on_fail {
+                    record_transaction_remainder(s,scoped_root.as_deref(),&backups,touched,rolled_back);
+                }else{
+                    crate::lyra::turn::advisor_gate::completed_transaction(s,&changed_paths);
+                }
                 if allow_error {
                     return Ok(payload);
                 }
@@ -1333,6 +1387,7 @@ async fn run_transact_edit(
                     detail: payload,
                 });
             }
+            crate::lyra::turn::advisor_gate::completed_transaction(s,&changed_paths);
             state.record_ledger(json!({
                 "seq": tx_seq,
                 "step": step_path,
@@ -1354,6 +1409,7 @@ async fn run_transact_edit(
         }
     }
 
+    crate::lyra::turn::advisor_gate::completed_transaction(s,&changed_paths);
     state.record_ledger(json!({
         "seq": tx_seq,
         "step": step_path,
