@@ -18,7 +18,7 @@ static POLARIS_TOOL: std::sync::LazyLock<Value> = std::sync::LazyLock::new(||
 
 const READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）分段读取；返回 `行号|内容` 格式的带行号文本与 hasMore/nextOffset 等分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
 const CTF_READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）单段读取，或传 ranges（如 [[1, 40], [180, 230]]）一次零进程开销读取同一文件的多段不连续行区间（自动排序合并重叠段）；返回 `行号|内容` 格式的带行号文本与分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
-const BASH_DESCRIPTION: &str = "在 shell 中执行命令并返回 stdout/stderr。命令在会话工作目录下运行；长任务请设置 timeout（秒，默认 120，最大 600）。超过 10 秒仍未结束的命令会转到后台并返回 jobId，且不阻塞：发出那一轮就同轮带上不依赖它的短活，拿到 jobId 后先做别的。jobId 是命令不是分身，不要为它调用 wait_agent 或用 bash_poll 空等。没有其它工作时简述进度，不调用工具；运行时会在原任务内等结果、再续做。detach=true 表示长驻服务，不等待也不交付。（后台仍受 timeout 总时长限制，会话取消时一并终止）。编译/测试/安装等长命令不要接 Select-String/grep/findstr 等过滤管道：会吞掉进度和“等待文件锁”等提示，运行中界面只能看到空白；先用 cargo check 等快速检查确认能编译，测试按模块名过滤（如 cargo test --lib 模块名）。SSE/流式端点禁止用 Invoke-WebRequest(...).Content 等缓冲完整响应的方式探测，须有界读取流。列文件优先 `rg --files`、搜内容优先 `rg`（Windows/PowerShell 下同样在 PATH 上），比 `grep -r` / `Get-ChildItem -Recurse` 对仓库根递归快得多。";
+const BASH_DESCRIPTION: &str = "在 shell 中执行命令并返回 stdout/stderr。命令在会话工作目录下运行；长任务请设置 timeout（秒，默认 120，最大 600）。未结束命令通常在 10 秒后转后台并返回实际 jobId；独立同批查询先返回时可提前让出前台窗口，保持真实进程和回执：发出那一轮就同轮带上不依赖它的短活，拿到 jobId 后先做别的。jobId 是命令不是分身，不要为它调用 wait_agent 或用 bash_poll 空等。没有其它工作时简述进度，不调用工具；运行时会在原任务内等结果、再续做。detach=true 表示长驻服务，不等待也不交付。（后台仍受 timeout 总时长限制，会话取消时一并终止）。编译/测试/安装等长命令不要接 Select-String/grep/findstr 等过滤管道：会吞掉进度和“等待文件锁”等提示，运行中界面只能看到空白；先用 cargo check 等快速检查确认能编译，测试按模块名过滤（如 cargo test --lib 模块名）。SSE/流式端点禁止用 Invoke-WebRequest(...).Content 等缓冲完整响应的方式探测，须有界读取流。列文件优先 `rg --files`、搜内容优先 `rg`（Windows/PowerShell 下同样在 PATH 上），比 `grep -r` / `Get-ChildItem -Recurse` 对仓库根递归快得多。";
 const BASH_POLL_DESCRIPTION: &str = "立即查看后台任务是否已结束，不会等待。可交付任务仍在跑就不要再调：本轮若只有 bash_poll 且任务仍运行，运行时在同一任务内静默等待，不产生模型请求；结果到达后继续本任务，不另开一轮。已结束则返回输出与退出码。detach 的长驻任务只返回当前输出，不会自动交回。记录在 timeout 后再保留 60 秒。";
 const EDIT_DESCRIPTION: &str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.";
 const WRITE_DESCRIPTION: &str =
@@ -1074,9 +1074,64 @@ const BASH_YIELD_SECS: u64 = 10;
 /// 过了 timeout 之后后台记录再留一会儿，供最后一次 poll 取回输出。
 const BASH_JOB_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 
+// Stable identity only for the new adaptive handoff. Directory metadata is
+// for the actual selected working directory (following an alias), not its
+// parents or arbitrary command targets. If identity cannot be established
+// we keep the original foreground waiting path.
+#[derive(PartialEq)]
+struct AdaptiveBashIdentity {
+    directory: (u64, u64),
+    shell_kind: crate::lyra::prompt::ShellKind,
+    shell_program: String,
+    command: String,
+}
+
+fn bash_directory_identity(root: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(root).ok()?;
+        metadata.is_dir().then_some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        };
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 { return None; }
+        let index = (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64;
+        (index != 0).then_some((info.dwVolumeSerialNumber as u64, index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = root; None }
+}
+
+impl AdaptiveBashIdentity {
+    fn new(root: &Path, shell: &crate::lyra::prompt::ShellConfig, command: &str) -> Option<Self> {
+        Some(Self {
+            directory: bash_directory_identity(root)?,
+            shell_kind: shell.kind.clone(),
+            shell_program: shell.program.clone(),
+            command: command.to_owned(),
+        })
+    }
+}
+
 // The native child is owned by exactly one task, initially BashRun and after
 // yielding by a background worker. Registry readers never take or reap it.
 struct BashRun {
+    actual_root: PathBuf,
+    adaptive_identity: Option<AdaptiveBashIdentity>,
     sections: Option<Arc<crate::lyra::turn::ctf::powershell::Capture>>,
     child: tokio::process::Child,
     guard: PidGuard,
@@ -1095,6 +1150,7 @@ enum Wait {
     Exited(std::io::Result<std::process::ExitStatus>),
     Cancelled,
     Yielded,
+    PeerYielded,
     TimedOut,
 }
 
@@ -1124,9 +1180,18 @@ impl BashRun {
         let started = std::time::Instant::now();
         let (mut ticks, mut last_total, mut last_text) = (0u32, 0usize, String::new());
         let mut quiet_since = std::time::Instant::now();
+        let peer=super::turn::bash_dependency::wait_for_peer_yield(tokio::time::Instant::from_std(started));
+        tokio::pin!(peer);
+        let allow_peer_handoff = self.adaptive_identity.is_some();
         loop {
             tokio::select! {
+                biased;
                 result = self.child.wait() => return Wait::Exited(result),
+                _ = &mut peer, if allow_peer_handoff => {
+                    if cancelled.is_some_and(|flag|flag.load(Ordering::SeqCst)){return Wait::Cancelled;}
+                    if started.elapsed()>=hard_at{return Wait::TimedOut;}
+                    return Wait::PeerYielded;
+                },
                 _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
                     if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                         return Wait::Cancelled;
@@ -1182,7 +1247,7 @@ impl BashRun {
                 Completion::Cancelled
             }
             // Yielded 走转后台路径，不会进 finish。
-            Wait::TimedOut | Wait::Yielded => {
+            Wait::TimedOut | Wait::Yielded | Wait::PeerYielded => {
                 self.kill();
                 Completion::TimedOut
             }
@@ -1255,6 +1320,7 @@ impl BashRun {
 type BashResult = Result<(String, i32, u64, u64), String>;
 
 struct BackgroundState {
+    adaptive_identity: Option<AdaptiveBashIdentity>,
     // Once a child has exited we reject new stop requests, even during pipe drain.
     finalizing: bool,
     terminal: bool,
@@ -1306,6 +1372,20 @@ fn bash_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Arc<B
     JOBS.get_or_init(Default::default)
 }
 
+// The original process is registered before its pending receipt is returned
+// to the model. Check that exact live registry entry under the same map/state
+// locks used for registration and terminal consumption. A completed job is
+// never a permanent deduplication key; other sessions and directories do not
+// inherit it. A finalizing or stopping child still owns its pending work.
+fn pending_adaptive_duplicate(session: &str, identity: &AdaptiveBashIdentity) -> Option<u64> {
+    let jobs = bash_jobs().lock().unwrap_or_else(|e| e.into_inner());
+    jobs.iter().filter_map(|(&id, job)| {
+        if job.session != session { return None; }
+        let state = job.state.lock().unwrap();
+        (!state.terminal && state.adaptive_identity.as_ref() == Some(identity)).then_some(id)
+    }).min()
+}
+
 // Session-local events: output from another session cannot wake this turn.
 pub(super) fn bash_activity(session: &str) -> Arc<tokio::sync::Notify> {
     type Signals = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Notify>>;
@@ -1327,6 +1407,7 @@ impl Drop for BackgroundWorker {
         if !state.terminal {
             state.finalizing = true;
             state.terminal = true;
+            state.adaptive_identity = None;
             state.result = Some(Err("后台命令执行器已中断，未能取回结果".into()));
             drop(state);
             *self.0.output.lock().unwrap() = None;
@@ -1402,6 +1483,8 @@ fn spawn_bash(
     let (output_stdout, read_out) = capture_bash_pipe_notifying(child.stdout.take(), output_changed.clone());
     let (output_stderr, read_err) = capture_bash_pipe_notifying(child.stderr.take(), output_changed.clone());
     Ok(BashRun {
+        actual_root: effective_root,
+        adaptive_identity: None,
         sections,
         child,
         guard,
@@ -1429,6 +1512,9 @@ enum BashDone {
         id: u64,
         text: String,
     },
+    // The model's new tool call did not launch another child. The original
+    // registry entry alone owns any later terminal receipt.
+    AlreadyRunning { id: u64, text: String },
 }
 
 /// Transfer ownership to a worker that awaits native child exit, a single
@@ -1441,6 +1527,7 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
         deadline: run.deadline,
         waitable: AtomicBool::new(waitable),
         state: std::sync::Mutex::new(BackgroundState {
+            adaptive_identity: run.adaptive_identity.take(),
             finalizing: false, terminal: false, stop: None, result: None, reported: String::new(),
         }),
         output: std::sync::Mutex::new(Some(BackgroundOutput {
@@ -1502,6 +1589,7 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
             let mut state = job.state.lock().unwrap();
             state.result = Some(result);
             state.terminal = true;
+            state.adaptive_identity = None;
         }
         job.notify();
     });
@@ -1542,25 +1630,43 @@ async fn bash_or_background(
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
     detach: bool,
 ) -> Result<BashDone, String> {
-    let mut run = spawn_bash(root, shell, command, timeout_secs, session, detach)?;
-    let hard = std::time::Duration::from_secs(run.timeout_secs);
+    let effective_root = ensure_usable_work_dir(root);
+    let identity = AdaptiveBashIdentity::new(&effective_root, shell, command);
+    if let Some(id) = identity.as_ref().and_then(|key| pending_adaptive_duplicate(session, key)) {
+        return Ok(BashDone::AlreadyRunning {
+            id,
+            text: format!("同一会话、工作目录和命令已有尚未交回的后台任务 job_id={id}；本次未执行，没有创建新任务。原任务终态会按原约定交付。不要重启或把它当作成功；继续不依赖它的独立工作，没有其他工作时让运行时等待真实结果。"),
+        });
+    }
+    let mut run = spawn_bash(&effective_root, shell, command, timeout_secs, session, detach)?;
+    // Check the directory actually passed to spawn again. If the selected root
+    // changed or its identity became unknown, do not opt into early handoff.
+    run.adaptive_identity = identity.filter(|key|
+        !detach && bash_directory_identity(&run.actual_root) == Some(key.directory));
+    let hard = run.deadline.saturating_duration_since(std::time::Instant::now());
     let dependent = !detach && super::turn::bash_dependency::await_exit();
     // A dependent needs the actual child exit and drained pipes. Independent calls
     // remain in FuturesUnordered; do not extend the user's timeout or poll the model.
     let yield_at = if dependent { hard } else { hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS)) };
     let wait = run.wait_until(yield_at, hard, dependent, cancelled, progress).await;
     match wait {
-        Wait::Yielded => {
+        Wait::Yielded | Wait::PeerYielded => {
+            let peer=matches!(wait,Wait::PeerYielded);
+            // The historic 10s, steering and detach paths keep their old
+            // semantics. Only a genuine adaptive handoff publishes this key.
+            if !peer { run.adaptive_identity = None; }
             let timeout_secs = run.timeout_secs;
             let (_, tail) = run.progress_tail();
             let id = detach_bash(run, cancelled.cloned(), !detach);
-            let reason = if dependent { "收到新要求；前置命令尚未结束".into() } else { format!("命令超过 {BASH_YIELD_SECS}s 仍未结束") };
+            let reason = if dependent { "收到新要求；前置命令尚未结束".into() }
+                else if peer { "独立同批工具已取得结果，此命令尚未结束，提前让出前台窗口".into() }
+                else { format!("命令超过 {BASH_YIELD_SECS}s 仍未结束") };
             let mut text = format!(
                 "{reason}，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
                 if detach {
                     "这是 detach 的长驻任务，本轮不会等它，也不会自动交付结果。"
                 } else {
-                    "这是后台命令，不是分身，不要为它调用 wait_agent 或轮询 bash_poll。先做独立工作；若只差命令结果，简述进度且不调用工具，运行时会静默等待并在本任务内交付。"
+                    "这是后台命令，不是分身，不要为它调用 wait_agent 或轮询 bash_poll。只推进不依赖命令成功或共享资源的独立工作；不得把当前输出当作已完成，不要重启同一命令。若只差命令结果，简述进度且不调用工具，运行时会静默等待并在本任务内交付。"
                 }
             );
             if !tail.trim().is_empty() {
@@ -4106,6 +4212,8 @@ async fn execute_inner(
                 }
                 Ok(BashDone::Background { id, text }) => ToolOutcome::text(text)
                     .with_details(json!({ "jobId": id })),
+                Ok(BashDone::AlreadyRunning { id, text }) => ToolOutcome::error(text)
+                    .with_details(json!({ "existingJobId": id, "executed": false, "running": true })),
                 Err(error) => ToolOutcome::error(error),
             }
         }
