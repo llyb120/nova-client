@@ -1,5 +1,6 @@
 import type { Item, ThoughtItem, ToolItem } from "./types";
 import { thoughtPrintedProjection } from "./printedToolPresentation.ts";
+import { emptyRipgrepPresentation, ripgrepEmptyLabel } from "./rgSearchPresentation.ts";
 
 type ProcessItem = ThoughtItem | ToolItem;
 
@@ -191,20 +192,29 @@ export function processSummary(items: ProcessItem[]): string {
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   const actions = [...counts].map(([label, n]) => `${label} ×${n}`);
-  const failed = tools.filter(item => item.status === "failed").length;
+  const empty = tools.flatMap(tool => {
+    const kind = emptyRipgrepPresentation(tool);
+    return kind ? [kind] : [];
+  });
+  const failed = tools.filter(item => item.status === "failed").length - empty.length;
   const targetList = processTargets(items);
   const targets = targetList.length
     ? ` · ${targetList.slice(0, 2).join("、")}${targetList.length > 2 ? ` 等 ${targetList.length} 个目标` : ""}`
     : "";
-  return (actions.join("、") || "分析思路") + (failed ? `（${failed} 项失败）` : "") + targets;
+  const outcomes = [
+    ...(failed ? [`${failed} 项失败`] : []),
+    ...(empty.length ? [empty.length === 1 ? ripgrepEmptyLabel(empty[0]) : `${empty.length} 项无匹配`] : []),
+  ];
+  return (actions.join("、") || "分析思路") + (outcomes.length ? `（${outcomes.join("、")}）` : "") + targets;
 }
 
 export function processLiveLines(items: ProcessItem[], wrap?: (text: string) => string[]): string[] {
   let lines: string[] = [];
   for (let i = items.length - 1; i >= 0 && lines.length < 2; i--) {
     const item = items[i];
+    const empty = item.type === "tool" ? emptyRipgrepPresentation(item) : undefined;
     const status = item.type === "tool"
-      ? item.status === "failed" ? "失败" : item.status === "completed" ? "已完成" : "进行中"
+      ? empty ? ripgrepEmptyLabel(empty) : item.status === "failed" ? "失败" : item.status === "completed" ? "已完成" : "进行中"
       : "";
     const target = item.type === "tool" ? toolTargets(item)[0] : undefined;
     const title = item.type === "tool" ? (item.title || item.kind).replace(/\s+/g, " ").trim() : "";

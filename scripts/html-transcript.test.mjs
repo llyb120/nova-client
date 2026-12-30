@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { installScrollProbe, scrollHotpath } from './transcript-scroll-perf.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -617,6 +617,103 @@ async function run(browser, port, report, browserPath) {
     if (selectedChecks.some(prefix => prefix.startsWith('scroll-hotpath'))) {
       await check('scroll-hotpath', () => scrollHotpath({ page, context, output, report, check, settle }));
     }
+    await check('rg-empty-query', async () => {
+      // Run real read-only queries against a disposable local fixture, then
+      // replay the native command_execution receipt shape in the actual UI.
+      const dir = await mkdtemp(path.join(tmpdir(), 'nova-rg-empty-'));
+      try {
+        await mkdir(path.join(dir, 'docs/reference'), {recursive:true});
+        await writeFile(path.join(dir, 'docs/reference/present.md'), 'present\n');
+        const shell = process.platform === 'win32' ? 'powershell.exe' : 'bash';
+        const run = command => {
+          const started = Date.now();
+          const proc=spawnSync(shell, ['-c', command], {cwd:dir,encoding:'utf8',timeout:15000,windowsHide:true});
+          assert.ifError(proc.error);
+          assert.equal(proc.signal,null);
+          let text=proc.stdout||'';
+          if(proc.stderr){if(text&&!text.endsWith('\n'))text+='\n';text+=proc.stderr;}
+          if(proc.status!==0){if(text&&!text.endsWith('\n'))text+='\n';text+='Command exited with code '+proc.status;}
+          return {command,text:text||'(no output)',code:proc.status,started,ended:Date.now(),stderr:proc.stderr||''};
+        };
+        const cases=[
+          [run("rg --files -uu docs/reference -g '20261211.md' -g '业务Wiki.md' -g 'bizwiki-handoff.html' -g 'process notes.md'"),'未找到匹配文件'],
+          [run("rg -n 'absent' docs/reference"),'未找到匹配内容'],
+          [run("rg -n 'present' docs/reference"),undefined],
+          [run("rg --files docs/missing"),undefined],
+          [run("rg -n 'absent' docs/reference; exit 1"),undefined],
+          [run('exit 1'),undefined],
+          [run("rg -q 'absent' docs/reference"),undefined],
+          // A real matching file can still produce exit1/empty when the
+          // caller deliberately supplies a zero maximum match count.
+          [run("rg --max-count 0 'present' docs/reference"),undefined],
+          [run("rg --max-count=0 'present' docs/reference"),undefined],
+          [run("rg -m 00 'present' docs/reference"),undefined],
+          [run("rg -m0 'present' docs/reference"),undefined],
+          [run("rg -m1 'absent' docs/reference"),'未找到匹配内容'],
+          [run("rg --max-count=1 'absent' docs/reference"),'未找到匹配内容'],
+        ];
+        assert.deepEqual(cases.slice(0,3).map(([r])=>r.code),[1,1,0]);
+        assert(cases[3][0].stderr.length>0&&cases[3][0].code!==0,'missing path remains a genuine diagnostic');
+        assert.equal(spawnSync('rg',['--files','docs/missing'],{cwd:dir,encoding:'utf8'}).status,2);
+        assert(cases.slice(4).every(([r])=>r.code===1));
+        const item = (result,id) => ({type:'tool',id,ts:0,toolCallId:'rg-'+id,kind:'execute',title:result.command,
+          status:result.code===0?'completed':'failed',locations:[],rawInput:{command:result.command},
+          rawOutput:{exitCode:result.code,executionStartedAt:result.started,executionEndedAt:result.ended,
+            durationMs:result.ended-result.started,...(result.code===0?{}:{isError:true})},
+          content:[{type:'content',content:{type:'text',text:result.text}}]});
+        for(const [width, theme] of [[1280,'ink-dark'],[390,'ink-dark'],[1280,'ink-light'],[390,'ink-light']]){
+          await page.setViewportSize({width,height:800});
+          await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+          for(const [index,[result,label]] of cases.entries()){
+            const rowItem=item(result,1300+index);
+            await page.evaluate(x=>window.test.printedTool([x],true),rowItem);await settle();
+            const row=page.locator('[data-item-id="'+rowItem.id+'"]');
+            if(!(await row.count())){
+              const fold=page.locator('.ht-process-fold').first();
+              if(label){assert((await fold.innerText()).includes(label));assert(!(await fold.innerText()).includes('失败'));}
+              if(await fold.count())await fold.click();
+            }
+            await row.waitFor();
+            assert.equal(await row.getAttribute('data-status'),rowItem.status,'keep original status');
+            assert.equal(await row.locator('.ht-failed').count(),result.code!==0&&!label?1:0,result.command);
+            assert.equal(await row.locator('.ht-search-empty').count(),label?1:0,result.command);
+            if(label)assert.equal(await row.locator('.ht-search-empty').innerText(),label);
+            const isRed=await row.evaluate(el=>{
+              const probe=document.createElement('span');probe.style.color='var(--red)';el.appendChild(probe);
+              const red=getComputedStyle(probe).color;probe.remove();
+              return getComputedStyle(el.querySelector('.ht-tool-line')).color===red;
+            });
+            assert.equal(isRed,result.code!==0&&!label,theme+' '+result.command);
+            const line=row.locator('.ht-tool-line');
+            if(await line.getAttribute('aria-expanded')==='false')await line.click();
+            await row.locator('.ht-tool-output').waitFor();
+            assert.equal(await row.locator('.ht-tool-output').textContent(),result.text.trim(),'raw receipt stays readable');
+            assert(await row.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'tool row must not overflow');
+            if(index===0)await screenshot('rg-empty-'+theme+'-'+width);
+            // Refresh persisted receipt and prove the classification is stable.
+            if(label){
+              await page.evaluate(x=>window.test.printedTool([JSON.parse(JSON.stringify(x))],true),rowItem);
+              await settle();
+              if(!(await row.count())){
+                const fold=page.locator('.ht-process-fold').first();
+                assert((await fold.innerText()).includes(label));assert(!(await fold.innerText()).includes('失败'));
+                await fold.click();
+              }
+              assert.equal(await row.locator('.ht-search-empty').innerText(),label);
+              await page.evaluate(x=>window.test.printedTool([x],false),rowItem);
+              await settle();
+              const turn=page.locator('.ht-turn-fold').first();
+              if(await turn.count() && await turn.getAttribute('aria-expanded')==='false')await turn.click();
+              const fold=page.locator('.ht-process-fold').first();
+              assert((await fold.innerText()).includes(label));assert(!(await fold.innerText()).includes('失败'));
+            }
+          }
+        }
+        console.log('rg receipt matrix',cases.map(([r,label])=>({command:r.command,code:r.code,empty:!!label,stderr:!!r.stderr})));
+        await page.evaluate(()=>document.documentElement.dataset.theme='ink-dark');
+        await page.setViewportSize({width:1280,height:800});
+      }finally{await rm(dir,{recursive:true,force:true});}
+    });
     await check('advisor-confirmed-reply', async () => {
       const assistant = (id,text) => ({type:'assistant',id,ts:12,text});
       const user = {type:'user',id:1,ts:10,text:'只读规划；这一句本身不能证明角色。'};

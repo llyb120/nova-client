@@ -10,6 +10,7 @@ import { printedToolProjection, streamingPrintedToolPrefix, thoughtPrintedProjec
 import { editUserMessage, isExpanded, state, toggleExpanded } from "../store";
 import type { Item, ToolContent, ToolItem, UserItem } from "../types";
 import { displayToolTitle, stripAnsi, toolDisplayText } from "../utils";
+import { emptyRipgrepPresentation, ripgrepEmptyLabel } from "../rgSearchPresentation";
 import { openWorkspaceFile } from "../workspaceLinks";
 import { createFileContextMenu } from "./FileContextMenu";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
@@ -527,6 +528,7 @@ function HtmlTool(props: DetailProps & { item: ToolItem; active: boolean }) {
   const open = () => isExpanded(key(), props.active || busy(), props.threadId);
   const hasBody = () => !!(props.item.content.length || props.item.locations.length || props.item.rawInput !== undefined || props.item.rawOutput !== undefined);
   const title = () => displayToolTitle(stripAnsi(props.item.title || props.item.kind));
+  const emptySearch = createMemo(() => emptyRipgrepPresentation(props.item));
   const [now, setNow] = createSignal(Date.now());
   createEffect(busy, active => {
     if (!active) return;
@@ -542,7 +544,7 @@ function HtmlTool(props: DetailProps & { item: ToolItem; active: boolean }) {
     if (ms === undefined || (!fixed && ms < 1000)) return "";
     return ms < 1000 ? `${Math.round(ms)}ms` : ms < 60_000 ? `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s` : fmtDuration(ms);
   };
-  return <div class="ht-tool" data-item-id={props.item.id} data-status={props.item.status}>
+  return <div class="ht-tool" data-item-id={props.item.id} data-status={props.item.status} data-search-empty={emptySearch()}>
     <button type="button" class="ht-tool-line" aria-expanded={hasBody() ? (open() ? "true" : "false") : undefined} aria-disabled={!hasBody() ? "true" : "false"}
       title={title()} onClick={() => { if (hasBody()) { props.onBrowseDetail?.(); toggleExpanded(key(), !open(), props.threadId); } }}>
       <span class="ht-tool-icon">{toolIcon(props.item.kind)}</span>
@@ -550,7 +552,8 @@ function HtmlTool(props: DetailProps & { item: ToolItem; active: boolean }) {
       <span class="ht-tool-title">{title()}</span>
       <Show when={busy() || duration()}><span class={["ht-tool-duration", { busy: busy() }]}>{duration()}</span></Show>
       <Show when={busy()}><span class="ht-spinner" role="status" aria-label="进行中" /></Show>
-      <Show when={props.item.status === "failed"}><span class="ht-failed" role="img" aria-label="失败" /></Show>
+      <Show when={emptySearch()}>{kind => <span class="ht-search-empty" title="rg 返回退出码 1：没有匹配结果；原始回执保留">{ripgrepEmptyLabel(kind())}</span>}</Show>
+      <Show when={props.item.status === "failed" && !emptySearch()}><span class="ht-failed" role="img" aria-label="失败" /></Show>
       <Show when={hasBody()}><IconChevron size={12} open={open()} /></Show>
     </button>
     <Show when={hasBody() && open()}>

@@ -38,6 +38,11 @@ on:
       - 'src/components/HtmlTranscript.tsx'
       - 'src/components/LongMarkdown.tsx'
       - 'scripts/html-transcript.test.mjs'
+      - 'src/rgSearchPresentation.ts'
+      - 'src/processDisplay.ts'
+      - 'src/components/HtmlTurn.tsx'
+      - 'src/components/HtmlTurn.css'
+      - 'scripts/rg-search-presentation.test.mjs'
       - 'src/components/HomeView.tsx'
       - 'scripts/thread-history-*.mjs'
       - 'scripts/fixtures/nova-history-ipc/**'
@@ -99,6 +104,10 @@ jobs:
       - run: npm run test:terminal
       - run: npm run build
       - run: npm run test:starlink-web
+      - name: Ripgrep empty query receipt presentation
+        run: |
+          node --test scripts/rg-search-presentation.test.mjs
+          node scripts/html-transcript.test.mjs --only=rg-empty-query
       - name: Printed protocol presentation and split stream regression
         run: |
           node scripts/html-transcript.test.mjs --only=advisor-confirmed-reply,printed-tool-presentation,printed-tool-stream-lifecycle

@@ -138,7 +138,8 @@
 .ht-tool-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; tab-size: 4; }
 .ht-tool-duration { flex: none; white-space: nowrap; color: var(--canvas-text-faint, var(--text-faint)); font: 11.5px/20px var(--mono); }
 .ht-tool-duration.busy { width: 7ch; }
-.ht-tool[data-status="failed"] > .ht-tool-line { color: var(--red); }
+.ht-tool[data-status="failed"]:not([data-search-empty]) > .ht-tool-line { color: var(--red); }
+.ht-search-empty { flex: none; white-space: nowrap; color: var(--canvas-text-faint, var(--text-faint)); font: 11px/16px var(--sans); }
 .ht-failed { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
 .ht-spinner { flex: none; width: 12px; height: 12px; border: 2px solid color-mix(in srgb, var(--blue) 26%, transparent); border-top-color: var(--blue); border-right-color: var(--blue); border-radius: 50%; animation: ht-spin 1s linear infinite; }
 @keyframes ht-spin { to { transform: rotate(360deg); } }
