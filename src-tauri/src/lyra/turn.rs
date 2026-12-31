@@ -630,7 +630,7 @@ pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
         return false;
     }
     match name {
-        "read" => true,
+        "read" => args.get("follow").is_none(),
         "browser_view" => args.get("screenshot") == Some(&json!(false)),
         "browser_tabs" => {
             args.get("action").and_then(Value::as_str) == Some("list")
@@ -3593,22 +3593,12 @@ fn ctf_bound_read(
     let legacy = path=="readJson.path";
     if !legacy && path!="readValue" && !path.starts_with("readValue.") && !path.starts_with("readValue[") {return None;}
     Some((|| {
-        // A protected advisor root must never consume an ambient typed CTF
-        // capability. Its native reads use the separately held advisor root.
-        if !matches!(advisor_gate::selected_root(s),Ok(None)){
-            return Err("Protected workspace: use an explicit relative native read".into());
-        }
-        // A dynamic target could otherwise conflict with an unknown write in
-        // the same batch. Keep the first contract entirely within native reads.
-        if !s.ctf_enabled || !complete_native_stream || name!="read"
-            || !calls.iter().all(|(_,name,_)|name=="read")
+        if !data_dependencies::allows_bound_read(s,calls,complete_native_stream) || name!="read"
             || source<segment_start || source>=i
             || raw!=format!("${}.{path}",source+1)
             || !args.as_object().is_some_and(|map|map.keys().all(|k|matches!(k.as_str(),"path"|"_after")))
             || legacy && (tool_dependencies(args,i).as_deref()!=Ok(&[source][..]) || actual_paths[source].is_some())
             || !deps[i].as_ref().is_ok_and(|list|list.as_slice()==&[source])
-            || s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty()
-            || !s.tools.iter().any(|tool|tool.name=="read")
         {return Err("CTF 文件依赖需要同批前置原生 read 且只含完整读取".into());}
         let (source_id,source_name,raw_source)=&calls[source];
         let source_args=actual_paths[source].as_ref().unwrap_or(raw_source);
@@ -3943,6 +3933,8 @@ async fn run_tools_with_speculative_inner(
                 } else {
                     Vec::new()
                 };
+                let follow = name == "read" && raw_args.get("follow").is_some();
+                let allow_follow = follow && data_dependencies::allows_bound_read(shared, calls, allow_terminal_hold);
                 let capture_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read"
                     && crate::lyra::read::binding::source_candidate(raw_args);
                 if let Some(proof)=typed_target.as_ref(){typed_read_paths[i]=Some(json!({"path":proof.target()}));}
@@ -3959,6 +3951,8 @@ async fn run_tools_with_speculative_inner(
                             spec.handle.abort();
                         }
                         (text_outcome(CANCELLED_TEXT,true),None)
+                    } else if follow {
+                        (data_dependencies::follow(shared, id, raw_args, allow_follow).await, None)
                     } else if let Some(proof)=typed_target {
                         // Never reuse an ambient speculative read for this
                         // capability-bound result.
@@ -4193,6 +4187,9 @@ async fn call_tool_inner(
     // 工具声明不是授权边界：兼容端点也可能返回未声明的调用，执行前统一拒绝。
     if !s.tools.iter().any(|tool| tool.name == name) {
         return text_outcome(format!("当前会话未授权工具：{name}"), true);
+    }
+    if name == "read" && args.get("follow").is_some() {
+        return text_outcome("follow 需要完整的原生 CTF 读取批次", true);
     }
     if let Some(blocked)=advisor_gate::blocked(s,id,name,args){return blocked;}
     if s.cancelled.load(Ordering::SeqCst) {

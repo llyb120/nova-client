@@ -164,8 +164,13 @@ pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
     if let Some(read_tool) = tools.iter_mut().find(|t| t.name == "read") {
         read_tool.description = CTF_READ_DESCRIPTION.into();
         read_tool.parameters["properties"]["path"]["description"] = json!(
-            "优先相对路径。普通工作区同批纯 read 可直接引用前项完整小文件（≤8 KiB）内的相对路径，无需 _after。JSON/TOML/INI/键值用 $1.readValue.字段（如 $1.readValue.meta.file，数组从0），纯单行用 $1.readValue；可多跳。"
+            "工作区相对路径。多跳或分支可同批纯 read，后项路径如 $1.readValue.meta.file（单行 $1.readValue），自动等待。"
         );
+        let field = json!({"type":"string","minLength":1,"maxLength":256});
+        read_tool.parameters["properties"]["follow"] = json!({
+            "description": "默认省略。仅当要读目标内容时填源文件字段，如 path、meta.file、items[0].name。仅整份源文件是单行文件名时填 .。数组只表示连续跳转，如 [\".\",\"meta.file\"]，并列目标分开调用。仅与 path 同用，纯 read 批次，各来源≤8 KiB（JSON/TOML/INI/键值/文本）。",
+            "anyOf": [field, {"type":"array","items":field,"minItems":1,"maxItems":8}]
+        });
         read_tool.parameters["properties"]["ranges"] = json!({
             "type": "array",
             "minItems": 1,

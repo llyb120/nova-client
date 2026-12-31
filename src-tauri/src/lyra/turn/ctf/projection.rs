@@ -263,7 +263,10 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
         if msg["role"] == "assistant" {
             paths.clear();
             for call in msg["content"].as_array().into_iter().flatten() {
-                if call["type"] == "toolCall" && call["name"] == "read" {
+                // A follow receipt describes the target, not the source in
+                // arguments.path. Keep it intact, out of source-line reuse.
+                if call["type"] == "toolCall" && call["name"] == "read"
+                    && call["arguments"].get("follow").is_none() {
                     if let (Some(id), Some(path)) =
                         (call["id"].as_str(), call["arguments"]["path"].as_str())
                     {
@@ -411,4 +414,24 @@ impl EvidenceView {
             );
         }
     }
+}
+
+#[test]
+fn target_lines_are_never_indexed_under_the_pointer_file() {
+    let result = |id: &str, text: &str| {
+        json!({"role":"toolResult","toolName":"read","toolCallId":id,"isError":false,
+            "content":[{"type":"text","text":text}]})
+    };
+    let history = [
+        json!({"role":"assistant","content":[
+            {"type":"toolCall","name":"read","id":"target","arguments":{"path":"pin","follow":"."}},
+            {"type":"toolCall","name":"read","id":"source","arguments":{"path":"pin"}}
+        ]}),
+        result("target", "[read \"out\"]\n1|target text"),
+        result("source", "1|out"),
+    ];
+    let (parts, _) = collect(&history, &history[1..]);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].path.as_deref(), Some("pin"));
+    assert_eq!(parts[0].msg, 2);
 }

@@ -476,6 +476,7 @@ async fn run_json_pointer_native_pair_member(
     assert_eq!(props["path"]["description"].as_str().unwrap().contains("$1.readValue"), ctf);
     assert_eq!(prompt.contains("自动等待并绑定"), ctf);
     assert_eq!(props.get("ranges").is_some(), ctf);
+    assert_eq!(props.get("follow").is_some(), ctf);
     eprintln!("CTF native synthetic peer: ctf={ctf} posts={} wireBytes={wire_bytes} elapsedMs={} effort=high", posts.len(), began.elapsed().as_millis());
     for pair in posts.windows(2) {
         assert_eq!(pair[0]["tools"], pair[1]["tools"], "no tool-prefix rewrite");
@@ -1012,7 +1013,7 @@ async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_o
     let messages = s.history.items();
     assert_eq!(messages[0]["content"], user["content"]);
     let tail = messages[0]["dynamicPromptAfter"].as_str().unwrap();
-    assert!(tail.starts_with("existing tail\n") && tail.contains("$1.readValue"));
+    assert!(tail.starts_with("existing tail\n") && tail.contains("follow"));
     assert!(!tail.contains("manifest.json"));
     assert_eq!(s.dynamic_prompt, "existing tail");
     let requests: Vec<Value> = bodies.lock().unwrap().iter()
@@ -1029,8 +1030,8 @@ async fn native_ctf_json_pointer_guidance_reaches_wire_without_rewriting_tools_o
     assert!(next.starts_with(first));
     assert!(first[0].to_string().contains("自动等待并绑定"));
     assert!(props["path"]["description"].as_str().unwrap().contains("$1.readValue"));
-    assert!(first.last().unwrap().to_string().contains("$1.readValue"));
-    assert!(!next[first.len()..].iter().any(|m| m.to_string().contains("$1.readValue")));
+    assert!(first.last().unwrap().to_string().contains("follow"));
+    assert!(!next[first.len()..].iter().any(|m| m.to_string().contains("[CTF·工具规则]")));
     assert!(!requests[0].to_string().contains("[CTF·本次请求]"));
 }
 
@@ -1181,7 +1182,7 @@ fn data_dependencies_rule_is_independent_of_user_words_and_absent_in_protected_s
     assert!(plain["dynamicPromptAfter"]
         .as_str()
         .unwrap()
-        .contains("readValue"));
+        .contains("follow"));
     assert_eq!(plain["dynamicPromptAfter"], file["dynamicPromptAfter"]);
     let mut host = user_message("Hello", &[]);
     advisor_context::stamp(&mut host, "Hello", "host", false);
@@ -1195,4 +1196,186 @@ fn data_dependencies_rule_is_independent_of_user_words_and_absent_in_protected_s
     s.ctf_enabled = false;
     explain_once(&s, &mut input);
     assert!(input["dynamicPromptAfter"].is_null());
+}
+
+#[tokio::test]
+async fn compact_read_resolves_real_targets_only_and_does_not_relabel_them_as_sources() {
+    use crate::lyra::turn::{is_speculative_readonly, run_tools};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("out"), "VALUE").unwrap();
+    let mut s = json_pointer_session(String::new(), dir.path(), true);
+    let mut calls = Vec::new();
+    for (path, body, field) in [
+        ("ref", "out\n", "."),
+        ("props", "artifact=out", "artifact"),
+        ("entry.ini", "[build]\ntarget=out", "build.target"),
+        ("files.toml", "paths=['draft', 'out']", "paths[1]"),
+        ("routes.json", r#"[{"file":"out"}]"#, "[0].file"),
+    ] {
+        std::fs::write(dir.path().join(path), body).unwrap();
+        let args = json!({"path":path,"follow":field});
+        assert!(!is_speculative_readonly("read", &args));
+        calls.push((path.into(), "read".into(), args));
+    }
+    // No source proof may leak from a single composite receipt.
+    calls.push((
+        "extra".into(),
+        "read".into(),
+        json!({"path":"$1.readValue"}),
+    ));
+    let results = run_tools(&mut s, &calls, &mut |_| {}).await;
+    for (row, call) in results.iter().zip(&calls).take(5) {
+        assert_eq!(row["toolCallId"], call.0);
+        assert_eq!(row["isError"], false, "{row}");
+        assert_eq!(
+            text_content(&row["content"]),
+            format!("[read \"{}\" → \"out\"] 最终文件内容\n1|VALUE", call.0)
+        );
+    }
+    assert_eq!(results[5]["isError"], true);
+}
+
+#[tokio::test]
+async fn compact_read_fails_closed_and_keeps_independent_reads() {
+    use crate::lyra::turn::{run_tools, run_tools_with_speculative, SpeculativePool};
+    let dir = tempfile::tempdir().unwrap();
+    for (file, body) in [
+        ("ref", "out"),
+        ("bad.ini", "k=out\nk=out"),
+        ("other", "OK"),
+        ("out", "MUST_NOT_APPEAR"),
+    ] {
+        std::fs::write(dir.path().join(file), body).unwrap();
+    }
+    let mut s = json_pointer_session(String::new(), dir.path(), true);
+    let mut calls: Vec<_> = [
+        json!({"path":"ref","follow":".","limit":1}),
+        json!({"path":"ref","follow":".","_after":[]}),
+        json!({"path":"ref","follow":true}),
+        json!({"path":"ref","follow":""}),
+        json!({"path":"ref","follow":"missing"}),
+        json!({"path":"bad.ini","follow":"k"}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, args)| (i.to_string(), "read".into(), args))
+    .collect();
+    calls.push(("ok".into(), "read".into(), json!({"path":"other"})));
+    let out = run_tools(&mut s, &calls, &mut |_| {}).await;
+    assert!(
+        out[..calls.len() - 1].iter().all(|r| r["isError"] == true),
+        "{out:?}"
+    );
+    assert!(text_content(&out.last().unwrap()["content"]).contains("1|OK"));
+    assert!(!json!(out).to_string().contains("MUST_NOT_APPEAR"));
+
+    let good = (
+        "follow".into(),
+        "read".into(),
+        json!({"path":"ref","follow":"."}),
+    );
+    for mode in [
+        "off",
+        "protected",
+        "incomplete",
+        "mixed",
+        "cancel",
+        "steer",
+        "missing",
+    ] {
+        let mut s = json_pointer_session(String::new(), dir.path(), mode != "off");
+        let mut calls = vec![good.clone()];
+        match mode {
+            "protected" => s.advisor_guarded_child = true,
+            "mixed" => calls.push(("other".into(), "write".into(), json!({"path":"never"}))),
+            "cancel" => s.cancelled.store(true, std::sync::atomic::Ordering::SeqCst),
+            "steer" => s.steer.lock().unwrap().push_back(user_message("stop", &[])),
+            "missing" => s.tools.retain(|t| t.name != "read"),
+            _ => {}
+        }
+        let out = run_tools_with_speculative(
+            &mut s,
+            &calls,
+            &mut SpeculativePool::default(),
+            &mut |_| {},
+            mode != "incomplete",
+        )
+        .await
+        .0;
+        assert!(
+            out[0]["isError"] == true && !out[0].to_string().contains("MUST_NOT_APPEAR"),
+            "{mode}: {out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compact_read_verifies_every_hop_and_stops_at_the_first_missing_proof() {
+    use crate::lyra::turn::run_tools;
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        ("pointer", "active.ini\n"),
+        ("active.ini", "[build]\nindex=files.toml\n"),
+        ("files.toml", "values=['end']\n"),
+        ("end", "REACHED"),
+        ("outside", "../end"),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    let mut s = json_pointer_session(String::new(), dir.path(), true);
+    let calls: Vec<_> = [
+        json!({"path":"pointer","follow":[".","build.index","values[0]"]}),
+        json!({"path":"pointer","follow":[".","missing","values[0]"]}),
+        json!({"path":"pointer","follow":[".","build.index","values[0]",false]}),
+        json!({"path":"pointer","follow":[]}),
+        json!({"path":"pointer","follow":vec![".";9]}),
+        json!({"path":"outside","follow":["."]}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, args)| (i.to_string(), "read".into(), args))
+    .collect();
+    let out = run_tools(&mut s, &calls, &mut |_| {}).await;
+    assert_eq!(out[0]["isError"], false);
+    assert_eq!(
+        text_content(&out[0]["content"]),
+        "[read \"pointer\" → \"active.ini\" → \"files.toml\" → \"end\"] 最终文件内容\n1|REACHED"
+    );
+    assert!(text_content(&out[1]["content"]).contains("active.ini"));
+    for row in out.iter().skip(1) {
+        assert_eq!(row["isError"], true, "{row}");
+        assert!(!row.to_string().contains("REACHED"));
+    }
+}
+
+#[tokio::test]
+async fn failed_follow_distinguishes_the_last_source_from_the_unread_target() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ref"), "release").unwrap();
+    std::fs::write(dir.path().join("release"), "VERSION_91").unwrap();
+    let mut s = json_pointer_session(String::new(), dir.path(), true);
+    let calls = [
+        (
+            "missing".into(),
+            "read".into(),
+            json!({"path":"absent","follow":"."}),
+        ),
+        (
+            "past-end".into(),
+            "read".into(),
+            json!({"path":"ref","follow":[".","."]}),
+        ),
+    ];
+    let out = crate::lyra::turn::run_tools(&mut s, &calls, &mut |_| {}).await;
+    for row in &out {
+        assert_eq!(row["isError"], true);
+        assert!(!text_content(&row["content"]).contains("最终文件内容"));
+    }
+    let last = text_content(&out[1]["content"]);
+    assert!(last.contains("跟读 \"VERSION_91\" 失败"), "{last}");
+    assert!(
+        last.contains("已读取的 \"release\" 原文\n1|VERSION_91"),
+        "{last}"
+    );
+    assert!(!last.contains("1|release"));
 }

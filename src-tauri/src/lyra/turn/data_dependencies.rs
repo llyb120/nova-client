@@ -6,7 +6,7 @@ use serde_json::Value;
 // A stable protocol reminder on the first eligible human turn. There is
 // no inspection of the request, its keywords, filename or language.
 const PROTOCOL: &str = r#"[CTF·工具规则] 本轮按最短可验证路径执行：参数已知直接调工具。查值、原样转写、拼接等机械步骤无需推理，读到即输出；简单计算核对一次即可。不要推测数据含义或反复检查格式。复杂或有歧义时正常分析。
-若要读 A 中指定字段或单行给出的文件 B，首轮必须同批发两次原生 read，不等 A 返回。第一项只传 A 相对路径，第二项只传 {"path":"$1.readValue.字段"}（换成实际字段，如 meta.file；单行用 "$1.readValue"）。多跳照此串联。只问值不跟读，提取规则未知先取证。"#;
+要读 A 中指定字段指向的文件内容，首轮直接一次 read，例如 {"path":"a.ini","follow":"meta.file"}，无需先查 A。并列目标各发一次 read。只问字段值、限制读取范围或字段未知时只读 A。目标路径已知就直接读，不加 follow。只要求值时原样输出。"#;
 
 pub(super) fn explain_once(s: &super::Session, input: &mut Value) {
     if !s.ctf_enabled
@@ -30,6 +30,136 @@ pub(super) fn explain_once(s: &super::Session, input: &mut Value) {
     } else {
         format!("{old}\n{PROTOCOL}")
     });
+}
+
+// Same scope for a compact read and an explicit $N.readValue edge.
+// The final native batch must be known before any derived path is opened.
+pub(super) fn allows_bound_read(
+    s: &super::Session,
+    calls: &[(String, String, Value)],
+    complete: bool,
+) -> bool {
+    complete
+        && s.ctf_enabled
+        && !super::advisor_gate::protected(s)
+        && matches!(super::advisor_gate::selected_root(s), Ok(None))
+        && calls.iter().all(|(_, name, _)| name == "read")
+        && s.tools.iter().any(|tool| tool.name == "read")
+        && !s.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        && s.steer.lock().unwrap().is_empty()
+}
+
+// Only a linear sequence is shorthand. Siblings remain independent calls,
+// so a failure in one cannot consume another branch's proof.
+fn selectors(input: &Value) -> Option<Vec<String>> {
+    let steps = match input {
+        Value::String(_) => std::slice::from_ref(input),
+        Value::Array(items) if (1..=8).contains(&items.len()) => items.as_slice(),
+        _ => return None,
+    };
+    steps
+        .iter()
+        .map(|step| {
+            let field = step
+                .as_str()
+                .filter(|s| (1..=256).contains(&s.chars().count()))?;
+            Some(match field {
+                "." => "readValue".to_string(),
+                f if f.starts_with('[') => format!("readValue{f}"),
+                _ => format!("readValue.{field}"),
+            })
+        })
+        .collect()
+}
+
+// Same native dispatch and scoped directory handle at every hop. Never
+// substitute a path from rendered text, history or speculative results.
+// The composite receipt does not attest another read of the source.
+pub(super) async fn follow(
+    s: &super::Session,
+    id: &str,
+    args: &Value,
+    allowed: bool,
+) -> super::ToolOutcome {
+    use super::{call_tool, text_outcome};
+    use crate::lyra::read::binding;
+    use serde_json::json;
+    let mut current = json!({"path":args["path"]});
+    if !allowed
+        || !args.as_object().is_some_and(|map| map.len() == 2)
+        || !binding::source_candidate(&current)
+        || super::value_contains_step_ref(args)
+    {
+        return text_outcome(
+            "follow 仅支持完整的 CTF 纯读取批次，参数为源文件相对路径 path 和字段 follow",
+            true,
+        );
+    }
+    let Some(steps) = selectors(&args["follow"]) else {
+        return text_outcome("follow 应为字段名或 1 到 8 个逐跳字段", true);
+    };
+    let (mut receipt, mut proof) =
+        binding::capture(true, call_tool(s, id, "read", &current, None, &[])).await;
+    if receipt.is_error {
+        return receipt;
+    }
+    let mut trail = current["path"].to_string();
+    for step in steps {
+        let target = proof
+            .filter(|p| {
+                p.confirms(
+                    &s.cwd,
+                    current["path"].as_str().unwrap_or_default(),
+                    &receipt.content,
+                )
+            })
+            .and_then(|proof| proof.bind(&step));
+        let Some(target) = target else {
+            receipt.is_error = true;
+            receipt.content.insert(
+                0,
+                json!({"type":"text","text":format!(
+                "未能唯一确定受限目标，已停止。以下仅为 {} 的回执。",current["path"])}),
+            );
+            return receipt;
+        };
+        if !s.steer.lock().unwrap().is_empty() {
+            return text_outcome("新指令已使 CTF 文件依赖失效", true);
+        }
+        let dest = json!({"path":target.target()});
+        let (next, next_proof) =
+            binding::with_target(target, call_tool(s, id, "read", &dest, None, &[])).await;
+        if s.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return text_outcome(super::CANCELLED_TEXT, true);
+        }
+        if !s.steer.lock().unwrap().is_empty() {
+            return text_outcome("新指令已使 CTF 文件依赖失效", true);
+        }
+        if next.is_error {
+            // Keep the last verified source separate from the failed hop.
+            // A scalar that was already the answer must not require re-reading.
+            return text_outcome(
+                format!(
+                    "跟读 {} 失败：{}\n以下仅为已读取的 {} 原文\n{}",
+                    dest["path"],
+                    crate::lyra::history::text_content(&Value::Array(next.content)),
+                    current["path"],
+                    receipt.content[0]["text"].as_str().unwrap_or_default()
+                ),
+                true,
+            );
+        }
+        current = dest;
+        (receipt, proof) = (next, next_proof);
+        trail.push_str(" → ");
+        trail.push_str(&current["path"].to_string());
+    }
+    if let Some(text) = receipt.content.first_mut().and_then(|v| v.get_mut("text")) {
+        if let Some(body) = text.as_str() {
+            *text = Value::String(format!("[read {trail}] 最终文件内容\n{body}"));
+        }
+    }
+    receipt
 }
 
 pub(super) fn dependencies(args: &Value, index: usize, ctf: bool) -> Result<Vec<usize>, String> {
