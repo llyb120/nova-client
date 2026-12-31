@@ -286,6 +286,19 @@ impl ReadJoin {
     }
 }
 
+// Keep the private wire recorder's credential-prefix checks local to
+// direct joins. Check both the individual values and the combined output:
+// a prefix may be split between files or created by a separator.
+fn credential_prefix(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    // Do not treat ordinary labels like "task-123" as credentials.
+    ["sk-", "akia"].iter().any(|prefix| {
+        lower
+            .match_indices(prefix)
+            .any(|(i, _)| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric())
+    })
+}
+
 // Join verified native scalars in declared order, never in completion order.
 // Even separately innocuous fragments can form a sensitive value together.
 pub(in crate::lyra::turn) fn join_values(
@@ -293,11 +306,12 @@ pub(in crate::lyra::turn) fn join_values(
     sep: &str,
 ) -> Option<String> {
     let parts = parts.collect::<Option<Vec<_>>>()?;
-    if !(2..=8).contains(&parts.len()) {
+    if !(2..=8).contains(&parts.len()) || parts.iter().any(|p| credential_prefix(p)) {
         return None;
     }
     let answer = parts.join(sep);
-    (answer.len() <= 1024 && !super::sensitive(&answer)).then_some(answer)
+    (answer.len() <= 1024 && !super::sensitive(&answer) && !credential_prefix(&answer))
+        .then_some(answer)
 }
 
 pub(in crate::lyra::turn) fn join_files(

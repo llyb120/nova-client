@@ -1907,6 +1907,23 @@ fn native_ctf_json_pointer_join_requires_one_unambiguous_contract() {
     }
 }
 
+#[test]
+fn native_ctf_json_pointer_join_checks_credential_shapes_before_and_after_join() {
+    use super::continuation::{checked_line, join_values};
+    let join = |parts: &[&str], sep: &str| {
+        join_values(parts.iter().map(|v| checked_line("record", v)), sep)
+    };
+    assert_eq!(
+        join(&["task-123", "乙.2"], "|").as_deref(),
+        Some("task-123|乙.2")
+    );
+    assert_eq!(join(&["SK", "FAKE-EXAMPLE"], "-"), None);
+    assert_eq!(join(&["s", "K-FAKE-EXAMPLE"], ""), None);
+    assert_eq!(join(&["AK", "IAFAKEEXAMPLE00000"], ""), None);
+    assert_eq!(join(&["OK", "sk-EXAMPLE"], ""), None);
+    assert_eq!(join(&["ok", "aKiaFAKEEXAMPLE00000"], "|"), None);
+}
+
 #[tokio::test]
 async fn native_ctf_json_pointer_join_ordered_verified_values_or_fall_back_at_high() {
     let d = tempfile::tempdir().unwrap();
@@ -1919,6 +1936,8 @@ async fn native_ctf_json_pointer_join_ordered_verified_values_or_fall_back_at_hi
         ("secret.txt", "S"),
         ("one", "sec"),
         ("two", "ret"),
+        ("left-fragment", "SK"),
+        ("right-fragment", "FAKE-EXAMPLE"),
         (
             "map.ini",
             "left=first\nright=second\nmulti=many\nprivate=secret.txt",
@@ -1958,6 +1977,14 @@ async fn native_ctf_json_pointer_join_ordered_verified_values_or_fall_back_at_hi
         (
             true,
             vec![json!({"path":"one"}), json!({"path":"two","reply_join":""})],
+            None,
+        ),
+        (
+            true,
+            vec![
+                json!({"path":"left-fragment"}),
+                json!({"path":"right-fragment","reply_join":"-"}),
+            ],
             None,
         ),
         (
