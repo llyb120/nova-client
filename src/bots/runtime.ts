@@ -1,5 +1,6 @@
 import { analyzeRecipients, recipientIntent, resumesNamed, standaloneBody, isMixedPlan, mixedCandidates, confirmMixedPlan, mixedChildAuthorized, createJournal, boundChild, reserveChild, settleChild, recoverChildren, type CompoundChild, type DraftChild } from "./compound";
 import { answerDiscussion, checkNewGoal, resolveHandoff, type NativeHandoff } from "./handoff";
+import { privateForAutomation, botWorkSessionTitle } from "./privacy.ts";
 import { isDirectStop, stopIntent } from "./stopIntent";
 import { forbidsDelegation } from "./quickTurn";
 import { hostStore, type Summary, type BotCreation } from "./hostStore";
@@ -44,7 +45,7 @@ import {
   abandonFollowUp, active, appendInput, applyReport, brainDecision, buildDependencyContext, buildMattersDigest, clearFollowUps, discussionOnly, evaluateDependencies, focusContext, focusContextWithHistory, createCompoundRequestSource, sourceDigest,
   followUpTitle, hasAdditiveAppealCue, hasWaitForCompletionIntent, inspectBrainControlProgress, isAbandonFollowUpInput, isSubstantiveAppeal, mergeObservedControlProgress, parseBrainTurnItems,
   questionForm, finalBrainText, phases, finish, hasWorkTarget, line, newBot, publicText,
-  queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, summarizeCompletedControlWrite, unfinished, upsertFollowUp, workInput, workMatters, workUpdate,
+  queued, sensitive, shouldTrackChatFollowUp, stopped, stripLiveActionFence, summarizeCompletedControlWrite, unfinished, upsertFollowUp, workInput, userWorkInput, workMatters, workUpdate,
   missingRecord, retireLegacyCoordination, taskMatter, exactDispatchedInput, guardWorkStatus, unconfirmWorkInput,
   type Bot, type BotBrainConfig, type BotSettings, type BrainControlProgress, type BrainReply, type ChatLine, type Decision, type HistoryHit, type MatterFollowUp, type ReplyTarget, type Task, type WorkStatus,
 } from "./conversation";
@@ -572,16 +573,16 @@ function userReference(bot: Bot, reply?: ReplyTarget, historical?: ChatLine|null
     if (!target || target.personalWork && !bot.tasks.some(task => task.id === target.id && task.linked)) {
       throw Error("原会话不可用，未派发。请选择本 Bot 可以继续的 Nova 会话。");
     }
-    return {kind: "session", id: target.id, title: publicText(target.title).slice(0, 100)};
+    return {kind: "session", id: target.id, title: privateForAutomation(target.title) ? "已选会话" : publicText(target.title).slice(0, 100)};
   }
   if (reply.kind === "task") {
     const task = bot.tasks.find(t => t.id === reply.id);
     if (!task) throw Error(stale);
-    return {kind: "task", id: task.id, title: publicText(task.title).slice(0, 100), phase: task.phase};
+    return {kind: "task", id: task.id, title: privateForAutomation(task.title) ? "已选工作" : publicText(task.title).slice(0, 100), phase: task.phase};
   }
   const line = reply.kind === "message" && (bot.lines.find(l => l.id === reply.id) ?? (historical?.id===reply.id ? historical : null));
   if (line) {
-    return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" && !line.topicTasks?.length ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
+    return {kind: "message", id: line.id, role: line.role, snippet: line.role === "user" && !line.topicTasks?.length && !privateForAutomation(line.text) ? publicText(line.text).slice(0, 120) : "已引用消息", task: line.task ?? line.topicTask};
   }
   const tracked = reply.kind === "message" ? bot.followUps?.find(f => f.request === reply.id) : undefined;
   if (tracked) {
@@ -759,7 +760,7 @@ async function status(botId: string, threadId: string, after: number, expectedOv
   // Legacy CLI/ACP settlement has its own persisted positional transcript.
   // Preserve its original fallback; never offer it as Lyra's exact input.
   const input = !native ? bot?.lines.find(l => l.id === task?.request && l.role === "user")?.text : undefined;
-  const expected = native ? exactExpected : expectedOverride ?? task?.dispatchedText ?? (input ? workInput(input) : undefined);
+  const expected = native ? exactExpected : expectedOverride ?? task?.dispatchedText ?? (input ? userWorkInput(input) : undefined);
   const observed = await invoke<WorkStatus | null>("bot_work_status", { botId, threadId, after, expected, exactExpected, requestId: task?.request });
   if (!observed || !task || !localBots()) return observed;
   const found = guardWorkStatus(observed, exactExpected);
@@ -940,7 +941,10 @@ async function launchWorkSession(params: {
           const threadId = await startNewSession(
             profile,
             { text: workText, images, displayText },
-            { botId: id, requestId: request, ...(allowSubagents ? { allowSubagents: true } : {}) },
+            { botId: id, requestId: request,
+              ...(profile.agentKind === "lyra" && !profile.terminalMenuId
+                ? { safeTitle: botWorkSessionTitle(input, workText, displayText, images.length > 0) } : {}),
+              ...(allowSubagents ? { allowSubagents: true } : {}) },
             () => {
               checkStopped();
               if (stoppingWorkers.has(request)) throw Error("创建期间已停止");
@@ -1096,6 +1100,21 @@ async function launchQueuedTask(id: string, taskId: string, resolvedDeps: Task[]
     });
     return;
   }
+  const privateInput = privateForAutomation(spec.input);
+  if (privateInput) {
+    const source = await storage.line(id, task.request);
+    checkLive();
+    if (!source || source.id !== task.request || source.role !== "user" || source.preference || source.text.trim() !== spec.input.trim() || !spec.profile) {
+      await edit(id, bot => {
+        const t = bot.tasks.find(x => x.id === taskId && x.phase === "queued");
+        if (!t || t.request !== task.request) return false;
+        delete t.queuedSpec;
+        finish(bot, t, "interrupted", "无法核对原始用户输入及已选执行配置，请重新发送，未自动启动。");
+      });
+      queuedImages.delete(taskId);
+      return;
+    }
+  }
   const images = queuedImages.get(taskId) ?? [];
   let profile = spec.profile;
   if (profile?.terminalMenuId) {
@@ -1138,7 +1157,7 @@ async function launchQueuedTask(id: string, taskId: string, resolvedDeps: Task[]
   const combinedContext = [depContext, matContext].filter(Boolean).join("\n\n");
   const preset = terminalMenu(profile.terminalMenuId);
   const background = spec.background === true;
-  const workText = workInput(spec.input, spec.brief, spec.acceptance, background, combinedContext);
+  const workText = (privateInput ? userWorkInput : workInput)(spec.input, spec.brief, spec.acceptance, background, combinedContext);
   const displayText = !profile.roam
     ? workDisplayText(spec.input, spec.action === "continue" ? taskMatter(task).title : undefined, task.stepTitle)
     : undefined;
@@ -1149,6 +1168,9 @@ async function launchQueuedTask(id: string, taskId: string, resolvedDeps: Task[]
     checkLive();
     const work = bot.tasks.find(x => x.id === taskId && x.phase === "queued");
     if (!work) return false;
+    if (privateInput && (work.request !== task.request || work.queuedSpec?.input !== spec.input ||
+        JSON.stringify(work.queuedSpec?.profile) !== JSON.stringify(spec.profile) ||
+        JSON.stringify(work.target) !== JSON.stringify(task.target))) return false;
     if (evaluateDependencies(bot, work.dependsOn ?? []).status !== "ready") return false;
     const now = Date.now();
     work.phase = "starting";
@@ -1459,7 +1481,9 @@ async function appendWork(
   if (live.attention || state.permissions.some(p => p.threadId === threadId)) {
     throw Error("请先在原工作会话处理待确认项。");
   }
-  if (sensitive(input) || publicText(input) !== input.trim()) throw Error("请移除密钥和私有推理后再发送");
+  // Single-work inputs were bound to the current human request by dispatchSingleTask.
+  // Compound routing retains its own stricter partition/recipient protections.
+  if (compoundRoot && privateForAutomation(input)) throw Error("复合派发需要明确的安全分片");
   if (parent.terminal) {
     let tab = getTerminalGroup("thread:" + threadId).tabs()[0];
     if (!tab && parent.terminal === "antigravity") {
@@ -1534,7 +1558,8 @@ async function appendWork(
     task.started = now;
     task.updatedAt = now;
     task.phase = "starting";
-    task.stepTitle = stepTitle || input.slice(0, 56);
+    task.stepTitle = (stepTitle && !privateForAutomation(stepTitle) ? stepTitle : "") ||
+      (privateForAutomation(input) ? "补充工作" : input.slice(0, 56));
     delete task.attention;
     delete task.completedAt;
     delete task.lastReceipt;
@@ -1761,6 +1786,14 @@ async function dispatchSingleTask(
     if (!localBots() || turn && turn.generation !== hostGeneration) throw Error(stale);
   };
   checkStopped();
+  const privateInput = privateForAutomation(input);
+  if (privateInput) {
+    const source = await storage.line(id, request);
+    checkStopped();
+    if (!source || source.id !== request || source.role !== "user" || source.preference || source.text.trim() !== input.trim()) {
+      throw Error("请把原始要求在本次消息中重新发送，未转发旧的私有内容。");
+    }
+  }
   const target = decision.action === "continue" ? decision.threadId : undefined;
   const matterMatch = decision.action === "continue" && decision.matterId
     ? workMatters(snapshot.tasks).find(m => m.id === decision.matterId)
@@ -1943,7 +1976,7 @@ async function dispatchSingleTask(
   const shouldQueue = depState?.status === "waiting";
   const depContext = depState?.status === "ready" ? buildDependencyContext(latestBot, depState.resolvedDeps) : "";
   const combinedContext = [depContext, context].filter(Boolean).join("\n\n");
-  const workText = workInput(input, decision.brief, decision.acceptance, background, combinedContext);
+  const workText = (privateInput ? userWorkInput : workInput)(input, decision.brief, decision.acceptance, background, combinedContext);
   const expectedDispatchedText = !preset ? (displayText ?? workText) : workText;
   // A read-only follow-up can run beside the original work. A change of
   // executor, an explicit restart or a narrower scope replaces its own step.
@@ -1975,8 +2008,12 @@ async function dispatchSingleTask(
       return;
     }
     const started = Date.now();
-    const title = decision.title || input.slice(0, 56);
-    const stepTitle = decision.stepTitle || (parent ? input.slice(0, 56) : title);
+    // The full human text is retained in its own message; automatic labels
+    // are public summaries used by other sessions and must not copy it.
+    const title = (decision.title && !privateForAutomation(decision.title) ? decision.title : "") ||
+      (privateInput ? "工作任务" : input.slice(0, 56));
+    const stepTitle = (decision.stepTitle && !privateForAutomation(decision.stepTitle) ? decision.stepTitle : "") ||
+      (parent && !privateInput ? input.slice(0, 56) : title);
     const matter = parent ? taskMatter(parent) : source ? { id: source.id, title: excerpt(source.title, 100) } : { id: request, title };
 
     // Re-evaluate dependencies atomically against the committed Bot state.
@@ -2496,6 +2533,8 @@ class MissingTurn extends Error {}
 // Shared bound for a tool-free review or answer. A stopped/late response
 // cannot start work or update the conversation after the next turn begins.
 async function toolFreeReply(id: string, input: string, systemPrompt: string, model?: string) {
+  // This is an auxiliary model request, not the human's chosen chat send.
+  if (privateForAutomation(input)) return "";
   let cancelled = false;
   let cancelSleep: (() => void) | undefined;
   activeTurnCancels.set(id, async () => {
@@ -2884,6 +2923,9 @@ const TRIVIAL_MEMORY_INPUT = /^(?:你好|您好|嗨|哈喽|早|早安|晚安|好
 async function maybeExtractMemories(botId: string, sourceLineId: string, userText: string, assistantText: string) {
   try {
     const cleanUser = userText.trim();
+    // A direct manual send is not permission to disclose the same raw content
+    // to the automatic lightweight memory model, even if storage later rejects it.
+    if (privateForAutomation(cleanUser) || privateForAutomation(assistantText)) return;
     // Already stored in the input transaction. A second extraction could
     // race a correction or turn a scoped default into a global preference.
     if (!localBots() || cleanUser.length < 4 || TRIVIAL_MEMORY_INPUT.test(cleanUser) || operationPreference(cleanUser)) return;
@@ -2959,7 +3001,8 @@ async function sendLocal(
   const input = text.trim();
   if (!input || !localBots()) return false;
   const resume = typeof origin === "object" ? origin : undefined;
-  if (sensitive(input) || publicText(input) !== input) throw Error("请移除密钥或私有推理后再发送");
+  // This entry is reached only from the local user, a native-claimed paired
+  // send, or that same durable user's queued/recovered turn. Preserve the text.
   const key = JSON.stringify([input, replyTo?.kind, replyTo?.id]);
   const last = recent.get(id);
   if (!origin && last?.input === key && Date.now() - last.at < 2000) {
@@ -3030,7 +3073,7 @@ async function sendLocal(
       if (revision !== undefined) checkRevision(bot, revision);
       if (bot.pending) return false;
       if (origin === "queued") {
-        if (bot.inbox?.[0]?.id !== requestId) return false;
+        if (bot.inbox?.[0]?.id !== requestId || bot.inbox[0].text !== input) return false;
         bot.inbox.shift();
         if (!bot.inbox.length) delete bot.inbox;
       }
@@ -3180,7 +3223,7 @@ async function sendLocal(
     const namedChoice = !reference && route.matches.length === 1 && !route.follows &&
       !route.statusOnly && route.matches[0].title.toLowerCase().includes(input.toLowerCase())
       ? pendingRouteChoice(snapshot, request, route.matches[0]) : undefined;
-    if (namedChoice) extraPacket = { unresolvedRequest:namedChoice.text, candidateSessions:routePacket(route) };
+    if (namedChoice && !privateForAutomation(namedChoice.text)) extraPacket = { unresolvedRequest:namedChoice.text, candidateSessions:routePacket(route) };
     const progressId = reference ? referencedId(reference) : route.target?.id;
     const progress = !resume && !images.length && route.statusOnly && progressId
       ? snapshot.tasks.find(t => t.id === progressId && (t.linked || t.phase === "starting" || t.phase === "queued")) : undefined;

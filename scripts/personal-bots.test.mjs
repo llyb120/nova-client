@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  abandonFollowUp, appendInput, applyReport, buildDependencyContext, buildMattersDigest, clearFollowUps, decide, finish, followUpReasonLabels, followUpTitle, forget, hasAdditiveAppealCue, isAbandonFollowUpInput, isSubstantiveAppeal, latestMatterTask, line, matterActivityTime, newBot, normalizeFollowUps, publicText, questionForm, remember, shouldTrackChatFollowUp, stripLiveActionFence, taskActivityTime, upsertFollowUp, workInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
+  abandonFollowUp, appendInput, applyReport, buildDependencyContext, buildMattersDigest, clearFollowUps, decide, finish, followUpReasonLabels, followUpTitle, forget, hasAdditiveAppealCue, isAbandonFollowUpInput, isSubstantiveAppeal, latestMatterTask, line, matterActivityTime, newBot, normalizeFollowUps, publicText, questionForm, remember, shouldTrackChatFollowUp, stripLiveActionFence, taskActivityTime, upsertFollowUp, workInput, userWorkInput, workStatusLabel, retireLegacyCoordination, taskMatter, workMatters,
 } from "../src/bots/conversation.ts";
 import { changeBot, snapshot } from "../src/bots/exchange.ts";
 import {
   formatMatterFullTime, formatMatterTime, formatTimelineTime, matterDateBucket,
 } from "../src/bots/matterTime.ts";
 
-import { buildRouting, clarificationReference, latestVisibleHumanTurn } from "../src/bots/routing.ts";
+import { buildRouting, clarificationReference, latestVisibleHumanTurn, routePacket } from "../src/bots/routing.ts";
+import { botWorkSessionTitle } from "../src/bots/privacy.ts";
 
 const settings = { name: "test", model: "local/light", worker: { agentKind: "lyra", model: "local/work/variant/high" }, cwd: "", remember: true };
 const packet = bot => JSON.parse(bot.context.at(-1).content);
@@ -629,4 +630,44 @@ test("shouldTrackChatFollowUp and followUps lifecycle cover positive/negative ch
 
   clearFollowUps(b, ["r-2"]);
   assert.equal(b.followUps, undefined);
+});
+
+test("only verified current human input is kept verbatim; automatic context and stored memory stay filtered", () => {
+  const b = newBot(settings);
+  const raw = "技术说明 token=synthetic-fixture <think>literal fixture</think>";
+  appendInput(b, raw, "private-manual");
+  assert.equal(b.lines.at(-1).text, raw);
+  assert.equal(b.lines.at(-1).privateContext, true);
+  assert.equal(packet(b).input, raw);
+  assert.throws(() => workInput(raw));
+  const prompt = userWorkInput(raw, "token=synthetic-generated", "password=synthetic-acceptance", false, "Bearer synthetic-old-context");
+  assert.ok(prompt.includes(raw));
+  assert.doesNotMatch(prompt, /synthetic-generated|synthetic-acceptance|synthetic-old-context/);
+  line(b, "assistant", "普通可见回复");
+  b.context = Array.from({length:128},()=>({role:"assistant",content:"旧"}));
+  appendInput(b, "新的普通问题", "ordinary");
+  assert.doesNotMatch(JSON.stringify(packet(b).recap), /synthetic-fixture|literal fixture/);
+  assert.equal(b.memory.length,0);
+});
+
+test("Bot native safe metadata separates raw user input from immediate and queued labels", () => {
+  const examples = [
+    "token=synthetic-title-fixture",
+    "请解释 <think>literal-private-fixture</think> 标签",
+    "请解释 <|DSML|function_calls>literal-private-fixture</|DSML|function_calls>",
+    "安全标题\npassword=synthetic-title-fixture",
+    "前".repeat(45) + " secret=synthetic-title-fixture",
+  ];
+  for (const input of examples) {
+    const workText = "用户本次任务：\n" + input;
+    assert.equal(botWorkSessionTitle(input,workText,input), "工作任务");
+    assert.equal(botWorkSessionTitle(input,workText,undefined), "工作任务");
+    const b = newBot(settings);
+    b.tasks.push({ ...task(), title:"Bot · "+botWorkSessionTitle(input,workText,input) });
+    assert.doesNotMatch(JSON.stringify(routePacket(buildRouting(b,"继续"))), /synthetic-title-fixture|literal-private-fixture/);
+    assert.ok(workText.endsWith(input));
+  }
+  assert.equal(botWorkSessionTitle("正常索引核查","用户本次任务：\n正常索引核查","正常索引核查"),"正常索引核查");
+  assert.equal(botWorkSessionTitle("正常索引核查","用户本次任务：\n正常索引核查"),"正常索引核查");
+  assert.equal(botWorkSessionTitle("字".repeat(51),"用户本次任务：\n"+"字".repeat(51),"字".repeat(51)), "字".repeat(40));
 });

@@ -684,7 +684,7 @@ export function analyzeRecipients(bot:Pick<Bot,"tasks">,raw:string,route:Routing
     // Exclusive amendments keep their existing timing/constraint/wait-for
     // validation; this common gate binds the literal recipient first, not
     // a new permission to skip those checks or switch to another worker.
-    const available=(exclusive||intent?.disposition==="execute-now")&&text.length===raw.length&&publicText(raw)===raw.trim()&&!sensitive(raw)&&
+    const available=(exclusive||intent?.disposition==="execute-now")&&text.length===raw.length&&publicText(raw)===raw.trim()&&
       !/[?？]|例子|示例|假设|举例|是否|能否|可否|引述|原话|\b(?:for example|hypothetically)\b/i.test(rest)&&
       target?.linked&&!!target.project&&!target.projectReview&&!target.adopted&&!target.approval&&!target.supersededBy&&!target.attention&&
       (target.phase==="running"||target.phase==="done");

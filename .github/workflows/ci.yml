@@ -202,6 +202,10 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --lib orchestrator::delegate::bound_advisor_tests
           cargo test --manifest-path src-tauri/Cargo.toml --lib native_ctf_json_pointer
 
+      - name: Native Bot safe session title and exact input persistence (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib personal_bot::tests::delegated_receipt_safe_title_survives_reopen_without_rewriting_user_input -- --exact
+
       - name: Rust automation unit tests
         if: runner.os == 'Windows' || runner.os == 'Linux'
         shell: bash

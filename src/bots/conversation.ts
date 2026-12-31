@@ -7,7 +7,7 @@ import type { SessionProfile } from "../newSession";
 import type { TerminalMenuMode, ModelTarget, ModelOptions, Item } from "../types";
 import { capture, expire, recall, takeChanges, upsertMatterNote, type MatterNote, type MemoryBook } from "./memory.ts";
 export type { MatterNote } from "./memory.ts";
-import { sensitive, publicText } from "./privacy.ts";
+import { sensitive, publicText, privateForAutomation } from "./privacy.ts";
 import type { NativeHandoff } from "./handoff.ts";
 import { isDirectStop } from "./stopIntent.ts";
 import { forbidsDelegation } from "./quickTurn.ts";
@@ -744,14 +744,14 @@ export function appendInput(
     // Omit superseded preferences and their echoed acknowledgements. Current
     // values are supplied afresh, and the full local transcript stays intact.
     const recent = bot.lines.slice(Math.max(bot.conciergeContextStart ?? 0, bot.lines.length - 25), -1);
-    recap = recent.filter((l, i) => !l.task && !l.preference &&
+    recap = recent.filter((l, i) => !l.task && !l.preference && !privateForAutomation(l.text) &&
       !(l.role === "assistant" && (!i || recent[i - 1]?.preference || recent[i - 1]?.privateContext)))
       .map(l => l.role + " " + l.text.slice(0, 160));
     bot.context = [];
   }
   const memory = recall(bot, input, selected?.title);
   const corrections = takeChanges(bot, memory);
-  if (memory.length || corrections.length) bot.lines[bot.lines.length - 1].privateContext = true;
+  if (memory.length || corrections.length || privateForAutomation(input)) bot.lines[bot.lines.length - 1].privateContext = true;
   // An explicit focus (including no matching work) scopes the model packet.
   // An older matter note is not evidence of what this attempt has done.
   const scoped = options && "focus" in options;
@@ -1335,7 +1335,13 @@ export function resolveBotDecision(output: Record<string, unknown> | undefined, 
 
 // Do not forward model-generated plans, extra permissions, or private memory.
 export function workInput(input: string, brief?: string, acceptance?: string, background = false, previous = "") {
-  if (sensitive(input) || publicText(input) !== input.trim()) throw Error("请移除密钥和私有推理后再发送");
+  if (privateForAutomation(input)) throw Error("请移除密钥和私有推理后再发送");
+  return userWorkInput(input, brief, acceptance, background, previous);
+}
+
+// Only a verified, currently authorized human request may take this path.
+// Derived brief, acceptance and prior context are still independently filtered.
+export function userWorkInput(input: string, brief?: string, acceptance?: string, background = false, previous = "") {
   const cleanBrief = brief && !sensitive(brief) ? publicText(brief).trim().slice(0, 1200) : "";
   const cleanAcceptance = acceptance && !sensitive(acceptance) ? publicText(acceptance).trim().slice(0, 400) : "";
   const history = previous && !sensitive(previous)

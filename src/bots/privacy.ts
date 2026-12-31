@@ -9,3 +9,17 @@ export function stripDsml(text: string) {
 export function publicText(text: string) {
   return stripDsml(text.replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, "")).trim();
 }
+
+// The user's own explicitly sent text is not a public/automatic context.
+export const privateForAutomation = (text: string) => sensitive(text) || publicText(text) !== text.trim();
+
+// Derive a separate metadata label only from the host's current authorized
+// Bot work. Classify complete text before truncating; the worker prompt and
+// the persisted user line must remain intact.
+export function botWorkSessionTitle(input: string, workText: string, displayText?: string, hasImages = false) {
+  const shown = displayText?.trim() || workText;
+  if (privateForAutomation(input) || privateForAutomation(shown)) return "工作任务";
+  const lines = shown.split(/\r?\n/);
+  const first = (displayText?.trim() ? lines[0] : (lines[1] ?? lines[0])).trim();
+  return Array.from(first).slice(0, 40).join("") || (hasImages ? "[图片]" : "新会话");
+}

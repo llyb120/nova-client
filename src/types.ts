@@ -588,7 +588,7 @@ export interface SessionShortcut {
 }
 
 /** 从当前会话进入新会话页时暂存的目录/模型，供 HomeView 继承。 */
-export interface SessionLink { botId: string; requestId: string; allowSubagents?: boolean }
+export interface SessionLink { botId: string; requestId: string; allowSubagents?: boolean; safeTitle?: string }
 
 export interface PendingNewSessionSeed {
   cwd: string;
