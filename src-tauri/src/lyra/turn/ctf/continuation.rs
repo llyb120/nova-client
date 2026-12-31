@@ -88,7 +88,7 @@ impl Observations {
 }
 
 // Preserve the original receipt for UI, provenance and dependent calls.
-// Disambiguate a literal line-number prefix only on a verified native read.
+// Disambiguate the display delimiter from any literal occurrences in the body.
 // Never copy untrusted document text into scheduler instructions.
 pub(in crate::lyra::turn) fn mark_line_boundary(
     s: &Session,
@@ -110,7 +110,7 @@ pub(in crate::lyra::turn) fn mark_line_boundary(
     let Some((_, body)) = super::projection::numbered(first) else {
         return;
     };
-    if super::projection::numbered(body).is_none() || receipt["isError"] != false {
+    if !body.contains('|') || receipt["isError"] != false {
         return;
     }
     let Some(raw) = proof.verified_body(&s.cwd, path, parts) else {
@@ -118,7 +118,7 @@ pub(in crate::lyra::turn) fn mark_line_boundary(
     };
     if raw.lines().count() == 1 && raw.lines().next() == Some(body) {
         receipt["builtinSkillHints"]["ctf_line_boundary"] =
-            json!("此行原文本身带有数字和竖线。仅最左侧的行号及第一个竖线是工具标注，后面所有字符均属原文。");
+            json!("仅最左侧的行号和第一个竖线是工具标注。其后是原文，保留其中的竖线和所有字符。");
     }
 }
 
@@ -140,7 +140,11 @@ pub(in crate::lyra::turn) fn expand_verbatim(calls: &mut [Call]) {
         if flag != true {
             continue;
         }
-        if obj.remove("_final_if").is_some() || !single {
+        // A model can emit both spellings of the same contract. Only
+        // coalesce exact equivalents. Never discard an extra condition
+        // and then let the less restrictive shorthand decide the reply.
+        let explicit = obj.remove("_final_if");
+        if !single || explicit.as_ref().is_some_and(|v| !is_body_contract(v)) {
             continue;
         }
         // A successful source read only certifies the source. Do not
@@ -158,6 +162,15 @@ pub(in crate::lyra::turn) fn expand_verbatim(calls: &mut [Call]) {
     }
 }
 
+fn is_body_contract(contract: &Value) -> bool {
+    contract.as_object().is_some_and(|m| m.len() == 2)
+        && contract.get("when") == Some(&json!({"ok":true}))
+        && contract
+            .get("reply")
+            .and_then(Value::as_str)
+            .is_some_and(|v| matches!(v, "$1.readBody" | "${1.readBody}"))
+}
+
 // An explicitly requested value can be the final answer. The read adapter
 // supplies a verified scalar privately, never a new argument capability or
 // a new field in model-visible history.
@@ -166,15 +179,7 @@ pub(in crate::lyra::turn) fn asks_for_body(calls: &[Call]) -> bool {
         return false;
     };
     name == "read"
-        && args
-            .pointer("/_final_if/reply")
-            .and_then(Value::as_str)
-            .is_some_and(|v| matches!(v.trim(), "$1.readBody" | "${1.readBody}"))
-        && args.pointer("/_final_if/when") == Some(&json!({"ok":true}))
-        && args
-            .get("_final_if")
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.len() == 2)
+        && args.get("_final_if").is_some_and(is_body_contract)
         && args.as_object().is_some_and(|m| {
             m.keys().all(|key| {
                 matches!(

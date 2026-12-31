@@ -5,8 +5,9 @@ use serde_json::Value;
 
 // A stable protocol reminder on the first eligible human turn. There is
 // no inspection of the request, its keywords, filename or language.
-const PROTOCOL: &str = r#"[CTF·工具规则] 参数已知直接调工具，未知分支等回执。查值、原样转写、拼接等机械步骤无需推理，读到即按指定格式输出。简单计算核对一次即可，不反复推演已知结论。复杂或有歧义时正常分析。
-要读 A 中指定字段指向的目标文件，首轮直接一次 read，无需先查 A。例：{"path":"a.ini","follow":"meta.file","reply_verbatim":true}。follow 填字段名，A 本身只写了文件名时填 "."。只在原样交付跟读目标的单行值时加 reply_verbatim。并列字段用 follow_all，逐跳用 follow_chain。只问源值、限制范围或字段未知时只读 A。"#;
+const PROTOCOL: &str = r#"[CTF·工具规则] 参数已知直接调工具，未知分支等回执。查值、原样转写、拼接等机械步骤无需推理。简单计算核对一次即可，不反复推演已知结论。复杂或有歧义时正常分析。
+已知 A 怎样指向目标文件，首轮直接一次 read，无需先查 A。原样取回目标单行值用 {"path":"A","follow":"meta.file","reply_verbatim":true}。A 仅含文件名时 follow 填 "."。只问源值、限制范围或字段未知时只读 A。
+读到即按指定格式输出。只要值就只给值，分隔符照写，不加空格或说明。"#;
 
 pub(super) fn explain_once(s: &super::Session, input: &mut Value) {
     if !s.ctf_enabled

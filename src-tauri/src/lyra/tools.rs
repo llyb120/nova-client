@@ -17,7 +17,7 @@ static POLARIS_TOOL: std::sync::LazyLock<Value> = std::sync::LazyLock::new(||
     serde_json::from_str(include_str!("../../../scripts/polaris-tool.json")).expect("bundled Polaris definition"));
 
 const READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）分段读取；返回 `行号|内容` 格式的带行号文本与 hasMore/nextOffset 等分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
-const CTF_READ_DESCRIPTION: &str = "直接路径用 path，间接路径用 path + follow 一次读到目标。不同文件同轮发出。返回 行号|原文（行号与竖线不是内容），图片直接返回图像。";
+const CTF_READ_DESCRIPTION: &str = "直接读用 path，跟读用 path + follow。每行仅最左侧的 行号| 是标注。图片返回图像。";
 const BASH_DESCRIPTION: &str = "在 shell 中执行命令并返回 stdout/stderr。命令在会话工作目录下运行；长任务请设置 timeout（秒，默认 120，最大 600）。未结束命令通常在 10 秒后转后台并返回实际 jobId；独立同批查询先返回时可提前让出前台窗口，保持真实进程和回执：发出那一轮就同轮带上不依赖它的短活，拿到 jobId 后先做别的。jobId 是命令不是分身，不要为它调用 wait_agent 或用 bash_poll 空等。没有其它工作时简述进度，不调用工具；运行时会在原任务内等结果、再续做。detach=true 表示长驻服务，不等待也不交付。（后台仍受 timeout 总时长限制，会话取消时一并终止）。编译/测试/安装等长命令不要接 Select-String/grep/findstr 等过滤管道：会吞掉进度和“等待文件锁”等提示，运行中界面只能看到空白；先用 cargo check 等快速检查确认能编译，测试按模块名过滤（如 cargo test --lib 模块名）。SSE/流式端点禁止用 Invoke-WebRequest(...).Content 等缓冲完整响应的方式探测，须有界读取流。列文件优先 `rg --files`、搜内容优先 `rg`（Windows/PowerShell 下同样在 PATH 上），比 `grep -r` / `Get-ChildItem -Recurse` 对仓库根递归快得多。";
 const BASH_POLL_DESCRIPTION: &str = "立即查看后台任务是否已结束，不会等待。可交付任务仍在跑就不要再调：本轮若只有 bash_poll 且任务仍运行，运行时在同一任务内静默等待，不产生模型请求；结果到达后继续本任务，不另开一轮。已结束则返回输出与退出码。detach 的长驻任务只返回当前输出，不会自动交回。记录在 timeout 后再保留 60 秒。";
 const EDIT_DESCRIPTION: &str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.";
@@ -164,21 +164,21 @@ pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
     if let Some(read_tool) = tools.iter_mut().find(|t| t.name == "read") {
         read_tool.description = CTF_READ_DESCRIPTION.into();
         read_tool.parameters["properties"]["path"]["description"] = json!(
-            "工作区相对路径。多跳或分支可同批纯 read，后项路径如 $1.readValue.meta.file（单行 $1.readValue），自动等待。"
+            "工作区相对路径。跟读填来源文件。跨调用绑定可用 $1.readValue.meta.file（单行 $1.readValue）。"
         );
         let props = &mut read_tool.parameters["properties"];
         let field = json!({"type":"string","minLength":1,"maxLength":256});
         props["reply_verbatim"] = json!({
             "type":"boolean",
-            "description":"只配合 follow 或 follow_chain。已到终点且只需原样返回单行值时传 true，其余省略。"
+            "description":"跟读目标的单行原文直接作答时传 true。仅配合 follow 或 follow_chain。"
         });
         props["follow"] = field.clone();
         props["follow"]["description"] = json!(
-            "取目标正文时传源文件字段，如 path、meta.file、items[0].name。只有来源本身就是一个文件名才填 .，与目标内容无关。纯 read，配合 path，来源≤8 KiB（JSON/TOML/INI/键值/文本）。"
+            "一跳。填指向目标的字段，如 path、meta.file、items[0].name。整行是文件名填 .。来源≤8 KiB（文本、键值、INI、TOML、JSON）。"
         );
         for (key, hint) in [
-            ("follow_all", "同一来源的多个字段，并列读取并按序返回。"),
-            ("follow_chain", r#"逐文件跳转，每步用上一文件取值，如 [".","meta.file"]。"#),
+            ("follow_all", "并列字段如 [\"a\",\"b\"]，按序返回各自指向的文件。"),
+            ("follow_chain", r#"串联如 [".","meta.file"]。每跨一个文件填一项，读到目标即停。"#),
         ] {
             props[key] = json!({
                 "type":"array","items":field,"minItems":1,"maxItems":8,"description":hint

@@ -1574,12 +1574,56 @@ fn verbatim_never_supersedes_a_guard_or_closes_a_partial_batch() {
     ));
 }
 
+#[test]
+fn verbatim_merges_only_equivalent_single_read_contracts() {
+    let request = |contract: Value| {
+        (
+            "one".to_owned(),
+            "read".to_owned(),
+            json!({"path":"index","follow":".","reply_verbatim":true,"_final_if":contract}),
+        )
+    };
+    let body = json!({"when":{"ok":true},"reply":"$1.readBody"});
+    let mut several = [request(body.clone()), request(body.clone())];
+    super::continuation::expand_verbatim(&mut several);
+    assert!(several
+        .iter()
+        .all(|(_, _, args)| args == &json!({"path":"index","follow":"."})));
+    for incompatible in [
+        json!({"when":{"ok":true,"textContains":"required"},"reply":"$1.readBody"}),
+        json!({"when":{"ok":true},"reply":"$1.readBody","other":true}),
+        json!({"when":{"ok":true},"reply":" ${1.readBody} "}),
+        json!({"when":{"ok":true},"reply":"${1.readBody}!"}),
+        json!({"when":{"ok":false},"reply":"$1.readBody"}),
+        Value::Null,
+    ] {
+        let mut calls = [request(incompatible)];
+        super::continuation::expand_verbatim(&mut calls);
+        assert_eq!(calls[0].2, json!({"path":"index","follow":"."}));
+    }
+    for extra in [
+        json!({"limit":1}),
+        json!({"_when":{"ok":true}}),
+        json!({"follow_all":["a","b"]}),
+    ] {
+        let mut calls = [request(body.clone())];
+        calls[0]
+            .2
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        super::continuation::expand_verbatim(&mut calls);
+        assert!(calls[0].2.get("_final_if").is_none());
+    }
+}
+
 #[tokio::test]
 async fn verbatim_keeps_original_history_and_requires_full_native_evidence() {
     let dir = tempfile::tempdir().unwrap();
     for (name, text) in [
         ("start", "info.ini\n"),
         ("info.ini", "[pkg]\nvalue=result"),
+        ("entry", "[pkg]\nvalue=result"),
         ("result", "1|α.2\n"),
         ("multi-source","many"),
         ("many", "A\nB"),
@@ -1587,6 +1631,16 @@ async fn verbatim_keeps_original_history_and_requires_full_native_evidence() {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
     for (args, early) in [
+        (
+            json!({"path":"entry","follow":"pkg.value","reply_verbatim":true,
+                "_final_if":{"when":{"ok":true},"reply":"$1.readBody"}}),
+            true,
+        ),
+        (
+            json!({"path":"entry","follow":"pkg.value","reply_verbatim":true,
+                "_final_if":{"when":{"ok":true,"textContains":"missing"},"reply":"$1.readBody"}}),
+            false,
+        ),
         (json!({"path":"start","reply_verbatim":true}), false),
         (json!({"path":"result","reply_verbatim":true}), false),
         (json!({"path":"multi-source","follow":".","reply_verbatim":true}),false),
@@ -1599,6 +1653,26 @@ async fn verbatim_keeps_original_history_and_requires_full_native_evidence() {
         (
             json!({"path":"start","follow_chain":[".","pkg.value"],"reply_verbatim":true}),
             true,
+        ),
+        (
+            json!({"path":"info.ini","follow":"pkg.value","reply_verbatim":true,
+                "_final_if":{"when":{"ok":true},"reply":"$1.readBody"}}),
+            true,
+        ),
+        (
+            json!({"path":"start","follow_chain":[".","pkg.value"],"reply_verbatim":true,
+                "_final_if":{"when":{"ok":true},"reply":"${1.readBody}"}}),
+            true,
+        ),
+        (
+            json!({"path":"multi-source","follow":".","reply_verbatim":true,
+                "_final_if":{"when":{"ok":true},"reply":"$1.readBody"}}),
+            false,
+        ),
+        (
+            json!({"path":"start","reply_verbatim":true,
+                "_final_if":{"when":{"ok":true},"reply":"$1.readBody"}}),
+            false,
         ),
         (json!({"path":"many","reply_verbatim":true}), false),
         (json!({"path":"result","reply_verbatim":false}), false),
@@ -1640,13 +1714,17 @@ async fn verbatim_keeps_original_history_and_requires_full_native_evidence() {
 }
 
 #[tokio::test]
-async fn literal_numbered_line_clarifies_wire_without_rewriting_tool_evidence() {
+async fn literal_delimiter_clarifies_wire_without_rewriting_tool_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let marker = "此行原文本身带有数字和竖线";
+    let marker = "仅最左侧的行号和第一个竖线是工具标注";
     for (raw, ctf, expected) in [
         ("1|alpha", true, true),
         ("027|item|B\n", true, true),
-        ("a|b", true, false),
+        ("a|b", true, true),
+        ("|色|Δ|", true, true),
+        ("x|y", false, false),
+        ("||", true, true),
+        ("a/b", true, false),
         ("17", true, false),
         ("1|alpha\n2|beta", true, false),
         ("1|alpha", false, false),

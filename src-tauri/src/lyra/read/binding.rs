@@ -108,9 +108,15 @@ fn select(source: &str, text: &str, selector: &str) -> Option<String> {
         "json" => parse_complete_ctf_json(text).ok()?,
         "toml" => serde_json::to_value(text.parse::<toml::Table>().ok()?).ok()?,
         "ini" | "properties" | "env" | "conf" | "cfg" => return assignment(text, &parts),
-        _ if text.trim_start().starts_with(['{', '[', '"']) => {
-            parse_complete_ctf_json(text).ok()?
-        }
+        // An undeclared source starting with '[' may be a JSON array or
+        // a sectioned assignment document. A complete array wins, even
+        // when its selector misses. Otherwise require the full assignment
+        // grammar. Declared formats above never fall back.
+        _ if text.trim_start().starts_with('[') => match parse_complete_ctf_json(text) {
+            Ok(array) => array,
+            Err(_) => return assignment(text, &parts),
+        },
+        _ if text.trim_start().starts_with(['{', '"']) => parse_complete_ctf_json(text).ok()?,
         _ if !parts.is_empty() => return assignment(text, &parts),
         _ => {
             let mut lines = text.lines();
@@ -179,8 +185,7 @@ impl ReadProof {
             return None;
         }
         let lines: Vec<_> = self.raw.split('\n').collect();
-        (content[0]["text"].as_str()? == super::numbered(&lines, 1))
-            .then_some(self.raw.as_ref())
+        (content[0]["text"].as_str()? == super::numbered(&lines, 1)).then_some(self.raw.as_ref())
     }
 
     pub(crate) fn bind(&self, selector: &str) -> Option<ReadTarget> {
@@ -353,6 +358,37 @@ mod tests {
             select("doc.json", r#"{"o":{"0":"bad"}}"#, "readValue.o[0]"),
             None
         );
+    }
+
+    #[test]
+    fn untyped_brackets_preserve_arrays_and_require_complete_sections() {
+        let section = "  [工具]\r\ncurrent=out.txt\r\n";
+        let field = "readValue.工具.current";
+        for name in ["index", "metadata.txt", "index.data"] {
+            assert_eq!(select(name, section, field).as_deref(), Some("out.txt"));
+            assert_eq!(
+                select(name, r#"[{"file":"b"}]"#, "readValue.0.file").as_deref(),
+                Some("b")
+            );
+            assert_eq!(
+                select(name, r#"["a","b"]"#, "readValue[1]").as_deref(),
+                Some("b")
+            );
+            for invalid in [
+                "[工具]\ncurrent=a\ncurrent=b",
+                "[工具]\ncurrent=a\n[工具]\nnext=b",
+                "[工具]\ncurrent=a\nincomplete",
+                "[工具]\ncurrent=$other",
+                "[工具\ncurrent=a",
+                "[\"工具\"]\ncurrent=a",
+            ] {
+                assert_eq!(select(name, invalid, field), None);
+            }
+            assert_eq!(select(name, section, "readValue"), None);
+        }
+        for declared in ["index.JSON", "index.toml"] {
+            assert_eq!(select(declared, section, field), None);
+        }
     }
 
     #[test]
