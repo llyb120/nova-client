@@ -7129,9 +7129,10 @@ pub(crate) mod tests {
         let mut s = terminal_test_session(String::new(), dir.path());
         s.steer.lock().unwrap().push_back(user_message("模型回复期间的新要求", &[]));
         let calls = [(LONG_NATIVE_CALL.into(), "bash".into(), terminal_contract_args(terminal_contract_command(true)))];
-        let (results, pause, proof) = run_tools_with_terminal_evidence(
+        let (results, pause, proof, follow) = run_tools_with_terminal_evidence(
             &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, true
         ).await;
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         assert!(pause.is_none() && matches!(proof, Some(None)));
         assert_eq!(results[0]["isError"], true);
         assert_eq!(terminal_launch_count(dir.path()), 0);
@@ -7269,9 +7270,10 @@ pub(crate) mod tests {
             calls.push(("read-second".into(), "read".into(), json!({"path": "read.txt"})));
         }
         let mut speculative = SpeculativePool::default();
-        let (results, pause, proof) = tokio::time::timeout(Duration::from_secs(30),
+        let (results, pause, proof, follow) = tokio::time::timeout(Duration::from_secs(30),
             run_tools_with_terminal_evidence(&mut s, &calls, &mut speculative, &mut |_| {}, true)
         ).await.unwrap();
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         // Clean up these deliberately incomplete real commands, including the
         // actual older job. The detached case might return before its first
         // byte is written, so do not use the sentinel as a scheduler clock.
@@ -7597,9 +7599,10 @@ pub(crate) mod tests {
             _ => unreachable!(),
         }
         let mut spec = SpeculativePool::default();
-        let (receipts, pause, proof) = tokio::time::timeout(Duration::from_secs(30),
+        let (receipts, pause, proof, follow) = tokio::time::timeout(Duration::from_secs(30),
             run_tools_with_terminal_evidence(&mut s, &calls, &mut spec, &mut |_| {}, mode != "failed-stream")
         ).await.unwrap();
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         crate::lyra::tools::cancel_bash(&s.session_id);
         assert!(pause.is_none() && proof.is_none(), "{mode} must not activate the new proof slot");
         assert_eq!(receipts[0]["isError"], false);
@@ -7633,7 +7636,7 @@ pub(crate) mod tests {
             let steer = s.steer.clone();
             let cancelled = s.cancelled.clone();
             let mut completed = 0;
-            let (receipts, pause, proof) = run_tools_with_terminal_evidence(
+            let (receipts, pause, proof, follow) = run_tools_with_terminal_evidence(
                 &mut s, &calls, &mut SpeculativePool::default(),
                 &mut |event| {
                     if let TurnEvent::ToolEnd { id, outcome } = event {
@@ -7651,6 +7654,7 @@ pub(crate) mod tests {
                     }
                 }, true
             ).await;
+            assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
             assert!(pause.is_none());
             assert!(!matches!(proof, Some(Some(_))));
             assert_eq!(completed, 2);
@@ -7669,9 +7673,10 @@ pub(crate) mod tests {
         let mut s = terminal_test_session(String::new(), dir.path());
         s.tools.retain(|t| t.name != "read");
         let calls = closed_guard_calls(terminal_contract_command(true));
-        let (receipts, pause, proof) = run_tools_with_terminal_evidence(
+        let (receipts, pause, proof, follow) = run_tools_with_terminal_evidence(
             &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, true
         ).await;
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         assert!(pause.is_none() && proof.is_none());
         assert!(receipts.iter().all(|r| r["isError"] == true));
         assert_eq!(terminal_launch_count(dir.path()), 0);
