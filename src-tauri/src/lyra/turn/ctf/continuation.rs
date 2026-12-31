@@ -117,8 +117,13 @@ pub(in crate::lyra::turn) fn mark_line_boundary(
         return;
     };
     if raw.lines().count() == 1 && raw.lines().next() == Some(body) {
+        let boundary = if body.starts_with('|') {
+            "原文以竖线开头，行首连续的竖线只去掉第一个。"
+        } else {
+            "其后是原文，保留其中的竖线和所有字符。"
+        };
         receipt["builtinSkillHints"]["ctf_line_boundary"] =
-            json!("仅最左侧的行号和第一个竖线是工具标注。其后是原文，保留其中的竖线和所有字符。");
+            json!(format!("仅最左侧的行号和第一个竖线是工具标注。{boundary}"));
     }
 }
 

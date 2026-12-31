@@ -1742,6 +1742,10 @@ async fn literal_delimiter_clarifies_wire_without_rewriting_tool_evidence() {
         assert_eq!(wire.len(), 2);
         assert!(!wire[0].contains(marker));
         assert_eq!(wire[1].contains(marker), expected, "{raw} {ctf}");
+        assert_eq!(
+            wire[1].contains("原文以竖线开头"),
+            expected && raw.starts_with('|')
+        );
         let history = session.history.items();
         let receipt = history.iter().find(|m| m["role"] == "toolResult").unwrap();
         assert_eq!(
