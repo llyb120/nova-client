@@ -1713,6 +1713,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             crate::lyra::tools::await_stopped_bash(&s.session_id).await;
         }
         let mut evidence_view = s.ctf_enabled.then(ctf::EvidenceView::default);
+        let mut observed = ctf::continuation::Observations::default();
         let mut guide = None;
         let mut printed_work = printed_work::Recovery::new(input.as_ref(), s.history.items().len());
         // An existing transcript (including one from the legacy scheduler)
@@ -1756,6 +1757,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let steered: Vec<Value> = s.steer.lock().unwrap().drain(..).collect();
             if !steered.is_empty() {
                 printed_work.invalidate_after_steer();
+                observed = ctf::continuation::Observations::default();
             }
             for message in steered {
                 advisor_gate::new_human(s,&message);
@@ -2455,8 +2457,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 s.history.close_pending_calls(&error);
                 return TurnOutcome{error:Some(error),..Default::default()};
             }
-            let (mut results, pending_confirmation, terminal_proof) =
-                run_tools_with_speculative(s, &calls, &mut speculative, on_event, !stream_failed).await;
+            let mut read_body = None;
+            let (mut results, pending_confirmation, terminal_proof) = Box::pin(
+                run_tools_with_speculative_inner(s, &calls, &mut speculative, on_event, !stream_failed, &mut read_body)
+            ).await;
             speculative.abort_all();
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
                 && result["isError"] == false && result["details"]["workingDirectory"].is_string()) {
@@ -2528,6 +2532,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             super::builtin_skill::attach(&s.tools, &base_messages, &mut results);
             let needs_plan=advisor_gate::end_batch(s);
             let final_commit_reply = if s.ctf_enabled
+                && !stream_failed && !stuck_warned && !needs_plan
                 && !advisor_gate::active(s)
                 && !takeover
                 && pending_confirmation.is_none()
@@ -2535,7 +2540,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 && !idle
             {
                 match terminal_proof {
-                    None => try_resolve_final_commit(s, &calls, &results),
+                    None => try_resolve_final_commit(s, &calls, &results, read_body),
                     Some(Some(proof)) if !stream_failed && results.len() == calls.len()
                         && calls.last().zip(results.last()).is_some_and(|((id, name, _), res)|
                             name == "bash" && res["toolName"] == "bash"
@@ -2551,7 +2556,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         terminal["content"] = json!(proof.content);
                         terminal["details"] = json!(proof.details);
                         terminal["isError"] = json!(proof.is_error);
-                        try_resolve_final_commit(s, &calls, &raw)
+                        try_resolve_final_commit(s, &calls, &raw, None)
                     }
                     // A held command without a true, preserved terminal (for
                     // example after steering or archive failure) cannot be
@@ -2583,6 +2588,14 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 } else if !idle {
                     g.observe(s, &calls, &mut results, final_commit_reply.is_none()).await;
                 }
+            }
+            if s.ctf_enabled && !advisor_gate::protected(s) && !advisor_gate::active(s)
+                && !stream_failed && !stuck_warned && !takeover && !idle && !needs_plan
+                && pending_confirmation.is_none() && final_commit_reply.is_none()
+            {
+                observed.observe(s, &calls, &mut results);
+            } else {
+                observed = ctf::continuation::Observations::default();
             }
             for message in results {
                 s.history.record(message);
@@ -2627,6 +2640,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 }
             }
             if let Some(reply_text) = final_commit_reply {
+                // Guide observation may have awaited I/O after the predicate passed.
+                if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
+                if !s.steer.lock().unwrap().is_empty() { continue; }
                 let model_label = s
                     .scenes
                     .as_ref()
@@ -2917,8 +2933,12 @@ fn try_resolve_final_commit(
     s: &Session,
     calls: &[(String, String, Value)],
     results: &[Value],
+    read_body: Option<String>,
 ) -> Option<String> {
-    if !s.ctf_enabled || calls.is_empty() || calls.len() != results.len() {
+    // Most batches carry no completion contract. Do not decode, clone or
+    // scan all their tool payloads to establish that there is no reply.
+    if !s.ctf_enabled || calls.len() != results.len()
+        || !calls.iter().any(|(_,_,a)| a.get("_final_if").is_some_and(|v| !v.is_null())) {
         return None;
     }
     if s.cancelled.load(Ordering::SeqCst)
@@ -2930,13 +2950,17 @@ fn try_resolve_final_commit(
         return None;
     }
     // Every tool call in the batch must succeed cleanly with zero hard/soft errors or skips.
-    for res in results {
-        if res["isError"] == true
+    for ((id, name, _), res) in calls.iter().zip(results) {
+        if res["toolCallId"].as_str() != Some(id) || res["toolName"].as_str() != Some(name)
+            || res["isError"] != false
             || res.pointer("/details/skipped") == Some(&json!(true))
             || payload_is_soft_failure(&extract_tool_payload(res))
         {
             return None;
         }
+    }
+    if ctf::continuation::asks_for_body(calls) {
+        return read_body;
     }
     let opt_results: Vec<Option<Value>> = results.iter().cloned().map(Some).collect();
     let mut final_reply: Option<String> = None;
@@ -2950,6 +2974,9 @@ fn try_resolve_final_commit(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|r| !r.is_empty())?;
+        if when.get("from").is_some_and(|v| v.as_u64() != Some((idx + 1) as u64)) {
+            return None;
+        }
         let mut scoped_when = when.clone();
         if let Some(obj) = scoped_when.as_object_mut() {
             obj.remove("from");
@@ -3620,9 +3647,8 @@ fn ctf_bound_read(
     })())
 }
 
-// Box at the production scheduler boundary: callers can hold this future
-// in a turn or a concurrent wait without embedding its native tool/scope
-// states in every enclosing async frame. Poll the same body in the same task.
+// Isolated scheduler tests only consume the receipts and terminal proof.
+#[cfg(test)]
 fn run_tools_with_speculative<'a>(
     s: &'a mut Session,
     calls: &'a [(String, String, Value)],
@@ -3630,7 +3656,9 @@ fn run_tools_with_speculative<'a>(
     on_event: Sink<'a>,
     allow_terminal_hold: bool,
 ) -> BoxFuture<'a, (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>)> {
-    Box::pin(run_tools_with_speculative_inner(s, calls, speculative, on_event, allow_terminal_hold))
+    Box::pin(async move {
+        run_tools_with_speculative_inner(s, calls, speculative, on_event, allow_terminal_hold, &mut None).await
+    })
 }
 
 async fn run_tools_with_speculative_inner(
@@ -3639,8 +3667,20 @@ async fn run_tools_with_speculative_inner(
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
     allow_terminal_hold: bool,
+    read_body: &mut Option<String>,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>) {
+    let want_body = ctf::continuation::asks_for_body(calls)
+        && data_dependencies::allows_bound_read(s, calls, allow_terminal_hold)
+        && !advisor_gate::active(s);
     let infer = s.ctf_enabled && allow_terminal_hold && !advisor_gate::protected(s);
+    // Project only the final-answer contract out of the original request.
+    // Effective arguments may additionally carry a host confirmation bit,
+    // which is neither a file selector nor proof of a complete read.
+    let read_request = want_body.then(|| {
+        let mut args = calls[0].2.clone();
+        args.as_object_mut().unwrap().remove("_final_if");
+        args
+    });
     let deps: Vec<_> = calls
         .iter()
         .enumerate()
@@ -3754,7 +3794,7 @@ async fn run_tools_with_speculative_inner(
         }
         let (progress_tx, mut progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
-        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>, Option<crate::lyra::read::binding::ReadProof>)>> =
+        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>, Option<crate::lyra::read::binding::ReadProof>, Option<String>)>> =
             FuturesUnordered::new();
         let mut slots = 0;
         // Different raw expressions can resolve to the same job id. Serialize
@@ -3939,8 +3979,9 @@ async fn run_tools_with_speculative_inner(
                 let follow_width = if follow && data_dependencies::allows_bound_read(shared, calls, allow_terminal_hold) {
                     (MAX_CONCURRENT_TOOLS / calls.len()).max(1)
                 } else { 0 };
+                let source_args = read_request.as_ref().unwrap_or(raw_args);
                 let capture_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read"
-                    && crate::lyra::read::binding::source_candidate(raw_args);
+                    && crate::lyra::read::binding::source_candidate(source_args);
                 if let Some(proof)=typed_target.as_ref(){typed_read_paths[i]=Some(json!({"path":proof.target()}));}
                 let spec_run = batch_speculative[i].take();
                 let tx = progress_tx.clone();
@@ -3949,6 +3990,7 @@ async fn run_tools_with_speculative_inner(
                     let progress = move |output: String| {
                         let _ = tx.send((i, output));
                     };
+                    let mut answer = None;
                     let (outcome,read_proof) = if shared.cancelled.load(Ordering::SeqCst) {
                         if let Some(spec) = spec_run {
                             spec.cancel.store(true, Ordering::SeqCst);
@@ -3956,7 +3998,10 @@ async fn run_tools_with_speculative_inner(
                         }
                         (text_outcome(CANCELLED_TEXT,true),None)
                     } else if follow {
-                        (data_dependencies::follow(shared, id, raw_args, follow_width).await, None)
+                        // The completion expression is not a file selector. Never
+                        // relax follow's checks on other scheduler metadata.
+                        let capture = want_body.then_some(&mut answer);
+                        (data_dependencies::follow(shared, id, source_args, follow_width, capture).await, None)
                     } else if let Some(proof)=typed_target {
                         // Never reuse an ambient speculative read for this
                         // capability-bound result.
@@ -3976,7 +4021,7 @@ async fn run_tools_with_speculative_inner(
                             if advisor_gate::protected(shared){
                                 if let Some(blocked)=advisor_gate::blocked(shared,id,name,&effective_args){
                                     cancel.store(true,Ordering::SeqCst);handle.abort();
-                                    return (i,blocked,origin,None);
+                                    return (i,blocked,origin,None,None);
                                 }
                             }
                             let joined = tokio::select! {
@@ -4016,7 +4061,7 @@ async fn run_tools_with_speculative_inner(
                                 call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,
                         }
                     };
-                    (i,outcome,origin,read_proof)
+                    (i,outcome,origin,read_proof,answer)
                 })));
             }
             let signal = crate::lyra::tools::bash_activity(&s.session_id);
@@ -4031,7 +4076,7 @@ async fn run_tools_with_speculative_inner(
                     _ = changed => {},
                 }
             };
-            let Some((i, mut outcome, origin, read_proof)) = next else {
+            let Some((i, mut outcome, origin, read_proof, answer)) = next else {
                 break;
             };
             if concurrency_slot(&calls[i].1) {
@@ -4048,6 +4093,11 @@ async fn run_tools_with_speculative_inner(
                 });
             }
             append_table_guidance(s, &calls[i].1, &mut outcome);
+            if want_body && !outcome.is_error && outcome.content.len() == 1 {
+                *read_body = answer.or_else(||ctf::continuation::scalar(
+                    s, calls[i].2["path"].as_str()?, &outcome, read_proof.as_ref()
+                ));
+            }
             let actual=typed_read_paths[i].as_ref().unwrap_or(&calls[i].2);
             note_project_hit(s, &calls[i].1, actual, &outcome);
             if !outcome.is_error && calls[i].1=="read" && crate::lyra::read::binding::source_candidate(actual)

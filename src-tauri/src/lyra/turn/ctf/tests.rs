@@ -1440,3 +1440,102 @@ async fn parallel_and_serial_selectors_use_distinct_sources_and_ordered_receipts
         assert!(!body(i).contains("SIBLING") && !body(i).contains("CHAIN"));
     }
 }
+
+#[tokio::test]
+async fn verified_delivery_keeps_effort_and_never_renders_a_guess() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        ("entry.ini", "[slot]\nactive=data"),
+        ("data", "1|V-910\r\n"),
+        ("many", "a\nb"),
+        ("ambiguous", " answer with spaces "),
+        ("secret.env", "VALUE"),
+
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    std::fs::write(dir.path().join("large"),"x".repeat(8193)).unwrap();
+    for (ctf, mut args, expected) in [
+        (true, json!({"path":"data"}), true),
+        (true, json!({"path":"entry.ini","follow":"slot.active"}), true),
+        (false, json!({"path":"data"}), false),
+        (true, json!({"path":"data","offset":1,"limit":1}), false),
+        (true, json!({"path":"entry.ini","follow":"slot.absent"}), false),
+        (true, json!({"path":"secret.env"}), false),
+        (true, json!({"path":"many"}), false),
+        (true, json!({"path":"ambiguous"}), false),
+        (true, json!({"path":"large"}), false),
+    ] {
+        args["_final_if"] = json!({"when":{"ok":true},"reply":"$1.readBody"});
+        let (url, bodies) = capturing_server(vec![
+            json_pointer_read_batch(args.clone(), false),
+            text_reply("review"),
+        ]).await;
+        let mut s = json_pointer_session(url, dir.path(), ctf);
+        s.model.model.reasoning = true;
+        s.model.model.supports_reasoning_effort = true;
+        s.model.thinking_level = Some("high".into());
+        let out = run_turn(&mut s, Some(user_message("按约定返回最终值", &[])), &mut |_|{}).await;
+        assert!(out.error.is_none() && !out.cancelled, "{out:?}");
+        let calls = bodies.lock().unwrap();
+        assert_eq!(calls.len(), if expected {1} else {2}, "{ctf}: {args}");
+        for raw in calls.iter() {
+            let wire: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(wire["reasoning_effort"], "high");
+        }
+        assert_eq!(s.model.thinking_level.as_deref(), Some("high"));
+        let history = s.history.items();
+        let receipt = history.iter().find(|m| m["role"]=="toolResult").unwrap();
+        assert!(receipt["details"].get("readBody").is_none());
+        let last = history.last().unwrap();
+        assert_eq!(text_content(&last["content"]), if expected {"1|V-910"} else {"review"});
+        assert_eq!(last["usage"]["finalCommit"] == true, expected);
+    }
+}
+
+#[tokio::test]
+async fn identical_read_advice_runs_only_after_the_real_second_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), "same").unwrap();
+    let calls = (0..3).map(|i| {
+        let mut batch = json_pointer_read_batch(json!({"path":"a"}), false).unwrap();
+        batch[0]["choices"][0]["delta"]["tool_calls"][0]["id"]=json!(format!("read-{i}"));
+        Some(batch)
+    }).chain([text_reply("done")]).collect();
+    let (url, bodies) = capturing_server(calls).await;
+    let mut s = json_pointer_session(url, dir.path(), true);
+    let out = run_turn(&mut s, Some(user_message("逐次核对", &[])), &mut |_|{}).await;
+    assert!(out.error.is_none());
+    let history=s.history.items();
+    let rs:Vec<_>= history.iter().filter(|r| r["role"]=="toolResult").collect();
+    assert_eq!(rs.len(),3);
+    assert!(rs.iter().all(|r| text_content(&r["content"]).contains("1|same")));
+    let hints: Vec<_>=rs.iter().map(|r| r["builtinSkillHints"]["ctf_observation"].is_string()).collect();
+    assert_eq!(hints, [false,true,false]);
+    let requests=bodies.lock().unwrap();
+    assert!(!requests[1].contains("相同参数已重新执行"));
+    assert!(requests[2].contains("相同参数已重新执行"));
+}
+
+#[test]
+fn observations_discard_outdated_or_unverified_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = json_pointer_session(String::new(),dir.path(),true);
+    let mut track=super::continuation::Observations::default();
+    let mut apply=|tool:&str, val:&str, fail:bool| {
+        let args=json!({"path":"same","key":"α"});
+        let calls=[("i".into(),tool.into(),args)];
+        let mut results=[finish("i",tool,text_outcome(val,fail),&mut |_|{})];
+        track.observe(&s,&calls,&mut results);
+        results[0]["builtinSkillHints"]["ctf_observation"].is_string()
+    };
+    assert!(!apply("recall","one",false));
+    assert!(!apply("recall","two",false));
+    assert!(!apply("recall","one",false));
+    assert!(!apply("write","one",false));
+    assert!(!apply("recall","one",false));
+    assert!(!apply("recall","one",true));
+    assert!(!apply("recall","one",false));
+    assert!(apply("recall","one",false));
+    assert!(!apply("recall","one",false));
+}

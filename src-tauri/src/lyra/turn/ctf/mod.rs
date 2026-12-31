@@ -1,4 +1,5 @@
 //! CTF-only evidence handling. Tool dispatch stays in the native turn loop.
+pub(super) mod continuation;
 mod guide;
 pub(in crate::lyra) mod powershell;
 mod projection;

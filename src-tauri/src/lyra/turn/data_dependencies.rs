@@ -5,8 +5,8 @@ use serde_json::Value;
 
 // A stable protocol reminder on the first eligible human turn. There is
 // no inspection of the request, its keywords, filename or language.
-const PROTOCOL: &str = r#"[CTF·工具规则] 本轮按最短可验证路径执行。参数已知直接调工具。查值、原样转写、拼接等机械步骤无需推理，读到即输出。简单计算核对一次即可。不要推测数据含义或反复检查格式。复杂或有歧义时正常分析。
-要读 A 中指定字段指向的文件内容，首轮直接一次 read，例如 {"path":"a.ini","follow":"meta.file"}，无需先查 A。把来源文件填入 path，字段名原样填入 follow。多个并列字段用 follow_all，连续跳转用 follow_chain。只问字段值、限制读取范围或字段未知时只读 A。目标路径已知就直接读，不加 follow。只要求值时原样输出。"#;
+const PROTOCOL: &str = r#"[CTF·工具规则] 下一步已确定就直接执行，等结果再判断未知分支。沿用有效结论，只推理新增问题。取值、转写、拼接直接按要求输出，简单计算核对一次。
+要读 A 中指定字段指向的文件内容，首轮直接一次 read，例如 {"path":"a.ini","follow":"meta.file"}，无需先查 A。把来源文件填入 path，字段名原样填入 follow。多个并列字段用 follow_all，连续跳转用 follow_chain。只问字段值、限制读取范围或字段未知时只读 A。目标路径已知就直接读，不加 follow。若只需原样返回一个文件的单行值，在该次 read（含 follow）直接加 "_final_if":{"when":{"ok":true},"reply":"$1.readBody"}。需筛选、计算、解释或后续步骤时不用。"#;
 
 pub(super) fn explain_once(s: &super::Session, input: &mut Value) {
     if !s.ctf_enabled
@@ -213,6 +213,7 @@ pub(super) async fn follow(
     id: &str,
     args: &Value,
     width: usize,
+    answer: Option<&mut Option<String>>,
 ) -> super::ToolOutcome {
     use super::{call_tool, text_outcome};
     use crate::lyra::read::binding;
@@ -303,6 +304,11 @@ pub(super) async fn follow(
         (receipt, proof) = (next, next_proof);
         trail.push_str(" → ");
         trail.push_str(&current["path"].to_string());
+    }
+    if let Some(slot) = answer {
+        *slot = super::ctf::continuation::scalar(
+            s, current["path"].as_str().unwrap_or_default(), &receipt, proof.as_ref()
+        );
     }
     if let Some(text) = receipt.content.first_mut().and_then(|v| v.get_mut("text")) {
         if let Some(body) = text.as_str() {
