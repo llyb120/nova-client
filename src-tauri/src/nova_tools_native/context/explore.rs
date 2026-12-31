@@ -11,6 +11,7 @@ mod candidates;
 mod calls;
 mod compact;
 mod shadow;
+mod forge;
 
 const PROJECT_FILE_CACHE_TTL_MS: u64 = 15_000;
 const MAX_PROJECT_FILES: usize = 30_000;
@@ -91,6 +92,7 @@ pub(crate) struct Briefing {
     pub(crate) evidence: Evidence,
     pub(crate) direct: Option<Selection>,
     pub(crate) candidates: Vec<Selection>,
+    pub(crate) edit_links: Vec<forge::EditLink>,
     pub(crate) related: Vec<Selection>,
     pub(crate) text: String,
     pub(crate) preflight_selections: Vec<Selection>,
@@ -742,6 +744,14 @@ impl Workspace {
 
     /// Step 0 local pre-flight: Repo Map + Git Commit introspection + Explicit/Route/Exact-Anchor hits.
     pub(crate) fn briefing(&self, task: &str, keywords: &[String]) -> Briefing {
+        self.briefing_inner(task, keywords, false)
+    }
+
+    pub(crate) fn edit_briefing(&self, task: &str, keywords: &[String]) -> Briefing {
+        self.briefing_inner(task, keywords, self.scoped.is_none())
+    }
+
+    fn briefing_inner(&self, task: &str, keywords: &[String], edit_context: bool) -> Briefing {
         if keywords.is_empty() && self.explicit.is_empty() {
             if let Some(direct) = self.exact_definition(task) {
                 return Briefing { direct: Some(direct), ..Default::default() };
@@ -829,9 +839,18 @@ impl Workspace {
             }));
         }
 
-        let candidates = self.rank_candidates(task, &preflight_files, &preflight_hits.1,
-            &path_matches, want_tests, &mut out);
+        let mut edit_links = Vec::new();
+        let candidates = self.rank_candidates(
+            task,
+            &preflight_files,
+            &preflight_hits.1,
+            &path_matches,
+            want_tests,
+            &mut out,
+            edit_context.then_some(&mut edit_links),
+        );
         Briefing {
+            edit_links,
             direct: None,
             related: candidates::related_selections(task, &candidates, &preflight_hits.1),
             evidence: Evidence { task: task.into(), hits: preflight_hits.1, want_tests },
@@ -2245,19 +2264,29 @@ impl Workspace {
         if evidence.task.is_empty() {
             return self.assemble(selections, extra_notes, true);
         }
-        self.assemble_inner(selections, extra_notes, true, Some(evidence))
+        self.assemble_inner(selections, extra_notes, true, Some(evidence), &[])
+    }
+
+    pub(crate) fn assemble_for_edit(
+        &self,
+        selections: &[Selection],
+        extra_notes: &[String],
+        evidence: &Evidence,
+        edit_links: &[forge::EditLink],
+    ) -> Result<Assembled, String> {
+        self.assemble_inner(selections, extra_notes, true, Some(evidence), edit_links)
     }
 
     pub(crate) fn assemble(
         &self, selections: &[Selection], extra_notes: &[String], auto_deps: bool,
     ) -> Result<Assembled, String> {
-        self.assemble_inner(selections, extra_notes, auto_deps, None)
+        self.assemble_inner(selections, extra_notes, auto_deps, None, &[])
     }
 
     /// Preserve selector ranges separately from inferred bodies and large-file previews.
     fn assemble_inner(
         &self, selections: &[Selection], extra_notes: &[String], auto_deps: bool,
-        evidence: Option<&Evidence>,
+        evidence: Option<&Evidence>, edit_links: &[forge::EditLink],
     ) -> Result<Assembled, String> {
         if selections.is_empty() {
             return Err("Polaris 未确定目标源码范围".into());
@@ -2448,6 +2477,7 @@ impl Workspace {
             }
         }
 
+        let callers = forge::requested_callers(edit_links, &primary_ranges);
         let (focused, focus_swap) = evidence.map(|ev| self.focus_sources(ev, &file_order, &coarse)).unwrap_or_default();
         if !focused.is_empty() {
             notes.push("大文件已根据预搜索命中和静态调用线索补选正文，优先保留明确选择，文件头按剩余预算展示。".into());
@@ -2609,11 +2639,11 @@ impl Workspace {
             }
         }
 
-        Ok(Assembled {
-            text,
-            file_count: final_files.len(),
-            block_count,
-        })
+        let mut result = Assembled { text, file_count: final_files.len(), block_count };
+        if !callers.is_empty() {
+            self.append_edit_context(&mut result, &final_files, &callers);
+        }
+        Ok(result)
     }
 
     /// Compact assembly for 10 KiB MCP delivery: filters test/fixture files unless requested,

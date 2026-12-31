@@ -1153,12 +1153,21 @@ async fn run_transact_edit(
             return Err(Control::Trap{step_path:format!("{step_path}.files[{idx}]"),
                 reason:format!("transact_edit 中同一文件 `{rel_path}` 出现多次，请合并到同一 edits 数组中"),detail:Value::Null});
         }
+        if cfg!(feature="forge-polaris") {
+            if let Some(expected)=item.get("expectedSha256") {
+                let hash=expected.as_str().ok_or_else(||Control::Trap{step_path:step_path.into(),reason:"expectedSha256 必须是字符串".into(),detail:Value::Null})?;
+                native_edit::check_expected_snapshot(&original,Some(hash)).map_err(|reason|Control::Trap{step_path:step_path.into(),reason,detail:Value::Null})?;
+            }
+        }
         backups.push((stored_path,canon,original));
     }
-    let restore_backups = |backups: &[(String, PathBuf, Vec<u8>)], touched: usize| -> bool {
+    let mut guarded_postimages=HashMap::<usize,String>::new();
+    let restore_backups = |backups: &[(String, PathBuf, Vec<u8>)], touched: usize,postimages:&HashMap<usize,String>| -> bool {
         let mut restored=true;
-        for (rel,path,bytes) in backups.iter().take(touched){
-            if let Some(root)=scoped_root.as_ref(){
+        for (idx,(rel,path,bytes)) in backups.iter().take(touched).enumerate(){
+            if let Some(after)=postimages.get(&idx){
+                if native_edit::restore_guarded_snapshot(scoped_root.as_deref(),rel,path,bytes,after).is_err(){restored=false;}
+            }else if let Some(root)=scoped_root.as_ref(){
                 if native_edit::write_verified(root,rel,bytes,false).is_err(){restored=false;}
             }else if std::fs::write(path,bytes).is_err(){restored=false;}
         }
@@ -1191,6 +1200,7 @@ async fn run_transact_edit(
     for (idx, item) in files.iter().enumerate() {
         let rel_path = backups[idx].0.clone();
         let edits = item["edits"].clone();
+        let expected=if cfg!(feature="forge-polaris"){item["expectedSha256"].as_str().map(str::to_owned)}else{None};
         let cwd = s.cwd.clone();
         let scoped=scoped_root.clone();
         let attempted=crate::lyra::turn::advisor_gate::native_transaction_still_authorized(s)
@@ -1199,13 +1209,14 @@ async fn run_transact_edit(
             Err("当前真实授权已变化；未执行其余事务修改".into())
         }else{
             tokio::task::spawn_blocking(move||match scoped{
-                Some(root)=>native_edit::edit_verified(&root,&rel_path,edits),
-                None=>native_edit::edit(&cwd,&rel_path,edits)
+                Some(root)=>native_edit::edit_verified_at_snapshot(&root,&rel_path,edits,expected.as_deref()),
+                None=>native_edit::edit_at_snapshot(&cwd,&rel_path,edits,expected.as_deref())
             }).await.map_err(|e|format!("edit 线程异常：{e}")).and_then(|r|r)
         };
         match res {
             Ok(val) => {
                 touched = idx + 1;
+                if let Some(hash)=val["details"]["snapshotAfter"].as_str(){guarded_postimages.insert(idx,hash.to_owned());}
                 if val["details"]["hostChanged"]==true{changed_paths.push(backups[idx].0.clone());}
                 if scoped_root.is_none()&&!crate::lyra::turn::advisor_gate::protected(s){
                     s.context.record_project_file_hit(&s.cwd, &json!({ "path": backups[idx].0 }));
@@ -1218,7 +1229,7 @@ async fn run_transact_edit(
                 );
             }
             Err(err) => {
-                let prior_restored=restore_backups(&backups,touched);
+                let prior_restored=restore_backups(&backups,touched,&guarded_postimages);
                 // The rejected file may itself have been partially written.
                 // Do not claim atomic rollback unless actual bytes still equal
                 // its scoped original; never follow a changed alias to repair.
@@ -1265,7 +1276,7 @@ async fn run_transact_edit(
     // 3. Optional inline verification command (e.g. `cargo check` / `npm test`).
     if let Some(verify_raw) = step.get("verify").filter(|v| !v.is_null()) {
         let verify_val = interpolate_vars(verify_raw, &state.vars).map_err(|reason| {
-            let restored=rollback_on_fail&&restore_backups(&backups,backups.len());
+            let restored=rollback_on_fail&&restore_backups(&backups,backups.len(),&guarded_postimages);
             if rollback_on_fail{
                 record_transaction_remainder(s,scoped_root.as_deref(),&backups,touched,restored);
             }else{
@@ -1344,7 +1355,7 @@ async fn run_transact_edit(
             }
             let backgrounded = verify_scratch.get("jobId").is_some();
             if !verify_ok || backgrounded {
-                let rolled_back=rollback_on_fail&&!backgrounded&&restore_backups(&backups,backups.len());
+                let rolled_back=rollback_on_fail&&!backgrounded&&restore_backups(&backups,backups.len(),&guarded_postimages);
                 state.record_ledger(json!({
                     "seq": tx_seq,
                     "step": step_path,
@@ -2219,6 +2230,56 @@ mod tests {
             .extend(crate::lyra::tools::tool_set(false, false, false));
         s.tools.push(tool_definition());
         s
+    }
+
+    #[cfg(feature="forge-polaris")]
+    #[tokio::test]
+    async fn forge_polaris_to_native_multi_file_transaction() {
+        use crate::nova_tools_native::context::explore::{Workspace,Selection};
+        use sha2::{Sha256,Digest};
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path();
+        let target="def deliver():\n    return 42\n";
+        let caller="from .delivery import deliver as ship\ndef checkout():\n    return ship()\n";
+        let decoy="def checkout(obj):\n    return obj.deliver()\n";
+        for (file,body) in [("delivery.py",target),("app.py",caller),("other.py",decoy)] {
+            std::fs::write(path.join(file),body).unwrap();
+        }
+        let ws=Workspace::open(path,None,&["app.py".into(),"delivery.py".into(),"other.py".into()]).unwrap();
+        let b=ws.edit_briefing("调整配送方式并同步接入处",&[]);
+        let sel=Selection{file:"delivery.py".into(),symbols:vec!["deliver".into()],..Default::default()};
+        let out=ws.assemble_for_edit(&[sel],&[],&b.evidence,&b.edit_links).unwrap().text;
+        assert!(out.contains("return ship()")&&!out.contains("obj.deliver()"));
+        let hash=|body:&str| format!("{:x}",Sha256::digest(body.as_bytes()));
+        let (target_hash,caller_hash)=(hash(target),hash(caller));
+        assert!(out.contains(&format!("SHA256={target_hash}"))&&out.contains(&format!("SHA256={caller_hash}")));
+        let mut s=writable_flow_session(path);
+        let original_target=path.join("delivery.py");
+        let original_caller=path.join("app.py");
+        let read=|p:&std::path::Path|std::fs::read_to_string(p).unwrap();
+        let flow=|old:&str|json!({"steps":[{"op":"transact_edit","files":[
+            {"path":"delivery.py","expectedSha256":target_hash,"edits":[{"oldText":"def deliver():","newText":"def deliver(cost):"},{"oldText":"return 42","newText":"return cost"}]},
+            {"path":"app.py","expectedSha256":caller_hash,"edits":[{"oldText":old,"newText":"return ship(42)"}]}
+        ]}]});
+        for (idx,(current,old)) in [(caller.replace('\n',"\r\n"),"return ship()"),(caller.into(),"return nonexistent()")].into_iter().enumerate() {
+            std::fs::write(&original_caller,&current).unwrap();
+            let result=crate::lyra::turn::run_tools_for_tests(&mut s,&[(format!("forge_fail{idx}"),TOOL_NAME.into(),flow(old))]).await;
+            assert_eq!(result[0]["isError"],true,"{result:?}");
+            let text=result[0]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(if idx==0{"编辑快照失效"}else{"已原子回滚全部文件"}),"{text}");
+            assert_eq!(read(&original_target),target);
+            assert_eq!(read(&original_caller),current);
+        }
+        s.read_only=true;
+        let result=crate::lyra::turn::run_tools_for_tests(&mut s,&[("forge_readonly".into(),TOOL_NAME.into(),flow("return ship()"))]).await;
+        assert_eq!(result[0]["isError"],true,"{result:?}");
+        assert_eq!(read(&original_target),target);
+        s.read_only=false;
+        let result=crate::lyra::turn::run_tools_for_tests(&mut s,&[("forge_success".into(),TOOL_NAME.into(),flow("return ship()"))]).await;
+        assert_eq!(result[0]["isError"],false,"{result:?}");
+        assert_eq!(read(&original_target),"def deliver(cost):\n    return cost\n");
+        assert_eq!(read(&original_caller),caller.replace("ship()","ship(42)"));
+        assert_eq!(read(&path.join("other.py")),decoy);
     }
 
     #[tokio::test]

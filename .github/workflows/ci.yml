@@ -139,6 +139,10 @@ jobs:
       - name: Compact import lexical binding controls (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib nova_tools_native::context::explore::shadow::tests
 
+      - name: Experimental Forge Polaris linked edits (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --features forge-polaris forge_
+
       - name: Native builtin skill turn stack regressions (cross-platform)
         shell: bash
         run: |

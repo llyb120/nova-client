@@ -468,23 +468,62 @@ fn parse_edit_input(edits:Value)->Result<Vec<EditInput>,String>{
     if edits.is_empty(){return Err("Edit tool input is invalid. edits must contain at least one replacement.".into());}
     Ok(edits)
 }
+fn snapshot_digest(bytes:&[u8])->String{
+    use sha2::{Digest,Sha256};
+    format!("{:x}",Sha256::digest(bytes))
+}
+pub(crate) fn check_expected_snapshot(original: &[u8], expected: Option<&str>) -> Result<(), String> {
+    if let Some(hash)=expected {
+        if snapshot_digest(original)!=hash {
+            return Err("文件已改变，编辑快照失效；请重新检索".into());
+        }
+    }
+    Ok(())
+}
 pub fn edit(root: &Path, path: &str, edits: Value) -> Result<Value, String> {
+    edit_at_snapshot(root,path,edits,None)
+}
+pub(crate) fn edit_at_snapshot(root: &Path, path: &str, edits: Value, expected:Option<&str>) -> Result<Value, String> {
     let edits=parse_edit_input(edits)?;
     let target=resolve_target(root,path)?;
     let lock=mutation_lock(&target);
     let _guard=lock.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
     let original=fs::read(&target).map_err(|e|format!("Could not edit file: {path}. {e}."))?;
-    let (bytes,result)=render_edit(path,&edits,&original)?;
+    check_expected_snapshot(&original,expected)?;
+    let (bytes,mut result)=render_edit(path,&edits,&original)?;
+    if expected.is_some(){result["details"]["snapshotAfter"]=json!(snapshot_digest(&bytes));}
     fs::write(&target,&bytes).map_err(|e|format!("Could not edit file: {path}. {e}."))?;
     Ok(result)
 }
 // The configured host gate narrows native modifications to the actual
 // no-follow working-root file. Reuse the exact ordinary render/diff logic.
 pub(crate) fn edit_verified(root:&crate::lyra::read::AdvisorRoot,path:&str,edits:Value)->Result<Value,String>{
+    edit_verified_at_snapshot(root,path,edits,None)
+}
+pub(crate) fn edit_verified_at_snapshot(root:&crate::lyra::read::AdvisorRoot,path:&str,edits:Value,expected:Option<&str>)->Result<Value,String>{
     let edits=parse_edit_input(edits)?;
     let lock=mutation_lock(&root.path().join(path));
     let _guard=lock.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
-    crate::lyra::read::advisor_transform_existing(root,path,|original|render_edit(path,&edits,original))
+    crate::lyra::read::advisor_transform_existing(root,path,|original|{
+        check_expected_snapshot(original,expected)?;
+        let (bytes,mut result)=render_edit(path,&edits,original)?;
+        if expected.is_some(){result["details"]["snapshotAfter"]=json!(snapshot_digest(&bytes));}
+        Ok((bytes,result))
+    })
+}
+// A guarded transaction must never restore over a newer native edit.
+pub(crate) fn restore_guarded_snapshot(root:Option<&crate::lyra::read::AdvisorRoot>,rel:&str,path:&Path,bytes:&[u8],after:&str)->Result<(),String>{
+    let lock=mutation_lock(path);
+    let _guard=lock.lock().unwrap_or_else(|p|p.into_inner());
+    if let Some(root)=root{
+        return crate::lyra::read::advisor_transform_existing(root,rel,|now|{
+            check_expected_snapshot(now,Some(after))?;
+            Ok((bytes.to_vec(),()))
+        });
+    }
+    let now=fs::read(path).map_err(|e|e.to_string())?;
+    check_expected_snapshot(&now,Some(after))?;
+    fs::write(path,bytes).map_err(|e|e.to_string())
 }
 pub(crate) fn write_verified(root:&crate::lyra::read::AdvisorRoot,path:&str,content:&[u8],allow_create:bool)->Result<(),String>{
     let lock=mutation_lock(&root.path().join(path));

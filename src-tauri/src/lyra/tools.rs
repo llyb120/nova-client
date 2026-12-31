@@ -55,10 +55,17 @@ pub fn tool_set(
         });
     }
     if polaris {
+        let mut parameters = POLARIS_TOOL["inputSchema"].clone();
+        if cfg!(feature = "forge-polaris") && !read_only {
+            parameters["properties"]["editContext"] = json!({
+                "type": "boolean",
+                "description": "仅需联动修改调用方时设 true，按预算补充已定位的短调用方原文。仅供参考，不增加写权限。"
+            });
+        }
         tools.push(Tool {
             name: "polaris",
             description: POLARIS_TOOL["description"].as_str().unwrap().into(),
-            parameters: POLARIS_TOOL["inputSchema"].clone(),
+            parameters,
         });
     }
     tools.push(Tool {

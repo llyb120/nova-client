@@ -659,6 +659,10 @@ async fn run_inner(
     let want_tests = want_tests_for(&task);
 
     // Step 0: Fast local repo map + git commit resolution + exact pre-flight.
+    let edit_context = cfg!(feature = "forge-polaris")
+        && !compact
+        && !protected_scope
+        && args["editContext"] == true;
     let cwd_owned = cwd.to_path_buf();
     let task_for_brief = task.clone();
     let kw_for_brief = keywords.clone();
@@ -667,7 +671,11 @@ async fn run_inner(
             Some(root)=>Workspace::open_scoped(root,root_arg.as_deref(),&explicit_files)?,
             None=>Workspace::open(&cwd_owned,root_arg.as_deref(),&explicit_files)?,
         };
-        let briefing = ws.briefing(&task_for_brief, &kw_for_brief);
+        let briefing = if edit_context {
+            ws.edit_briefing(&task_for_brief, &kw_for_brief)
+        } else {
+            ws.briefing(&task_for_brief, &kw_for_brief)
+        };
         ws.check_scope()?;
         Ok::<_, String>((Arc::new(ws), briefing))
     })
@@ -977,7 +985,16 @@ async fn run_inner(
     }
 
     let assembled = tokio::task::spawn_blocking(move || {
-        ws.assemble_focused(&accumulated, &extra_notes, &briefing.evidence)
+        if briefing.edit_links.is_empty() {
+            ws.assemble_focused(&accumulated, &extra_notes, &briefing.evidence)
+        } else {
+            ws.assemble_for_edit(
+                &accumulated,
+                &extra_notes,
+                &briefing.evidence,
+                &briefing.edit_links,
+            )
+        }
     })
         .await
         .map_err(|e| format!("Polaris 原文装配失败：{e}"))??;
@@ -1030,6 +1047,37 @@ mod tests {
         let model = crate::lyra::config::resolve_model(&config, Some("p/m"), &HashMap::new()).unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         (root, model, http)
+    }
+
+    #[cfg(feature = "forge-polaris")]
+    #[tokio::test]
+    async fn forge_uses_the_same_selector_call_for_a_missing_caller() {
+        let reply =
+            text_reply(r#"{"select":[{"file":"delivery.py","symbols":["deliver"]}],"done":true}"#);
+        let (url, bodies) = capturing_server(vec![reply.clone(), reply]).await;
+        let (root, model, http) = polaris_fixture(&url, false);
+        std::fs::write(
+            root.path().join("delivery.py"),
+            "def deliver():\n    return 42\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("app.py"),
+            "from .delivery import deliver as ship\ndef checkout():\n    return ship()\n",
+        )
+        .unwrap();
+        let mut args = json!({"task":"调整 delivery.py 配送方式并同步 app.py 接入处"});
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let base = run(root.path(), &args, &model, &http, &cancelled)
+            .await
+            .unwrap();
+        args["editContext"] = json!(true);
+        let trial = run(root.path(), &args, &model, &http, &cancelled)
+            .await
+            .unwrap();
+        assert!(base.contains("def deliver()") && !base.contains("return ship()"));
+        assert!(trial.contains("def deliver()") && trial.contains("return ship()"));
+        assert_eq!(bodies.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1463,3 +1511,6 @@ mod tests {
 
 #[cfg(test)]
 mod retrieval_tests;
+
+#[cfg(test)]
+mod forge_tests;

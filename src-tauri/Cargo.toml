@@ -9,6 +9,10 @@ license-file = "../LICENSE"
 name = "nova_lib"
 crate-type = ["rlib"]
 
+[features]
+# Internal A/B only. No change to the standard tool schema or runtime.
+forge-polaris = []
+
 [build-dependencies]
 # Includes the app manifest in Windows test binaries as well as the app.
 tauri-build = { version = "2.8.1", features = [] }

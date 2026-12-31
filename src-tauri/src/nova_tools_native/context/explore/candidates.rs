@@ -127,6 +127,7 @@ impl Workspace {
         paths: &[String],
         want_tests: bool,
         out: &mut String,
+        edit_links: Option<&mut Vec<forge::EditLink>>,
     ) -> Vec<Selection> {
         let mut files = Vec::new();
         // Reserve opportunities for both paths and actual hits, then borrow unused slots.
@@ -150,7 +151,8 @@ impl Workspace {
                 include(file);
             }
         }
-        let catalog = self.catalog(&files, task, hits, want_tests);
+        let collect_links = edit_links.is_some();
+        let catalog = self.catalog_inner(&files, task, hits, want_tests, collect_links);
         let protected = self.protect_named_overflow(task, explicit, &catalog);
         let mut selections = Vec::new();
         let mut per_file = HashMap::new();
@@ -188,9 +190,35 @@ impl Workspace {
         if !rows.is_empty() {
             out.push_str(heading);
         }
+        // Never offer a caller that the selector did not even see.
+        if let Some(links) = edit_links {
+            let admitted: HashSet<_> = rows.iter().map(|(i, _)| *i).collect();
+            for (i, _) in &rows {
+                let caller = &catalog.nodes[*i];
+                for &j in &caller.targets {
+                    let target = &catalog.nodes[j];
+                    if admitted.contains(&j)
+                        && caller.unique
+                        && target.unique
+                        && caller.sym.kind == "fn"
+                        && target.sym.kind == "fn"
+                    {
+                        links.push(forge::EditLink {
+                            caller: (caller.file.clone(), caller.sym.ln, caller.sym.end),
+                            target: (target.file.clone(), target.sym.ln, target.sym.end),
+                        });
+                    }
+                }
+            }
+        }
         let broad = overview(task);
+        let hide_links = collect_links && !show_hints(task);
         for (i, row) in rows {
             out.push_str(&row);
+            if hide_links {
+                out.push('\n');
+                continue;
+            }
             let mut first = true;
             let mut targets = catalog.nodes[i].targets.clone();
             targets.sort_by_key(|&j| std::cmp::Reverse(catalog.nodes[j].rank(broad)));
@@ -513,13 +541,28 @@ pub(super) fn overview(task: &str) -> bool {
     .any(|w| task.contains(w))
 }
 
+fn show_hints(task: &str) -> bool {
+    overview(task)
+        || ["调用", "链路", "上下游", "caller", "call chain", "实现"]
+            .iter()
+            .any(|s| task.contains(s))
+}
+
 impl Workspace {
     fn catalog(&self, files: &[String], task: &str, hits: &[Anchor], want_tests: bool) -> Catalog {
+        self.catalog_inner(files, task, hits, want_tests, false)
+    }
+
+    fn catalog_inner(
+        &self,
+        files: &[String],
+        task: &str,
+        hits: &[Anchor],
+        want_tests: bool,
+        collect_links: bool,
+    ) -> Catalog {
         let broad = overview(task);
-        let trace = broad
-            || ["调用", "链路", "上下游", "caller", "call chain", "实现"]
-                .iter()
-                .any(|s| task.contains(s));
+        let trace = collect_links || show_hints(task);
         let (limit, mut bytes) = if broad {
             (32, 3 * 1024 * 1024)
         } else {
@@ -665,6 +708,12 @@ impl Workspace {
         }
         for (i, node) in nodes.iter_mut().enumerate() {
             node.weight += incoming[i].min(6) + link[i];
+        }
+        // Keep both the candidate order and selector prompt identical.
+        if collect_links && !show_hints(task) {
+            for node in &mut nodes {
+                node.weight = 0;
+            }
         }
         let mut order = (0..nodes.len()).collect::<Vec<_>>();
         order.sort_by_key(|&i| std::cmp::Reverse(nodes[i].rank(broad)));
