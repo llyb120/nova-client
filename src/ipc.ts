@@ -1,4 +1,5 @@
 import type { SessionLink } from "./types";
+import type { BackgroundExit } from "./backgroundTasks";
 import { invoke } from "@tauri-apps/api/core";
 import type { AgyAskSubmissionItem } from "./agyTerminalPrompt";
 import type { ExclusiveChatIdentity } from "./components/ExclusiveChatMark";
@@ -88,6 +89,19 @@ export function fileUriPath(uri: string) {
   let path = raw;
   try { path = decodeURIComponent(raw); } catch { /* Legacy URIs may contain literal %. */ }
   return /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path;
+}
+
+// Reopening a thread or splitting a pane must not stack duplicate waits.
+const backgroundWatches = new Map<string, Promise<BackgroundExit>>();
+function backgroundRequest(command: "watch_background_task" | "cancel_background_task", threadId: string, jobId: number) {
+  const key = JSON.stringify([command, threadId, jobId]);
+  let pending = backgroundWatches.get(key);
+  if (!pending) {
+    pending = invoke<BackgroundExit>(command, { threadId, jobId })
+      .finally(() => backgroundWatches.delete(key));
+    backgroundWatches.set(key, pending);
+  }
+  return pending;
 }
 
 export const api = {
@@ -463,8 +477,10 @@ export const api = {
   ) => invoke<void>("truncate_thread", { threadId, itemId, text, images }),
   cancelTurn: (threadId: string, stopReason?: string | null, deleteWork = false) =>
     invoke<void>("cancel_turn", { threadId, stopReason: stopReason ?? null, deleteWork }),
+  watchBackgroundTask: (threadId: string, jobId: number) =>
+    backgroundRequest("watch_background_task", threadId, jobId),
   cancelBackgroundTask: (threadId: string, jobId: number) =>
-    invoke<void>("cancel_background_task", { threadId, jobId }),
+    backgroundRequest("cancel_background_task", threadId, jobId),
   respondPermission: (requestKey: string, optionId: string) =>
     invoke<void>("respond_permission", { requestKey, optionId }),
   getSettings: () => invoke<Settings>("get_settings"),

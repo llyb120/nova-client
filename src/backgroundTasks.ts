@@ -1,7 +1,8 @@
 import type { Item, ToolItem } from "./types";
 
 /** 后台任务：id 是 bash 的 job_id，startedAt 是命令开始时间。 */
-export type BackgroundTask = { id: number; command: string; running: boolean; startedAt: number | null; progress?: string };
+export type BackgroundExit = "exited" | "cancelled" | "timedOut" | "unknown";
+export type BackgroundTask = { id: number; command: string; running: boolean; startedAt: number | null; progress?: string; exit?: BackgroundExit };
 
 // 新记录优先用后端 jobId；旧记录仅识别完整的转后台提示，不能从普通命令输出里搜索片段。
 const STARTED = /^命令超过 \d+s 仍未结束，已转到后台：job_id=(\d+)(?:[。.]|$)/;
@@ -18,7 +19,7 @@ function output(item: ToolItem): string {
  * 历史里早就交付过的任务不会被当成本轮还在跑。
  * shortcut: 只认本轮起过的任务；上一轮 detach 的长驻服务、以及上一轮留下续 poll 的任务不显示。
  */
-export function backgroundTasks(items: readonly Item[]): BackgroundTask[] {
+export function backgroundTasks(items: readonly Item[], exits?: ReadonlyMap<number, BackgroundExit>): BackgroundTask[] {
   const tasks = new Map<number, BackgroundTask>();
   // 交付状态行可能属于上一轮起的任务：照样留一条已结束（命令未知）。
   const settle = (text: string) => {
@@ -69,6 +70,15 @@ export function backgroundTasks(items: readonly Item[]): BackgroundTask[] {
       // 交付行可能是上一轮起的任务：交回后也要留痕，否则结果到了界面什么都没留下。
       settle(item.text);
     }
+  }
+  // The native worker may finish while the model is still streaming or
+  // without any delivery (detach). Its notification contains no tool output.
+  for (const task of tasks.values()) {
+    const exit = exits?.get(task.id);
+    if (!exit) continue;
+    task.exit = exit;
+    task.running = false;
+    delete task.progress;
   }
   return [...tasks.values()].sort((a, b) => Number(b.running) - Number(a.running) || a.id - b.id);
 }

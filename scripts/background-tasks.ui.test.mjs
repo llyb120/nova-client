@@ -46,7 +46,8 @@ try{
     if(cmd==="scratch_dir")return "/fixture";
     if(cmd==="get_relay_status")return {enabled:false,connected:false};
     if(cmd==="plugin:event|listen")return ++callback;
-    if(cmd==="cancel_background_task")return null;
+    if(cmd==="watch_background_task")return new Promise(resolve=>{(window.watchers??={})[a.jobId]=resolve;});
+    if(cmd==="cancel_background_task")return "cancelled";
     if(/^(list_|get_logs|get_relay_inbox|get_prompt_history|migrate_)/.test(cmd))return [];
     return null;
    }};
@@ -67,13 +68,21 @@ try{
  await page.evaluate(()=>window.update("background-progress","等待后台任务 7 结束…\nlinking B"));
  await page.waitForFunction(()=>document.querySelector(".background-tasks-progress")?.textContent?.includes("linking B"));
  assert.equal(await progress.count(),1,"the same host item updates, not another row");
- await page.evaluate(()=>window.update("background","后台任务 7 已结束"));
+ await page.waitForFunction(()=>!!window.watchers?.[7]&&!!window.watchers?.[9]);
+ await page.evaluate(()=>window.watchers[7]("timedOut"));
  await page.waitForFunction(()=>document.querySelectorAll(".background-tasks-row.running").length===1);
  assert.match(await rows.innerText(),/npm test/);
  assert.equal(await progress.count(),0);
+ await page.evaluate(()=>window.update("background","后台任务 7 已结束"));
  await rows.getByRole("button",{name:"停止后台任务 9"}).click();
  assert.equal(await page.evaluate(()=>window.calls.filter(([cmd])=>cmd==="cancel_background_task").length),1);
  assert.deepEqual(await page.evaluate(()=>window.calls.find(([cmd])=>cmd==="cancel_background_task")[1]),{threadId:"a",jobId:9});
+ await page.waitForFunction(()=>document.querySelector(".background-tasks-count")?.textContent==="全部已结束");
+ await page.locator(".background-tasks-toggle").click();
+ const panel=await page.locator(".background-tasks").innerText();
+ assert.match(panel,/已超时 · #7/);
+ assert.match(panel,/已停止 · #9/);
+ assert.equal(await rows.count(),0);
  console.log("PASS real background task panel",width,"progress, sibling isolation, exact stop");
  await page.close();
  }

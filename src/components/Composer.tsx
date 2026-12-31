@@ -2,7 +2,7 @@ import { VegaHandoff } from "./VegaHandoff";
 import { useMobileDismiss } from "../starlink/mobileHistory";
 import { isWebStarlinkMode } from "../starlink/env";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
-import { backgroundTasks } from "../backgroundTasks";
+import { backgroundTasks, type BackgroundExit } from "../backgroundTasks";
 import { api } from "../ipc";
 import { rememberPromptDraft, takePromptDraft, saveSessionDraft, takeSessionDraft } from "../promptDraft";
 import {
@@ -215,14 +215,29 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
     return "";
   });
   // 后台任务单独浮在输入框上方：会话记录里不再逐行插播「等待/已结束」状态。
-  const background = createMemo(() => (running() ? backgroundTasks(view.items()) : []));
+  const [jobExits, setJobExits] = createSignal(new Map<number, BackgroundExit>());
+  const background = createMemo(() => (running() ? backgroundTasks(view.items(), jobExits()) : []));
   const [showFinishedTasks, setShowFinishedTasks] = createSignal(false);
   const [stoppingTasks, setStoppingTasks] = createSignal(new Set<number>());
   const backgroundRunning = () => background().filter(task => task.running && !stoppingTasks().has(task.id)).length;
   const backgroundStopping = () => background().filter(task => task.running && stoppingTasks().has(task.id)).length;
-  const backgroundHidden = () => background().length - backgroundRunning();
-  const visibleBackground = createMemo(() => background().filter(task => (task.running && !stoppingTasks().has(task.id)) || showFinishedTasks()));
-  createEffect(() => threadId(), () => { setShowFinishedTasks(false); setStoppingTasks(new Set<number>()); });
+  const backgroundUnknown = () => background().filter(task => task.exit === "unknown").length;
+  const backgroundHidden = () => background().length - backgroundRunning() - backgroundUnknown();
+  const visibleBackground = createMemo(() => background().filter(task => task.exit === "unknown" || (task.running && !stoppingTasks().has(task.id)) || showFinishedTasks()));
+  // Reconcile real worker exits independently of the model consuming its
+  // receipt. Ignore late IPC callbacks after a thread switch or turn end.
+  let watchedTasks = new Set<number>();
+  createEffect(() => [threadId(), running()] as const, () => {
+    setShowFinishedTasks(false);
+    setStoppingTasks(new Set<number>());
+    setJobExits(new Map<number, BackgroundExit>());
+    watchedTasks = new Set<number>();
+  });
+  const recordExit = (id: number, exit: BackgroundExit) => {
+    if (exit === "exited" || exit === "timedOut" || exit === "cancelled" || exit === "unknown") {
+      setJobExits(previous => new Map(previous).set(id, exit));
+    }
+  };
   // 后台交付可能没有可见的本轮 user 项，此时仍要刷新任务计时。
   createEffect(() => backgroundRunning() > 0 && runStartTs() === null, active => {
     if (!active) return;
@@ -234,8 +249,14 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
     const tid = threadId();
     if (!tid || stoppingTasks().has(id)) return;
     setStoppingTasks(previous => new Set(previous).add(id));
-    try { await api.cancelBackgroundTask(tid, id); }
-    catch (error) {
+    const scope = watchedTasks;
+    try {
+      const exit = await api.cancelBackgroundTask(tid, id);
+      if (scope === watchedTasks && tid === threadId()) recordExit(id, exit);
+    } catch (error) {
+      if (scope !== watchedTasks || tid !== threadId()) return;
+      const current = background().find(task => task.id === id);
+      if (!current || (!current.running && current.exit !== "unknown")) return;
       setStoppingTasks(previous => { const next = new Set(previous); next.delete(id); return next; });
       showToast(`停止后台任务失败：${error}`);
     }
@@ -267,6 +288,17 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
   // 进行中 / 漫游会话不开放跨后端切换，退回当前后端单选；否则可在已启用后端间切换
   const isGuest = () =>
     (state.threads.find((t) => t.id === threadId())?.roamingRole ?? null) === "guest";
+  createEffect(() => isGuest() || isWebStarlinkMode() ? [] : background(), tasks => {
+    const tid = threadId();
+    const scope = watchedTasks;
+    for (const { id, running } of tasks) {
+      if (!tid || !running || scope.has(id)) continue;
+      scope.add(id);
+      void api.watchBackgroundTask(tid, id).then(exit => {
+        if (scope === watchedTasks && tid === threadId()) recordExit(id, exit);
+      }, () => { /* A missing job is not proof of exit. Keep the normal receipt path. */ });
+    }
+  });
   const usesPeerModels = () => isGuest();
   const agentKinds = (): AgentKind[] =>
     !running() && !usesPeerModels() ? enabledAgentKinds() : [view.agentKind()];
@@ -760,7 +792,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
           <div class="background-tasks-head">
             <span class="background-tasks-title">后台任务</span>
             <span class="background-tasks-count">{backgroundRunning() ? `${backgroundRunning()} 运行中`
-              : backgroundStopping() ? `${backgroundStopping()} 停止中` : "全部已结束"}</span>
+              : backgroundStopping() ? `${backgroundStopping()} 停止中` : backgroundUnknown() ? "退出未确认" : "全部已结束"}</span>
             <Show when={backgroundHidden() > 0}>
               <button type="button" class="background-tasks-toggle" aria-expanded={showFinishedTasks() ? "true" : "false"}
                 onClick={() => setShowFinishedTasks(!showFinishedTasks())}>
@@ -781,7 +813,8 @@ export function Composer(props: { threadId?: string; focused?: boolean; vegaSour
                       </Show>
                     </div>
                     <span class="background-tasks-meta">{task.running
-                      ? task.startedAt == null ? "运行中" : `运行 ${fmtDuration(Math.max(0, runClock() - task.startedAt)) || "0s"}` : "已结束"} · #{task.id}</span>
+                      ? stoppingTasks().has(task.id) ? "停止中" : task.startedAt == null ? "运行中" : `运行 ${fmtDuration(Math.max(0, runClock() - task.startedAt)) || "0s"}`
+                      : task.exit === "timedOut" ? "已超时" : task.exit === "cancelled" ? "已停止" : task.exit === "unknown" ? "退出未确认" : "已结束"} · #{task.id}</span>
                     <Show when={task.running}>
                       <button type="button" class="background-tasks-stop"
                         disabled={stoppingTasks().has(task.id) || isGuest()}

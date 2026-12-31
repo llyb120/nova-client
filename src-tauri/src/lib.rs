@@ -4953,20 +4953,31 @@ fn auto_cancel_covers_only_the_connected_scene_chain() {
     assert_eq!(auto_cancel_thread_ids(&threads, "code").into_iter().collect::<HashSet<_>>(), expected);
 }
 
+fn background_task_session(state: &AppState, thread_id: &str) -> Result<String, String> {
+    let store = state.store.lock().unwrap();
+    let thread = store.get(thread_id).ok_or("线程不存在")?;
+    if thread.is_roaming_guest() { return Err("漫游会话的后台任务需要在执行端停止".into()); }
+    if thread.subagent || thread.agent_kind != AgentKind::Lyra { return Err("该会话无法停止后台任务".into()); }
+    thread.acp_session_id.clone().ok_or_else(|| "会话尚未就绪".into())
+}
+
+#[tauri::command]
+async fn watch_background_task(
+    state: State<'_, AppState>,
+    thread_id: String,
+    job_id: u64,
+) -> Result<lyra::tools::BackgroundExit, String> {
+    let session = background_task_session(&state, &thread_id)?;
+    lyra::tools::watch_bash_job(&session, job_id).await
+}
+
 #[tauri::command]
 async fn cancel_background_task(
     state: State<'_, AppState>,
     thread_id: String,
     job_id: u64,
-) -> Result<(), String> {
-    let session = {
-        let store = state.store.lock().unwrap();
-        let thread = store.get(&thread_id).ok_or("线程不存在")?;
-        if thread.is_roaming_guest() { return Err("漫游会话的后台任务需要在执行端停止".into()); }
-        if thread.subagent || thread.agent_kind != AgentKind::Lyra { return Err("该会话无法停止后台任务".into()); }
-        thread.acp_session_id.clone().ok_or("会话尚未就绪")?
-    };
-    // The native worker owns the process and acknowledges actual termination.
+) -> Result<lyra::tools::BackgroundExit, String> {
+    let session = background_task_session(&state, &thread_id)?;
     lyra::tools::cancel_bash_job(&session, job_id).await
 }
 
@@ -6337,6 +6348,7 @@ pub fn run() {
             send_prompt,
             truncate_thread,
             cancel_turn,
+            watch_background_task,
             cancel_background_task,
             respond_permission,
             get_settings,

@@ -1235,7 +1235,11 @@ impl BashRun {
         (total, text)
     }
 
-    async fn finish_recorded(mut self, wait: Wait, sections: &mut Option<Value>) -> Result<(String, i32, u64, u64), String> {
+    async fn finish_recorded(self, wait: Wait, sections: &mut Option<Value>) -> BashResult {
+        self.finish_observed(wait, sections, &mut BackgroundExit::Unknown).await
+    }
+
+    async fn finish_observed(mut self, wait: Wait, sections: &mut Option<Value>, exit: &mut BackgroundExit) -> BashResult {
         let ended_at = crate::lyra::history::now_ms();
         let completion = match wait {
             Wait::Exited(result) => {
@@ -1252,10 +1256,19 @@ impl BashRun {
                 Completion::TimedOut
             }
         };
-        if matches!(&completion, Completion::Cancelled | Completion::TimedOut) {
-            // kill/reap 也必须有界；遗漏的后代进程可能仍持有管道句柄。
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.child.wait()).await;
-        }
+        // A cancellation request is not proof of an exit. Only acknowledge a
+        // reaped child, even if a watcher races the model taking its receipt.
+        *exit = match &completion {
+            Completion::Exited(Ok(_)) => BackgroundExit::Exited,
+            Completion::Exited(Err(_)) => BackgroundExit::Unknown,
+            Completion::Cancelled | Completion::TimedOut => {
+                match tokio::time::timeout(std::time::Duration::from_secs(1), self.child.wait()).await {
+                    Ok(Ok(_)) if matches!(&completion, Completion::TimedOut) => BackgroundExit::TimedOut,
+                    Ok(Ok(_)) => BackgroundExit::Cancelled,
+                    _ => BackgroundExit::Unknown,
+                }
+            }
+        };
         drain_bash_pipes(&mut self.read_out, &mut self.read_err).await;
         let mut output_stdout = captured_bash_output(&self.stdout);
         if !matches!(completion, Completion::Exited(_)) {
@@ -1319,11 +1332,16 @@ impl BashRun {
 
 type BashResult = Result<(String, i32, u64, u64), String>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum BackgroundExit { Exited, Cancelled, TimedOut, Unknown }
+
 struct BackgroundState {
     adaptive_identity: Option<AdaptiveBashIdentity>,
     // Once a child has exited we reject new stop requests, even during pipe drain.
     finalizing: bool,
     terminal: bool,
+    exit: BackgroundExit,
     stop: Option<bool>, // Some(true) = user stopped this one job
     result: Option<BashResult>,
     reported: String,
@@ -1355,15 +1373,16 @@ impl BackgroundJob {
         self.changed.notify_waiters();
         self.activity.notify_waiters();
     }
-    fn request_stop(&self, manual: bool) -> bool {
+    fn request_stop(&self, manual: bool) {
         let mut state = self.state.lock().unwrap();
-        if state.finalizing || state.stop.is_some() { return false; }
+        // The first stop owns its reason. Further callers only wait for
+        // terminal state; never re-signal a finalized child or revive delivery.
+        if state.finalizing || state.stop.is_some() { return; }
         state.stop = Some(manual);
         if manual { self.waitable.store(true, Ordering::SeqCst); }
         drop(state);
         self.stop_requested.notify_one();
         self.notify();
-        true
     }
 }
 fn bash_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Arc<BackgroundJob>>> {
@@ -1528,7 +1547,7 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
         waitable: AtomicBool::new(waitable),
         state: std::sync::Mutex::new(BackgroundState {
             adaptive_identity: run.adaptive_identity.take(),
-            finalizing: false, terminal: false, stop: None, result: None, reported: String::new(),
+            finalizing: false, terminal: false, exit: BackgroundExit::Unknown, stop: None, result: None, reported: String::new(),
         }),
         output: std::sync::Mutex::new(Some(BackgroundOutput {
             stdout: run.stdout.clone(),
@@ -1579,15 +1598,19 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
             state.finalizing = true;
             state.stop == Some(true)
         };
-        let mut result = run.finish(wait).await;
+        let mut exit = BackgroundExit::Unknown;
+        let mut result = run.finish_observed(wait, &mut None, &mut exit).await;
         // Retain the final result, not a second copy of the raw pipe buffers.
         *job.output.lock().unwrap() = None;
-        if manual {
+        if exit == BackgroundExit::Unknown {
+            result = Err("后台命令未确认进程退出，请先核实执行状态，不要自行重启。".into());
+        } else if manual && exit == BackgroundExit::Cancelled {
             result = result.map_err(|error| format!("{error}\n该任务由用户主动停止，不要自行重启。"));
         }
         {
             let mut state = job.state.lock().unwrap();
             state.result = Some(result);
+            state.exit = exit;
             state.terminal = true;
             state.adaptive_identity = None;
         }
@@ -1745,25 +1768,38 @@ async fn poll_bash(session: &str, id: u64, wait_secs: u64, cancelled: Option<&Ar
     Ok(BashPoll::Running(text))
 }
 
-/// 仅停止所属会话的一个任务；worker负责实际终止并保留结果供交付。
-pub async fn cancel_bash_job(session: &str, id: u64) -> Result<(), String> {
-    let job = {
-        let jobs = bash_jobs().lock().unwrap();
-        let job = jobs.get(&id).ok_or_else(|| format!("后台任务 {id} 已结束或不存在"))?;
-        if job.session != session { return Err(format!("后台任务 {id} 不属于本会话")); }
-        if !job.request_stop(true) { return Err(format!("后台任务 {id} 已结束、正在停止或超时")); }
-        job.clone()
-    };
-    wait_bash_terminal(&job).await;
-    Ok(())
+fn session_bash_job(session: &str, id: u64, stop: bool) -> Result<Arc<BackgroundJob>, String> {
+    let jobs = bash_jobs().lock().unwrap();
+    let job = jobs.get(&id).ok_or_else(|| format!("后台任务 {id} 已清理或不存在，无法确认状态"))?;
+    if job.session != session { return Err(format!("后台任务 {id} 不属于本会话")); }
+    if stop { job.request_stop(true); }
+    Ok(job.clone())
 }
 
-async fn wait_bash_terminal(job: &BackgroundJob) {
+/// One UI subscription per visible job. Never take the model's result, alter
+/// detach semantics, or wait for the next model request to update the panel.
+pub(crate) async fn watch_bash_job(session: &str, id: u64) -> Result<BackgroundExit, String> {
+    let job = session_bash_job(session, id, false)?;
+    Ok(wait_bash_terminal(&job).await)
+}
+
+pub(crate) async fn cancel_bash_job(session: &str, id: u64) -> Result<BackgroundExit, String> {
+    let job = session_bash_job(session, id, true)?;
+    match wait_bash_terminal(&job).await {
+        BackgroundExit::Unknown => Err(format!("后台任务 {id} 未确认进程退出，请检查执行状态")),
+        exit => Ok(exit),
+    }
+}
+
+async fn wait_bash_terminal(job: &BackgroundJob) -> BackgroundExit {
     loop {
         let changed = job.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        if job.state.lock().unwrap().terminal { return; }
+        {
+            let state = job.state.lock().unwrap();
+            if state.terminal { return state.exit; }
+        }
         changed.await;
     }
 }
@@ -4626,6 +4662,67 @@ mod tool_tests {
             super::BashPoll::Finished(Err(error)) => assert!(error.contains("已被取消"), "{error}"),
             _ => panic!("取消后应被终止"),
         }
+    }
+
+    #[tokio::test]
+    async fn background_status_tracks_worker_without_consuming_or_relabelling_receipts() {
+        use super::BackgroundExit::*;
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let owner = "background-status-test";
+        let launch = |command: &str, seconds, waitable| {
+            super::detach_bash(super::spawn_bash(root.path(), &shell, command, seconds, owner, false).unwrap(), None, waitable)
+        };
+        let normal = launch("echo worker-complete", 30, true);
+        assert!(super::watch_bash_job("unrelated", normal).await.is_err());
+        assert_eq!(super::watch_bash_job(owner, normal).await.unwrap(), Exited);
+        assert_eq!(super::cancel_bash_job(owner, normal).await.unwrap(), Exited);
+        let receipt = super::take_finished_bash(owner).await.unwrap();
+        assert!(receipt.contains("worker-complete") && !receipt.contains("主动停止"));
+        assert!(super::watch_bash_job(owner, normal).await.is_err());
+
+        let slow = if shell.kind == crate::lyra::prompt::ShellKind::Bash { "sleep 30" } else { "Start-Sleep -Seconds 30" };
+        let timeout = launch(slow, 1, false);
+        assert_eq!(super::watch_bash_job(owner, timeout).await.unwrap(), TimedOut);
+        assert_eq!(super::cancel_bash_job(owner, timeout).await.unwrap(), TimedOut);
+        assert!(super::pending_bash_all(owner).is_empty(), "observer and late stop must not change detach");
+        let error = super::consume_bash(owner, timeout, false).unwrap().unwrap_err();
+        assert!(error.contains("超过 1s") && !error.contains("主动停止"));
+
+        let live = launch(slow, 30, true);
+        let (observed, first, duplicate) = tokio::join!(
+            super::watch_bash_job(owner, live),
+            super::cancel_bash_job(owner, live),
+            super::cancel_bash_job(owner, live),
+        );
+        assert_eq!((observed.unwrap(), first.unwrap(), duplicate.unwrap()), (Cancelled, Cancelled, Cancelled));
+        assert!(super::take_finished_bash(owner).await.unwrap().contains("用户主动停止"));
+        assert!(super::take_finished_bash(owner).await.is_none());
+        assert!(super::cancel_bash_job(owner, live).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn background_status_worker_loss_is_not_a_confirmed_stop() {
+        let owner = "background-worker-loss-test";
+        let id = super::next_bash_job_id();
+        let job = std::sync::Arc::new(super::BackgroundJob {
+            session: owner.into(),
+            deadline: std::time::Instant::now(),
+            waitable: std::sync::atomic::AtomicBool::new(true),
+            state: std::sync::Mutex::new(super::BackgroundState {
+                adaptive_identity: None, finalizing: false, terminal: false,
+                exit: super::BackgroundExit::Unknown, stop: None, result: None, reported: String::new(),
+            }),
+            output: std::sync::Mutex::new(None),
+            changed: tokio::sync::Notify::new(),
+            stop_requested: tokio::sync::Notify::new(),
+            activity: super::bash_activity(owner),
+        });
+        super::bash_jobs().lock().unwrap().insert(id, job.clone());
+        drop(super::BackgroundWorker(job));
+        assert_eq!(super::watch_bash_job(owner, id).await.unwrap(), super::BackgroundExit::Unknown);
+        assert!(super::cancel_bash_job(owner, id).await.unwrap_err().contains("未确认"));
+        assert!(super::consume_bash(owner, id, true).unwrap().is_err());
     }
 
     #[tokio::test]
