@@ -914,6 +914,14 @@ pub(super) fn prepare(s:&mut Session,calls:&[(String,String,Value)])->Result<(),
     s.advisor_gate.prepare(&authorized,&s.mcp_config);persist(s);Ok(())
 }
 pub(super) fn end_batch(s:&mut Session)->bool{let blocked=s.advisor_gate.end_batch();persist(s);blocked}
+pub(super) fn deferred_for_planning(s:&Session,id:&str)->bool{
+    s.advisor_gate.0.lock().unwrap().blocked.contains(id)
+}
+pub(super) fn can_offer_plan_read(s:&Session)->bool{
+    let i=s.advisor_gate.0.lock().unwrap();
+    i.scope_live&&!i.inflight&&i.episode.as_ref().is_some_and(|e|
+        !e.closed&&!e.readonly&&e.scope.planner_readonly&&e.needs_plan()&&!e.auto_plan&&!e.partial_plan)
+}
 pub(super) fn active(s:&Session)->bool{s.advisor_gate.active()}
 pub(crate) fn protecting(s:&Session)->bool{ s.advisor_guarded_child }
 pub(super) fn configuration_error(s:&mut Session)->Option<String>{
@@ -1119,7 +1127,6 @@ pub(super) async fn auto(s:&mut Session,role:AdvisorRole,on_event:Sink<'_>)->Res
     auto_with_window(s,role,on_event,None).await
 }
 pub(super) async fn auto_with_window(s:&mut Session,role:AdvisorRole,on_event:Sink<'_>,window:Option<super::plan_read::Window>)->Result<(),String>{
-    let window=window.and_then(|w|w.prompt(s));
     let id=format!("host-advisor-{}",uuid::Uuid::new_v4());
     let args=json!({"action":"run","worker":role_name(role),"hostStage":true});
     // The host really invokes this separately from provider tool calls. Keep
@@ -1133,13 +1140,10 @@ pub(super) async fn auto_with_window(s:&mut Session,role:AdvisorRole,on_event:Si
         let progress_id=id.clone();
         let cb=Arc::new(move|output:String|{let _=tx.send(TurnEvent::ToolProgress{id:progress_id.clone(),output});});
         let joined = {
-            let (done,stop)=tokio::sync::oneshot::channel();
-            let planner=async {
-                let r=perform(s,role,None,Some(cb)).await;
-                let _=done.send(());
-                r
-            };
-            let read=super::plan_read::observe(s,window,stop,&events);
+            // A declared follow is work, not a speculative provider call.
+            // Preserve its receipt even when the planner wins the race.
+            let planner=perform(s,role,None,Some(cb));
+            let read=super::plan_read::observe(s,window,&events);
             let mut both=Box::pin(async {tokio::join!(biased;planner,read)});
             loop {
                 tokio::select! {

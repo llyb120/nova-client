@@ -1984,6 +1984,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 let mut start_native = early::starter(s, http.clone(), !brain && output_recovery.is_none());
                 let actionable = Arc::new(AtomicBool::new(false));
                 let actionable_flag = actionable.clone();
+                let plan_tools = plan_read::wire_tools(s);
                 let request = async { stream_chat(
                     &http,
                     &model.model,
@@ -1991,7 +1992,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     effort.as_deref(),
                     &s.system_prompt,
                     wire_messages,
-                    &s.tools,
+                    plan_tools.as_deref().unwrap_or(&s.tools),
                     Some(&s.session_id),
                     Some(crate::lyra::provider::StreamChatOptions {
                         cache_key: s.cache_key.as_deref(),
@@ -2480,7 +2481,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 s.history.close_pending_calls(&error);
                 return TurnOutcome{error:Some(error),..Default::default()};
             }
-            let (mut results, pending_confirmation, terminal_proof) =
+            let (mut results, pending_confirmation, terminal_proof, follow) =
                 run_tools_with_speculative(s, &calls, &mut speculative, on_event, !stream_failed).await;
             speculative.abort_all();
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
@@ -2611,7 +2612,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             let window = (needs_plan && !stream_failed && !stuck_warned && !idle && !takeover
                 && pending_confirmation.is_none() && trip_error.is_none())
-                .then(|| plan_read::Window::candidate(s, &calls, &results)).flatten();
+                .then(|| follow.and_then(|w|w.validate(s,&calls,&results))).flatten();
+            if window.is_none() && s.ctf_enabled {plan_read::note_unbound(&calls,&mut results);}
             for message in results {
                 s.history.record(message);
             }
@@ -3597,7 +3599,7 @@ async fn run_test_scheduler(
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>) {
-    let (results, paused, _) =
+    let (results, paused, _, _) =
         run_tools_with_speculative(s, calls, speculative, on_event, true).await;
     (results, paused)
 }
@@ -3663,7 +3665,7 @@ fn run_tools_with_speculative<'a>(
     speculative: &'a mut SpeculativePool,
     on_event: Sink<'a>,
     allow_terminal_hold: bool,
-) -> BoxFuture<'a, (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>)> {
+) -> BoxFuture<'a, (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>, Option<plan_read::Window>)> {
     Box::pin(run_tools_with_speculative_inner(s, calls, speculative, on_event, allow_terminal_hold))
 }
 
@@ -3673,7 +3675,7 @@ async fn run_tools_with_speculative_inner(
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
     allow_terminal_hold: bool,
-) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>) {
+) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>, Option<plan_read::Window>) {
     let deps: Vec<_> = calls
         .iter()
         .enumerate()
@@ -3697,6 +3699,7 @@ async fn run_tools_with_speculative_inner(
     // Evidence is private to this batch; never add it to tool results, UI,
     // canonical history, prompt cache keys, or the next provider request.
     let mut read_json_proofs:Vec<Option<crate::lyra::read::CtfJsonReadProof>>=vec![None;calls.len()];
+    let mut follow = None;
     let mut typed_read_paths:Vec<Option<Value>>=vec![None;calls.len()];
     let mut launched = vec![false; calls.len()];
     let mut paused_confirmation: Option<crate::lyra::tools::HighRiskAction> = None;
@@ -3779,6 +3782,7 @@ async fn run_tools_with_speculative_inner(
             // appeared in the prediction; never reuse across that boundary.
             let can_use_spec = start == 0
                 && deps[i].as_ref().is_ok_and(|d| d.is_empty())
+                && !(shared.ctf_enabled&&calls[i].1=="read"&&plan_read::selector(&calls[i].2))
                 && is_speculative_readonly_for(&calls[i].1, &calls[i].2, shared.ctf_enabled)
                 && !(start..i).any(|j| tools_conflict_for_workspace(&shared.cwd, &calls[j], &calls[i], browser_headless,protected_workspace));
             if can_use_spec {
@@ -3968,8 +3972,9 @@ async fn run_tools_with_speculative_inner(
                 } else {
                     Vec::new()
                 };
-                let capture_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read"
-                    && crate::lyra::read::ctf_json_source_candidate(raw_args);
+                let native_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read";
+                let capture_read=native_read&&crate::lyra::read::ctf_json_source_candidate(raw_args);
+                let selector=if native_read{plan_read::capture(shared,calls,i)}else{None};
                 if let Some(proof)=typed_target.as_ref(){typed_read_paths[i]=Some(json!({"path":proof.target()}));}
                 let spec_run = batch_speculative[i].take();
                 let tx = progress_tx.clone();
@@ -4039,7 +4044,7 @@ async fn run_tools_with_speculative_inner(
                         };
                         match settled {
                             Some(receipt) => receipt,
-                            None => crate::lyra::read::capture_ctf_json(capture_read,
+                            None => crate::lyra::read::capture_pointer(capture_read,selector,
                                 call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,
                         }
                     };
@@ -4079,6 +4084,9 @@ async fn run_tools_with_speculative_inner(
             if !outcome.is_error && calls[i].1=="read" && crate::lyra::read::ctf_json_source_candidate(&calls[i].2)
                 && read_proof.as_ref().is_some_and(|proof|proof.confirms(&s.cwd,calls[i].2["path"].as_str().unwrap_or(""),&outcome.content))
             { read_json_proofs[i]=read_proof; }
+            else if !outcome.is_error && calls[i].1=="read" && plan_read::selector(&calls[i].2) {
+                follow = read_proof.map(|proof|plan_read::Window::new(i,proof));
+            }
             // Actual ready observation; notify only calls already running
             // independently. No change to declared dependencies or receipt.
             if multiline::actionable(&calls[i].1,&calls[i].2,&outcome,shared) {
@@ -4098,7 +4106,7 @@ async fn run_tools_with_speculative_inner(
         .into_iter()
         .map(|result| result.expect("every scheduled call has a result"))
         .collect();
-    (collected, paused_confirmation, bash_plan.take_terminal_proof())
+    (collected, paused_confirmation, bash_plan.take_terminal_proof(), follow)
 }
 
 // Hints are attached only to a newly produced observation. Never infer a final

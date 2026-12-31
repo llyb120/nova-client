@@ -136,6 +136,7 @@ pub(crate) struct CtfJsonReadProof {
     source: String,
     target: String,
     rendered_sha256: [u8;32],
+    plan_identity:Option<(u64,u64)>,
 }
 impl CtfJsonReadProof {
     pub(crate) fn target(&self) -> &str { &self.target }
@@ -147,6 +148,14 @@ impl CtfJsonReadProof {
                 digest==self.rendered_sha256
             })
     }
+    // Pin the actual no-follow target before starting an overlapping
+    // observation. Never resolve a file-derived path through an ambient alias.
+    pub(super) fn bind_plan_identity(&mut self)->Option<(u64,u64)>{
+        use cap_fs_ext::MetadataExt;
+        let meta=open_scoped_from(&self.root,&self.target).ok()?.metadata().ok()?;
+        self.plan_identity=Some((meta.dev(),meta.ino()));
+        self.plan_identity
+    }
     pub(super) fn read_target(&self,cwd:&Path,path:&str)->Result<Vec<Value>,String> {
         use std::io::Read as _;
         if self.cwd.as_path()!=cwd || self.target!=path || image_mime(Path::new(path)).is_some() {
@@ -154,7 +163,12 @@ impl CtfJsonReadProof {
         }
         let file=open_scoped_from(&self.root,path)?;
         let err=|_|"CTF JSON 依赖读取未完成".to_string();
-        if file.metadata().map_err(err)?.len()>BOUNDED_WORKSPACE_MAX_BYTES {
+        let meta=file.metadata().map_err(err)?;
+        if let Some(identity)=self.plan_identity{
+            use cap_fs_ext::MetadataExt;
+            if (meta.dev(),meta.ino())!=identity{return Err("跟读目标已变化，未读取。".into());}
+        }
+        if meta.len()>BOUNDED_WORKSPACE_MAX_BYTES {
             return Err("CTF JSON 依赖读取超过受限文件大小".into());
         }
         let mut bytes=Vec::new();
@@ -169,6 +183,7 @@ impl CtfJsonReadProof {
 tokio::task_local! {
     static CTF_JSON_CAPTURE: std::sync::Mutex<Option<CtfJsonReadProof>>;
     static CTF_JSON_TARGET: CtfJsonReadProof;
+    static PLAN_FOLLOW: String;
 }
 
 pub(crate) async fn capture_ctf_json<T>(enabled:bool,work:impl std::future::Future<Output=T>)->(T,Option<CtfJsonReadProof>) {
@@ -178,6 +193,14 @@ pub(crate) async fn capture_ctf_json<T>(enabled:bool,work:impl std::future::Futu
         let proof=CTF_JSON_CAPTURE.with(|slot|slot.lock().ok().and_then(|mut value|value.take()));
         (result,proof)
     }).await
+}
+// Read only the dispatcher-issued selector, never tool-supplied metadata.
+pub(super) fn plan_selector()->Option<String>{PLAN_FOLLOW.try_with(Clone::clone).ok()}
+pub(super) async fn capture_pointer<T>(native:bool,follow:Option<String>,work:impl std::future::Future<Output=T>)->(T,Option<CtfJsonReadProof>){
+    match follow {
+        Some(field)=>PLAN_FOLLOW.scope(field,capture_ctf_json(true,work)).await,
+        None=>capture_ctf_json(native,work).await,
+    }
 }
 pub(super) fn ctf_json_capture_active()->bool { CTF_JSON_CAPTURE.try_with(|_|()).is_ok() }
 pub(super) fn record_ctf_json(proof:CtfJsonReadProof) {
@@ -238,7 +261,13 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
     }
 }
 
+mod plan_follow;
+
 pub(super) fn read_ctf_json_source(root:&Path,path:&str)->Result<(Vec<Value>,Option<CtfJsonReadProof>),String> {
+    read_ctf_pointer_source(root,path,None)
+}
+
+pub(super) fn read_ctf_pointer_source(root:&Path,path:&str,follow:Option<&str>)->Result<(Vec<Value>,Option<CtfJsonReadProof>),String> {
     use std::io::Read as _;
     // Fall back to the existing ordinary read ONLY for the source if strict
     // proof is unavailable. This never grants a dependent target read.
@@ -249,13 +278,16 @@ pub(super) fn read_ctf_json_source(root:&Path,path:&str)->Result<(Vec<Value>,Opt
     let mut bytes=Vec::new();
     if file.take(CTF_JSON_MAX_BYTES+1).read_to_end(&mut bytes).is_err() || bytes.len() as u64>CTF_JSON_MAX_BYTES {return ordinary();}
     let parsed=std::str::from_utf8(&bytes).ok().filter(|text|text.split('\n').count()<=DEFAULT_MAX_LINES)
-        .and_then(|_|serde_json::from_slice::<UniqueJson>(&bytes).ok())
-        .and_then(|value|value.0.get("path").and_then(Value::as_str).filter(|target|ctf_json_plain_path(target)).map(str::to_owned));
+        .and_then(|text|match follow {
+            Some(field)=>plan_follow::target(path,text,field),
+            None=>serde_json::from_slice::<UniqueJson>(&bytes).ok()
+                .and_then(|value|value.0.get("path").and_then(Value::as_str).filter(|target|ctf_json_plain_path(target)).map(str::to_owned))
+        });
     let content=decode(Path::new(path),bytes,true,None,None,None)?;
     let proof=parsed.and_then(|target|{
         let text=content.first()?.get("text")?.as_str()?;
         if content.len()!=1 || text.len()>crate::lyra::prompt::TOOL_OUTPUT_CONTEXT_MAX_BYTES{return None;}
-        Some(CtfJsonReadProof{cwd:root.to_owned(),root:Arc::new(dir),source:path.to_owned(),target,rendered_sha256:Sha256::digest(text.as_bytes()).into()})
+        Some(CtfJsonReadProof{cwd:root.to_owned(),root:Arc::new(dir),source:path.to_owned(),target,plan_identity:None,rendered_sha256:Sha256::digest(text.as_bytes()).into()})
     });
     Ok((content,proof))
 }
