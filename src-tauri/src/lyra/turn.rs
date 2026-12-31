@@ -650,6 +650,7 @@ fn is_speculative_readonly_for(name: &str, args: &Value, ctf_enabled: bool) -> b
     }
     if !native_arguments_ready(name, args, std::iter::empty::<&str>())
         || args.get("confirm") == Some(&Value::Bool(true))
+        || (name == "read" && args.get("reply_verbatim").is_some())
         || args.get("_final_if").is_some_and(|v| !v.is_null())
     {
         return false;
@@ -2154,6 +2155,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     part.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
                     part.get("arguments").cloned().unwrap_or_else(|| json!({})),
                 ));
+            }
+            if s.ctf_enabled {
+                ctf::continuation::expand_verbatim(&mut calls);
             }
             // All provider families must reconcile
             // prefetched native work against the fully assembled final calls.

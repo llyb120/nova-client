@@ -5,8 +5,8 @@ use serde_json::Value;
 
 // A stable protocol reminder on the first eligible human turn. There is
 // no inspection of the request, its keywords, filename or language.
-const PROTOCOL: &str = r#"[CTF·工具规则] 下一步已确定就直接执行，等结果再判断未知分支。沿用有效结论，只推理新增问题。取值、转写、拼接直接按要求输出，简单计算核对一次。
-要读 A 中指定字段指向的文件内容，首轮直接一次 read，例如 {"path":"a.ini","follow":"meta.file"}，无需先查 A。把来源文件填入 path，字段名原样填入 follow。多个并列字段用 follow_all，连续跳转用 follow_chain。只问字段值、限制读取范围或字段未知时只读 A。目标路径已知就直接读，不加 follow。若只需原样返回一个文件的单行值，在该次 read（含 follow）直接加 "_final_if":{"when":{"ok":true},"reply":"$1.readBody"}。需筛选、计算、解释或后续步骤时不用。"#;
+const PROTOCOL: &str = r#"[CTF·工具规则] 参数已知直接调工具，未知分支等回执。查值、原样转写、拼接等机械步骤无需推理，读到即按指定格式输出。简单计算核对一次即可，不反复推演已知结论。复杂或有歧义时正常分析。
+要读 A 中指定字段指向的目标文件，首轮直接一次 read，无需先查 A。例：{"path":"a.ini","follow":"meta.file","reply_verbatim":true}。follow 填字段名，A 本身只写了文件名时填 "."。只在原样交付跟读目标的单行值时加 reply_verbatim。并列字段用 follow_all，逐跳用 follow_chain。只问源值、限制范围或字段未知时只读 A。"#;
 
 pub(super) fn explain_once(s: &super::Session, input: &mut Value) {
     if !s.ctf_enabled
@@ -172,7 +172,7 @@ async fn follow_all(
                     // newlines, labels and separators remain data.
                     return super::text_outcome(
                         format!(
-                            "[read {field} → {}] 原文字符串（保留值内所有字符）= {}",
+                            "[read {field} → {}] 原文字符串（含文件行尾，取行值时不含行尾）= {}",
                             dest["path"], json!(body)
                         ),
                         false,

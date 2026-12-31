@@ -873,7 +873,7 @@ pub(super) fn scheduler_prompt_for(
                 let flow_hint = if flow_enabled {
                     "- 提取/分支/验收规则已知才一次 ctf_flow；save 后用 $var.text，return 所需值。授权联动修改用 transact_edit+verify，验证失败默认尝试回滚，按实际 rolledBack 和失败详情处理；未知方案不硬编译。\n"
                 } else { "" };
-                let terminal_and_mcp_hint = "- 只剩明确验收时在最后一项传 _final_if({when,reply})，reply 可引用本批字段。仅全批成功、条件满足且无待办才直接答复，否则回模型。已开放的 MCP 若已知准确服务和工具名，可在 mcp 的 op=call 参数中传 auto_describe=true 预检；只读仍限本地授权。\n";
+                let terminal_and_mcp_hint = "- 复杂验收可在最后一项用 _final_if({when,reply})。仅整批成功、条件满足且无待办时直接答复。已开放的 MCP 若已知准确服务和工具名，可在 mcp 的 op=call 参数中传 auto_describe=true 预检；只读仍限本地授权。\n";
                 format!(
                     "普通任务直接按要求取值、处理、作答。简单操作不展开规划，不反复推演已确定的值；证据齐全就停，按指定格式精确输出。只有缺信息或有冲突时才继续核实。\n- 当前文件直接 read，同文件多段用 read({{\"path\":\"...\",\"ranges\": [[start, end], ...]}})。不用 cat / Get-Content / sed -n / git show HEAD:path 绕读。历史版本 git show、依赖搜索的 rg -A 仍可用。\n- 独立调用同轮发（最多8项），不串行拼接。后项只缺前项返回值时也同轮发，参数用 $1.字段（如 $1.items[0].id）或内联 ${{1.text}}-${{2.text}}，自动等待并绑定。条件用 _when.from 指明来源（从1计）。只需顺序时用 _after:[2]。共享写资源、写后验证要等真实回执。失败或 _when 不满足时跳过后继，不重放成功项。\n- 小文件的同批 read 绑定格式见 path 参数，跨轮必须使用实际路径。\n{flow_hint}{terminal_and_mcp_hint}- 依赖界面或 MCP 调用时须加非空 _when 守卫，跨界面用 $1.字段绑定，同域批动作 {ui_batch_hint}。无守卫按真实回执推进。\n- 长命令与独立短线同轮发，短线先用已回结果。jobId 只是运行中，不是成功；共享资源/后继待真实回执，不重启。全在等就简述进度、不调用或循环 bash_poll。失败命令已有报错源码切片时直接使用。"
                 )

@@ -14,7 +14,12 @@ pub(in crate::lyra::turn) struct Observations {
 }
 
 impl Observations {
-    pub(in crate::lyra::turn) fn observe(&mut self, s: &Session, calls: &[Call], results: &mut [Value]) {
+    pub(in crate::lyra::turn) fn observe(
+        &mut self,
+        s: &Session,
+        calls: &[Call],
+        results: &mut [Value],
+    ) {
         if self.notified || calls.is_empty() || calls.len() != results.len() {
             return;
         }
@@ -41,21 +46,39 @@ impl Observations {
                 self.recent.clear();
                 return;
             }
-            let Some([part]) = r["content"].as_array().map(Vec::as_slice) else { self.recent.clear();return };
-            let Some(text) = part["text"].as_str().filter(|s| !s.is_empty() && s.len() <= 16384)
-                else { self.recent.clear();return };
-            if part["type"] != "text" { self.recent.clear(); return; }
-            let input: [u8;32] = Sha256::digest(serde_json::to_vec(&(name,args)).unwrap()).into();
-            let output: [u8;32] = Sha256::digest(serde_json::to_vec(&(text, &r["details"])).unwrap()).into();
+            let Some([part]) = r["content"].as_array().map(Vec::as_slice) else {
+                self.recent.clear();
+                return;
+            };
+            let Some(text) = part["text"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 16384)
+            else {
+                self.recent.clear();
+                return;
+            };
+            if part["type"] != "text" {
+                self.recent.clear();
+                return;
+            }
+            let input: [u8; 32] = Sha256::digest(serde_json::to_vec(&(name, args)).unwrap()).into();
+            let output: [u8; 32] =
+                Sha256::digest(serde_json::to_vec(&(text, &r["details"])).unwrap()).into();
             previous.push((input, output));
         }
         // Only compare against earlier batches. When a value changes, the
         // old value can no longer justify an unchanged observation.
-        let repeated = previous.iter().all(|(input,output)| {
-            self.recent.iter().rev().find(|(key,_)| key==input).is_some_and(|(_,v)|v==output)
+        let repeated = previous.iter().all(|(input, output)| {
+            self.recent
+                .iter()
+                .rev()
+                .find(|(key, _)| key == input)
+                .is_some_and(|(_, v)| v == output)
         });
         self.recent.extend(previous);
-        while self.recent.len() > WINDOW { self.recent.pop_front(); }
+        while self.recent.len() > WINDOW {
+            self.recent.pop_front();
+        }
         if repeated {
             self.notified = true;
             results.last_mut().unwrap()["builtinSkillHints"]["ctf_observation"] =
@@ -64,18 +87,67 @@ impl Observations {
     }
 }
 
+// Normalize only the dispatch copy after the whole native batch is known.
+// History keeps the provider's actual calls. The shorthand cannot give a
+// partial read, mixed batch or ambiguous pair of contracts final authority.
+pub(in crate::lyra::turn) fn expand_verbatim(calls: &mut [Call]) {
+    let single = calls.len() == 1;
+    for (_, name, args) in calls {
+        if name != "read" {
+            continue;
+        }
+        let Some(obj) = args.as_object_mut() else {
+            continue;
+        };
+        let Some(flag) = obj.remove("reply_verbatim") else {
+            continue;
+        };
+        if flag != true {
+            continue;
+        }
+        if obj.remove("_final_if").is_some() || !single {
+            continue;
+        }
+        // A successful source read only certifies the source. Do not
+        // mistake an intermediate reference for the user's requested value.
+        // Only the final hop may supply the verified, unformatted body.
+        if obj.len() == 2
+            && obj.get("path").and_then(Value::as_str).is_some()
+            && (obj.contains_key("follow") || obj.contains_key("follow_chain"))
+        {
+            obj.insert(
+                "_final_if".into(),
+                json!({"when":{"ok":true},"reply":"$1.readBody"}),
+            );
+        }
+    }
+}
+
 // An explicitly requested value can be the final answer. The read adapter
 // supplies a verified scalar privately, never a new argument capability or
 // a new field in model-visible history.
 pub(in crate::lyra::turn) fn asks_for_body(calls: &[Call]) -> bool {
-    let [(_, name, args)] = calls else { return false };
+    let [(_, name, args)] = calls else {
+        return false;
+    };
     name == "read"
-        && args.pointer("/_final_if/reply").and_then(Value::as_str)
+        && args
+            .pointer("/_final_if/reply")
+            .and_then(Value::as_str)
             .is_some_and(|v| matches!(v.trim(), "$1.readBody" | "${1.readBody}"))
         && args.pointer("/_final_if/when") == Some(&json!({"ok":true}))
-        && args.get("_final_if").and_then(Value::as_object).is_some_and(|m| m.len()==2)
-        && args.as_object().is_some_and(|m|m.keys().all(|key|
-            matches!(key.as_str(), "path" | "follow" | "follow_chain" | "_final_if")))
+        && args
+            .get("_final_if")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.len() == 2)
+        && args.as_object().is_some_and(|m| {
+            m.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "path" | "follow" | "follow_chain" | "_final_if"
+                )
+            })
+        })
 }
 
 pub(in crate::lyra::turn) fn scalar(
@@ -84,14 +156,25 @@ pub(in crate::lyra::turn) fn scalar(
     result: &crate::lyra::tools::ToolOutcome,
     proof: Option<&crate::lyra::read::binding::ReadProof>,
 ) -> Option<String> {
-    if result.is_error || super::sensitive(path) { return None; }
+    if result.is_error || super::sensitive(path) {
+        return None;
+    }
     let raw = proof?.verified_body(&s.cwd, path, &result.content)?;
-    let line = raw.strip_suffix("\r\n").or_else(||raw.strip_suffix('\n')).unwrap_or(raw);
+    let line = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw);
     // No interpretation, formatting, truncation or recursive interpolation.
     // Send prose, ambiguous content and potentially sensitive data back
     // through the normal model path.
-    if line.is_empty() || line.len() > 256 || super::sensitive(line)
-        || !line.chars().all(|c| c.is_alphanumeric() || "._-+|".contains(c))
-    { return None; }
+    if line.is_empty()
+        || line.len() > 256
+        || super::sensitive(line)
+        || !line
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-+|".contains(c))
+    {
+        return None;
+    }
     Some(line.to_owned())
 }

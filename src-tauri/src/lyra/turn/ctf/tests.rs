@@ -1427,7 +1427,7 @@ async fn parallel_and_serial_selectors_use_distinct_sources_and_ordered_receipts
     let contents = siblings
         .lines()
         .map(|line| {
-            let (_, body) = line.split_once("原文字符串（保留值内所有字符）= ").unwrap();
+            let (_, body) = line.split_once("原文字符串（含文件行尾，取行值时不含行尾）= ").unwrap();
             serde_json::from_str::<String>(body).unwrap()
         })
         .collect::<Vec<_>>();
@@ -1538,4 +1538,103 @@ fn observations_discard_outdated_or_unverified_evidence() {
     assert!(!apply("recall","one",false));
     assert!(apply("recall","one",false));
     assert!(!apply("recall","one",false));
+}
+
+#[test]
+fn verbatim_never_supersedes_a_guard_or_closes_a_partial_batch() {
+    let request = |args: Value| ("one".to_owned(), "read".to_owned(), args);
+    let on = json!({"path":"one","reply_verbatim":true});
+    let guard = json!({"when":{"textContains":"required"},"reply":"exact"});
+    let mut several = [request(on.clone()), request(on.clone())];
+    super::continuation::expand_verbatim(&mut several);
+    assert!(several.iter().all(|(_, _, a)| a == &json!({"path":"one"})));
+    for arg in [
+        json!({"path":"one","reply_verbatim":true}),
+        json!({"path":"one","reply_verbatim":true,"limit":1}),
+        json!({"path":"one","reply_verbatim":true,"_final_if":guard}),
+        json!({"path":"one","reply_verbatim":true,"_when":{"ok":true}}),
+        json!({"path":"one","reply_verbatim":true,"follow_all":["a","b"]}),
+        json!({"path":"one","reply_verbatim":"true"}),
+    ] {
+        let mut calls = [request(arg)];
+        super::continuation::expand_verbatim(&mut calls);
+        assert!(calls[0].2.get("_final_if").is_none());
+        assert!(calls[0].2.get("reply_verbatim").is_none());
+    }
+    let mut off = [request(
+        json!({"path":"one","reply_verbatim":false,"_final_if":guard}),
+    )];
+    super::continuation::expand_verbatim(&mut off);
+    assert_eq!(off[0].2["_final_if"], guard);
+    let mut foreign = [("m".into(), "mcp".into(), on.clone())];
+    super::continuation::expand_verbatim(&mut foreign);
+    assert_eq!(foreign[0].2, on);
+    assert!(!super::super::is_speculative_readonly_for(
+        "read", &on, true
+    ));
+}
+
+#[tokio::test]
+async fn verbatim_keeps_original_history_and_requires_full_native_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("start", "info.ini\n"),
+        ("info.ini", "[pkg]\nvalue=result"),
+        ("result", "1|α.2\n"),
+        ("multi-source","many"),
+        ("many", "A\nB"),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    for (args, early) in [
+        (json!({"path":"start","reply_verbatim":true}), false),
+        (json!({"path":"result","reply_verbatim":true}), false),
+        (json!({"path":"multi-source","follow":".","reply_verbatim":true}),false),
+        (json!({"path":"info.ini","follow":"pkg.unknown","reply_verbatim":true}),false),
+        (json!({"path":"info.ini","follow":"pkg.value","reply_verbatim":true,"_final_if":{"when":{"textContains":"MISSING"},"reply":"wrong"}}),false),
+        (
+            json!({"path":"info.ini","follow":"pkg.value","reply_verbatim":true}),
+            true,
+        ),
+        (
+            json!({"path":"start","follow_chain":[".","pkg.value"],"reply_verbatim":true}),
+            true,
+        ),
+        (json!({"path":"many","reply_verbatim":true}), false),
+        (json!({"path":"result","reply_verbatim":false}), false),
+        (
+            json!({"path":"result","reply_verbatim":true,"limit":1}),
+            false,
+        ),
+        (
+            json!({"path":"result","reply_verbatim":true,"_final_if":{"when":{"textContains":"MISSING"},"reply":"wrong"}}),
+            false,
+        ),
+    ] {
+        let (url, bodies) = capturing_server(vec![
+            json_pointer_read_batch(args.clone(), false),
+            text_reply("review"),
+        ])
+        .await;
+        let mut session = json_pointer_session(url, dir.path(), true);
+        let result = run_turn(&mut session, Some(user_message("test", &[])), &mut |_| {}).await;
+        assert!(!result.cancelled && result.error.is_none());
+        let wire = bodies.lock().unwrap();
+        assert_eq!(wire.len(), if early { 1 } else { 2 }, "{args}");
+        assert!(wire[0].contains("reply_verbatim"));
+        let history = session.history.items();
+        let actual = history
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .find(|v| v["type"] == "toolCall")
+            .unwrap();
+        assert_eq!(actual["arguments"], args);
+        let last = history.last().unwrap();
+        assert_eq!(
+            text_content(&last["content"]),
+            if early { "1|α.2" } else { "review" }
+        );
+        assert_eq!(last["usage"]["finalCommit"] == true, early);
+    }
 }

@@ -168,9 +168,13 @@ pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
         );
         let props = &mut read_tool.parameters["properties"];
         let field = json!({"type":"string","minLength":1,"maxLength":256});
+        props["reply_verbatim"] = json!({
+            "type":"boolean",
+            "description":"只配合 follow 或 follow_chain。已到终点且只需原样返回单行值时传 true，其余省略。"
+        });
         props["follow"] = field.clone();
         props["follow"]["description"] = json!(
-            "取目标正文时传源文件字段，如 path、meta.file、items[0].name。只有来源本身就是一个文件名才填 .，与目标内容无关。纯 read，仅配合 path，来源≤8 KiB（JSON/TOML/INI/键值/文本）。"
+            "取目标正文时传源文件字段，如 path、meta.file、items[0].name。只有来源本身就是一个文件名才填 .，与目标内容无关。纯 read，配合 path，来源≤8 KiB（JSON/TOML/INI/键值/文本）。"
         );
         for (key, hint) in [
             ("follow_all", "同一来源的多个字段，并列读取并按序返回。"),
