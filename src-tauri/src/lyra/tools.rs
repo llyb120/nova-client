@@ -172,6 +172,10 @@ pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
             "type":"boolean",
             "description":"只配合 follow 或 follow_chain。已到终点且只需原样返回单行值时传 true，其余省略。"
         });
+        props["reply_join"] = json!({
+            "type":"string","maxLength":8,
+            "description":"仅按顺序拼接 2–8 个完整单行值时，在最后一个并行 read 或唯一的 follow_all 传分隔符（可为空串）。不排序、不加工。"
+        });
         props["follow"] = field.clone();
         props["follow"]["description"] = json!(
             "取目标正文时传源文件字段，如 path、meta.file、items[0].name。只有来源本身就是一个文件名才填 .，与目标内容无关。纯 read，配合 path，来源≤8 KiB（JSON/TOML/INI/键值/文本）。"

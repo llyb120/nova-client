@@ -1848,3 +1848,183 @@ async fn native_ctf_json_pointer_boundary_tracks_only_the_last_verified_read() {
         assert_eq!(text_content(&last["content"]), early.unwrap_or("review"), "{args}");
     }
 }
+
+#[test]
+fn native_ctf_json_pointer_join_requires_one_unambiguous_contract() {
+    use super::continuation::ReadJoin;
+    let a = json!({"path":"one"});
+    let b = json!({"path":"two","reply_join":""});
+    for mut batch in [
+        vec![("x", "read", b.clone())],
+        vec![("x", "read", b.clone()), ("y", "read", a.clone())],
+        vec![("x", "read", b.clone()), ("y", "read", b.clone())],
+        vec![("x", "read", a.clone()), ("x", "read", b.clone())],
+        vec![("x", "write", a.clone()), ("y", "read", b.clone())],
+        vec![
+            ("x", "read", json!({"path":"one","offset":1})),
+            ("y", "read", b.clone()),
+        ],
+        vec![
+            ("x", "read", a.clone()),
+            ("y", "read", json!({"path":"two","reply_join":"$1.text"})),
+        ],
+        vec![
+            ("x", "read", a.clone()),
+            ("y", "read", json!({"path":"two","reply_join":true})),
+        ],
+        vec![
+            ("x", "read", a.clone()),
+            ("y", "read", json!({"path":"$1.readValue","reply_join":""})),
+        ],
+        vec![
+            ("x", "read", a.clone()),
+            (
+                "y",
+                "read",
+                json!({"path":"two","reply_join":"|","reply_verbatim":true}),
+            ),
+        ],
+        vec![
+            ("x", "read", a.clone()),
+            (
+                "y",
+                "read",
+                json!({"path":"two","reply_join":"","_when":{"ok":true}}),
+            ),
+        ],
+        vec![(
+            "x",
+            "read",
+            json!({"path":"lookup","follow_all":["key"],"reply_join":"+"}),
+        )],
+    ] {
+        let mut calls: Vec<_> = batch
+            .drain(..)
+            .map(|(id, name, args)| (id.to_owned(), name.to_owned(), args))
+            .collect();
+        assert_eq!(ReadJoin::take(&mut calls), ReadJoin::Reject);
+        assert!(calls.iter().all(|c| c.2.get("reply_join").is_none()));
+    }
+}
+
+#[tokio::test]
+async fn native_ctf_json_pointer_join_ordered_verified_values_or_fall_back_at_high() {
+    let d = tempfile::tempdir().unwrap();
+    for (file, body) in [
+        ("first", "8|A\r\n"),
+        ("second", "乙.2\n"),
+        ("third", "K"),
+        ("many", "a\nb"),
+        ("spaces", " a"),
+        ("secret.txt", "S"),
+        ("one", "sec"),
+        ("two", "ret"),
+        (
+            "map.ini",
+            "left=first\nright=second\nmulti=many\nprivate=secret.txt",
+        ),
+    ] {
+        std::fs::write(d.path().join(file), body).unwrap();
+    }
+    let a = json!({"path":"first"});
+    let b = json!({"path":"second","reply_join":"|"});
+    let group = |keys: Value| json!({"path":"map.ini","follow_all":keys,"reply_join":"-"});
+    for (ctf, args, expected) in [
+        (true, vec![a.clone(), b.clone()], Some("8|A|乙.2")),
+        (
+            true,
+            vec![
+                json!({"path":"third"}),
+                a.clone(),
+                json!({"path":"second","reply_join":""}),
+            ],
+            Some("K8|A乙.2"),
+        ),
+        (
+            true,
+            vec![group(json!(["right", "left"]))],
+            Some("乙.2-8|A"),
+        ),
+        (false, vec![a.clone(), b.clone()], None),
+        (true, vec![a.clone(), json!({"path":"second"})], None),
+        (
+            true,
+            vec![a.clone(), json!({"path":"absent","reply_join":""})],
+            None,
+        ),
+        (true, vec![json!({"path":"many"}), b.clone()], None),
+        (true, vec![json!({"path":"spaces"}), b.clone()], None),
+        (true, vec![json!({"path":"secret.txt"}), b.clone()], None),
+        (
+            true,
+            vec![json!({"path":"one"}), json!({"path":"two","reply_join":""})],
+            None,
+        ),
+        (
+            true,
+            vec![json!({"path":"first","limit":1}), b.clone()],
+            None,
+        ),
+        (
+            true,
+            vec![
+                a.clone(),
+                json!({"path":"second","reply_join":"|","_final_if":{"when":{"ok":true},"reply":"wrong"}}),
+            ],
+            None,
+        ),
+        (true, vec![group(json!(["left", "missing"]))], None),
+        (true, vec![group(json!(["left", "multi"]))], None),
+        (true, vec![group(json!(["private", "right"]))], None),
+    ] {
+        let calls: Vec<_>=args.iter().enumerate().map(|(i,a)|json!({
+            "index":i,"id":format!("item-{i}"),"type":"function","function":{"name":"read","arguments":a.to_string()}
+        })).collect();
+        let wave = Some(vec![
+            json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+        ]);
+        let (url, log) = capturing_server(vec![wave, text_reply("review")]).await;
+        let mut s = json_pointer_session(url, d.path(), ctf);
+        s.model.model.reasoning = true;
+        s.model.model.supports_reasoning_effort = true;
+        s.model.thinking_level = Some("high".into());
+        let outcome = run_turn(
+            &mut s,
+            Some(user_message("按顺序拼接指定原文", &[])),
+            &mut |_| {},
+        )
+        .await;
+        assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
+        let wire = log.lock().unwrap();
+        assert_eq!(
+            wire.len(),
+            if expected.is_some() { 1 } else { 2 },
+            "{args:?}"
+        );
+        assert_eq!(wire[0].contains("reply_join"), ctf);
+        for row in wire.iter() {
+            assert_eq!(
+                serde_json::from_str::<Value>(row).unwrap()["reasoning_effort"],
+                "high"
+            );
+        }
+        let history = s.history.items();
+        assert_eq!(
+            text_content(&history.last().unwrap()["content"]),
+            expected.unwrap_or("review"),
+            "{args:?}"
+        );
+        assert_eq!(
+            history.iter().filter(|m| m["role"] == "toolResult").count(),
+            args.len()
+        );
+        let original: Vec<_> = history
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter(|v| v["type"] == "toolCall")
+            .map(|v| v["arguments"].clone())
+            .collect();
+        assert_eq!(original, args);
+    }
+}

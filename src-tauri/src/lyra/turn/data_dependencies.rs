@@ -6,7 +6,7 @@ use serde_json::Value;
 // A stable protocol reminder on the first eligible human turn. There is
 // no inspection of the request, its keywords, filename or language.
 const PROTOCOL: &str = r#"[CTF·工具规则] 参数已知直接调工具，未知分支等回执。查值、原样转写、拼接等机械步骤无需推理，读到即按指定格式输出。只要值就只给值，分隔符照写，不额外加空格或说明。简单计算核对一次即可，不反复推演已知结论。复杂或有歧义时正常分析。
-要读 A 中指定字段指向的目标文件，首轮直接一次 read，无需先查 A。例：{"path":"a.ini","follow":"meta.file","reply_verbatim":true}。follow 填字段名，A 本身只写了文件名时填 "."。只在原样交付跟读目标的单行值时加 reply_verbatim。并列字段用 follow_all，逐跳用 follow_chain。只问源值、限制范围或字段未知时只读 A。"#;
+要读 A 中指定字段指向的目标文件，首轮直接一次 read，无需先查 A。例：{"path":"a.ini","follow":"meta.file","reply_verbatim":true}。follow 填字段名，A 本身只写了文件名时填 "."。只在原样交付跟读目标的单行值时加 reply_verbatim。并列字段用 follow_all，逐跳用 follow_chain。只拼接单行原值时在最后一个 read 或 follow_all 用 reply_join 指定分隔符（可为空串）。只问源值、限制范围或字段未知时只读 A。"#;
 
 pub(super) fn explain_once(s: &super::Session, input: &mut Value) {
     if !s.ctf_enabled
@@ -141,6 +141,8 @@ async fn follow_all(
     proof: &crate::lyra::read::binding::ReadProof,
     steps: Vec<String>,
     width: usize,
+    join: Option<&str>,
+    presentation: &mut super::ctf::continuation::ReadPresentation,
 ) -> super::ToolOutcome {
     use crate::lyra::read::binding;
     use futures_util::{stream, StreamExt};
@@ -150,13 +152,17 @@ async fn follow_all(
         .enumerate()
         .map(|(n, selector)| async move {
             if let Some(stop) = interrupted(s) {
-                return stop;
+                return (stop, None);
             }
             let field = &args["follow_all"][n];
             let Some(target) = proof.bind(&selector) else {
-                return super::text_outcome(format!("[{field}] 未能唯一确定受限目标"), true);
+                return (
+                    super::text_outcome(format!("[{field}] 未能唯一确定受限目标"), true),
+                    None,
+                );
             };
             let dest = json!({"path":target.target()});
+            let target_path = target.target().to_owned();
             let part_id = format!("{id}-{}", n + 1);
             let (result, target_proof) = binding::with_target(
                 target,
@@ -164,29 +170,38 @@ async fn follow_all(
             )
             .await;
             if !result.is_error {
-                if let Some(body) = target_proof.as_ref().and_then(|p| {
-                    p.verified_body(&s.cwd, dest["path"].as_str()?, &result.content)
-                }) {
+                if let Some(body) = target_proof
+                    .as_ref()
+                    .and_then(|p| p.verified_body(&s.cwd, dest["path"].as_str()?, &result.content))
+                {
                     // A literal "1|..." on a fresh line is indistinguishable
                     // from a display prefix. Quote the entire value so embedded
                     // newlines, labels and separators remain data.
-                    return super::text_outcome(
-                        format!(
+                    let scalar = join
+                        .and_then(|_| super::ctf::continuation::checked_line(&target_path, body));
+                    return (
+                        super::text_outcome(
+                            format!(
                             "[read {field} → {}] 原文字符串（含文件行尾，取行值时不含行尾）= {}",
                             dest["path"], json!(body)
                         ),
-                        false,
+                            false,
+                        ),
+                        scalar,
                     );
                 }
             }
             let label = if result.is_error { "失败" } else { "内容" };
             let text = crate::lyra::history::text_content(&Value::Array(result.content));
-            super::text_outcome(
-                format!("[read {field} → {}] {label}\n{text}", dest["path"]),
-                result.is_error,
+            (
+                super::text_outcome(
+                    format!("[read {field} → {}] {label}\n{text}", dest["path"]),
+                    result.is_error,
+                ),
+                None,
             )
         });
-    let parts = stream::iter(reads)
+    let mut parts = stream::iter(reads)
         .buffered(width)
         .collect::<Vec<_>>()
         .await;
@@ -198,11 +213,19 @@ async fn follow_all(
         details: None,
         is_error: false,
     };
-    for part in parts {
+    let answer = join.and_then(|sep| {
+        super::ctf::continuation::join_values(parts.iter_mut().map(|(_, value)| value.take()), sep)
+    });
+    for (part, _) in parts {
         out.is_error |= part.is_error;
         out.content.extend(part.content);
     }
-    crate::lyra::tools::govern(out, "read", id, s.archive_dir.as_deref())
+    let before = answer.as_ref().map(|_| out.content.clone());
+    let receipt = crate::lyra::tools::govern(out, "read", id, s.archive_dir.as_deref());
+    if !receipt.is_error && before.as_ref() == Some(&receipt.content) {
+        presentation.answer = answer;
+    }
+    receipt
 }
 
 // Same native dispatch and scoped directory handle at every hop. Never
@@ -214,6 +237,7 @@ pub(super) async fn follow(
     args: &Value,
     width: usize,
     want_body: bool,
+    join: Option<&str>,
     presentation: &mut super::ctf::continuation::ReadPresentation,
 ) -> super::ToolOutcome {
     use super::{call_tool, text_outcome};
@@ -256,7 +280,7 @@ pub(super) async fn follow(
             );
             return receipt;
         };
-        return follow_all(s, id, args, source, steps, width).await;
+        return follow_all(s, id, args, source, steps, width, join, presentation).await;
     }
     let mut trail = current["path"].to_string();
     for step in steps {
@@ -272,7 +296,10 @@ pub(super) async fn follow(
             .and_then(|proof| proof.bind(&step));
         let Some(target) = target else {
             presentation.boundary = super::ctf::continuation::line_boundary(
-                s, &current, proof.as_ref(), &receipt.content,
+                s,
+                &current,
+                proof.as_ref(),
+                &receipt.content,
             );
             receipt.is_error = true;
             receipt.content.insert(
@@ -293,7 +320,10 @@ pub(super) async fn follow(
         }
         if next.is_error {
             presentation.boundary = super::ctf::continuation::line_boundary(
-                s, &current, proof.as_ref(), &receipt.content,
+                s,
+                &current,
+                proof.as_ref(),
+                &receipt.content,
             );
             // Keep the last verified source separate from the failed hop.
             // A scalar that was already the answer must not require re-reading.
@@ -315,13 +345,15 @@ pub(super) async fn follow(
     }
     if want_body {
         presentation.answer = super::ctf::continuation::scalar(
-            s, current["path"].as_str().unwrap_or_default(), &receipt, proof.as_ref()
+            s,
+            current["path"].as_str().unwrap_or_default(),
+            &receipt,
+            proof.as_ref(),
         );
     }
     if presentation.answer.is_none() {
-        presentation.boundary = super::ctf::continuation::line_boundary(
-            s, &current, proof.as_ref(), &receipt.content,
-        );
+        presentation.boundary =
+            super::ctf::continuation::line_boundary(s, &current, proof.as_ref(), &receipt.content);
     }
     if let Some(text) = receipt.content.first_mut().and_then(|v| v.get_mut("text")) {
         if let Some(body) = text.as_str() {

@@ -650,7 +650,7 @@ fn is_speculative_readonly_for(name: &str, args: &Value, ctf_enabled: bool) -> b
     }
     if !native_arguments_ready(name, args, std::iter::empty::<&str>())
         || args.get("confirm") == Some(&Value::Bool(true))
-        || (name == "read" && args.get("reply_verbatim").is_some())
+        || (name == "read" && (args.get("reply_verbatim").is_some() || args.get("reply_join").is_some()))
         || args.get("_final_if").is_some_and(|v| !v.is_null())
     {
         return false;
@@ -2156,9 +2156,13 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     part.get("arguments").cloned().unwrap_or_else(|| json!({})),
                 ));
             }
-            if s.ctf_enabled {
+            let read_join = if s.ctf_enabled {
+                let join = ctf::continuation::ReadJoin::take(&mut calls);
                 ctf::continuation::expand_verbatim(&mut calls);
-            }
+                join
+            } else {
+                ctf::continuation::ReadJoin::None
+            };
             // All provider families must reconcile
             // prefetched native work against the fully assembled final calls.
             // An identical transport ID alone never authorizes reuse.
@@ -2463,7 +2467,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             let mut read_body = None;
             let (mut results, pending_confirmation, terminal_proof) = Box::pin(
-                run_tools_with_speculative_inner(s, &calls, &mut speculative, on_event, !stream_failed, &mut read_body)
+                run_tools_with_speculative_inner(s, &calls, &mut speculative, on_event, !stream_failed, &mut read_body, &read_join)
             ).await;
             speculative.abort_all();
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
@@ -2544,7 +2548,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 && !idle
             {
                 match terminal_proof {
-                    None => try_resolve_final_commit(s, &calls, &results, read_body),
+                    None => try_resolve_final_commit(s, &calls, &results, read_body, &read_join),
                     Some(Some(proof)) if !stream_failed && results.len() == calls.len()
                         && calls.last().zip(results.last()).is_some_and(|((id, name, _), res)|
                             name == "bash" && res["toolName"] == "bash"
@@ -2560,7 +2564,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         terminal["content"] = json!(proof.content);
                         terminal["details"] = json!(proof.details);
                         terminal["isError"] = json!(proof.is_error);
-                        try_resolve_final_commit(s, &calls, &raw, None)
+                        try_resolve_final_commit(s, &calls, &raw, None, &read_join)
                     }
                     // A held command without a true, preserved terminal (for
                     // example after steering or archive failure) cannot be
@@ -2938,11 +2942,15 @@ fn try_resolve_final_commit(
     calls: &[(String, String, Value)],
     results: &[Value],
     read_body: Option<String>,
+    join: &ctf::continuation::ReadJoin,
 ) -> Option<String> {
+    use ctf::continuation::ReadJoin;
+    if matches!(join, ReadJoin::Reject) { return None; }
+    let joined = !matches!(join, ReadJoin::None);
     // Most batches carry no completion contract. Do not decode, clone or
     // scan all their tool payloads to establish that there is no reply.
     if !s.ctf_enabled || calls.len() != results.len()
-        || !calls.iter().any(|(_,_,a)| a.get("_final_if").is_some_and(|v| !v.is_null())) {
+        || (!joined && !calls.iter().any(|(_,_,a)| a.get("_final_if").is_some_and(|v| !v.is_null()))) {
         return None;
     }
     if s.cancelled.load(Ordering::SeqCst)
@@ -2963,7 +2971,7 @@ fn try_resolve_final_commit(
             return None;
         }
     }
-    if ctf::continuation::asks_for_body(calls) {
+    if joined || ctf::continuation::asks_for_body(calls) {
         return read_body;
     }
     let opt_results: Vec<Option<Value>> = results.iter().cloned().map(Some).collect();
@@ -3661,7 +3669,7 @@ fn run_tools_with_speculative<'a>(
     allow_terminal_hold: bool,
 ) -> BoxFuture<'a, (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>)> {
     Box::pin(async move {
-        run_tools_with_speculative_inner(s, calls, speculative, on_event, allow_terminal_hold, &mut None).await
+        run_tools_with_speculative_inner(s, calls, speculative, on_event, allow_terminal_hold, &mut None, &ctf::continuation::ReadJoin::None).await
     })
 }
 
@@ -3672,10 +3680,18 @@ async fn run_tools_with_speculative_inner(
     on_event: Sink<'_>,
     allow_terminal_hold: bool,
     read_body: &mut Option<String>,
+    join: &ctf::continuation::ReadJoin,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>) {
-    let want_body = ctf::continuation::asks_for_body(calls)
+    use ctf::continuation::ReadJoin;
+    let requested = ctf::continuation::asks_for_body(calls);
+    let eligible = (requested || matches!(join, ReadJoin::Fields(_) | ReadJoin::Files(_)))
         && data_dependencies::allows_bound_read(s, calls, allow_terminal_hold)
         && !advisor_gate::active(s);
+    let want_body = eligible && requested && matches!(join, ReadJoin::None);
+    let join_fields = match join {
+        ReadJoin::Fields(sep) if eligible => Some(sep.as_str()),
+        _ => None,
+    };
     let infer = s.ctf_enabled && allow_terminal_hold && !advisor_gate::protected(s);
     // Project only the final-answer contract out of the original request.
     // Effective arguments may additionally carry a host confirmation bit,
@@ -4004,7 +4020,7 @@ async fn run_tools_with_speculative_inner(
                     } else if follow {
                         // The completion expression is not a file selector. Never
                         // relax follow's checks on other scheduler metadata.
-                        (data_dependencies::follow(shared, id, source_args, follow_width, want_body, &mut presentation).await, None)
+                        (data_dependencies::follow(shared, id, source_args, follow_width, want_body, join_fields, &mut presentation).await, None)
                     } else if let Some(proof)=typed_target {
                         // Never reuse an ambient speculative read for this
                         // capability-bound result.
@@ -4096,7 +4112,9 @@ async fn run_tools_with_speculative_inner(
                 });
             }
             append_table_guidance(s, &calls[i].1, &mut outcome);
-            if want_body && !outcome.is_error && outcome.content.len() == 1 {
+            if join_fields.is_some() && !outcome.is_error {
+                *read_body = presentation.answer;
+            } else if want_body && !outcome.is_error && outcome.content.len() == 1 {
                 *read_body = presentation.answer.or_else(||ctf::continuation::scalar(
                     s, calls[i].2["path"].as_str()?, &outcome, read_proof.as_ref()
                 ));
@@ -4135,10 +4153,15 @@ async fn run_tools_with_speculative_inner(
         }
         start = end;
     }
-    let collected = results
+    let collected: Vec<Value> = results
         .into_iter()
         .map(|result| result.expect("every scheduled call has a result"))
         .collect();
+    if let ReadJoin::Files(sep) = join {
+        if eligible {
+            *read_body = ctf::continuation::join_files(s, calls, &collected, &read_proofs, sep);
+        }
+    }
     (collected, paused_confirmation, bash_plan.take_terminal_proof())
 }
 

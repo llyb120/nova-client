@@ -199,6 +199,13 @@ pub(in crate::lyra::turn) fn scalar(
         return None;
     }
     let raw = proof?.verified_body(&s.cwd, path, &result.content)?;
+    checked_line(path, raw)
+}
+
+pub(in crate::lyra::turn) fn checked_line(path: &str, raw: &str) -> Option<String> {
+    if super::sensitive(path) {
+        return None;
+    }
     let line = raw
         .strip_suffix("\r\n")
         .or_else(|| raw.strip_suffix('\n'))
@@ -216,4 +223,105 @@ pub(in crate::lyra::turn) fn scalar(
         return None;
     }
     Some(line.to_owned())
+}
+
+// Dispatch-only request. No tool text is interpreted as a request to answer.
+// Invalid combinations cannot silently fall through to a different finalizer.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::lyra::turn) enum ReadJoin {
+    None,
+    Reject,
+    Files(String),
+    Fields(String),
+}
+
+impl ReadJoin {
+    pub(in crate::lyra::turn) fn take(calls: &mut [Call]) -> Self {
+        let mut found = None;
+        let mut conflict = false;
+        for (i, (_, name, args)) in calls.iter_mut().enumerate() {
+            if name == "read" {
+                if let Some(v) = args.as_object_mut().and_then(|m| m.remove("reply_join")) {
+                    conflict |= found.replace((i, v)).is_some();
+                }
+            }
+        }
+        let Some((index, value)) = found else {
+            return Self::None;
+        };
+        let Some(sep) = value.as_str() else {
+            return Self::Reject;
+        };
+        if conflict
+            || index + 1 != calls.len()
+            || calls.len() > 8
+            || sep.len() > 8
+            || !sep.chars().all(|c| " ,;:|/+-_，、；：".contains(c))
+            || calls.iter().enumerate().any(|(i, (id, name, args))| {
+                name != "read"
+                    || id.is_empty()
+                    || calls[..i].iter().any(|c| c.0 == *id)
+                    || super::super::value_contains_step_ref(args)
+                    || args["path"].as_str().is_none_or(super::sensitive)
+            })
+        {
+            return Self::Reject;
+        }
+        if let [(_, _, args)] = calls {
+            if args.as_object().is_some_and(|m| m.len() == 2)
+                && args["follow_all"]
+                    .as_array()
+                    .is_some_and(|a| (2..=8).contains(&a.len()))
+                && crate::lyra::read::binding::source_candidate(&json!({"path":args["path"]}))
+            {
+                return Self::Fields(sep.to_owned());
+            }
+        } else if calls
+            .iter()
+            .all(|c| crate::lyra::read::binding::source_candidate(&c.2))
+        {
+            return Self::Files(sep.to_owned());
+        }
+        Self::Reject
+    }
+}
+
+// Join verified native scalars in declared order, never in completion order.
+// Even separately innocuous fragments can form a sensitive value together.
+pub(in crate::lyra::turn) fn join_values(
+    parts: impl Iterator<Item = Option<String>>,
+    sep: &str,
+) -> Option<String> {
+    let parts = parts.collect::<Option<Vec<_>>>()?;
+    if !(2..=8).contains(&parts.len()) {
+        return None;
+    }
+    let answer = parts.join(sep);
+    (answer.len() <= 1024 && !super::sensitive(&answer)).then_some(answer)
+}
+
+pub(in crate::lyra::turn) fn join_files(
+    s: &Session,
+    calls: &[Call],
+    receipts: &[Value],
+    proofs: &[Option<crate::lyra::read::binding::ReadProof>],
+    sep: &str,
+) -> Option<String> {
+    if calls.len() != receipts.len() || receipts.len() != proofs.len() {
+        return None;
+    }
+    join_values(
+        calls
+            .iter()
+            .zip(receipts)
+            .zip(proofs)
+            .map(|((call, r), p)| {
+                let path = call.2["path"].as_str()?;
+                let raw = p
+                    .as_ref()?
+                    .verified_body(&s.cwd, path, r["content"].as_array()?)?;
+                checked_line(path, raw)
+            }),
+        sep,
+    )
 }
