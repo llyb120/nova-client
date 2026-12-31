@@ -80,20 +80,26 @@ test("面板默认折叠已结束任务，停止只调用当前会话的目标�
   const source = readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8");
   const file = ts.createSourceFile("Composer.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "Composer");
-  const names = new Set(["background", "backgroundRunning", "backgroundStopping", "backgroundHidden", "showFinishedTasks", "stoppingTasks", "visibleBackground", "stopBackgroundTask"]);
+  const names = new Set(["jobExits", "backgroundUnknown", "watchedTasks", "recordExit", "background", "backgroundRunning", "backgroundStopping", "backgroundHidden", "showFinishedTasks", "stoppingTasks", "visibleBackground", "stopBackgroundTask"]);
   const declarations = component.body.statements.filter(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(item => ts.isIdentifier(item.name) ? names.has(item.name.text)
       : ts.isArrayBindingPattern(item.name) && item.name.elements.some(part => ts.isBindingElement(part) && names.has(part.name.getText(file)))));
   const reset = component.body.statements.find(node => ts.isExpressionStatement(node) && node.getText(file).includes("setShowFinishedTasks(false)"));
-  const code = transformSync(`${declarations.map(node => node.getText(file)).join("\n")}\n${reset.getText(file)}`, { loader: "ts", target: "esnext" }).code;
+  const watch = component.body.statements.find(node => ts.isExpressionStatement(node) && node.getText(file).includes("api.watchBackgroundTask("));
+  const code = transformSync(`const isGuest = () => false, isWebStarlinkMode = () => false;
+${declarations.map(node => node.getText(file)).join("\n")}\n${reset.getText(file)}\n${watch.getText(file)}`, { loader: "ts", target: "esnext" }).code;
   const mount = new Function("createMemo", "createSignal", "createEffect", "view", "threadId", "running", "backgroundTasks", "api", "showToast", `${code}; return { background, visibleBackground, showFinishedTasks, setShowFinishedTasks, stoppingTasks, stopBackgroundTask };`);
   const [state, setState] = createStore({ currentId: "thread-a", items: [bash(1), bash(2, 9), system(3, "background", "后台任务 9 已结束")] });
   let reject, resolve, calls = [], messages = [], dispose;
-  const api = { cancelBackgroundTask: (threadId, id) => { calls.push([threadId, id]); return new Promise((ok, fail) => { resolve = ok; reject = fail; }); } };
+  const watchers = [];
+  const api = {
+    watchBackgroundTask: (threadId, id) => new Promise(resolve => watchers.push({ threadId, id, resolve })),
+    cancelBackgroundTask: (threadId, id) => { calls.push([threadId, id]); return new Promise((ok, fail) => { resolve = ok; reject = fail; }); } };
   const view = createRoot(cleanup => { dispose = cleanup; return mount(createMemo, createSignal, createEffect, { items: () => state.items }, () => state.currentId, () => true, backgroundTasks, api, value => messages.push(value)); });
   try {
     flush();
     assert.deepEqual(view.visibleBackground().map(task => task.id), [7]);
+    assert.deepEqual(watchers.map(w => [w.threadId, w.id]), [["thread-a", 7]]);
     view.setShowFinishedTasks(true); flush();
     assert.deepEqual(view.visibleBackground().map(task => task.id), [7, 9]);
     view.setShowFinishedTasks(false); flush();
@@ -110,18 +116,31 @@ test("面板默认折叠已结束任务，停止只调用当前会话的目标�
     assert.deepEqual(view.visibleBackground(), [], "请求停止后先收起，失败时恢复");
     resolve(); await stopped; flush();
     assert.equal(view.stoppingTasks().has(7), true, "停止请求成功后等待实际结束状态");
+    watchers[0].resolve("timedOut"); await Promise.resolve(); flush();
+    assert.equal(view.background()[0].exit, "timedOut");
+    assert.equal(view.background()[0].running, false, "不等模型交付，超时即收起");
     setState(s => { s.items.push(system(4, "background", "后台任务 7 已结束")); }); flush();
     assert.deepEqual(view.visibleBackground(), [], "确认结束后默认折叠");
     view.setShowFinishedTasks(true); flush();
     assert.deepEqual(view.visibleBackground().map(task => task.id), [7, 9]);
-    setState(s => { s.currentId = "thread-b"; }); flush();
+    assert.equal(watchers.length, 1);
+    setState(s => { s.currentId = "thread-b"; s.items = [bash(5)]; }); flush();
+    const oldStop = view.stopBackgroundTask(7); flush();
+    setState(s => { s.currentId = "thread-c"; s.items = [bash(6), bash(7, 8)]; }); flush();
+    watchers[1].resolve("exited"); resolve("cancelled"); await oldStop; flush();
+    assert.equal(view.visibleBackground().length, 2, "旧会话回调不能影响同号新任务");
+    const stop = view.stopBackgroundTask(7); flush();
+    resolve("cancelled"); await stop; flush();
+    assert.equal(view.background().find(t => t.id === 7).exit, "cancelled");
+    watchers.find(w => w.id === 8).resolve("unknown"); await Promise.resolve(); flush();
+    assert.equal(view.visibleBackground()[0].exit, "unknown", "未证实退出时不能折叠成已结束");
     assert.equal(view.showFinishedTasks(), false, "切换会话不继承展开和停止状态");
   } finally { dispose(); }
 });
 
 test("卡片挂在输入框上方，状态行由卡片接管", () => {
   const composer = readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8");
-  assert.match(composer, /const background = createMemo\(\(\) => \(running\(\) \? backgroundTasks\(view\.items\(\)\) : \[\]\)\);/);
+  assert.match(composer, /const background = createMemo\(\(\) => \(running\(\) \? backgroundTasks\(view\.items\(\), jobExits\(\)\) : \[\]\)\);/);
   assert.match(composer, /<Show when=\{background\(\)\.length > 0\}>/);
   const card = composer.indexOf('class="background-tasks"');
   const input = composer.indexOf('class={["composer", { "is-dragging"');
@@ -129,4 +148,27 @@ test("卡片挂在输入框上方，状态行由卡片接管", () => {
   assert.match(composer, /aria-expanded=\{showFinishedTasks\(\) \? "true" : "false"\}/);
   assert.match(composer, /onClick=\{\(\) => void stopBackgroundTask\(task\.id\)\}/);
   assert.match(composer, /runClock\(\) - task\.startedAt/);
+});
+
+test("分屏及切回同一会话共享等待，重复停止只请求一次，失败后能重试", async () => {
+  const source = readFileSync(new URL("../src/ipc.ts", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("const backgroundWatches"), source.indexOf("export const api ="));
+  const calls = [];
+  const request = new Function("invoke", transformSync(code, { loader: "ts", target: "esnext" }).code + ";return backgroundRequest;")(
+    (command, input) => new Promise((resolve, reject) => calls.push({ command, input, resolve, reject }))
+  );
+  const watch = request("watch_background_task", "a", 17);
+  const stop = request("cancel_background_task", "a", 17);
+  assert.equal(request("watch_background_task", "a", 17), watch);
+  assert.equal(request("cancel_background_task", "a", 17), stop);
+  const separate = request("watch_background_task", "b", 17);
+  assert.equal(calls.length, 3);
+  calls[1].reject(Error("not confirmed"));
+  await assert.rejects(stop, /not confirmed/);
+  const retry = request("cancel_background_task", "a", 17);
+  assert.equal(calls.length, 4);
+  calls[0].resolve("cancelled");
+  calls[2].resolve("exited");
+  calls[3].resolve("cancelled");
+  assert.deepEqual(await Promise.all([watch, separate, retry]), ["cancelled", "exited", "cancelled"]);
 });
