@@ -1720,10 +1720,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         }
         let mut retries = 0;
         let mut context_recoveries = 0;
-        // One staged fallback per native turn, only after ordinary safe
-        // overflow recovery cannot release more history.
-        let mut stage_next=false;
-        let mut staging_attempted=false;
+        let mut stage_next = false;
+        let mut staging = crate::lyra::agy_acp_provider::MaterialAttempts::default();
         let mut output_recovery = s.context.take_output_exhausted(&exhaustion_key(&s.model))
             .then(|| if s.bot_work { s.model.clone() } else { output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()) });
         let mut tool_rounds: usize = 0;
@@ -2104,8 +2102,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         continue;
                     }
                     if output_recovery.is_none() && is_context_window_error(&error) {
-                        let can_stage=!staging_attempted && s.model.model.api=="agy-acp"
-                            && error==crate::lyra::agy_acp_provider::PROMPT_CLI_INPUT_LIMIT_ERROR;
+                        let cli_limit = s.model.model.api == "agy-acp"
+                            && error == crate::lyra::agy_acp_provider::PROMPT_CLI_INPUT_LIMIT_ERROR;
                         if context_recoveries < MAX_CONTEXT_RECOVERIES {
                             context_recoveries += 1;
                             match compact(s, Trigger::Overflow, on_event).await {
@@ -2120,9 +2118,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         } else {
                             error.push_str(&format!("；已达到 {MAX_CONTEXT_RECOVERIES} 次上下文恢复上限"));
                         }
-                        if can_stage{
-                            staging_attempted=true;
-                            stage_next=true;
+                        // Only spend a staged attempt after safe compaction is exhausted.
+                        if cli_limit && staging.reserve(s.history.items()) {
+                            stage_next = true;
                             on_event(TurnEvent::Retry{attempt:context_recoveries,error:"AGY 单次用户输入超过 CLI 实测范围，已无更多安全历史可释放；将分段载入原材料后再执行。".into(),context_recovery:true});
                             on_event(TurnEvent::Waiting(Some("正在分段载入超长材料（尚未执行）")));
                             continue;

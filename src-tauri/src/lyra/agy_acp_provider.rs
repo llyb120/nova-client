@@ -27,6 +27,32 @@ pub(super) const PROMPT_PAYLOAD_LIMIT_ERROR:&str="AGY CLI 返回本轮请求体�
 pub(super) const PROMPT_CLI_INPUT_LIMIT_ERROR:&str="当前 AGY CLI 1.6.5 单次用户输入约 192 KB（含 CLI 包络）会静默截断；Nova 未发送截断请求，尝试释放已完成的历史空间。";
 pub(super) const PROMPT_UNKNOWN_INPUT_LIMIT_ERROR:&str="当前 AGY CLI 未声明单次用户输入字节能力，已触发未知版本兼容保护；原消息未截断。";
 pub(super) const MATERIAL_STAGE_FAILED_PREFIX:&str="AGY 超长材料分段载入未完成，未开始本次执行：";
+/// One cold preload per completed tool batch, not per user turn. History is
+/// append-only; compaction, stream retries and model switches do not advance it.
+/// Keep only a cursor, never a second copy of the material.
+#[derive(Default)]
+pub(super) struct MaterialAttempts {
+    attempted_through: Option<usize>,
+}
+
+impl MaterialAttempts {
+    pub(super) fn reserve(&mut self, history: &[Value]) -> bool {
+        if let Some(start) = self.attempted_through {
+            let progressed = history.get(start..).is_some_and(|tail| {
+                tail.iter().any(|m| {
+                    m["role"] == "toolResult" && m["isError"] == false
+                        && m["toolCallId"].as_str().is_some_and(|id| !id.is_empty())
+                })
+            });
+            if !progressed {
+                return false;
+            }
+        }
+        self.attempted_through = Some(history.len());
+        true
+    }
+}
+
 const VERIFIED_165_CONTENT_BYTES:usize=192_000-"<USER_REQUEST>\n".len()-"\n</USER_REQUEST>\n".len();
 fn text_bytes(blocks:&[Value])->usize{
     blocks.iter().filter(|b|b["type"]=="text")
@@ -1740,6 +1766,28 @@ mod tests{
         }
     }
 
+    #[test]
+    fn agy_context_staged_once_per_new_receipt_batch_not_per_retry() {
+        let mut attempts = MaterialAttempts::default();
+        let receipt = |id: &str| json!({
+            "role":"toolResult", "toolCallId":id, "toolName":"read", "isError":false,
+            "content":[{"type":"text","text":"ok"}]
+        });
+        let mut history = vec![receipt("old"), json!({"role":"user","content":"go"})];
+        assert!(attempts.reserve(&history));
+        assert!(!attempts.reserve(&history));
+        history.push(json!({"role":"assistant","content":[]}));
+        history.push(json!({"role":"toolResult","isError":true,"toolCallId":"aborted"}));
+        assert!(!attempts.reserve(&history), "no progress after an interrupted call");
+        history.extend([receipt("a"), receipt("b")]);
+        assert!(attempts.reserve(&history));
+        assert!(!attempts.reserve(&history), "parallel receipts buy only one attempt");
+        assert!(!attempts.reserve(&history[..1]), "a shortened view cannot rearm staging");
+        history.push(receipt("c"));
+        assert!(attempts.reserve(&history));
+        assert!(!attempts.reserve(&history));
+    }
+
     fn staged_fixture_model(root:&Path)->ResolvedModel{
         let mut model=super::super::turn::tests::test_session("http://127.0.0.1:1".into(),root.into()).model.model;
         model.api="agy-acp".into();model.id="model-b".into();model.context_window=1_048_576;
@@ -1804,9 +1852,11 @@ mod tests{
         let receipts=Arc::new(Mutex::new(Vec::<crate::usage::UsageBucket>::new()));let captured=receipts.clone();
         let completed=tokio::time::timeout(Duration::from_secs(45),crate::usage::REQUEST_SETTLED.scope(Arc::new(move|r|captured.lock().unwrap().push(r)),async {
             let tools=[read_tool()];
+            let mut attempts = MaterialAttempts::default();
             let rejected=stream_with_root_mode(root.path(),&model,None,"sys",&input,&tools,Some(&session),&cancel,&mut |_|{},false).await.unwrap_err();
             assert_eq!(rejected,PROMPT_CLI_INPUT_LIMIT_ERROR);
             assert!(receipts.lock().unwrap().is_empty(),"pre-send rejection does not create a model receipt");
+            assert!(attempts.reserve(&input));
             let first=stream_with_root_mode(root.path(),&model,None,"sys",&input,&tools,Some(&session),&cancel,&mut |_|{},true).await.unwrap();
             assert_eq!(first.stop_reason,"tool_use");
             assert_eq!(receipts.lock().unwrap().len(),3);
@@ -1819,6 +1869,22 @@ mod tests{
             let complete=stream_with_root(root.path(),&model,None,"sys",&messages,&tools,Some(&session),&cancel,&mut |_|{}).await.unwrap();
             assert_eq!(complete.content[0]["text"],"staged-native-receipt:1729");
             assert_eq!(receipts.lock().unwrap().len(),4,"original staged material was not reloaded on real MCP resume");
+
+            // A changed projection or closed worker can force the same turn cold
+            // again. The receipt travels as history, never as a second tool call.
+            reset(Some(&session));
+            let rejected = stream_with_root_mode(root.path(), &model, None, "sys", &messages,
+                &tools, Some(&session), &cancel, &mut |_| {}, false).await.unwrap_err();
+            assert_eq!(rejected, PROMPT_CLI_INPUT_LIMIT_ERROR);
+            assert_eq!(receipts.lock().unwrap().len(), 4);
+            assert!(attempts.reserve(&messages));
+            let resumed = stream_with_root_mode(root.path(), &model, None, "sys", &messages,
+                &tools, Some(&session), &cancel, &mut |_| {}, true).await.unwrap();
+            assert_eq!(resumed.stop_reason, "stop");
+            assert_eq!(resumed.content[0]["text"], "resumed-from-recorded-read:1729");
+            assert!(!resumed.content.iter().any(|p| p["type"] == "toolCall"));
+            assert_eq!(receipts.lock().unwrap().len(), 8);
+            assert!(!attempts.reserve(&messages));
         })).await;
         reset(Some(&session));
         completed.expect("bounded native provider staged fallback");
