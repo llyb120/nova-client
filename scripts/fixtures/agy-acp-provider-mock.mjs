@@ -234,13 +234,27 @@ async function prompt(id,params) {
       send({jsonrpc:'2.0',id,error:{code:-32603,message:'fixture genuine final execution overflow',data:{reason:'CONTEXT_LENGTH_EXCEEDED'}}});
       return;
     }
+    const records=[];
     for(const record of stagedRecords.values()){
       const whole=Buffer.concat(record.parts);
       assert.equal(whole.length,record.whole);
       assert.equal(sha(whole),record.sha);
       const restored=JSON.parse(whole.toString('utf8'));
+      records.push(restored);
+      if(records.length>1)continue;
       assert.equal(restored.role,'user');
       assert.equal(restored.content[0].text,'NOVA_STAGE_RECORD_START'+'中'.repeat(95000)+'A'.repeat(150000)+'NOVA_STAGE_RECORD_END');
+    }
+    if(records.length>1){
+      assert.deepEqual(records.map(r=>r.role),['user','assistant','toolResult']);
+      const call=records[1].content.find(p=>p.type==='toolCall');
+      assert.equal(call.name,'read');
+      assert.equal(records[2].toolCallId,call.id);
+      assert.equal(records[2].toolName,call.name);
+      assert.equal(records[2].isError,false);
+      assert.ok(records[2].content.some(p=>p.text?.includes('1729')));
+      notify('agent_message_chunk','resumed-from-recorded-read:1729');
+      respond(id,{stopReason:'end_turn',usage:{inputTokens:54000,outputTokens:8}});return;
     }
     if(process.argv.includes('--stage-delayed-http')){
       assert.ok(delayedMaterial,'earlier material HTTP request entered before BEGIN');

@@ -166,6 +166,12 @@ jobs:
       - name: Native paired Bot creation scope (cross-platform)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib starlink::bots::tests::create_scope_is_derived_from_native_client_and_session -- --exact
 
+      - name: AGY cold re-entry with an actual tool receipt (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib agy_context_staged_once_per_new_receipt_batch_not_per_retry
+          cargo test --manifest-path src-tauri/Cargo.toml --lib agy_context_staged_provider_cold_recovery_then_warm_receipt
+
       - name: Native compact imported binding regression (macOS)
         if: runner.os == 'macOS'
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib polaris_compact_
