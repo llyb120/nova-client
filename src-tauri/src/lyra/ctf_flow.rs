@@ -1055,6 +1055,7 @@ fn record_transaction_remainder(
 }
 
 async fn run_transact_edit(
+    standalone: bool,
     s: &mut Session,
     flow_call_id: &str,
     step_path: &str,
@@ -1196,6 +1197,7 @@ async fn run_transact_edit(
     // 2. Apply edits across all files; atomic rollback if any hunk fails.
     let mut touched = 0usize;
     let mut edit_messages = Vec::with_capacity(files.len());
+    let mut literal = cfg!(feature = "forge-polaris") && standalone && step.get("verify").is_none();
     let mut changed_paths=Vec::new();
     for (idx, item) in files.iter().enumerate() {
         let rel_path = backups[idx].0.clone();
@@ -1216,6 +1218,9 @@ async fn run_transact_edit(
         match res {
             Ok(val) => {
                 touched = idx + 1;
+                literal = literal && val["details"]["literalLF"] == true
+                    && val["details"]["hostChanged"] == true
+                    && val["details"]["snapshotAfter"].is_string();
                 if let Some(hash)=val["details"]["snapshotAfter"].as_str(){guarded_postimages.insert(idx,hash.to_owned());}
                 if val["details"]["hostChanged"]==true{changed_paths.push(backups[idx].0.clone());}
                 if scoped_root.is_none()&&!crate::lyra::turn::advisor_gate::protected(s){
@@ -1433,6 +1438,16 @@ async fn run_transact_edit(
         "ok": true,
         "rolledBack": false,
     }));
+    // Only the implicit final receipt. Never alter saved values, explicit returns,
+    // validation or failure handling. File order follows the host ledger. This is
+    // write evidence, not a disk reread, a test result, or semantic completion.
+    if literal {
+        let counts: Vec<_> = files.iter().map(|f| f["edits"].as_array().map_or(0, Vec::len)).collect();
+        return Ok(json!({
+            "ok": true, "isError": false, "rolledBack": false,
+            "snapshotMatched": true, "literalEditsLF": counts, "verified": false
+        }));
+    }
     Ok(json!({
         "ok": true,
         "isError": false,
@@ -1800,7 +1815,8 @@ fn execute_block<'a>(
                     }
                 }
                 "transact_edit" => {
-                    match run_transact_edit(s, flow_call_id, &step_path, step, state, on_event).await
+                    let standalone = depth == 0 && steps.len() == 1 && save_key.is_none();
+                    match run_transact_edit(standalone, s, flow_call_id, &step_path, step, state, on_event).await
                     {
                         Ok(tx_val) => {
                             if let Some(key) = save_key {
@@ -2653,3 +2669,6 @@ mod tests {
             .contains("只读/计划模式"));
     }
 }
+
+#[cfg(all(test, feature = "forge-polaris"))]
+mod forge_receipt_tests;

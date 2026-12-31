@@ -278,7 +278,7 @@ fn apply_replacements_preserving_unchanged_lines(
     Ok(result)
 }
 
-fn apply_edits(content: &str, edits: &[EditInput], path: &str) -> Result<String, String> {
+fn apply_edits(content: &str, edits: &[EditInput], path: &str) -> Result<(String, bool), String> {
     let edits: Vec<EditInput> = edits
         .iter()
         .map(|edit| EditInput {
@@ -354,7 +354,7 @@ fn apply_edits(content: &str, edits: &[EditInput], path: &str) -> Result<String,
     if output == content {
         return Err(no_change_error(path, edits.len()));
     }
-    Ok(output)
+    Ok((output, !used_fuzzy_match))
 }
 
 fn resolve_target(root: &Path, input: &str) -> Result<PathBuf, String> {
@@ -449,19 +449,19 @@ fn generate_diff(path: &str, old: &str, new: &str) -> (String, String, usize) {
 
 /// Lyra edit mirrors the legacy PI edit contract and behavior:
 /// path + edits[{oldText,newText}], all matches against one original snapshot.
-fn render_edit(path:&str,edits:&[EditInput],original:&[u8])->Result<(Vec<u8>,Value),String>{
+fn render_edit(path:&str,edits:&[EditInput],original:&[u8])->Result<(Vec<u8>,Value,bool),String>{
     let raw = std::str::from_utf8(original).map_err(|e| format!("{path} is not UTF-8: {e}"))?;
     let (bom, body) = raw.strip_prefix('\u{feff}').map(|text| ("\u{feff}", text)).unwrap_or(("", raw));
     let line_ending = detect_line_ending(body);
     let normalized = normalize_to_lf(body);
-    let edited = apply_edits(&normalized, edits, path)?;
+    let (edited, literal) = apply_edits(&normalized, edits, path)?;
     let final_content = format!("{bom}{}", restore_line_endings(&edited, line_ending));
     let (diff, patch, first_changed_line) = generate_diff(path, &normalized, &edited);
     let changed=raw!=final_content;
     Ok((final_content.into_bytes(),json!({
         "message": format!("Successfully replaced {} block(s) in {path}.", edits.len()),
         "details": {"diff":diff,"patch":patch,"firstChangedLine":first_changed_line,"hostChanged":changed}
-    })))
+    }), literal))
 }
 fn parse_edit_input(edits:Value)->Result<Vec<EditInput>,String>{
     let edits:Vec<EditInput>=serde_json::from_value(edits).map_err(|e|format!("invalid edit arguments: {e}"))?;
@@ -490,8 +490,11 @@ pub(crate) fn edit_at_snapshot(root: &Path, path: &str, edits: Value, expected:O
     let _guard=lock.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
     let original=fs::read(&target).map_err(|e|format!("Could not edit file: {path}. {e}."))?;
     check_expected_snapshot(&original,expected)?;
-    let (bytes,mut result)=render_edit(path,&edits,&original)?;
-    if expected.is_some(){result["details"]["snapshotAfter"]=json!(snapshot_digest(&bytes));}
+    let (bytes,mut result,literal)=render_edit(path,&edits,&original)?;
+    if expected.is_some(){
+        result["details"]["snapshotAfter"]=json!(snapshot_digest(&bytes));
+        result["details"]["literalLF"]=json!(literal);
+    }
     fs::write(&target,&bytes).map_err(|e|format!("Could not edit file: {path}. {e}."))?;
     Ok(result)
 }
@@ -506,8 +509,11 @@ pub(crate) fn edit_verified_at_snapshot(root:&crate::lyra::read::AdvisorRoot,pat
     let _guard=lock.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
     crate::lyra::read::advisor_transform_existing(root,path,|original|{
         check_expected_snapshot(original,expected)?;
-        let (bytes,mut result)=render_edit(path,&edits,original)?;
-        if expected.is_some(){result["details"]["snapshotAfter"]=json!(snapshot_digest(&bytes));}
+        let (bytes,mut result,literal)=render_edit(path,&edits,original)?;
+        if expected.is_some(){
+            result["details"]["snapshotAfter"]=json!(snapshot_digest(&bytes));
+            result["details"]["literalLF"]=json!(literal);
+        }
         Ok((bytes,result))
     })
 }
