@@ -11,6 +11,7 @@ mod advisor_evidence;
 pub(crate) mod advisor_context;
 pub(super) mod bash_dependency;
 mod multiline;
+mod plan_read;
 #[cfg(test)]
 mod native_turn_tests;
 
@@ -2608,6 +2609,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     g.observe(s, &calls, &mut results, final_commit_reply.is_none()).await;
                 }
             }
+            let window = (needs_plan && !stream_failed && !stuck_warned && !idle && !takeover
+                && pending_confirmation.is_none() && trip_error.is_none())
+                .then(|| plan_read::Window::candidate(s, &calls, &results)).flatten();
             for message in results {
                 s.history.record(message);
             }
@@ -2640,7 +2644,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     return TurnOutcome{error:Some(error),..Default::default()};
                 }
                 if advisor_gate::pending_phase(s)==Some(crate::orchestrator::types::AdvisorRole::Planner){
-                    if let Err(error)=advisor_gate::auto(s,crate::orchestrator::types::AdvisorRole::Planner,on_event).await{
+                    if let Err(error)=advisor_gate::auto_with_window(s,crate::orchestrator::types::AdvisorRole::Planner,on_event,window).await{
                         if s.cancelled.load(Ordering::SeqCst){return s.cancel();}
                         if !s.steer.lock().unwrap().is_empty(){continue;}
                         return TurnOutcome{error:Some(error),..Default::default()};
