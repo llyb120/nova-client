@@ -158,11 +158,27 @@ async fn follow_all(
             };
             let dest = json!({"path":target.target()});
             let part_id = format!("{id}-{}", n + 1);
-            let (result, _) = binding::with_target(
+            let (result, target_proof) = binding::with_target(
                 target,
                 super::call_tool(s, &part_id, "read", &dest, None, &[]),
             )
             .await;
+            if !result.is_error {
+                if let Some(body) = target_proof.as_ref().and_then(|p| {
+                    p.verified_body(&s.cwd, dest["path"].as_str()?, &result.content)
+                }) {
+                    // A literal "1|..." on a fresh line is indistinguishable
+                    // from a display prefix. Quote the entire value so embedded
+                    // newlines, labels and separators remain data.
+                    return super::text_outcome(
+                        format!(
+                            "[read {field} → {}] 原文字符串（保留值内所有字符）= {}",
+                            dest["path"], json!(body)
+                        ),
+                        false,
+                    );
+                }
+            }
             let label = if result.is_error { "失败" } else { "内容" };
             let text = crate::lyra::history::text_content(&Value::Array(result.content));
             super::text_outcome(

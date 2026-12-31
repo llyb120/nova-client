@@ -1394,7 +1394,7 @@ async fn parallel_and_serial_selectors_use_distinct_sources_and_ordered_receipts
     for (file, body) in [
         ("source.ini", "first=middle.ini\nsecond=end"),
         ("middle.ini", "second=deep"),
-        ("end", "SIBLING"),
+        ("end", "1|SIBLING\n2|literal"),
         ("deep", "CHAIN"),
     ] {
         std::fs::write(d.path().join(file), body).unwrap();
@@ -1424,7 +1424,14 @@ async fn parallel_and_serial_selectors_use_distinct_sources_and_ordered_receipts
         assert_eq!(row["isError"], i >= 3, "{row}");
     }
     let siblings = body(0);
-    assert!(siblings.find("1|SIBLING").unwrap() < siblings.find("1|second=deep").unwrap());
+    let contents = siblings
+        .lines()
+        .map(|line| {
+            let (_, body) = line.split_once("原文字符串（保留值内所有字符）= ").unwrap();
+            serde_json::from_str::<String>(body).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(contents, ["1|SIBLING\n2|literal", "second=deep"]);
     assert!(!siblings.contains("CHAIN"));
     assert_eq!(body(1), body(2));
     assert!(body(1).contains("1|CHAIN") && !body(1).contains("SIBLING"));

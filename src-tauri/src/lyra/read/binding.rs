@@ -165,6 +165,24 @@ impl ReadProof {
                 digest == self.rendered_sha256
             })
     }
+
+    // Show original content in a multi-target receipt only when it is
+    // exactly the content the native reader rendered, including any
+    // literal "1|" at the start of a line. Never strip prefixes from text.
+    pub(crate) fn verified_body(
+        &self,
+        cwd: &Path,
+        source: &str,
+        content: &[Value],
+    ) -> Option<&str> {
+        if !self.confirms(cwd, source, content) {
+            return None;
+        }
+        let lines: Vec<_> = self.raw.split('\n').collect();
+        (content[0]["text"].as_str()? == super::numbered(&lines, 1))
+            .then_some(self.raw.as_ref())
+    }
+
     pub(crate) fn bind(&self, selector: &str) -> Option<ReadTarget> {
         let path = select(&self.source, &self.raw, selector).filter(|path| plain_path(path))?;
         Some(ReadTarget {
