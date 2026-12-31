@@ -266,7 +266,7 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
                 // A follow receipt describes the target, not the source in
                 // arguments.path. Keep it intact, out of source-line reuse.
                 if call["type"] == "toolCall" && call["name"] == "read"
-                    && call["arguments"].get("follow").is_none() {
+                    && !super::super::data_dependencies::has_follow(&call["arguments"]) {
                     if let (Some(id), Some(path)) =
                         (call["id"].as_str(), call["arguments"]["path"].as_str())
                     {

@@ -476,7 +476,14 @@ async fn run_json_pointer_native_pair_member(
     assert_eq!(props["path"]["description"].as_str().unwrap().contains("$1.readValue"), ctf);
     assert_eq!(prompt.contains("自动等待并绑定"), ctf);
     assert_eq!(props.get("ranges").is_some(), ctf);
-    assert_eq!(props.get("follow").is_some(), ctf);
+    for field in ["follow","follow_all","follow_chain"] {
+        assert_eq!(props.get(field).is_some(), ctf);
+    }
+    if ctf {
+        assert_eq!(props["follow"]["type"], "string");
+        assert_eq!(props["follow_all"]["type"], "array");
+        assert_eq!(props["follow_chain"]["type"], "array");
+    }
     eprintln!("CTF native synthetic peer: ctf={ctf} posts={} wireBytes={wire_bytes} elapsedMs={} effort=high", posts.len(), began.elapsed().as_millis());
     for pair in posts.windows(2) {
         assert_eq!(pair[0]["tools"], pair[1]["tools"], "no tool-prefix rewrite");
@@ -1378,4 +1385,51 @@ async fn failed_follow_distinguishes_the_last_source_from_the_unread_target() {
         "{last}"
     );
     assert!(!last.contains("1|release"));
+}
+
+#[tokio::test]
+async fn parallel_and_serial_selectors_use_distinct_sources_and_ordered_receipts() {
+    use crate::lyra::turn::{is_speculative_readonly, run_tools};
+    let d = tempfile::tempdir().unwrap();
+    for (file, body) in [
+        ("source.ini", "first=middle.ini\nsecond=end"),
+        ("middle.ini", "second=deep"),
+        ("end", "SIBLING"),
+        ("deep", "CHAIN"),
+    ] {
+        std::fs::write(d.path().join(file), body).unwrap();
+    }
+    let mut s = json_pointer_session(String::new(), d.path(), true);
+    let calls: Vec<_> = [
+        json!({"path":"source.ini","follow_all":["second","first"]}),
+        json!({"path":"source.ini","follow_chain":["first","second"]}),
+        json!({"path":"source.ini","follow":["first","second"]}),
+        json!({"path":"source.ini","follow_all":["missing","second"]}),
+        json!({"path":"source.ini","follow_chain":["first"],"follow_all":["second"]}),
+        json!({"path":"source.ini","follow_all":["first"],"limit":1}),
+        json!({"path":"source.ini","follow_all":[]}),
+        json!({"path":"source.ini","follow_all":vec!["first";9]}),
+        json!({"path":"source.ini","follow_chain":"first"}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, args)| {
+        assert!(!is_speculative_readonly("read", &args));
+        (format!("s{i}"), "read".into(), args)
+    })
+    .collect();
+    let out = run_tools(&mut s, &calls, &mut |_| {}).await;
+    let body = |i: usize| text_content(&out[i]["content"]);
+    for (i, row) in out.iter().enumerate() {
+        assert_eq!(row["isError"], i >= 3, "{row}");
+    }
+    let siblings = body(0);
+    assert!(siblings.find("1|SIBLING").unwrap() < siblings.find("1|second=deep").unwrap());
+    assert!(!siblings.contains("CHAIN"));
+    assert_eq!(body(1), body(2));
+    assert!(body(1).contains("1|CHAIN") && !body(1).contains("SIBLING"));
+    assert!(body(3).contains("missing") && body(3).contains("1|SIBLING"));
+    for i in 4..out.len() {
+        assert!(!body(i).contains("SIBLING") && !body(i).contains("CHAIN"));
+    }
 }

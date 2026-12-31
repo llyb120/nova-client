@@ -630,7 +630,7 @@ pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
         return false;
     }
     match name {
-        "read" => args.get("follow").is_none(),
+        "read" => !data_dependencies::has_follow(args),
         "browser_view" => args.get("screenshot") == Some(&json!(false)),
         "browser_tabs" => {
             args.get("action").and_then(Value::as_str) == Some("list")
@@ -838,16 +838,35 @@ fn json_path_segments(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.trim().split(['.', '/']).filter(|s| !s.is_empty())
 }
 
-fn lookup_json_path<'a>(root: &'a Value, raw_path: &str) -> Option<&'a Value> {
+// Typed results from any producer can contain nested lists. Honor literal
+// object keys first, and never interpret a bracket as arbitrary code.
+fn lookup_json_path<'a>(root: &'a Value, raw_path: &str, ctf: bool) -> Option<&'a Value> {
     let mut cur = root;
     for seg in json_path_segments(raw_path) {
-        match cur {
-            Value::Object(map) => cur = map.get(seg)?,
-            Value::Array(arr) => {
-                let idx: usize = seg.parse().ok()?;
-                cur = arr.get(idx)?;
+        if let Some(exact) = cur.get(seg) {
+            cur = exact;
+            continue;
+        }
+        let (name, indices) = if ctf {
+            seg.split_at(seg.find('[').unwrap_or(seg.len()))
+        } else {
+            (seg, "")
+        };
+        if !name.is_empty() {
+            cur = match cur {
+                Value::Object(map) => map.get(name)?,
+                Value::Array(arr) => arr.get(name.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+        let mut rest = indices;
+        while !rest.is_empty() {
+            let (index, tail) = rest.strip_prefix('[')?.split_once(']')?;
+            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
-            _ => return None,
+            cur = cur.as_array()?.get(index.parse::<usize>().ok()?)?;
+            rest = tail;
         }
     }
     Some(cur)
@@ -944,20 +963,10 @@ fn interpolate_step_bindings_with_evidence(
     completed: &[(usize, u64)],
     terminals: &[(usize, Arc<Value>)],
 ) -> Result<Value, String> {
-    let mut payloads: Vec<Option<Value>> = results[..limit]
-        .iter().enumerate()
-        .map(|(i, r)| r.as_ref().map(|original| dependency_payload(original, terminal_at(terminals, i))))
-        .collect();
-
-    // The native job handle is host metadata, not stdout JSON. Only a
-    // declared poll receives this precise authoritative source; neither the
-    // stored original receipt nor provider history is modified.
-    for &(index, id) in completed {
-        if let Some(Some(Value::Object(map))) = payloads.get_mut(index) {
-            map.insert("jobId".into(), json!(id));
-        }
-    }
-
+    // Plain calls never materialize any upstream payload. For a join, only
+    // decode the referenced results, once per source, even across nested
+    // arguments, inline text and _bind. Keep terminal evidence batch-local.
+    let payloads = std::cell::RefCell::new(HashMap::new());
     let resolve_expr = |expr: &str| -> Result<Value, String> {
         let Some((step_idx, path)) = parse_step_ref_expr(expr) else {
             return Err(format!("无效的前置引用表达式：{expr}"));
@@ -966,16 +975,27 @@ fn interpolate_step_bindings_with_evidence(
         // Ordinary result content/details, _bind and inline strings cannot mint it.
         // Reserve the same normalized first segment the generic lookup
         // below uses, including whitespace and empty separators.
-        if json_path_segments(path).next().is_some_and(|k| matches!(k,"readJson"|"readValue") || k.starts_with("readValue[")) {
+        if json_path_segments(path).next().is_some_and(|k| matches!(k,"readJson"|"readValue") || k.starts_with("readValue[") || k.starts_with("readJson[")) {
             return Err("readValue/readJson 仅能用于经证明的同批 CTF 依赖读取".into());
         }
         if step_idx >= limit {
             return Err(format!("前置引用越界（仅可引用 1..={limit}）：{expr}"));
         }
-        let Some(payload) = payloads.get(step_idx).and_then(|p| p.as_ref()) else {
+        let Some(original) = results.get(step_idx).and_then(Option::as_ref) else {
             return Err(format!("前置调用 #{} 结果不可用：{expr}", step_idx + 1));
         };
-        let val = lookup_json_path(payload, path)
+        let mut cache = payloads.borrow_mut();
+        let payload = cache.entry(step_idx).or_insert_with(|| {
+            let mut payload = dependency_payload(original, terminal_at(terminals, step_idx));
+            // Only a host-confirmed handle can replace a jobId in the private view.
+            if let Some((_, id)) = completed.iter().rev().find(|(i, _)| *i == step_idx) {
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("jobId".into(), json!(id));
+                }
+            }
+            payload
+        });
+        let val = lookup_json_path(payload, path, ctf_enabled)
             .filter(|v| !v.is_null())
             .cloned()
             .ok_or_else(|| format!("前置调用 #{} 输出缺少字段 `{path}`", step_idx + 1))?;
@@ -990,26 +1010,16 @@ fn interpolate_step_bindings_with_evidence(
                 }
                 if s.contains("${") {
                     let mut out = String::with_capacity(s.len());
-                    let mut rest = s.as_str();
-                    while let Some(start) = rest.find("${") {
-                        out.push_str(&rest[..start]);
-                        let after_open = &rest[start + 2..];
-                        if let Some(end) = after_open.find('}') {
-                            let expr = format!("${{{}}}", &after_open[..end]);
-                            if parse_step_ref_expr(&expr).is_some() {
-                                let resolved = resolve_expr(&expr)?;
-                                match resolved {
-                                    Value::String(rs) => out.push_str(&rs),
-                                    other => out.push_str(&other.to_string()),
-                                }
-                                rest = &after_open[end + 1..];
-                                continue;
-                            }
+                    let mut cursor=0;
+                    for (start,expr,_) in data_dependencies::inline_references(s) {
+                        out.push_str(&s[cursor..start]);
+                        match resolve_expr(expr)? {
+                            Value::String(rs) => out.push_str(&rs),
+                            other => out.push_str(&other.to_string()),
                         }
-                        out.push_str("${");
-                        rest = after_open;
+                        cursor=start+expr.len();
                     }
-                    out.push_str(rest);
+                    out.push_str(&s[cursor..]);
                     return Ok(Value::String(out));
                 }
                 Ok(Value::String(s.clone()))
@@ -1090,6 +1100,9 @@ fn evaluate_when_guard_with_evidence(
     };
     if when_obj.is_empty() {
         return Err(("_when 不能为空对象".into(), Value::Null));
+    }
+    if ctf_enabled && when_obj.len() == 1 && when_obj.contains_key("from") {
+        return Err(("_when.from 只选择来源，还需提供判断条件".into(), Value::Null));
     }
     let dep_idx = if let Some(from_val) = when_obj.get("from") {
         let Some(n) = from_val.as_u64().filter(|n| *n > 0).map(|n| n as usize - 1) else {
@@ -1759,6 +1772,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             let ctf_enabled = s.ctf_enabled;
             let brain = s.bot_brain_active.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
+            // Advertise predicates for the sources present in this tool set.
+            // No message inspection. Never replace a tool's own schema.
+            let ctf_guard_schema = if ctf_enabled && !brain {
+                data_dependencies::guard_schema(&s.tools)
+            } else { Value::Null };
             for tool in &mut s.tools {
                 if brain { break; }
                 if tool.name == "delegate_work" { continue; } // Keep typed dispatch schema strict.
@@ -1819,23 +1837,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                             "items": { "type": "integer", "minimum": 1 },
                             "maxItems": 64
                         }));
-                        properties.entry("_when").or_insert_with(|| json!({
-                            "type": "object",
-                            "properties": {
-                                "ok": { "type": "boolean" },
-                                "handoff": { "type": ["boolean", "string"] },
-                                "changed": { "type": "boolean" },
-                                "urlContains": { "type": "string" },
-                                "windowContains": { "type": "string" },
-                                "hasClipboard": { "type": "boolean" },
-                                "exitCode": { "type": "integer" },
-                                "stdoutContains": { "type": "string" },
-                                "textContains": { "type": "string" },
-                                "notTextContains": { "type": "string" },
-                                "from": { "type": "integer", "minimum": 1 }
-                            },
-                            "additionalProperties": false
-                        }));
+                        properties.entry("_when").or_insert_with(|| ctf_guard_schema.clone());
                         if is_screen {
                             properties.entry("_bind").or_insert_with(|| json!({
                                 "type": "object",
@@ -3151,7 +3153,7 @@ fn resolve_chained_call_with_evidence(
     if has_guarded_dep {
         let non_empty_when = when_val
             .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
+            .is_some_and(|m| m.keys().any(|key| key != "from"));
         if !non_empty_when {
             return ChainedCallGate::HardBlocked(
                 if ctf_enabled {
@@ -3933,8 +3935,10 @@ async fn run_tools_with_speculative_inner(
                 } else {
                     Vec::new()
                 };
-                let follow = name == "read" && raw_args.get("follow").is_some();
-                let allow_follow = follow && data_dependencies::allows_bound_read(shared, calls, allow_terminal_hold);
+                let follow = name == "read" && data_dependencies::has_follow(raw_args);
+                let follow_width = if follow && data_dependencies::allows_bound_read(shared, calls, allow_terminal_hold) {
+                    (MAX_CONCURRENT_TOOLS / calls.len()).max(1)
+                } else { 0 };
                 let capture_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read"
                     && crate::lyra::read::binding::source_candidate(raw_args);
                 if let Some(proof)=typed_target.as_ref(){typed_read_paths[i]=Some(json!({"path":proof.target()}));}
@@ -3952,7 +3956,7 @@ async fn run_tools_with_speculative_inner(
                         }
                         (text_outcome(CANCELLED_TEXT,true),None)
                     } else if follow {
-                        (data_dependencies::follow(shared, id, raw_args, allow_follow).await, None)
+                        (data_dependencies::follow(shared, id, raw_args, follow_width).await, None)
                     } else if let Some(proof)=typed_target {
                         // Never reuse an ambient speculative read for this
                         // capability-bound result.
@@ -4188,7 +4192,7 @@ async fn call_tool_inner(
     if !s.tools.iter().any(|tool| tool.name == name) {
         return text_outcome(format!("当前会话未授权工具：{name}"), true);
     }
-    if name == "read" && args.get("follow").is_some() {
+    if name == "read" && data_dependencies::has_follow(args) {
         return text_outcome("follow 需要完整的原生 CTF 读取批次", true);
     }
     if let Some(blocked)=advisor_gate::blocked(s,id,name,args){return blocked;}
