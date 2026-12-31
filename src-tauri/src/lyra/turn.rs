@@ -3798,7 +3798,7 @@ async fn run_tools_with_speculative_inner(
         }
         let (progress_tx, mut progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
-        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>, Option<crate::lyra::read::binding::ReadProof>, Option<String>)>> =
+        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome, Option<bash_dependency::PollOrigin>, Option<crate::lyra::read::binding::ReadProof>, ctf::continuation::ReadPresentation)>> =
             FuturesUnordered::new();
         let mut slots = 0;
         // Different raw expressions can resolve to the same job id. Serialize
@@ -3994,7 +3994,7 @@ async fn run_tools_with_speculative_inner(
                     let progress = move |output: String| {
                         let _ = tx.send((i, output));
                     };
-                    let mut answer = None;
+                    let mut presentation = ctf::continuation::ReadPresentation::default();
                     let (outcome,read_proof) = if shared.cancelled.load(Ordering::SeqCst) {
                         if let Some(spec) = spec_run {
                             spec.cancel.store(true, Ordering::SeqCst);
@@ -4004,8 +4004,7 @@ async fn run_tools_with_speculative_inner(
                     } else if follow {
                         // The completion expression is not a file selector. Never
                         // relax follow's checks on other scheduler metadata.
-                        let capture = want_body.then_some(&mut answer);
-                        (data_dependencies::follow(shared, id, source_args, follow_width, capture).await, None)
+                        (data_dependencies::follow(shared, id, source_args, follow_width, want_body, &mut presentation).await, None)
                     } else if let Some(proof)=typed_target {
                         // Never reuse an ambient speculative read for this
                         // capability-bound result.
@@ -4025,7 +4024,7 @@ async fn run_tools_with_speculative_inner(
                             if advisor_gate::protected(shared){
                                 if let Some(blocked)=advisor_gate::blocked(shared,id,name,&effective_args){
                                     cancel.store(true,Ordering::SeqCst);handle.abort();
-                                    return (i,blocked,origin,None,None);
+                                    return (i,blocked,origin,None,presentation);
                                 }
                             }
                             let joined = tokio::select! {
@@ -4065,7 +4064,7 @@ async fn run_tools_with_speculative_inner(
                                 call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,
                         }
                     };
-                    (i,outcome,origin,read_proof,answer)
+                    (i,outcome,origin,read_proof,presentation)
                 })));
             }
             let signal = crate::lyra::tools::bash_activity(&s.session_id);
@@ -4080,7 +4079,7 @@ async fn run_tools_with_speculative_inner(
                     _ = changed => {},
                 }
             };
-            let Some((i, mut outcome, origin, read_proof, answer)) = next else {
+            let Some((i, mut outcome, origin, read_proof, mut presentation)) = next else {
                 break;
             };
             if concurrency_slot(&calls[i].1) {
@@ -4098,11 +4097,18 @@ async fn run_tools_with_speculative_inner(
             }
             append_table_guidance(s, &calls[i].1, &mut outcome);
             if want_body && !outcome.is_error && outcome.content.len() == 1 {
-                *read_body = answer.or_else(||ctf::continuation::scalar(
+                *read_body = presentation.answer.or_else(||ctf::continuation::scalar(
                     s, calls[i].2["path"].as_str()?, &outcome, read_proof.as_ref()
                 ));
             }
             let actual=typed_read_paths[i].as_ref().unwrap_or(&calls[i].2);
+            if infer && !outcome.is_error && read_proof.is_some() && read_body.is_none()
+                && crate::lyra::read::binding::source_candidate(read_request.as_ref().unwrap_or(actual))
+            {
+                presentation.boundary = ctf::continuation::line_boundary(
+                    s, actual, read_proof.as_ref(), &outcome.content,
+                );
+            }
             note_project_hit(s, &calls[i].1, actual, &outcome);
             if !outcome.is_error && calls[i].1=="read" && crate::lyra::read::binding::source_candidate(actual)
                 && read_proof.as_ref().is_some_and(|proof|proof.confirms(&s.cwd,actual["path"].as_str().unwrap_or(""),&outcome.content))
@@ -4117,10 +4123,12 @@ async fn run_tools_with_speculative_inner(
                 }
             }
             let mut receipt = finish(&calls[i].0, &calls[i].1, outcome, on_event);
-            if infer && !want_body {
-                if let Some(proof) = read_proofs[i].as_ref() {
-                    ctf::continuation::mark_line_boundary(s, actual, proof, &mut receipt);
-                }
+            if let Some(note) = presentation.boundary {
+                receipt["builtinSkillHints"]["ctf_line_boundary"] = if receipt["isError"] == true {
+                    json!(format!("以下仅指最后成功读取的文件，不是失败目标。{note}"))
+                } else {
+                    json!(note)
+                };
             }
             bash_plan.remember(i, &s.session_id, &receipt, origin);
             results[i] = Some(receipt);

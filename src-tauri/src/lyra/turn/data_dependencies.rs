@@ -213,7 +213,8 @@ pub(super) async fn follow(
     id: &str,
     args: &Value,
     width: usize,
-    answer: Option<&mut Option<String>>,
+    want_body: bool,
+    presentation: &mut super::ctf::continuation::ReadPresentation,
 ) -> super::ToolOutcome {
     use super::{call_tool, text_outcome};
     use crate::lyra::read::binding;
@@ -260,6 +261,7 @@ pub(super) async fn follow(
     let mut trail = current["path"].to_string();
     for step in steps {
         let target = proof
+            .as_ref()
             .filter(|p| {
                 p.confirms(
                     &s.cwd,
@@ -269,6 +271,9 @@ pub(super) async fn follow(
             })
             .and_then(|proof| proof.bind(&step));
         let Some(target) = target else {
+            presentation.boundary = super::ctf::continuation::line_boundary(
+                s, &current, proof.as_ref(), &receipt.content,
+            );
             receipt.is_error = true;
             receipt.content.insert(
                 0,
@@ -287,6 +292,9 @@ pub(super) async fn follow(
             return stop;
         }
         if next.is_error {
+            presentation.boundary = super::ctf::continuation::line_boundary(
+                s, &current, proof.as_ref(), &receipt.content,
+            );
             // Keep the last verified source separate from the failed hop.
             // A scalar that was already the answer must not require re-reading.
             return text_outcome(
@@ -305,9 +313,14 @@ pub(super) async fn follow(
         trail.push_str(" → ");
         trail.push_str(&current["path"].to_string());
     }
-    if let Some(slot) = answer {
-        *slot = super::ctf::continuation::scalar(
+    if want_body {
+        presentation.answer = super::ctf::continuation::scalar(
             s, current["path"].as_str().unwrap_or_default(), &receipt, proof.as_ref()
+        );
+    }
+    if presentation.answer.is_none() {
+        presentation.boundary = super::ctf::continuation::line_boundary(
+            s, &current, proof.as_ref(), &receipt.content,
         );
     }
     if let Some(text) = receipt.content.first_mut().and_then(|v| v.get_mut("text")) {

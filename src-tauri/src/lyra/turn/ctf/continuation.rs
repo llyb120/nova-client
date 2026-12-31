@@ -87,44 +87,38 @@ impl Observations {
     }
 }
 
-// Preserve the original receipt for UI, provenance and dependent calls.
-// Disambiguate the display delimiter from any literal occurrences in the body.
-// Never copy untrusted document text into scheduler instructions.
-pub(in crate::lyra::turn) fn mark_line_boundary(
+// Only carry presentation data out of a composite read. A target proof
+// must never become a capability for the original source path.
+#[derive(Default)]
+pub(in crate::lyra::turn) struct ReadPresentation {
+    pub(in crate::lyra::turn) answer: Option<String>,
+    pub(in crate::lyra::turn) boundary: Option<&'static str>,
+}
+
+// Check the native receipt before adding a trail or a failure label. Never
+// infer document boundaries from the combined (possibly untrusted) text.
+pub(in crate::lyra::turn) fn line_boundary(
     s: &Session,
     args: &Value,
-    proof: &crate::lyra::read::binding::ReadProof,
-    receipt: &mut Value,
-) {
-    let Some(path) = args["path"].as_str() else {
-        return;
-    };
-    let Some(parts) = receipt["content"].as_array() else {
-        return;
-    };
-    let [part] = parts.as_slice() else { return };
-    // Cheap structural filter before matching the evidence a second time.
-    let Some(first) = part["text"].as_str().and_then(|text| text.lines().next()) else {
-        return;
-    };
-    let Some((_, body)) = super::projection::numbered(first) else {
-        return;
-    };
-    if !body.contains('|') || receipt["isError"] != false {
-        return;
+    proof: Option<&crate::lyra::read::binding::ReadProof>,
+    parts: &[Value],
+) -> Option<&'static str> {
+    let [part] = parts else { return None };
+    let first = part["text"].as_str()?.lines().next()?;
+    let (_, body) = super::projection::numbered(first)?;
+    if !body.contains('|') {
+        return None;
     }
-    let Some(raw) = proof.verified_body(&s.cwd, path, parts) else {
-        return;
-    };
-    if raw.lines().count() == 1 && raw.lines().next() == Some(body) {
-        let boundary = if body.starts_with('|') {
-            "原文以竖线开头，行首连续的竖线只去掉第一个。"
-        } else {
-            "其后是原文，保留其中的竖线和所有字符。"
-        };
-        receipt["builtinSkillHints"]["ctf_line_boundary"] =
-            json!(format!("仅最左侧的行号和第一个竖线是工具标注。{boundary}"));
+    let raw = proof?.verified_body(&s.cwd, args["path"].as_str()?, parts)?;
+    let mut lines = raw.lines();
+    if lines.next() != Some(body) || lines.next().is_some() {
+        return None;
     }
+    Some(if body.starts_with('|') {
+        "仅最左侧的行号和第一个竖线是工具标注。原文以竖线开头，行首连续的竖线只去掉第一个。"
+    } else {
+        "仅最左侧的行号和第一个竖线是工具标注。其后是原文，保留其中的竖线和所有字符。"
+    })
 }
 
 // Normalize only the dispatch copy after the whole native batch is known.

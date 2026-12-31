@@ -1762,3 +1762,89 @@ async fn literal_delimiter_clarifies_wire_without_rewriting_tool_evidence() {
         );
     }
 }
+
+#[tokio::test]
+async fn native_ctf_json_pointer_boundary_tracks_only_the_last_verified_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, raw) in [
+        ("entry.json", r#"{"ref":"middle","direct":"value"}"#),
+        ("middle", "value"),
+        ("value", "1|alpha||"),
+        ("leading", "|甲||乙|\r\n"),
+        ("spaced", "a | b"),
+        ("plain", "no bars"),
+        ("multiline", "1|a\n2|b"),
+        ("secret.env", "a|b"),
+        ("ref-leading", "leading"),
+        ("ref-spaced", "spaced"),
+        ("ref-private", "secret.env"),
+        ("ref-plain", "plain"),
+        ("ref-multiline", "multiline"),
+    ] {
+        std::fs::write(dir.path().join(name), raw).unwrap();
+    }
+    let marker = "仅最左侧的行号和第一个竖线是工具标注";
+    // In every case the peer's next reply is intentionally unrelated to
+    // the file. A hint is not a license to commit a result on its behalf.
+    for (args, expected, failed, early) in [
+        (json!({"path":"entry.json","follow":"direct"}), true, false, None),
+        (json!({"path":"entry.json","follow_chain":["ref","."]}), true, false, None),
+        (json!({"path":"entry.json","follow":"ref"}), false, false, None),
+        (json!({"path":"entry.json","follow":"direct","reply_verbatim":true}), false, false, Some("1|alpha||")),
+        (json!({"path":"entry.json","follow":"ref","reply_verbatim":true}), false, false, Some("value")),
+        (json!({"path":"entry.json","follow_chain":["ref","."],"reply_verbatim":true}), false, false, Some("1|alpha||")),
+        (json!({"path":"entry.json","follow_chain":["direct","missing"],"reply_verbatim":true}), true, true, None),
+        (json!({"path":"entry.json","follow_chain":["direct","."],"reply_verbatim":true}), true, true, None),
+        (json!({"path":"entry.json","follow":"missing"}), false, true, None),
+        (json!({"path":"entry.json","follow_all":["ref","direct"]}), false, false, None),
+        (json!({"path":"spaced","_final_if":{"when":{"ok":true},"reply":"$1.readBody"}}), true, false, None),
+        (json!({"path":"spaced","limit":1}), false, false, None),
+        (json!({"path":"ref-leading","follow":"."}), true, false, None),
+        (json!({"path":"ref-leading","follow":".","reply_verbatim":true}), false, false, Some("|甲||乙|")),
+        (json!({"path":"ref-spaced","follow":".","reply_verbatim":true}), true, false, None),
+        (json!({"path":"ref-private","follow":".","reply_verbatim":true}), true, false, None),
+        (json!({"path":"ref-plain","follow":"."}), false, false, None),
+        (json!({"path":"ref-multiline","follow":".","reply_verbatim":true}), false, false, None),
+    ] {
+        let path = args["path"].as_str().unwrap();
+        let (url, bodies) = capturing_server(vec![
+            json_pointer_read_batch(args.clone(), false),
+            text_reply("review"),
+        ]).await;
+        let mut s = json_pointer_session(url, dir.path(), true);
+        use_native_scheduler_prompt(&mut s, dir.path(), true);
+        s.model.model.reasoning = true;
+        s.model.model.supports_reasoning_effort = true;
+        s.model.thinking_level = Some("high".into());
+        let out = run_turn(&mut s, Some(user_message("test", &[])), &mut |_| {}).await;
+        assert!(out.error.is_none() && !out.cancelled, "{args}: {out:?}");
+        let wire = bodies.lock().unwrap();
+        assert_eq!(wire.len(), if early.is_some() { 1 } else { 2 }, "{args}");
+        assert!(!wire[0].contains(marker));
+        for body in wire.iter() {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(request["reasoning_effort"], "high");
+        }
+        assert_eq!(wire.get(1).is_some_and(|b| b.contains(marker)), expected, "{args}");
+        assert_eq!(
+            wire.get(1).is_some_and(|b| b.contains("不是失败目标")),
+            expected && failed,
+            "{args}"
+        );
+        let history = s.history.items();
+        let receipt = history.iter().find(|r| r["role"] == "toolResult").unwrap();
+        assert_eq!(receipt["isError"], failed, "{args}");
+        assert_eq!(receipt["builtinSkillHints"]["ctf_line_boundary"].is_string(), expected, "{args}");
+        let text = text_content(&receipt["content"]);
+        assert!(!text.contains(marker));
+        if args["follow"] == "ref" {
+            assert!(text.ends_with("1|value") && !text.contains("alpha"), "{text}");
+        }
+        if path == "ref-leading" {
+            assert!(text.contains("1||甲||乙|"), "{text}");
+        }
+        let last = history.last().unwrap();
+        assert_eq!(last["usage"]["finalCommit"] == true, early.is_some(), "{args}");
+        assert_eq!(text_content(&last["content"]), early.unwrap_or("review"), "{args}");
+    }
+}
