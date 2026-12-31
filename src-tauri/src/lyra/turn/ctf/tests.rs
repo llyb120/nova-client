@@ -1638,3 +1638,45 @@ async fn verbatim_keeps_original_history_and_requires_full_native_evidence() {
         assert_eq!(last["usage"]["finalCommit"] == true, early);
     }
 }
+
+#[tokio::test]
+async fn literal_numbered_line_clarifies_wire_without_rewriting_tool_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = "此行原文本身带有数字和竖线";
+    for (raw, ctf, expected) in [
+        ("1|alpha", true, true),
+        ("027|item|B\n", true, true),
+        ("a|b", true, false),
+        ("17", true, false),
+        ("1|alpha\n2|beta", true, false),
+        ("1|alpha", false, false),
+    ] {
+        std::fs::write(dir.path().join("value"), raw).unwrap();
+        let (url, bodies) = capturing_server(vec![
+            json_pointer_read_batch(json!({"path":"value"}), false),
+            text_reply("checked"),
+        ])
+        .await;
+        let mut session = json_pointer_session(url, dir.path(), ctf);
+        let turn = run_turn(&mut session, Some(user_message("test", &[])), &mut |_| {}).await;
+        assert!(!turn.cancelled && turn.error.is_none());
+        let wire = bodies.lock().unwrap();
+        assert_eq!(wire.len(), 2);
+        assert!(!wire[0].contains(marker));
+        assert_eq!(wire[1].contains(marker), expected, "{raw} {ctf}");
+        let history = session.history.items();
+        let receipt = history.iter().find(|m| m["role"] == "toolResult").unwrap();
+        assert_eq!(
+            receipt["content"][0]["text"],
+            raw.split('\n')
+                .enumerate()
+                .map(|(i, line)| format!("{}|{line}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(
+            receipt["builtinSkillHints"]["ctf_line_boundary"].is_string(),
+            expected
+        );
+    }
+}

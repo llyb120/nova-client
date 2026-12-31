@@ -87,6 +87,41 @@ impl Observations {
     }
 }
 
+// Preserve the original receipt for UI, provenance and dependent calls.
+// Disambiguate a literal line-number prefix only on a verified native read.
+// Never copy untrusted document text into scheduler instructions.
+pub(in crate::lyra::turn) fn mark_line_boundary(
+    s: &Session,
+    args: &Value,
+    proof: &crate::lyra::read::binding::ReadProof,
+    receipt: &mut Value,
+) {
+    let Some(path) = args["path"].as_str() else {
+        return;
+    };
+    let Some(parts) = receipt["content"].as_array() else {
+        return;
+    };
+    let [part] = parts.as_slice() else { return };
+    // Cheap structural filter before matching the evidence a second time.
+    let Some(first) = part["text"].as_str().and_then(|text| text.lines().next()) else {
+        return;
+    };
+    let Some((_, body)) = super::projection::numbered(first) else {
+        return;
+    };
+    if super::projection::numbered(body).is_none() || receipt["isError"] != false {
+        return;
+    }
+    let Some(raw) = proof.verified_body(&s.cwd, path, parts) else {
+        return;
+    };
+    if raw.lines().count() == 1 && raw.lines().next() == Some(body) {
+        receipt["builtinSkillHints"]["ctf_line_boundary"] =
+            json!("此行原文本身带有数字和竖线。仅最左侧的行号及第一个竖线是工具标注，后面所有字符均属原文。");
+    }
+}
+
 // Normalize only the dispatch copy after the whole native batch is known.
 // History keeps the provider's actual calls. The shorthand cannot give a
 // partial read, mixed batch or ambiguous pair of contracts final authority.

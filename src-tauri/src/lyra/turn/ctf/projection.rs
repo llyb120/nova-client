@@ -19,7 +19,7 @@ const DISTANT_MESSAGES: usize = 8;
 
 type Evidence = BTreeMap<String, BTreeMap<usize, String>>;
 
-fn numbered(line: &str) -> Option<(usize, &str)> {
+pub(super) fn numbered(line: &str) -> Option<(usize, &str)> {
     let (number, text) = line.split_once('|')?;
     Some((number.parse().ok()?, text))
 }

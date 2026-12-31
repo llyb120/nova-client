@@ -4116,7 +4116,12 @@ async fn run_tools_with_speculative_inner(
                     { bash_plan.observe_peer(j); }
                 }
             }
-            let receipt = finish(&calls[i].0, &calls[i].1, outcome, on_event);
+            let mut receipt = finish(&calls[i].0, &calls[i].1, outcome, on_event);
+            if infer && !want_body {
+                if let Some(proof) = read_proofs[i].as_ref() {
+                    ctf::continuation::mark_line_boundary(s, actual, proof, &mut receipt);
+                }
+            }
             bash_plan.remember(i, &s.session_id, &receipt, origin);
             results[i] = Some(receipt);
         }
