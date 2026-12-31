@@ -20,13 +20,18 @@ const codexAccounts = ['work', 'personal'].map(id => ({ id, label:id, email:id+'
 const snap = ids => ({ accounts:accounts.filter(a => ids.includes(a.id)).map(a => ({...a})), activeAccountId:'alice', credentialSupported:true });
 const codexSnap = ids => ({ accounts:codexAccounts.filter(a => ids.includes(a.id)).map(a => ({...a})), activeAccountId:'work', canInteractiveLogin:true });
 const [open, setOpen] = createSignal(true);
-const modelOptions = ids => ({ configOptions:[{ id:'model', options:ids.map(id => ({ value:id, name:'Model '+id })) }], modes:null });
-let loadAccounts, loadModels, loadCodexAccounts, loadCodexModels;
+const cliIds = ['flash', 'pro', 'native/sku:Default', 'native/sku:default', ...Array.from({length:19}, (_,i)=>'opaque/model-'+i)];
+const modelOptions = ids => ({ configOptions:[{ id:'model', options:ids.map(id => ({ value:id, name:id.startsWith('native/')?'Same display name':'Model '+id })) }], modes:null });
+const cliCatalog = () => modelOptions([...cliIds, 'flash', '', '   ']);
+let loadAccounts, loadModels, loadCodexAccounts, loadCodexModels, refreshModels;
 let saved;
 let switches = 0;
 let codexSwitches = 0;
 api.listAntigravityAccounts = () => new Promise(resolve => { loadAccounts = resolve; });
-api.getModelOptions = () => new Promise(resolve => { loadModels = resolve; });
+api.getModelOptions = (kind, refresh) => {
+  if(kind !== 'antigravity') throw Error('Unexpected catalog '+kind);
+  return new Promise(resolve => { if(refresh) refreshModels = resolve; else loadModels = resolve; });
+};
 api.listCodexAccounts = () => new Promise(resolve => { loadCodexAccounts = resolve; });
 api.getCodexTerminalModels = () => new Promise(resolve => { loadCodexModels = resolve; });
 api.setSettings = async settings => { saved = structuredClone(settings.terminalMenuItems); };
@@ -40,10 +45,11 @@ flush(() => setState(s => { s.settings = { simpleMode:true, terminalMenuItems:[
 window.fixture = {
   loaded: () => !!loadAccounts && !!loadModels && !!loadCodexAccounts && !!loadCodexModels,
   resolveAccounts: () => loadAccounts(snap(['alice', 'bob'])),
-  resolveModels: () => loadModels(modelOptions(['flash', 'pro'])),
+  resolveModels: () => loadModels(cliCatalog()),
   resolveCodexAccounts: () => loadCodexAccounts(codexSnap(['work', 'personal'])),
   resolveCodexModels: () => loadCodexModels(modelOptions(['gpt-5.4', 'gpt-5.3-codex'])),
-  refreshModels: ids => flush(() => setState(s => { s.modelOptions.antigravity = modelOptions(ids); })),
+  refreshPending: () => !!refreshModels,
+  refreshModels: ids => { const resolve = refreshModels; refreshModels = undefined; resolve(ids ? modelOptions(ids) : cliCatalog()); },
   refresh: ids => flush(() => setState(s => { s.antigravityAccounts = snap(ids); })),
   refreshCodex: ids => flush(() => setState(s => { s.codexAccounts = codexSnap(ids); })),
   reopen: () => setOpen(true),
@@ -101,13 +107,25 @@ render(() => <Show when={open()}><SettingsModal onClose={() => setOpen(false)}/>
   await codexModelField.locator('option', { hasText:'Model gpt-5.4' }).waitFor({ state:'attached' });
   assert.equal(await models.first().inputValue(), 'pro', 'retain selection when discovery replaces the fallback option');
   assert.equal(await codexModelField.inputValue(), 'gpt-5.4', 'retain Codex model selection when discovery completes');
-  await models.first().selectOption('flash');
+  assert.equal(await models.first().locator('option').count(), 24, '23 unique models plus the default, excluding duplicate and empty IDs');
+  assert.equal(await models.nth(1).locator('option').count(), 24);
+  assert.equal(await page.getByText('（23 个可用模型）', {exact:true}).count(), 2);
+  assert.deepEqual(await models.first().locator('option').evaluateAll(options => options.map(o=>o.value)), ['', 'flash', 'pro', 'native/sku:Default', 'native/sku:default', ...Array.from({length:19}, (_,i)=>'opaque/model-'+i)]);
+  assert.deepEqual(await models.first().locator('option', {hasText:'Same display name'}).allTextContents(), ['Same display name · native/sku:Default', 'Same display name · native/sku:default'], 'same-name CLI models can be distinguished by their IDs');
+  await models.first().selectOption('native/sku:default');
   await models.nth(1).selectOption('pro');
   await codexModelField.selectOption('gpt-5.3-codex');
+  const refresh = page.getByRole('button', {name:'刷新模型', exact:true}).first();
+  await refresh.click();
+  await page.waitForFunction(() => window.fixture.refreshPending());
   await page.evaluate(() => window.fixture.refreshModels(['pro']));
-  assert.equal(await models.first().inputValue(), 'flash', 'do not fall back to default when a model goes missing');
-  await page.evaluate(() => window.fixture.refreshModels(['flash', 'pro']));
-  assert.equal(await models.first().inputValue(), 'flash', 'retain selection after refresh');
+  await page.waitForFunction(() => document.querySelector('[aria-label="反重力 CLI 启动模型"]').options.length === 3);
+  assert.equal(await models.first().inputValue(), 'native/sku:default', 'do not fall back to default when a model goes missing');
+  await refresh.click();
+  await page.waitForFunction(() => window.fixture.refreshPending());
+  await page.evaluate(() => window.fixture.refreshModels());
+  await page.waitForFunction(() => document.querySelector('[aria-label="反重力 CLI 启动模型"]').options.length === 24);
+  assert.equal(await models.first().inputValue(), 'native/sku:default', 'retain selection after refresh');
   await models.nth(1).selectOption('');
   await page.evaluate(() => window.fixture.resolveAccounts());
   await page.evaluate(() => window.fixture.resolveCodexAccounts());
@@ -136,13 +154,13 @@ render(() => <Show when={open()}><SettingsModal onClose={() => setOpen(false)}/>
   assert.equal(saved[0].agyAccountId, 'bob');
   assert.equal(saved[1].agyAccountId, undefined);
   assert.equal(saved[2].codexAccountId, 'personal');
-  assert.deepEqual(saved.map(item => item.model), ['flash', '', 'gpt-5.3-codex']);
+  assert.deepEqual(saved.map(item => item.model), ['native/sku:default', '', 'gpt-5.3-codex']);
   await fields.first().waitFor({ state:'hidden' });
   await page.evaluate(() => window.fixture.reopen());
   assert.equal(await first.inputValue(), 'bob');
   assert.equal(await second.inputValue(), '');
   assert.equal(await codexAccountField.inputValue(), 'personal');
-  assert.equal(await models.first().inputValue(), 'flash', 'show the saved model when reopening with a cached list');
+  assert.equal(await models.first().inputValue(), 'native/sku:default', 'show the saved model when reopening with a cached list');
   assert.equal(await models.nth(1).inputValue(), '');
   assert.equal(await page.evaluate(() => window.fixture.switches()), 0, 'editing terminal presets must not switch global accounts');
   assert.equal(await page.evaluate(() => window.fixture.codexSwitches()), 0, 'editing Codex presets must not switch global Codex accounts');

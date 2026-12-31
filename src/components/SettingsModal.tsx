@@ -41,7 +41,7 @@ import {
   syncCodexAccount,
 } from "../store";
 import { isScratch, setFileDropBlocked, threadBadgeInfo } from "../utils";
-import { groupedModelOptions, ModelPicker } from "./ConfigSelects";
+import { ModelPicker } from "./ConfigSelects";
 import {
   IconAntigravityCli,
   IconCheck,
@@ -595,8 +595,26 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     }
   };
 
-  const antigravityModels = createMemo(() => modelChoices("antigravity"));
-  const antigravityGroupedModels = createMemo(() => groupedModelOptions("antigravity"));
+  // The retired Antigravity chat backend is not a session-model picker source.
+  // CLI presets still use its actual terminal catalog: preserve opaque IDs and
+  // deduplicate only identical values. Count and render the very same entries.
+  const antigravityModels = createMemo(() => {
+    const seen = new Set<string>();
+    const choices = modelChoices("antigravity").filter((model) => {
+      if (!model.value.trim() || seen.has(model.value)) return false;
+      seen.add(model.value);
+      return true;
+    });
+    const nameCounts = new Map<string, number>();
+    for (const model of choices) {
+      const name = model.name || model.value;
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+    return choices.map((model) => {
+      const name = model.name || model.value;
+      return { ...model, label: (nameCounts.get(name) ?? 0) > 1 ? `${name} · ${model.value}` : name };
+    });
+  });
   const refreshAntigravityModels = async () => {
     if (antigravityRefreshing()) return;
     setAntigravityRefreshing(true);
@@ -3007,14 +3025,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                     <Show when={item().model && !antigravityModels().some((m) => m.value === item().model)}>
                                       <option value={item().model} selected>{item().model}</option>
                                     </Show>
-                                    <For each={antigravityGroupedModels()}>
-                                      {(group) => (
-                                        <optgroup label={group.group}>
-                                          <For each={group.items}>
-                                            {(opt) => <option value={opt.value} selected={opt.value === item().model}>{opt.label}</option>}
-                                          </For>
-                                        </optgroup>
-                                      )}
+                                    <For each={antigravityModels()}>
+                                      {(opt) => <option value={opt.value} selected={opt.value === item().model}>{opt.label}</option>}
                                     </For>
                                   </select>
                                   <button
