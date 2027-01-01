@@ -57,7 +57,16 @@ pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<Stri
         }
         let hit = DIAGNOSTIC.find(line);
         let (before, after) = line.split_at(hit.map_or(0, |m| m.start()));
-        let sample = format!("{}{}", tail(before, 120), head(after, 340));
+        let sample = if after.len() <= 480 {
+            format!("{}{}", tail(before, 120), after)
+        } else {
+            format!(
+                "{}{} […] {}",
+                tail(before, 120),
+                head(after, 320),
+                tail(after, 152)
+            )
+        };
         let key = DIGITS.replace_all(&sample, "#").into_owned();
         if let Some(found) = shapes.get_mut(&key) {
             found.2 += 1;
@@ -72,11 +81,13 @@ pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<Stri
     if (count < 100 || ranked.len() > 6) && !ranked.iter().any(|x| x.3) {
         return None;
     }
-    ranked.sort_by_key(|x| (!x.3, x.2, x.0));
-    ranked.truncate(6);
+    // Spend a byte budget rather than dropping short, distinct errors after a fixed count.
     ranked.sort_by_key(|x| x.0);
     let mut parts = vec!["[Partial log, selected lines]".to_string()];
     parts.extend(ranked.into_iter().map(|(i, s, _, _)| format!("L{i} {s}")));
+    if parts[1..].join("\n").len() > 3800 {
+        return None;
+    }
     parts.push("[Head]".into());
     parts.push(head(raw, 1600).into());
     parts.push("[Tail]".into());
@@ -232,6 +243,19 @@ mod tests {
             json!({"role":"user","content":"continue"}),
         ]
     }
+    #[test]
+    fn many_errors_and_long_lines() {
+        let mut text = "progress\n".repeat(4000);
+        for letter in 'a'..='p' {
+            text += &format!("error: module {letter}\n");
+        }
+        text += &format!("bundle {} final-reference\n", "x".repeat(900));
+        text += &"progress\n".repeat(4000);
+        let sample = preview(&text, "archive", 1, Arm::C).unwrap();
+        assert!(sample.contains("module p") && sample.contains("final-reference"));
+        assert!(sample.len() <= 8192);
+    }
+
     #[test]
     fn archive_and_exact_diagnostics() {
         let rows = fixture(0, false);
