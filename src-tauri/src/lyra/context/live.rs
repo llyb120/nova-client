@@ -42,14 +42,84 @@ fn tail(s: &str, size: usize) -> &str {
     &s[i..]
 }
 
+static DIGITS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[a-fA-F0-9]{6,}\b|[0-9]+").unwrap());
+
+// Group only when exact diagnostics overflow. Keep original IDs in the two
+// samples, and point to the archive for everything between them.
+fn diagnostic_storm(raw: &str, path: &str, exit: i64) -> Option<String> {
+    if exit == 0 {
+        return None;
+    }
+    let mut groups = HashMap::<String, (usize, usize, usize)>::new();
+    let mut rows = Vec::new();
+    for (i, line) in raw.split('\n').enumerate() {
+        if i >= 50000 {
+            return None;
+        }
+        rows.push(line);
+        if !DIAGNOSTIC.is_match(line) {
+            continue;
+        }
+        if line.len() > 640 {
+            return None;
+        }
+        let key = DIGITS.replace_all(line, "#").into_owned();
+        if let Some(group) = groups.get_mut(&key) {
+            group.1 = i;
+            group.2 += 1;
+        } else if groups.len() < 32 {
+            groups.insert(key, (i, i, 1));
+        } else {
+            return None;
+        }
+    }
+    if !groups.values().any(|x| x.2 >= 8) {
+        return None;
+    }
+    let mut samples: Vec<_> = groups.into_values().collect();
+    samples.sort_by_key(|x| x.0);
+    let mut parts = vec![
+        "[Partial log, diagnostics grouped by pattern. Read archive for other IDs.]".to_owned(),
+    ];
+    for (first, last, count) in samples {
+        parts.push(format!(
+            "L{} ({count} occurrences) {}",
+            first + 1,
+            rows[first]
+        ));
+        if first != last {
+            parts.push(format!("L{} {}", last + 1, rows[last]));
+        }
+    }
+    parts.extend([
+        "[Head]".to_owned(),
+        head(raw, 1600).to_owned(),
+        "[Tail]".to_owned(),
+        tail(raw, 1800).to_owned(),
+        format!(
+            "[exit={exit} / {} lines / read {path} for exact output]",
+            rows.len()
+        ),
+    ]);
+    let text = parts.join("\n");
+    (text.len() <= 8192).then_some(text)
+}
+
 pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<String> {
     if arm == Arm::A || path.is_empty() || raw.len() <= 32768 || raw.len() > 2_000_000 {
         return None;
     }
     let mut count = 0;
-    static DIGITS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b[a-fA-F0-9]{6,}\b|[0-9]+").unwrap());
-    let mut shapes = HashMap::<String, (usize, String, usize, bool)>::new();
+    struct Shape<'a> {
+        first: usize,
+        sample: String,
+        count: usize,
+        diagnostic: bool,
+        last: usize,
+        last_line: &'a str,
+    }
+    let mut shapes = HashMap::<String, Shape<'_>>::new();
     for line in raw.split('\n') {
         count += 1;
         if count > 50000 {
@@ -78,25 +148,46 @@ pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<Stri
             DIGITS.replace_all(&sample, "#").into_owned()
         };
         if let Some(found) = shapes.get_mut(&key) {
-            found.2 += 1;
+            found.count += 1;
+            found.last = count;
+            found.last_line = line;
             continue;
         }
         if shapes.len() >= 128 {
-            return None;
+            return diagnostic_storm(raw, path, exit);
         }
-        shapes.insert(key, (count, sample, 1, hit.is_some()));
+        shapes.insert(
+            key,
+            Shape {
+                first: count,
+                sample,
+                count: 1,
+                diagnostic: hit.is_some(),
+                last: count,
+                last_line: line,
+            },
+        );
     }
-    let repetitive = shapes.values().any(|x| x.2 * 2 >= count);
-    let mut ranked: Vec<_> = shapes.into_values().filter(|x| x.3 || x.2 == 1).collect();
-    if (count < 100 || !repetitive) && !ranked.iter().any(|x| x.3) {
+    let repetitive = shapes.values().any(|x| x.count * 2 >= count);
+    if (count < 100 || !repetitive) && !shapes.values().any(|x| x.diagnostic) {
         return None;
     }
-    // Spend a byte budget rather than dropping short, distinct errors after a fixed count.
-    ranked.sort_by_key(|x| x.0);
+    // Small series may describe revisions. Keep both endpoints in source order.
+    let mut selected = Vec::new();
+    for x in shapes
+        .into_values()
+        .filter(|x| x.diagnostic || x.count <= 8)
+    {
+        if !x.diagnostic && x.count > 1 && x.last_line != x.sample {
+            selected.push((x.last, x.last_line.to_owned()));
+        }
+        selected.push((x.first, x.sample));
+    }
+    selected.sort_by_key(|x| x.0);
     let mut parts = vec!["[Partial log, selected lines]".to_string()];
-    parts.extend(ranked.into_iter().map(|(i, s, _, _)| format!("L{i} {s}")));
+    parts.extend(selected.into_iter().map(|(i, s)| format!("L{i} {s}")));
     if parts[1..].join("\n").len() > 3800 {
-        return None;
+        return diagnostic_storm(raw, path, exit);
     }
     parts.push("[Head]".into());
     parts.push(head(raw, 1600).into());
@@ -252,6 +343,36 @@ mod tests {
             json!({"role":"toolResult","toolName":"read","toolCallId":"b","isError":false,"content":[{"type":"text","text":"x".repeat(suffix)}]}),
             json!({"role":"user","content":"continue"}),
         ]
+    }
+    #[test]
+    fn keep_ordered_revision_endpoints() {
+        let pad = "progress event\n".repeat(3000);
+        let raw = format!("{pad}build=0123abcd\nbuild=aa776655\nbuild=89abcdef\n{pad}");
+        let text = preview(&raw, "log.txt", 0, Arm::B).unwrap();
+        assert!(text.find("0123abcd").unwrap() < text.find("89abcdef").unwrap());
+    }
+    #[test]
+    fn many_retries_preserve_rare_failures_and_sample_boundaries() {
+        let mut rows: Vec<_> = (0..200)
+            .map(|i| format!("error: reconnect id={i:08x}"))
+            .collect();
+        rows.insert(112, "fatal: disk full on volume Z".into());
+        let padding = "progress event\n".repeat(3000);
+        let raw = format!("{padding}{}\n{padding}", rows.join("\n"));
+        let text = preview(&raw, "archive/test.txt", 3, Arm::C).unwrap();
+        for token in [
+            "200 occurrences",
+            "id=00000000",
+            "id=000000c7",
+            "fatal: disk full",
+            "archive/test.txt",
+            "exit=3",
+        ] {
+            assert!(text.contains(token), "{token}");
+        }
+        assert!(text.len() <= 8192);
+        assert!(preview(&raw, "archive/test.txt", 0, Arm::B).is_none());
+        assert!(preview(&raw, "archive/test.txt", 3, Arm::A).is_none());
     }
     #[test]
     fn distinct_error_ids_are_not_counters() {
