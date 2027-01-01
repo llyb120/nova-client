@@ -13,13 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+mod ready;
+
 static POLARIS_TOOL: std::sync::LazyLock<Value> = std::sync::LazyLock::new(||
     serde_json::from_str(include_str!("../../../scripts/polaris-tool.json")).expect("bundled Polaris definition"));
 
 const READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）分段读取；返回 `行号|内容` 格式的带行号文本与 hasMore/nextOffset 等分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
 const CTF_READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）单段读取，或传 ranges（如 [[1, 40], [180, 230]]）一次零进程开销读取同一文件的多段不连续行区间（自动排序合并重叠段）；返回 `行号|内容` 格式的带行号文本与分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
-const BASH_DESCRIPTION: &str = "在 shell 中执行命令并返回 stdout/stderr。命令在会话工作目录下运行；长任务请设置 timeout（秒，默认 120，最大 600）。未结束命令通常在 10 秒后转后台并返回实际 jobId；独立同批查询先返回时可提前让出前台窗口，保持真实进程和回执：发出那一轮就同轮带上不依赖它的短活，拿到 jobId 后先做别的。jobId 是命令不是分身，不要为它调用 wait_agent 或用 bash_poll 空等。没有其它工作时简述进度，不调用工具；运行时会在原任务内等结果、再续做。detach=true 表示长驻服务，不等待也不交付。（后台仍受 timeout 总时长限制，会话取消时一并终止）。编译/测试/安装等长命令不要接 Select-String/grep/findstr 等过滤管道：会吞掉进度和“等待文件锁”等提示，运行中界面只能看到空白；先用 cargo check 等快速检查确认能编译，测试按模块名过滤（如 cargo test --lib 模块名）。SSE/流式端点禁止用 Invoke-WebRequest(...).Content 等缓冲完整响应的方式探测，须有界读取流。列文件优先 `rg --files`、搜内容优先 `rg`（Windows/PowerShell 下同样在 PATH 上），比 `grep -r` / `Get-ChildItem -Recurse` 对仓库根递归快得多。";
-const BASH_POLL_DESCRIPTION: &str = "立即查看后台任务是否已结束，不会等待。可交付任务仍在跑就不要再调：本轮若只有 bash_poll 且任务仍运行，运行时在同一任务内静默等待，不产生模型请求；结果到达后继续本任务，不另开一轮。已结束则返回输出与退出码。detach 的长驻任务只返回当前输出，不会自动交回。记录在 timeout 后再保留 60 秒。";
+const BASH_DESCRIPTION: &str = "在 shell 中执行命令并返回 stdout/stderr。命令在会话工作目录下运行；长任务请设置 timeout（秒，默认 120，最大 600）。未结束命令通常在 10 秒后转后台并返回实际 jobId；独立同批查询先返回时可提前让出前台窗口，保持真实进程和回执：发出那一轮就同轮带上不依赖它的短活，拿到 jobId 后先做别的。jobId 是命令不是分身，不要为它调用 wait_agent 或用 bash_poll 空等。没有其它工作时简述进度，不调用工具；运行时会在原任务内等结果、再续做。默认不向模型自动交付中间日志；只有下一步确实等某个已知就绪信号时，才声明 ready_when（stdout/stderr 完整行中的字面量，非正则），命中只交回一次，不能当成退出成功。detach=true 表示长驻服务，不等退出；声明 ready_when 时仅等一次就绪或未就绪就结束，之后仍不自动交付终态。（后台仍受 timeout 总时长限制，会话取消时一并终止）。编译/测试/安装等长命令不要接 Select-String/grep/findstr 等过滤管道：会吞掉进度和“等待文件锁”等提示，运行中界面只能看到空白；先用 cargo check 等快速检查确认能编译，测试按模块名过滤（如 cargo test --lib 模块名）。SSE/流式端点禁止用 Invoke-WebRequest(...).Content 等缓冲完整响应的方式探测，须有界读取流。列文件优先 `rg --files`、搜内容优先 `rg`（Windows/PowerShell 下同样在 PATH 上），比 `grep -r` / `Get-ChildItem -Recurse` 对仓库根递归快得多。";
+const BASH_POLL_DESCRIPTION: &str = "立即查看后台任务是否已结束，不会等待。可交付任务仍在跑就不要再调：本轮若只有 bash_poll 且任务仍运行，运行时在同一任务内静默等待，不产生模型请求；真实退出或明确声明的一次就绪事件到达后继续本任务。只在确需日志时查看。已结束则返回输出与退出码。detach 的长驻任务不自动交付终态（未收到约定的就绪通知就结束的除外）。记录在 timeout 后再保留 60 秒。";
 const EDIT_DESCRIPTION: &str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.";
 const WRITE_DESCRIPTION: &str =
     "创建或覆盖文件（自动创建父目录）。仅用于新文件或整体重写；局部修改用 edit。";
@@ -99,7 +101,8 @@ pub fn tool_set(
                 "properties": {
                     "command": { "type": "string", "description": "要执行的 shell 命令" },
                     "timeout": { "type": "integer", "description": "超时秒数，默认 120，最大 600" },
-                    "detach": { "type": "boolean", "description": "true = 转后台后不自动交付结果（长驻服务）；默认在任务结束后自动交回，无需 bash_poll" }
+                    "detach": { "type": "boolean", "description": "true = 长驻服务，不等退出；若声明 ready_when，仅等一次就绪或未就绪即结束" },
+                    "ready_when": { "type": "string", "description": "可选：仅下一步确实等待该信号时声明。1–256 UTF-8 字节、不含控制字符的字面量；匹配 stdout/stderr 中一条完整 UTF-8 行（最多 2048 字节）。例如 Local: http://；命中只通知一次，不是成功退出" }
                 },
                 "required": ["command"]
             })),
@@ -1045,12 +1048,17 @@ async fn drain_bash_pipes(
 
 // 运行中只回传各管道输出尾部，避免长命令在界面上像卡死；最终结果仍走完整输出。
 fn bash_progress_tail(outputs: [&Arc<std::sync::Mutex<Vec<u8>>>; 2]) -> (usize, String) {
+    let stdout = outputs[0].lock().unwrap_or_else(|e| e.into_inner());
+    let stderr = outputs[1].lock().unwrap_or_else(|e| e.into_inner());
+    bash_progress_tail_bytes([&stdout, &stderr])
+}
+
+fn bash_progress_tail_bytes(outputs: [&[u8]; 2]) -> (usize, String) {
     const TAIL_BYTES: usize = 4096;
     const TAIL_LINES: usize = 20;
     let mut total = 0;
     let mut text = String::new();
     for output in outputs {
-        let output = output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         total += output.len();
         let chunk = String::from_utf8_lossy(&output[output.len().saturating_sub(TAIL_BYTES)..]);
         let lines: Vec<&str> = chunk.lines().collect();
@@ -1132,6 +1140,7 @@ impl AdaptiveBashIdentity {
 struct BashRun {
     actual_root: PathBuf,
     adaptive_identity: Option<AdaptiveBashIdentity>,
+    ready: Option<ready::Watch>,
     sections: Option<Arc<crate::lyra::turn::ctf::powershell::Capture>>,
     child: tokio::process::Child,
     guard: PidGuard,
@@ -1151,6 +1160,7 @@ enum Wait {
     Cancelled,
     Yielded,
     PeerYielded,
+    ReadyYielded(ready::Match),
     TimedOut,
 }
 
@@ -1160,7 +1170,26 @@ enum Completion {
     TimedOut,
 }
 
+fn scan_ready(watch: &mut ready::Watch, pipes: [&[u8];2],
+    capture: Option<&crate::lyra::turn::ctf::powershell::Capture>) -> Option<ready::Match> {
+    for (stream, bytes) in pipes.into_iter().enumerate() {
+        if let Some(matched) = watch.scan(stream, bytes, |line| {
+            if let Some(capture) = capture { capture.clean(line); }
+        }) { return Some(matched); }
+    }
+    None
+}
+
 impl BashRun {
+    fn take_ready_match(&mut self) -> Option<ready::Match> {
+        let watch = self.ready.as_mut()?;
+        let stdout = self.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        let stderr = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        let matched = scan_ready(watch, [&stdout,&stderr], self.sections.as_deref());
+        if matched.is_some() { self.ready = None; }
+        matched
+    }
+
     fn kill(&mut self) {
         if let Some(pid) = self.guard.0.take() {
             crate::acp::kill_process_tree(pid);
@@ -1183,6 +1212,8 @@ impl BashRun {
         let peer=super::turn::bash_dependency::wait_for_peer_yield(tokio::time::Instant::from_std(started));
         tokio::pin!(peer);
         let allow_peer_handoff = self.adaptive_identity.is_some();
+        let tick = tokio::time::sleep(std::time::Duration::from_millis(50));
+        tokio::pin!(tick);
         loop {
             tokio::select! {
                 biased;
@@ -1192,7 +1223,8 @@ impl BashRun {
                     if started.elapsed()>=hard_at{return Wait::TimedOut;}
                     return Wait::PeerYielded;
                 },
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                _ = &mut tick => {
+                    tick.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_millis(50));
                     if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                         return Wait::Cancelled;
                     }
@@ -1219,7 +1251,12 @@ impl BashRun {
                     if elapsed >= yield_at || (interrupt_for_steer && super::turn::bash_dependency::yield_for_steer()) {
                         return Wait::Yielded;
                     }
-                }
+                },
+                _ = self.output_changed.notified(), if self.ready.is_some() && !interrupt_for_steer => {
+                    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) { return Wait::Cancelled; }
+                    if started.elapsed() >= hard_at { return Wait::TimedOut; }
+                    if let Some(matched) = self.take_ready_match() { return Wait::ReadyYielded(matched); }
+                },
             }
         }
     }
@@ -1251,7 +1288,7 @@ impl BashRun {
                 Completion::Cancelled
             }
             // Yielded 走转后台路径，不会进 finish。
-            Wait::TimedOut | Wait::Yielded | Wait::PeerYielded => {
+            Wait::TimedOut | Wait::Yielded | Wait::PeerYielded | Wait::ReadyYielded(_) => {
                 self.kill();
                 Completion::TimedOut
             }
@@ -1336,7 +1373,14 @@ type BashResult = Result<(String, i32, u64, u64), String>;
 #[serde(rename_all = "camelCase")]
 pub(crate) enum BackgroundExit { Exited, Cancelled, TimedOut, Unknown }
 
+enum BackgroundReady {
+    Watching(ready::Watch),
+    Matched(ready::Match),
+    Failed(String),
+}
+
 struct BackgroundState {
+    ready: Option<BackgroundReady>,
     adaptive_identity: Option<AdaptiveBashIdentity>,
     // Once a child has exited we reject new stop requests, even during pipe drain.
     finalizing: bool,
@@ -1369,6 +1413,51 @@ impl BackgroundJob {
         if let Some(capture) = &view.sections { capture.clean(&mut text); }
         text
     }
+    fn observe_ready(state: &mut BackgroundState, pipes: [&[u8];2], capture: Option<&crate::lyra::turn::ctf::powershell::Capture>) {
+        if state.finalizing || state.stop.is_some() { return; }
+        if let Some(BackgroundReady::Watching(watch)) = state.ready.as_mut() {
+            if let Some(matched) = scan_ready(watch,pipes,capture) {
+                state.ready = Some(BackgroundReady::Matched(matched));
+            }
+        }
+    }
+
+    fn check_ready(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !matches!(state.ready, Some(BackgroundReady::Watching(_))) || state.finalizing || state.stop.is_some() { return; }
+        let output = self.output.lock().unwrap();
+        let Some(view) = output.as_ref() else { return; };
+        let stdout = view.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        let stderr = view.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        Self::observe_ready(&mut state,[&stdout,&stderr],view.sections.as_deref());
+    }
+
+    // A manual peek must observe and consume readiness from the SAME raw
+    // snapshot used for its returned log tail. Otherwise a newly printed line
+    // could reach inference twice, once here and once via the worker.
+    fn poll_snapshot(&self) -> (String, Option<ready::Match>, bool) {
+        let mut state = self.state.lock().unwrap();
+        let output = self.output.lock().unwrap();
+        let mut tail = String::new();
+        if let Some(view) = output.as_ref() {
+            let stdout = view.stdout.lock().unwrap_or_else(|e| e.into_inner());
+            let stderr = view.stderr.lock().unwrap_or_else(|e| e.into_inner());
+            Self::observe_ready(&mut state,[&stdout,&stderr],view.sections.as_deref());
+            tail = bash_progress_tail_bytes([&stdout,&stderr]).1;
+            if let Some(capture) = &view.sections { capture.clean(&mut tail); }
+        }
+        let matched = if !state.finalizing && state.stop.is_none() && matches!(state.ready, Some(BackgroundReady::Matched(_))) {
+            match state.ready.take() {
+                Some(BackgroundReady::Matched(matched)) => Some(matched),
+                _ => unreachable!(),
+            }
+        } else { None };
+        if let Some(matched) = &matched {
+            tail = tail.lines().filter(|line| *line != matched.line()).map(|line| format!("{line}\n")).collect();
+        }
+        (tail, matched, state.ready.is_some())
+    }
+
     fn notify(&self) {
         self.changed.notify_waiters();
         self.activity.notify_waiters();
@@ -1379,6 +1468,7 @@ impl BackgroundJob {
         // terminal state; never re-signal a finalized child or revive delivery.
         if state.finalizing || state.stop.is_some() { return; }
         state.stop = Some(manual);
+        state.ready = None;
         if manual { self.waitable.store(true, Ordering::SeqCst); }
         drop(state);
         self.stop_requested.notify_one();
@@ -1427,6 +1517,11 @@ impl Drop for BackgroundWorker {
             state.finalizing = true;
             state.terminal = true;
             state.adaptive_identity = None;
+            if state.ready.is_some() {
+                state.ready = if self.0.waitable.load(Ordering::SeqCst) { None } else {
+                    Some(BackgroundReady::Failed("执行器已中断，未确认指定就绪条件或退出状态".into()))
+                };
+            }
             state.result = Some(Err("后台命令执行器已中断，未能取回结果".into()));
             drop(state);
             *self.0.output.lock().unwrap() = None;
@@ -1504,6 +1599,7 @@ fn spawn_bash(
     Ok(BashRun {
         actual_root: effective_root,
         adaptive_identity: None,
+        ready: None,
         sections,
         child,
         guard,
@@ -1521,6 +1617,7 @@ fn spawn_bash(
 
 enum BashDone {
     Finished {
+        readiness_requested: bool,
         sections: Option<Value>,
         text: String,
         code: i32,
@@ -1546,6 +1643,7 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
         deadline: run.deadline,
         waitable: AtomicBool::new(waitable),
         state: std::sync::Mutex::new(BackgroundState {
+            ready: run.ready.take().map(BackgroundReady::Watching),
             adaptive_identity: run.adaptive_identity.take(),
             finalizing: false, terminal: false, exit: BackgroundExit::Unknown, stop: None, result: None, reported: String::new(),
         }),
@@ -1574,7 +1672,7 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
             else { std::future::pending::<()>().await; }
         };
         tokio::pin!(cancel);
-        let mut dirty = false;
+        let mut dirty = job.state.lock().unwrap().ready.is_some();
         let mut next_output = tokio::time::Instant::now();
         let wait = loop {
             tokio::select! {
@@ -1588,7 +1686,12 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
                 _ = tokio::time::sleep_until(next_output), if dirty => {
                     dirty = false;
                     next_output = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
-                    if job.waitable.load(Ordering::SeqCst) { job.notify(); }
+                    if job.waitable.load(Ordering::SeqCst) || job.state.lock().unwrap().ready.is_some() {
+                        job.check_ready();
+                        // Continue UI progress while this job has a readiness
+                        // obligation, or awaits its genuine terminal result.
+                        job.notify();
+                    }
                 }
                 _ = run.output_changed.notified(), if !dirty => { dirty = true; }
             }
@@ -1609,6 +1712,23 @@ fn detach_bash(mut run: BashRun, cancelled: Option<Arc<AtomicBool>>, waitable: b
         }
         {
             let mut state = job.state.lock().unwrap();
+            // A job that ended before the main controller consumed readiness
+            // is no longer a usable live service. Ordinary jobs return their
+            // normal terminal result; an explicitly watched detached job gets
+            // one failure notification, without consuming its manual receipt.
+            if state.ready.is_some() {
+                state.ready = if job.waitable.load(Ordering::SeqCst) { None } else {
+                    let reason = match &result {
+                        Ok((_, code, ..)) => format!("命令在交付就绪通知前已退出（exit={code}），不能按仍在运行继续"),
+                        Err(_) => match exit {
+                            BackgroundExit::TimedOut => "命令在交付就绪通知前已超时".into(),
+                            BackgroundExit::Cancelled => "命令在交付就绪通知前已取消".into(),
+                            _ => "未确认就绪或退出状态".into(),
+                        },
+                    };
+                    Some(BackgroundReady::Failed(reason))
+                };
+            }
             state.result = Some(result);
             state.exit = exit;
             state.terminal = true;
@@ -1652,6 +1772,7 @@ async fn bash_or_background(
     cancelled: Option<&Arc<AtomicBool>>,
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
     detach: bool,
+    ready: Option<ready::Watch>,
 ) -> Result<BashDone, String> {
     let effective_root = ensure_usable_work_dir(root);
     let identity = AdaptiveBashIdentity::new(&effective_root, shell, command);
@@ -1662,6 +1783,8 @@ async fn bash_or_background(
         });
     }
     let mut run = spawn_bash(&effective_root, shell, command, timeout_secs, session, detach)?;
+    let watching = ready.is_some();
+    run.ready = ready;
     // Check the directory actually passed to spawn again. If the selected root
     // changed or its identity became unknown, do not opt into early handoff.
     run.adaptive_identity = identity.filter(|key|
@@ -1673,26 +1796,36 @@ async fn bash_or_background(
     let yield_at = if dependent { hard } else { hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS)) };
     let wait = run.wait_until(yield_at, hard, dependent, cancelled, progress).await;
     match wait {
-        Wait::Yielded | Wait::PeerYielded => {
+        Wait::Yielded | Wait::PeerYielded | Wait::ReadyYielded(_) => {
             let peer=matches!(wait,Wait::PeerYielded);
+            let early = match wait {
+                Wait::ReadyYielded(matched) => Some(matched),
+                _ => None,
+            };
             // The historic 10s, steering and detach paths keep their old
             // semantics. Only a genuine adaptive handoff publishes this key.
             if !peer { run.adaptive_identity = None; }
             let timeout_secs = run.timeout_secs;
-            let (_, tail) = run.progress_tail();
+            let tail = if detach && !watching { run.progress_tail().1 } else { String::new() };
             let id = detach_bash(run, cancelled.cloned(), !detach);
-            let reason = if dependent { "收到新要求；前置命令尚未结束".into() }
+            let reason = if early.is_some() { "指定就绪条件已命中，命令尚未退出".into() }
+                else if dependent { "收到新要求；前置命令尚未结束".into() }
                 else if peer { "独立同批工具已取得结果，此命令尚未结束，提前让出前台窗口".into() }
                 else { format!("命令超过 {BASH_YIELD_SECS}s 仍未结束") };
             let mut text = format!(
                 "{reason}，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
-                if detach {
-                    "这是 detach 的长驻任务，本轮不会等它，也不会自动交付结果。"
+                if detach && watching && early.is_none() {
+                    "这是 detach 长驻任务；只等待约定的一次就绪通知（或未交付就已退出），不会等待之后的退出。"
+                } else if detach {
+                    "这是 detach 的长驻任务，本轮不会等它，也不会自动交付终态。"
                 } else {
                     "这是后台命令，不是分身，不要为它调用 wait_agent 或轮询 bash_poll。只推进不依赖命令成功或共享资源的独立工作；不得把当前输出当作已完成，不要重启同一命令。若只差命令结果，简述进度且不调用工具，运行时会静默等待并在本任务内交付。"
                 }
             );
-            if !tail.trim().is_empty() {
+            if let Some(matched) = early {
+                text.push_str("\n");
+                text.push_str(&matched.text());
+            } else if !tail.trim().is_empty() {
                 text.push_str("\n--- 已有输出尾部 ---\n");
                 text.push_str(&tail);
             }
@@ -1701,13 +1834,16 @@ async fn bash_or_background(
         wait => {
             let mut sections = None;
             let (text, code, started_at, ended_at) = run.finish_recorded(wait, &mut sections).await?;
-            Ok(BashDone::Finished { text, code, started_at, ended_at, sections })
+            // No early notification was delivered; the real exit supersedes
+            // any observed marker. Keep it separate from raw command output.
+            Ok(BashDone::Finished { readiness_requested: watching, text, code, started_at, ended_at, sections })
         }
     }
 }
 
 enum BashPoll {
     Running(String),
+    Ready(String),
     Finished(BashResult),
 }
 
@@ -1760,12 +1896,21 @@ async fn poll_bash(session: &str, id: u64, wait_secs: u64, cancelled: Option<&Ar
             }
         }
     }
-    let tail = job.tail();
+    let (tail, matched, waiting_for_ready) = job.poll_snapshot();
     let notice = if job.waitable.load(Ordering::SeqCst) { "结果会自动交回，无需再 poll 或调用 wait_agent。" }
+        else if waiting_for_ready { "仅等待声明的就绪通知或未交付就退出，不等待之后的退出。" }
         else { "这是 detach 的长驻任务，不会自动等待或交付。" };
     let mut text = format!("后台任务 {id} 仍在运行。{notice}");
-    if !tail.trim().is_empty() { text.push_str("\n--- 输出尾部 ---\n"); text.push_str(&tail); }
-    Ok(BashPoll::Running(text))
+    if let Some(matched) = matched {
+        text.push_str("\n");
+        text.push_str(&matched.text());
+        if !tail.trim().is_empty() { text.push_str("\n--- 输出尾部 ---\n"); text.push_str(&tail); }
+        job.notify();
+        Ok(BashPoll::Ready(text))
+    } else {
+        if !tail.trim().is_empty() { text.push_str("\n--- 输出尾部 ---\n"); text.push_str(&tail); }
+        Ok(BashPoll::Running(text))
+    }
 }
 
 fn session_bash_job(session: &str, id: u64, stop: bool) -> Result<Arc<BackgroundJob>, String> {
@@ -1819,6 +1964,7 @@ pub fn cancel_bash(session: &str) {
     for job in jobs.values().filter(|job| job.session == session) {
         job.waitable.store(false, Ordering::SeqCst);
         job.request_stop(false);
+        job.state.lock().unwrap().ready = None;
         job.notify();
     }
 }
@@ -1826,7 +1972,7 @@ pub fn cancel_bash(session: &str) {
 pub fn pending_bash_all(session: &str) -> Vec<u64> {
     let jobs = bash_jobs().lock().unwrap();
     let mut ids: Vec<u64> = jobs.iter()
-        .filter(|(_, job)| job.session == session && job.waitable.load(Ordering::SeqCst))
+        .filter(|(_, job)| job.session == session && (job.waitable.load(Ordering::SeqCst) || job.state.lock().unwrap().ready.is_some()))
         .map(|(id, _)| *id).collect();
     ids.sort_unstable();
     ids
@@ -1849,9 +1995,9 @@ pub fn pending_bash(session: &str) -> Option<u64> {
 pub(super) fn take_bash_progress(session: &str) -> Vec<(u64, String)> {
     let jobs = bash_jobs().lock().unwrap();
     let mut output = Vec::new();
-    for (id, job) in jobs.iter().filter(|(_, job)| job.session == session && job.waitable.load(Ordering::SeqCst)) {
+    for (id, job) in jobs.iter().filter(|(_, job)| job.session == session) {
         let mut state = job.state.lock().unwrap();
-        if state.finalizing { continue; }
+        if state.finalizing || (!job.waitable.load(Ordering::SeqCst) && state.ready.is_none()) { continue; }
         let tail = job.tail();
         if !tail.trim().is_empty() && tail != state.reported {
             state.reported = tail.clone();
@@ -1877,6 +2023,10 @@ pub async fn await_pending_bash(
         changed.as_mut().enable();
         if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) || interrupted.is_some_and(|check| check()) { return None; }
         if let Some(text) = take_finished_bash(session).await { return Some(text); }
+        let ready = take_bash_ready(session);
+        if !ready.is_empty() {
+            return Some(ready.into_iter().map(|(id,text)| format!("job_id={id}；{text}")).collect::<Vec<_>>().join("\n"));
+        }
         pending_bash(session)?;
         if let Some(progress) = progress { for (_, text) in take_bash_progress(session) { progress(text); } }
         tokio::select! {
@@ -1890,9 +2040,29 @@ pub async fn await_pending_bash(
     }
 }
 
+/// Only the explicitly declared readiness outcome can wake inference before
+/// a genuine exit. The main turn drains these once, independently of UI logs.
+pub(super) fn take_bash_ready(session: &str) -> Vec<(u64, String)> {
+    let jobs = bash_jobs().lock().unwrap();
+    let mut out = Vec::new();
+    for (&id, job) in jobs.iter().filter(|(_, job)| job.session == session) {
+        let mut state = job.state.lock().unwrap();
+        if state.stop.is_some() || (state.finalizing && !state.terminal) { continue; }
+        let text = match state.ready.as_ref() {
+            Some(BackgroundReady::Matched(matched)) if !state.terminal => matched.text(),
+            Some(BackgroundReady::Failed(reason)) => format!("未交付可用于后续操作的就绪通知：{reason}"),
+            _ => continue,
+        };
+        state.ready = None;
+        out.push((id, text));
+    }
+    out.sort_unstable_by_key(|(id, _)| *id);
+    out
+}
+
 fn format_bash_delivery(id: u64, others: usize, body: String) -> String {
     let note = if others == 0 { String::new() }
-        else { format!("（还有 {others} 个后台任务在跑，结束后会继续交回）") };
+        else { format!("（另有 {others} 个后台任务尚待约定结果）") };
     format!("[后台任务 {id} 已完成] {body}{note}")
 }
 
@@ -4226,14 +4396,25 @@ async fn execute_inner(
             };
             let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(120);
             let detach = args.get("detach").and_then(Value::as_bool).unwrap_or(false);
-            match bash_or_background(root, shell, command, timeout, session, cancelled, progress, detach).await {
-                Ok(BashDone::Finished { mut text, code, started_at, ended_at, sections }) => {
+            let ready = match args.get("ready_when") {
+                None => None,
+                Some(value) => match value.as_str().ok_or_else(|| "ready_when 必须是字面量字符串".to_owned()).and_then(ready::Watch::new) {
+                    Ok(watch) => Some(watch),
+                    Err(error) => return ToolOutcome::error(error),
+                },
+            };
+            match bash_or_background(root, shell, command, timeout, session, cancelled, progress, detach, ready).await {
+                Ok(BashDone::Finished { readiness_requested, mut text, code, started_at, ended_at, sections }) => {
                     if code != 0 && ctf_reflexive_enabled() {
                         append_reflexive_error_slices(root, &mut text);
                     }
                     let mut details = json!({
                         "exitCode":code, "executionStartedAt":started_at, "executionEndedAt":ended_at
                     });
+                    if readiness_requested {
+                        details["readyNotificationDelivered"] = json!(false);
+                        details["readinessNotice"] = json!("命令已经退出，未交付运行中的就绪通知；不能按服务仍在运行继续");
+                    }
                     let visible = clamp_tool_output_text(&text);
                     if super::turn::bash_dependency::terminal_contract() && visible != text {
                         // The existing hard output bound still applies; a
@@ -4243,7 +4424,12 @@ async fn execute_inner(
                     }
                     if let Some(rows) = sections.filter(|_| visible == text) { details["ctfSections"] = rows; }
                     let mut outcome = ToolOutcome::text(visible).with_details(details);
-                    outcome.is_error = code != 0;
+                    // A short-lived detached service cannot satisfy its
+                    // promised live readiness, even when shell exit is zero.
+                    outcome.is_error = code != 0 || (detach && readiness_requested);
+                    if detach && readiness_requested {
+                        outcome.content.push(json!({"type":"text","text":"未交付就绪通知：命令已经退出，不能按服务仍在运行继续。"}));
+                    }
                     outcome
                 }
                 Ok(BashDone::Background { id, text }) => ToolOutcome::text(text)
@@ -4267,6 +4453,8 @@ async fn execute_inner(
             match poll_bash(session, id, 0, cancelled).await {
                 Ok(BashPoll::Running(text)) => ToolOutcome::text(text)
                     .with_details(json!({ "jobId": id, "running": true })),
+                Ok(BashPoll::Ready(text)) => ToolOutcome::text(text)
+                    .with_details(json!({ "jobId": id, "running": true, "readyObserved": true })),
                 Ok(BashPoll::Finished(Ok((mut text, code, started_at, ended_at)))) => {
                     if code != 0 && ctf_reflexive_enabled() {
                         append_reflexive_error_slices(root, &mut text);
@@ -4544,6 +4732,204 @@ mod tool_tests {
     }
 
     #[tokio::test]
+    async fn bash_ready_invalid_and_read_only_requests_do_not_launch_and_short_exit_is_not_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let owner = format!("ready-validation-{}", uuid::Uuid::new_v4());
+        let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+            "echo launched > launched"
+        } else {
+            "Set-Content -LiteralPath launched -Value launched"
+        };
+        for (args, shell) in [
+            (json!({"command":command,"ready_when":""}), Some(&shell)),
+            (json!({"command":command,"ready_when":17}), Some(&shell)),
+            (json!({"command":command,"ready_when":"READY"}), None),
+        ] {
+            let result = super::execute_inner(root.path(),"bash",&args,shell,None,&owner,&owner,None).await;
+            assert!(result.is_error);
+            assert!(!root.path().join("launched").exists());
+        }
+        let result = super::execute_inner(root.path(),"bash",&json!({
+            "command":command,"ready_when":"READY","detach":true
+        }),Some(&shell),None,&owner,&owner,None).await;
+        assert!(result.is_error);
+        assert_eq!(result.details.as_ref().unwrap()["exitCode"],0);
+        assert_eq!(result.details.as_ref().unwrap()["readyNotificationDelivered"],false);
+        assert!(json!(result.content).to_string().contains("未交付就绪通知"));
+        assert!(root.path().join("launched").exists());
+        assert!(super::pending_bash(&owner).is_none());
+    }
+
+    #[tokio::test]
+    async fn bash_ready_detached_terminal_before_match_notifies_once_and_preserves_receipt() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let owner = format!("ready-miss-{}", uuid::Uuid::new_v4());
+        let short = if shell.kind == crate::lyra::prompt::ShellKind::Bash {"echo wrong; exit 3"} else {"Write-Output wrong; exit 3"};
+        let slow = if shell.kind == crate::lyra::prompt::ShellKind::Bash {"sleep 20"} else {"Start-Sleep -Seconds 20"};
+        for (command, secs, exit, reason) in [
+            (short,10,super::BackgroundExit::Exited,"exit=3"),
+            (slow,1,super::BackgroundExit::TimedOut,"超时"),
+        ] {
+            let mut run = super::spawn_bash(root.path(),&shell,command,secs,&owner,true).unwrap();
+            run.ready = Some(super::ready::Watch::new("NOVA_READY").unwrap());
+            let id = super::detach_bash(run,None,false);
+            assert_eq!(super::pending_bash_all(&owner), [id]);
+            assert!(super::take_bash_ready("other-session").is_empty());
+            assert_eq!(tokio::time::timeout(Duration::from_secs(6),super::watch_bash_job(&owner,id)).await.unwrap().unwrap(),exit);
+            assert!(super::take_finished_bash(&owner).await.is_none());
+            let notices = super::take_bash_ready(&owner);
+            assert_eq!(notices.len(),1);
+            assert_eq!(notices[0].0,id);
+            assert!(notices[0].1.contains(reason));
+            assert!(super::take_bash_ready(&owner).is_empty());
+            assert!(super::pending_bash_all(&owner).is_empty());
+            assert!(matches!(super::poll_bash(&owner,id,0,None).await.unwrap(),super::BashPoll::Finished(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_ready_parallel_jobs_use_independent_declared_conditions_and_keep_normal_exit_wait() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let owner = format!("ready-parallel-{}",uuid::Uuid::new_v4());
+        let (a,b,plain) = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+            ("echo RIGHT_B; while [ ! -f a ]; do sleep 0.02; done; echo RIGHT_A; while [ ! -f release ]; do sleep 0.02; done",
+             "echo RIGHT_A; while [ ! -f b ]; do sleep 0.02; done; echo RIGHT_B; while [ ! -f release ]; do sleep 0.02; done",
+             "echo RIGHT_A; echo RIGHT_B; while [ ! -f release ]; do sleep 0.02; done; echo NORMAL_DONE")
+        } else {
+            ("Write-Output RIGHT_B; while (!(Test-Path a)) { Start-Sleep -Milliseconds 20 }; Write-Output RIGHT_A; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }",
+             "Write-Output RIGHT_A; while (!(Test-Path b)) { Start-Sleep -Milliseconds 20 }; Write-Output RIGHT_B; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }",
+             "Write-Output RIGHT_A; Write-Output RIGHT_B; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }; Write-Output NORMAL_DONE")
+        };
+        let launch = |command: &str, marker: Option<&str>, waitable: bool| {
+            let mut run=super::spawn_bash(root.path(),&shell,command,30,&owner,!waitable).unwrap();
+            run.ready=marker.map(|m|super::ready::Watch::new(m).unwrap());
+            super::detach_bash(run,None,waitable)
+        };
+        let first=launch(a,Some("RIGHT_A"),false);
+        let second=launch(b,Some("RIGHT_B"),false);
+        let third=launch(plain,None,true);
+        let signal=super::bash_activity(&owner);
+        for (name,job,marker) in [("b",second,"RIGHT_B"),("a",first,"RIGHT_A")] {
+            std::fs::write(root.path().join(name),"").unwrap();
+            let notices = tokio::time::timeout(Duration::from_secs(5),async {
+                loop {
+                    let changed=signal.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    let notices=super::take_bash_ready(&owner);
+                    if !notices.is_empty(){break notices;}
+                    changed.await;
+                }
+            }).await.unwrap();
+            assert_eq!(notices.len(),1);
+            assert_eq!(notices[0].0,job);
+            assert!(notices[0].1.ends_with(marker));
+            assert!(super::take_bash_ready(&owner).is_empty());
+        }
+        assert_eq!(super::pending_bash_all(&owner),[third],"ordinary process is still awaited");
+        std::fs::write(root.path().join("release"),"").unwrap();
+        for id in [first,second,third] {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5),super::watch_bash_job(&owner,id)).await.unwrap().unwrap(),super::BackgroundExit::Exited);
+        }
+        assert!(super::take_finished_bash(&owner).await.unwrap().contains("NORMAL_DONE"));
+        assert!(super::take_finished_bash(&owner).await.is_none());
+        assert!(super::take_bash_ready(&owner).is_empty());
+        assert!(super::pending_bash_all(&owner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn bash_ready_explicit_poll_claims_same_observation_and_preserves_terminal_wait() {
+        use std::time::Duration;
+        let root=tempfile::tempdir().unwrap();
+        let shell=crate::lyra::prompt::detect_shell();
+        let owner=format!("ready-explicit-{}",uuid::Uuid::new_v4());
+        let command=if shell.kind==crate::lyra::prompt::ShellKind::Bash {
+            "echo ORDINARY; while [ ! -f mark ]; do sleep 0.02; done; echo NOVA_READY; while [ ! -f release ]; do sleep 0.02; done; echo FINAL"
+        } else {
+            "Write-Output ORDINARY; while (!(Test-Path mark)) { Start-Sleep -Milliseconds 20 }; Write-Output NOVA_READY; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }; Write-Output FINAL"
+        };
+        let mut run=super::spawn_bash(root.path(),&shell,command,30,&owner,false).unwrap();
+        run.ready=Some(super::ready::Watch::new("NOVA_READY").unwrap());
+        let id=super::detach_bash(run,None,true);
+        assert!(super::poll_bash("wrong-session",id,0,None).await.is_err());
+        std::fs::write(root.path().join("mark"),"").unwrap();
+        let job=super::bash_jobs().lock().unwrap()[&id].clone();
+        tokio::time::timeout(Duration::from_secs(5),async {
+            while !job.tail().contains("NOVA_READY") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        // Race the explicit native tool with the worker's coalesced observer.
+        let receipt=super::execute_inner(root.path(),"bash_poll",&json!({"job_id":id}),Some(&shell),None,&owner,&owner,None).await;
+        assert!(!receipt.is_error);
+        let details=receipt.details.unwrap();
+        assert_eq!(details["running"],true);
+        assert_eq!(details["readyObserved"],true);
+        assert!(details["exitCode"].is_null());
+        let text=receipt.content[0]["text"].as_str().unwrap();
+        assert_eq!(text.matches("NOVA_READY").count(),1);
+        assert!(text.contains("ORDINARY"));
+        assert!(super::take_bash_ready(&owner).is_empty());
+        assert_eq!(super::pending_bash_all(&owner),[id]);
+        let again=super::execute_inner(root.path(),"bash_poll",&json!({"job_id":id}),Some(&shell),None,&owner,&owner,None).await;
+        assert!(again.details.unwrap()["readyObserved"].is_null());
+        std::fs::write(root.path().join("release"),"").unwrap();
+        assert_eq!(super::watch_bash_job(&owner,id).await.unwrap(),super::BackgroundExit::Exited);
+        assert!(super::take_finished_bash(&owner).await.unwrap().contains("FINAL"));
+        assert!(super::take_bash_ready(&owner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn bash_ready_cancelled_session_suppresses_unconsumed_readiness_only_own_job() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let shell = crate::lyra::prompt::detect_shell();
+        let owner = format!("ready-cancel-{}", uuid::Uuid::new_v4());
+        let sibling = format!("ready-sibling-{}", uuid::Uuid::new_v4());
+        let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+            "echo NOVA_READY; sleep 20"
+        } else {
+            "Write-Output NOVA_READY; Start-Sleep -Seconds 20"
+        };
+        let launch = |session: &str| {
+            let mut run=super::spawn_bash(root.path(),&shell,command,30,session,true).unwrap();
+            run.ready=Some(super::ready::Watch::new("NOVA_READY").unwrap());
+            super::detach_bash(run,None,false)
+        };
+        let first=launch(&owner);
+        let other=launch(&sibling);
+        // Wait until both real jobs have reached the ready state, without taking it.
+        tokio::time::timeout(Duration::from_secs(5),async {
+            loop {
+                let matched = {
+                    let jobs = super::bash_jobs().lock().unwrap();
+                    [first,other].into_iter().all(|id| {
+                        matches!(jobs[&id].state.lock().unwrap().ready,Some(super::BackgroundReady::Matched(_)))
+                    })
+                };
+                if matched { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        super::cancel_bash(&owner);
+        assert!(super::take_bash_ready(&owner).is_empty());
+        assert!(super::pending_bash_all(&owner).is_empty());
+        assert_eq!(super::watch_bash_job(&owner,first).await.unwrap(),super::BackgroundExit::Cancelled);
+        let notices=super::take_bash_ready(&sibling);
+        assert_eq!(notices.len(),1);
+        assert_eq!(notices[0].0,other);
+        assert!(super::take_bash_ready(&sibling).is_empty());
+        assert!(super::pending_bash_all(&sibling).is_empty());
+        assert_eq!(super::cancel_bash_job(&sibling,other).await.unwrap(),super::BackgroundExit::Cancelled);
+        assert!(super::take_finished_bash(&sibling).await.unwrap().contains("用户主动停止"));
+    }
+
+    #[tokio::test]
     async fn background_native_events_show_output_without_waking_a_quiet_process() {
         use std::time::{Duration, Instant};
         let root = tempfile::tempdir().unwrap();
@@ -4710,7 +5096,7 @@ mod tool_tests {
             deadline: std::time::Instant::now(),
             waitable: std::sync::atomic::AtomicBool::new(true),
             state: std::sync::Mutex::new(super::BackgroundState {
-                adaptive_identity: None, finalizing: false, terminal: false,
+                ready: None, adaptive_identity: None, finalizing: false, terminal: false,
                 exit: super::BackgroundExit::Unknown, stop: None, result: None, reported: String::new(),
             }),
             output: std::sync::Mutex::new(None),
@@ -4760,6 +5146,7 @@ mod tool_tests {
         assert!(super::poll_bash("session-b", id, 1, None).await.is_err(), "其它会话不能取走 job");
         match super::poll_bash("session-a", id, 1, None).await.unwrap() {
             super::BashPoll::Running(text) => assert!(text.contains("仍在运行")),
+            super::BashPoll::Ready(_) => panic!("未声明就绪条件"),
             super::BashPoll::Finished(_) => panic!("1.5s 的命令不该在 1s 内结束"),
         }
         match super::poll_bash("session-a", id, 10, None).await.unwrap() {

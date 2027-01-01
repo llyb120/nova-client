@@ -1851,3 +1851,197 @@ async fn actual_native_bash_output_wakes_ui_without_extra_provider_or_poll_round
     assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
     eprintln!("BASH_NATIVE_TURN actual launches={launches} stage_events={stage} terminal_events={terminal_events} model_posts=3 explicit_polls=0");
 }
+
+#[tokio::test]
+async fn actual_native_bash_ready_foreground_detach_returns_before_yield_and_does_not_wait_for_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = crate::lyra::prompt::detect_shell();
+    let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+        "echo launch >> launches; printf 'NOVA_READY http://localhost:1234\n'; while [ ! -f release ]; do sleep 0.02; done"
+    } else {
+        "Add-Content -LiteralPath launches -Value launch; Write-Output 'NOVA_READY http://localhost:1234'; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }"
+    };
+    let (url, posts) = super::tests::responding_server(2, {
+        let mut round = 0;
+        move |body| {
+            round += 1;
+            if round == 1 {
+                return Some(vec![native_call("bash", json!({
+                    "command":command, "timeout":25, "detach":true, "ready_when":"NOVA_READY "
+                }))]);
+            }
+            let req: Value = serde_json::from_str(body).unwrap();
+            assert!(tool_messages(&req).iter().any(|row| {
+                let text = row["content"].to_string();
+                text.contains("指定就绪条件已命中") && text.contains("NOVA_READY http://localhost:1234")
+            }));
+            assert!(!req["messages"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "user" && message["content"].to_string().contains("[后台命令就绪通知]")
+            }), "foreground observation must not be delivered a second time");
+            Some(vec![final_reply("服务已输出明确就绪信号。")])
+        }
+    }).await;
+    let mut s = test_session(url, dir.path().to_path_buf());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.read_only = false;
+    s.ctf_enabled = false;
+    s.shell = Some(shell);
+    s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+    let outcome = timeout(Duration::from_secs(9), run_turn(&mut s, Some(user_message("启动服务，等它给出地址后汇报；保持服务运行。", &[])), &mut |_| {})).await.expect("无需等 10 秒 yield 或退出");
+    assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
+    assert_eq!(posts.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(dir.path().join("launches")).unwrap().lines().count(), 1);
+    let id = s.history.items().iter().find_map(|m| m["details"]["jobId"].as_u64()).unwrap();
+    assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none(), "readiness consumes only its own detach obligation");
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    assert_eq!(timeout(Duration::from_secs(5), crate::lyra::tools::watch_bash_job(&s.session_id,id)).await.unwrap().unwrap(), crate::lyra::tools::BackgroundExit::Exited);
+    assert!(crate::lyra::tools::take_finished_bash(&s.session_id).await.is_none());
+}
+
+#[tokio::test]
+async fn actual_native_bash_ready_background_wakes_once_only_when_declared_line_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = crate::lyra::prompt::detect_shell();
+    let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+        "echo launch >> launches; while [ ! -f stage ]; do sleep 0.02; done; printf 'ordinary-noise-xyz\n'; while [ ! -f mark ]; do sleep 0.02; done; printf 'NOVA_READY http://localhost:1234\n'; while [ ! -f again ]; do sleep 0.02; done; printf 'NOVA_READY repeated\n'; while [ ! -f release ]; do sleep 0.02; done"
+    } else {
+        "Add-Content -LiteralPath launches -Value launch; while (!(Test-Path stage)) { Start-Sleep -Milliseconds 20 }; Write-Output 'ordinary-noise-xyz'; while (!(Test-Path mark)) { Start-Sleep -Milliseconds 20 }; Write-Output 'NOVA_READY http://localhost:1234'; while (!(Test-Path again)) { Start-Sleep -Milliseconds 20 }; Write-Output 'NOVA_READY repeated'; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }"
+    };
+    let independent = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+        "sleep 0.5; echo checked"
+    } else {
+        "Start-Sleep -Milliseconds 500; Write-Output checked"
+    };
+    let stage = dir.path().join("stage");
+    let again = dir.path().join("again");
+    let (url, posts) = super::tests::responding_server(4, {
+        let mut round = 0;
+        move |body| {
+            round += 1;
+            let req: Value = serde_json::from_str(body).unwrap();
+            let readiness: Vec<String> = req["messages"].as_array().unwrap().iter().filter_map(|message| {
+                let text = crate::lyra::history::text_content(&message["content"]);
+                (message["role"]=="user" && text.starts_with("[后台命令就绪通知]")).then_some(text)
+            }).collect();
+            match round {
+                1 => Some(vec![native_call("bash", json!({"command":command,"timeout":35,"detach":true,"ready_when":"NOVA_READY "}))]),
+                2 => {
+                    assert!(readiness.is_empty());
+                    assert!(tool_messages(&req).iter().any(|row| row["content"].to_string().contains("job_id=")));
+                    std::fs::write(&stage, "").unwrap();
+                    Some(vec![final_reply("等待明确的就绪条件。")])
+                }
+                3 => {
+                    assert_eq!(readiness.len(), 1);
+                    assert!(readiness[0].contains("NOVA_READY http://localhost:1234"));
+                    assert!(!readiness[0].contains("ordinary-noise-xyz"));
+                    std::fs::write(&again, "").unwrap();
+                    let mut call = native_call("bash",json!({"command":independent,"timeout":5}));
+                    call["choices"][0]["delta"]["tool_calls"][0]["id"] = json!("native-independent");
+                    Some(vec![call])
+                }
+                4 => {
+                    assert_eq!(readiness.len(), 1, "repeated matching output must not trigger another notice");
+                    assert!(!readiness[0].contains("repeated"));
+                    assert!(!req["messages"].as_array().unwrap().iter().any(|message| {
+                        message["role"] == "user" && message["content"].to_string().contains("[后台命令交付]")
+                    }), "detached service has no automatic terminal receipt");
+                    Some(vec![final_reply("就绪后完成独立检查，服务仍在运行。")])
+                }
+                _ => None
+            }
+        }
+    }).await;
+    let mut s = test_session(url, dir.path().to_path_buf());
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.read_only = false;
+    s.ctf_enabled = false;
+    s.shell = Some(shell);
+    s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+    let mark = dir.path().join("mark");
+    let mut saw_ordinary = false;
+    let mut sink = |event| {
+        if let TurnEvent::AwaitingBackground { output, done:false, .. } = event {
+            if output.contains("ordinary-noise-xyz") && !saw_ordinary {
+                saw_ordinary = true;
+                assert_eq!(posts.lock().unwrap().len(), 2, "ordinary output must not wake inference");
+                std::fs::write(&mark, "").unwrap();
+            }
+        }
+    };
+    let outcome = timeout(Duration::from_secs(45), run_turn(&mut s, Some(user_message("等服务输出明确地址，再完成检查，保持服务运行。",&[])), &mut sink)).await.unwrap();
+    drop(sink);
+    assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
+    assert!(saw_ordinary);
+    assert_eq!(std::fs::read_to_string(dir.path().join("launches")).unwrap().lines().count(), 1);
+    assert_eq!(posts.lock().unwrap().len(), 4);
+    let id = s.history.items().iter().find_map(|m| m["details"]["jobId"].as_u64()).unwrap();
+    let notices: Vec<&Value> = s.history.items().iter().filter(|m| {
+        m["role"]=="user" && crate::lyra::history::text_content(&m["content"]).starts_with("[后台命令就绪通知]")
+    }).collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["hostAdvisorInput"]["kind"], "host");
+    assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    assert_eq!(timeout(Duration::from_secs(5),crate::lyra::tools::watch_bash_job(&s.session_id,id)).await.unwrap().unwrap(), crate::lyra::tools::BackgroundExit::Exited);
+    assert!(crate::lyra::tools::take_finished_bash(&s.session_id).await.is_none());
+}
+
+#[tokio::test]
+async fn actual_native_bash_ready_joins_already_needed_independent_request_without_extra_post() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = crate::lyra::prompt::detect_shell();
+    let command = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+        "while [ ! -f start ]; do sleep 0.02; done; printf 'NOVA_READY http://localhost:1234\n'; : > emitted; while [ ! -f release ]; do sleep 0.02; done"
+    } else {
+        "while (!(Test-Path start)) { Start-Sleep -Milliseconds 20 }; Write-Output 'NOVA_READY http://localhost:1234'; New-Item -Path emitted -ItemType File | Out-Null; while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }"
+    };
+    let independent = if shell.kind == crate::lyra::prompt::ShellKind::Bash {
+        "while [ ! -f emitted ]; do sleep 0.02; done; sleep 0.8; echo INDEPENDENT_RESULT"
+    } else {
+        "while (!(Test-Path emitted)) { Start-Sleep -Milliseconds 20 }; Start-Sleep -Milliseconds 800; Write-Output INDEPENDENT_RESULT"
+    };
+    let start = dir.path().join("start");
+    let (url, posts) = super::tests::responding_server(3, {
+        let mut round=0;
+        move |body| {
+            round += 1;
+            let req:Value=serde_json::from_str(body).unwrap();
+            let notices:Vec<String>=req["messages"].as_array().unwrap().iter().filter_map(|m| {
+                let text=crate::lyra::history::text_content(&m["content"]);
+                (m["role"]=="user" && text.starts_with("[后台命令就绪通知]")).then_some(text)
+            }).collect();
+            match round {
+                1=>Some(vec![native_call("bash",json!({"command":command,"timeout":35,"detach":true,"ready_when":"NOVA_READY "}))]),
+                2=>{
+                    assert!(notices.is_empty());
+                    std::fs::write(&start,"").unwrap();
+                    let mut call=native_call("bash",json!({"command":independent,"timeout":10}));
+                    call["choices"][0]["delta"]["tool_calls"][0]["id"]=json!("independent-next");
+                    Some(vec![call])
+                }
+                3=>{
+                    assert_eq!(notices.len(),1);
+                    assert!(notices[0].contains("NOVA_READY http://localhost:1234"));
+                    assert!(tool_messages(&req).iter().any(|m|m["content"].to_string().contains("INDEPENDENT_RESULT")));
+                    Some(vec![final_reply("独立检查和就绪信号均收到。")])
+                }
+                _=>None,
+            }
+        }
+    }).await;
+    let mut s=test_session(url,dir.path().to_owned());
+    s.session_id=uuid::Uuid::new_v4().to_string();
+    s.read_only=false;
+    s.ctf_enabled=false;
+    s.shell=Some(shell);
+    s.tools.extend(crate::lyra::tools::tool_set(false,false,false));
+    let out=timeout(Duration::from_secs(40),run_turn(&mut s,Some(user_message("启动服务，并同时完成独立检查；保持服务运行。",&[])),&mut |_|{})).await.unwrap();
+    assert!(out.error.is_none()&&!out.cancelled,"{out:?}");
+    assert_eq!(posts.lock().unwrap().len(),3);
+    assert!(crate::lyra::tools::pending_bash(&s.session_id).is_none());
+    let id=s.history.items().iter().find_map(|m|m["details"]["jobId"].as_u64()).unwrap();
+    std::fs::write(dir.path().join("release"),"").unwrap();
+    assert_eq!(timeout(Duration::from_secs(5),crate::lyra::tools::watch_bash_job(&s.session_id,id)).await.unwrap().unwrap(),crate::lyra::tools::BackgroundExit::Exited);
+    assert!(crate::lyra::tools::take_finished_bash(&s.session_id).await.is_none());
+}
