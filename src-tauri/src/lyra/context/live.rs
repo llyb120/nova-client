@@ -67,7 +67,12 @@ pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<Stri
                 tail(after, 152)
             )
         };
-        let key = DIGITS.replace_all(&sample, "#").into_owned();
+        // Normalize progress counters only. Distinct error IDs must remain exact.
+        let key = if hit.is_some() {
+            sample.clone()
+        } else {
+            DIGITS.replace_all(&sample, "#").into_owned()
+        };
         if let Some(found) = shapes.get_mut(&key) {
             found.2 += 1;
             continue;
@@ -77,8 +82,9 @@ pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<Stri
         }
         shapes.insert(key, (count, sample, 1, hit.is_some()));
     }
+    let repetitive = shapes.values().any(|x| x.2 * 2 >= count);
     let mut ranked: Vec<_> = shapes.into_values().filter(|x| x.3 || x.2 == 1).collect();
-    if (count < 100 || ranked.len() > 6) && !ranked.iter().any(|x| x.3) {
+    if (count < 100 || !repetitive) && !ranked.iter().any(|x| x.3) {
         return None;
     }
     // Spend a byte budget rather than dropping short, distinct errors after a fixed count.
@@ -243,6 +249,15 @@ mod tests {
             json!({"role":"user","content":"continue"}),
         ]
     }
+    #[test]
+    fn distinct_error_ids_are_not_counters() {
+        let raw = "working\n".repeat(6000)
+            + "error: ref aabbcc22\nerror: ref aabbcc33\n"
+            + &"working\n".repeat(6000);
+        let result = preview(&raw, "archive", 1, Arm::B).unwrap();
+        assert!(result.contains("aabbcc22") && result.contains("aabbcc33"));
+    }
+
     #[test]
     fn many_errors_and_long_lines() {
         let mut text = "progress\n".repeat(4000);
