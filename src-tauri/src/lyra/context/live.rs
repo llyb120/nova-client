@@ -19,6 +19,17 @@ pub(crate) fn arm() -> Arm {
     }
 }
 
+pub(crate) fn development_guide(arm: Arm, enabled: Option<&str>) -> &'static str {
+    if arm != Arm::C || enabled != Some("1") {
+        return "";
+    }
+    "
+Repository edits: use three dependent rounds when safe under tool policy.
+1. Get definition, caller and test fixture together. With shell-only access, make the FIRST call a single script combining basename resolution and exact-symbol searches with nearby lines (git grep -n -w -C4 with paths or globs). No directory guesses, whole-file dumps or separate scouting round. Fill only specific gaps.
+2. Add regression and run only that test together. Check units and boundary expectations against the source.
+3. Batch remaining edits and verification where permitted. Chain required tests, git diff --check and a scoped git diff -U1 with failure propagation. Inspect diagnostics before retrying. Only repeat for changes, incomplete evidence or transient failure. Never skip required checks."
+}
+
 static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(?:error|exception|failed|fatal|panic|traceback|TS\d+|HTTP [45]\d\d)\b|错误|失败",
@@ -404,6 +415,26 @@ pub(crate) fn compact_paths(text: &str) -> Option<String> {
     Some(result)
 }
 
+// A spec footer can disagree with the status of a compound command.
+// Keep the receipt verbatim and never retry or infer an exit code.
+pub(crate) fn development_view(text: &str, workflow: bool) -> Option<String> {
+    static FAILED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?:^|\n)ℹ tests [0-9]+\r?\nℹ suites [0-9]+\r?\nℹ pass [0-9]+\r?\nℹ fail [1-9][0-9]*\r?(?:\n|$)"
+    ).unwrap()
+    });
+    const NOTE: &str =
+        "[Test report includes failures. Check diagnostics before treating the run as passed.]\n";
+    if workflow
+        && text.len() + NOTE.len() <= 32768
+        && text.contains("ℹ fail ")
+        && FAILED.is_match(text)
+    {
+        return Some(format!("{NOTE}{text}"));
+    }
+    compact_paths(text)
+}
+
 // The caller supplies the start of the second subsequent closed unit. Price
 // a candidate exactly once against that prefix, independent of later appends.
 pub(super) fn edits(
@@ -414,6 +445,7 @@ pub(super) fn edits(
 ) -> HashMap<usize, String> {
     let mut edits = HashMap::new();
     if arm == Arm::C {
+        let workflow = std::env::var("NOVA_ACP_WORKFLOW").as_deref() == Ok("1");
         for (i, m) in rows.iter().enumerate().skip(from) {
             let d = &m["details"];
             if m["role"] != "toolResult"
@@ -429,7 +461,10 @@ pub(super) fn edits(
             }
             if let Some([part]) = m["content"].as_array().map(Vec::as_slice) {
                 if part["type"] == "text" {
-                    if let Some(text) = part["text"].as_str().and_then(compact_paths) {
+                    if let Some(text) = part["text"]
+                        .as_str()
+                        .and_then(|s| development_view(s, workflow))
+                    {
                         edits.insert(i, text);
                     }
                 }
@@ -784,5 +819,34 @@ mod path_tests {
         rows[0]["details"]["running"] = json!(false);
         rows[0]["isError"] = json!(true);
         assert!(edits(&rows, 0, &[], Arm::C).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::*;
+
+    #[test]
+    fn opt_in_only_for_the_candidate() {
+        for a in [Arm::A, Arm::B] {
+            assert_eq!(development_guide(a, Some("1")), "");
+        }
+        for flag in [None, Some("0"), Some("false")] {
+            assert_eq!(development_guide(Arm::C, flag), "");
+        }
+        let guide = development_guide(Arm::C, Some("1"));
+        assert!(guide.starts_with('\n') && guide.len() <= 1100);
+        assert!(guide.contains("verification") && guide.contains("required"));
+    }
+
+    #[test]
+    fn compound_failure_advisory_preserves_the_report() {
+        let raw = "ℹ tests 2\r\nℹ suites 0\r\nℹ pass 1\r\nℹ fail 1\r\nactual: 2\r\nexpected: 1\r\ndiff --git a/file b/file";
+        let annotated = development_view(raw, true).unwrap();
+        assert!(annotated.starts_with("[Test report") && annotated.ends_with(raw));
+        assert!(development_view(raw, false).is_none());
+        assert!(development_view("ℹ fail 1", true).is_none());
+        assert!(development_view(&raw.replace("fail 1", "fail 0"), true).is_none());
+        assert!(development_view(&format!("{raw}{}", "x".repeat(32768)), true).is_none());
     }
 }
