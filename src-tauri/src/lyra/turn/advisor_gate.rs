@@ -914,6 +914,14 @@ pub(super) fn prepare(s:&mut Session,calls:&[(String,String,Value)])->Result<(),
     s.advisor_gate.prepare(&authorized,&s.mcp_config);persist(s);Ok(())
 }
 pub(super) fn end_batch(s:&mut Session)->bool{let blocked=s.advisor_gate.end_batch();persist(s);blocked}
+pub(super) fn deferred_for_planning(s:&Session,id:&str)->bool{
+    s.advisor_gate.0.lock().unwrap().blocked.contains(id)
+}
+pub(super) fn can_offer_plan_read(s:&Session)->bool{
+    let i=s.advisor_gate.0.lock().unwrap();
+    i.scope_live&&!i.inflight&&i.episode.as_ref().is_some_and(|e|
+        !e.closed&&!e.readonly&&e.scope.planner_readonly&&e.needs_plan()&&!e.auto_plan&&!e.partial_plan)
+}
 pub(super) fn active(s:&Session)->bool{s.advisor_gate.active()}
 pub(crate) fn protecting(s:&Session)->bool{ s.advisor_guarded_child }
 pub(super) fn configuration_error(s:&mut Session)->Option<String>{
@@ -1116,6 +1124,9 @@ pub(super) async fn manual(s:&Session,role:AdvisorRole,args:&Value,progress:Opti
     loop{tokio::select!{r=&mut f=>return r.outcome(),v=rx.recv(),if open=>match v{Some(v)=>{if let Some(cb)=progress{cb(v);}},None=>open=false}}}
 }
 pub(super) async fn auto(s:&mut Session,role:AdvisorRole,on_event:Sink<'_>)->Result<(),String>{
+    auto_with_window(s,role,on_event,None).await
+}
+pub(super) async fn auto_with_window(s:&mut Session,role:AdvisorRole,on_event:Sink<'_>,window:Option<super::plan_read::Window>)->Result<(),String>{
     let id=format!("host-advisor-{}",uuid::Uuid::new_v4());
     let args=json!({"action":"run","worker":role_name(role),"hostStage":true});
     // The host really invokes this separately from provider tool calls. Keep
@@ -1123,12 +1134,36 @@ pub(super) async fn auto(s:&mut Session,role:AdvisorRole,on_event:Sink<'_>)->Res
     // in the same canonical log, never a user/model claim of verification.
     s.history.record(json!({"role":"assistant","hostAdvisorStage":true,"content":[{"type":"toolCall","id":&id,"name":"nova_delegate","arguments":&args}],"stopReason":"toolUse","timestamp":super::now_ms()}));
     on_event(TurnEvent::ToolStart{id:id.clone(),name:"nova_delegate".into(),args});
-    let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel::<String>();
-    let cb=Arc::new(move|v:String|{let _=tx.send(v);}) as Arc<dyn Fn(String)+Send+Sync>;
-    let r={let mut f=std::pin::pin!(perform(s,role,None,Some(cb)));let mut open=true;
-        loop{tokio::select!{r=&mut f=>break r,v=rx.recv(),if open=>match v{Some(v)=>on_event(TurnEvent::ToolProgress{id:id.clone(),output:v}),None=>open=false}}}};
+    let (r,observation)=if window.is_some(){
+        let (events,mut rx)=tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        let tx=events.clone();
+        let progress_id=id.clone();
+        let cb=Arc::new(move|output:String|{let _=tx.send(TurnEvent::ToolProgress{id:progress_id.clone(),output});});
+        let joined = {
+            // A declared follow is work, not a speculative provider call.
+            // Preserve its receipt even when the planner wins the race.
+            let planner=perform(s,role,None,Some(cb));
+            let read=super::plan_read::observe(s,window,&events);
+            let mut both=Box::pin(async {tokio::join!(biased;planner,read)});
+            loop {
+                tokio::select! {
+                    r=&mut both=>break r,
+                    Some(event)=rx.recv()=>on_event(event),
+                }
+            }
+        };
+        while let Ok(event)=rx.try_recv(){on_event(event);}
+        joined
+    }else{
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel::<String>();
+        let cb=Arc::new(move|v:String|{let _=tx.send(v);}) as Arc<dyn Fn(String)+Send+Sync>;
+        let r={let mut f=std::pin::pin!(perform(s,role,None,Some(cb)));let mut open=true;
+            loop{tokio::select!{r=&mut f=>break r,v=rx.recv(),if open=>match v{Some(v)=>on_event(TurnEvent::ToolProgress{id:id.clone(),output:v}),None=>open=false}}}};
+        (r,None)
+    };
     let mut receipt=super::finish(&id,"nova_delegate",r.outcome(),on_event);
     receipt["hostAdvisorStage"]=json!(true);s.history.record(receipt);persist(s);
+    if let Some(observation)=observation { observation.record(s); }
     match r{
         PhaseResult::Pass(_)|PhaseResult::Partial(_)|PhaseResult::Failure(_)=>Ok(())
     }

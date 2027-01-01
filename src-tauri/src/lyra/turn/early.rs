@@ -72,6 +72,7 @@ pub(super) fn starter(
                     || spec_shell.is_some());
             if conflicts_with_prior
                 || !authorized
+                || (name=="read" && plan_read::selector(&arguments))
                 || !is_speculative_readonly_for(&name, &arguments, true)
             {
                 return;

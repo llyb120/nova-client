@@ -4365,12 +4365,20 @@ async fn execute_inner(
                     Err(_)=>ToolOutcome::error("CTF JSON 依赖读取未完成"),
                 };
             }
+            // Only a scheduler-scoped capture can mint a target proof. The
+            // source still returns its ordinary full, governed read receipt.
+            let follow=if ctf && offset.is_none() && limit.is_none() && ctf_ranges.is_none()
+                && args.as_object().is_some_and(|fields|fields.keys().all(|key|
+                    matches!(key.as_str(),"path"|"follow"|"_hostApprovedConfirmed"))) {
+                native_read::plan_selector().filter(|field|args["follow"].as_str()==Some(field.as_str()))
+            }else{None};
             let capture=ctf && complete_args && offset.is_none() && limit.is_none() && ctf_ranges.is_none()
                 && native_read::ctf_json_source_candidate(&json!({"path":path}));
             let root = root.to_path_buf();
             let path = path.to_string();
             let numbered = true;
             match tokio::task::spawn_blocking(move || {
+                if let Some(field)=follow { return native_read::read_ctf_pointer_source(&root,&path,Some(&field)); }
                 if capture { return native_read::read_ctf_json_source(&root,&path); }
                 match ctf_ranges {
                     Some(ranges) => native_read::read_ranges(&root, &path, &ranges, numbered),

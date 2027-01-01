@@ -44,6 +44,7 @@ impl History {
     /// 对齐 Codex：保留 reasoning、签名和原生 ID，只修复工具配对并裁剪旧 DOM。
     pub fn for_prompt(messages: &[Value]) -> Vec<Value> {
         let mut out = repair_interrupted_tool_pairs(messages);
+        let mut has_follows=false;
         // The canonical record has actual host-generated calls/receipts, not
         // provider-issued IDs. On interruption, repair_interrupted_tool_pairs
         // (or close_pending_calls) can add an unmarked generic result. Match
@@ -52,6 +53,7 @@ impl History {
         let mut counts=std::collections::HashMap::<String,usize>::new();
         let mut candidates=std::collections::HashSet::<String>::new();
         for message in messages.iter().filter(|m|m["role"]=="assistant"){
+            has_follows|=message["hostPlanRead"]==true;
             if let Some(parts)=message["content"].as_array(){
                 for part in parts.iter().filter(|p|p["type"]=="toolCall"){
                     if let Some(id)=part["id"].as_str(){
@@ -63,6 +65,7 @@ impl History {
                 }
             }
         }
+        if has_follows{out=project_plan_reads(out);}
         candidates.retain(|id|counts.get(id)==Some(&1));
         let mut projected_ids=std::collections::HashSet::new();
         out = out.into_iter().filter_map(|mut message| {
@@ -85,6 +88,32 @@ impl History {
         trim_browser_dom(&mut out);
         out
     }
+}
+
+// The provider requested follow as part of its original read, not a
+// second assistant turn. Keep the actual host pair on disk, but project
+// its result only onto that read in the same unbroken batch. A compacted
+// or interrupted pair cannot attach to a reused ID in an older turn.
+fn project_plan_reads(messages:Vec<Value>)->Vec<Value>{
+    let mut out:Vec<Value>=Vec::with_capacity(messages.len());
+    let mut iter=messages.into_iter().peekable();
+    while let Some(call)=iter.next(){
+        if call["hostPlanRead"]!=true{out.push(call);continue;}
+        let part=&call["content"][0];
+        if call["role"]!="assistant" || part["name"]!="read"
+            || !part["id"].as_str().is_some_and(|id|id.starts_with("host-follow-")){continue;}
+        if !iter.peek().is_some_and(|r|r["role"]=="toolResult" && r["toolCallId"]==part["id"]){continue;}
+        let result=iter.next().unwrap();
+        if result["hostPlanRead"]!=true||result["toolName"]!="read"{continue;}
+        let Some(source)=out.iter_mut().rev().take_while(|r|r["role"]=="toolResult"||r["hostAdvisorStage"]==true)
+            .find(|r|r["toolName"]=="read"&&r["toolCallId"]==call["sourceCallId"])else{continue;};
+        if let Some(parts)=source["content"].as_array_mut(){
+            parts.push(json!({"type":"text","text":format!("[Nova follow {} · {}]",
+                part["arguments"]["path"],if result["isError"]==false{"已读取"}else{"未完成"})}));
+            if let Some(content)=result["content"].as_array(){parts.extend(content.iter().cloned());}
+        }
+    }
+    out
 }
 
 /// Minimum recent untrimmed DOM/UIA observations preserved per tab/stream when batch eviction fires.

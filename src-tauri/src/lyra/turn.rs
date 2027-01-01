@@ -11,6 +11,7 @@ mod advisor_evidence;
 pub(crate) mod advisor_context;
 pub(super) mod bash_dependency;
 mod multiline;
+mod plan_read;
 #[cfg(test)]
 mod native_turn_tests;
 
@@ -1984,6 +1985,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 let mut start_native = early::starter(s, http.clone(), !brain && output_recovery.is_none());
                 let actionable = Arc::new(AtomicBool::new(false));
                 let actionable_flag = actionable.clone();
+                let plan_tools = plan_read::wire_tools(s);
                 let request = async { stream_chat(
                     &http,
                     &model.model,
@@ -1991,7 +1993,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     effort.as_deref(),
                     &s.system_prompt,
                     wire_messages,
-                    &s.tools,
+                    plan_tools.as_deref().unwrap_or(&s.tools),
                     Some(&s.session_id),
                     Some(crate::lyra::provider::StreamChatOptions {
                         cache_key: s.cache_key.as_deref(),
@@ -2480,7 +2482,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 s.history.close_pending_calls(&error);
                 return TurnOutcome{error:Some(error),..Default::default()};
             }
-            let (mut results, pending_confirmation, terminal_proof) =
+            let (mut results, pending_confirmation, terminal_proof, follow) =
                 run_tools_with_speculative(s, &calls, &mut speculative, on_event, !stream_failed).await;
             speculative.abort_all();
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
@@ -2609,6 +2611,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     g.observe(s, &calls, &mut results, final_commit_reply.is_none()).await;
                 }
             }
+            let window = (needs_plan && !stream_failed && !stuck_warned && !idle && !takeover
+                && pending_confirmation.is_none() && trip_error.is_none())
+                .then(|| follow.and_then(|w|w.validate(s,&calls,&results))).flatten();
+            if window.is_none() && s.ctf_enabled {plan_read::note_unbound(&calls,&mut results);}
             for message in results {
                 s.history.record(message);
             }
@@ -2641,7 +2647,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     return TurnOutcome{error:Some(error),..Default::default()};
                 }
                 if advisor_gate::pending_phase(s)==Some(crate::orchestrator::types::AdvisorRole::Planner){
-                    if let Err(error)=advisor_gate::auto(s,crate::orchestrator::types::AdvisorRole::Planner,on_event).await{
+                    if let Err(error)=advisor_gate::auto_with_window(s,crate::orchestrator::types::AdvisorRole::Planner,on_event,window).await{
                         if s.cancelled.load(Ordering::SeqCst){return s.cancel();}
                         if !s.steer.lock().unwrap().is_empty(){continue;}
                         return TurnOutcome{error:Some(error),..Default::default()};
@@ -3615,7 +3621,7 @@ async fn run_test_scheduler(
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
 ) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>) {
-    let (results, paused, _) =
+    let (results, paused, _, _) =
         run_tools_with_speculative(s, calls, speculative, on_event, true).await;
     (results, paused)
 }
@@ -3681,7 +3687,7 @@ fn run_tools_with_speculative<'a>(
     speculative: &'a mut SpeculativePool,
     on_event: Sink<'a>,
     allow_terminal_hold: bool,
-) -> BoxFuture<'a, (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>)> {
+) -> BoxFuture<'a, (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>, Option<plan_read::Window>)> {
     Box::pin(run_tools_with_speculative_inner(s, calls, speculative, on_event, allow_terminal_hold))
 }
 
@@ -3691,7 +3697,7 @@ async fn run_tools_with_speculative_inner(
     speculative: &mut SpeculativePool,
     on_event: Sink<'_>,
     allow_terminal_hold: bool,
-) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>) {
+) -> (Vec<Value>, Option<crate::lyra::tools::HighRiskAction>, Option<Option<ToolOutcome>>, Option<plan_read::Window>) {
     let deps: Vec<_> = calls
         .iter()
         .enumerate()
@@ -3715,6 +3721,7 @@ async fn run_tools_with_speculative_inner(
     // Evidence is private to this batch; never add it to tool results, UI,
     // canonical history, prompt cache keys, or the next provider request.
     let mut read_json_proofs:Vec<Option<crate::lyra::read::CtfJsonReadProof>>=vec![None;calls.len()];
+    let mut follow = None;
     let mut typed_read_paths:Vec<Option<Value>>=vec![None;calls.len()];
     let mut launched = vec![false; calls.len()];
     let mut paused_confirmation: Option<crate::lyra::tools::HighRiskAction> = None;
@@ -3797,6 +3804,7 @@ async fn run_tools_with_speculative_inner(
             // appeared in the prediction; never reuse across that boundary.
             let can_use_spec = start == 0
                 && deps[i].as_ref().is_ok_and(|d| d.is_empty())
+                && !(shared.ctf_enabled&&calls[i].1=="read"&&plan_read::selector(&calls[i].2))
                 && is_speculative_readonly_for(&calls[i].1, &calls[i].2, shared.ctf_enabled)
                 && !(start..i).any(|j| tools_conflict_for_workspace(&shared.cwd, &calls[j], &calls[i], browser_headless,protected_workspace));
             if can_use_spec {
@@ -3986,8 +3994,9 @@ async fn run_tools_with_speculative_inner(
                 } else {
                     Vec::new()
                 };
-                let capture_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read"
-                    && crate::lyra::read::ctf_json_source_candidate(raw_args);
+                let native_read=!protected_workspace && shared.ctf_enabled && allow_terminal_hold && name=="read";
+                let capture_read=native_read&&crate::lyra::read::ctf_json_source_candidate(raw_args);
+                let selector=if native_read{plan_read::capture(shared,calls,i)}else{None};
                 if let Some(proof)=typed_target.as_ref(){typed_read_paths[i]=Some(json!({"path":proof.target()}));}
                 let spec_run = batch_speculative[i].take();
                 let tx = progress_tx.clone();
@@ -4057,7 +4066,7 @@ async fn run_tools_with_speculative_inner(
                         };
                         match settled {
                             Some(receipt) => receipt,
-                            None => crate::lyra::read::capture_ctf_json(capture_read,
+                            None => crate::lyra::read::capture_pointer(capture_read,selector,
                                 call_tool(shared,id,name,&effective_args,Some(&progress),&suffix)).await,
                         }
                     };
@@ -4097,6 +4106,9 @@ async fn run_tools_with_speculative_inner(
             if !outcome.is_error && calls[i].1=="read" && crate::lyra::read::ctf_json_source_candidate(&calls[i].2)
                 && read_proof.as_ref().is_some_and(|proof|proof.confirms(&s.cwd,calls[i].2["path"].as_str().unwrap_or(""),&outcome.content))
             { read_json_proofs[i]=read_proof; }
+            else if !outcome.is_error && calls[i].1=="read" && plan_read::selector(&calls[i].2) {
+                follow = read_proof.map(|proof|plan_read::Window::new(i,proof));
+            }
             // Actual ready observation; notify only calls already running
             // independently. No change to declared dependencies or receipt.
             if multiline::actionable(&calls[i].1,&calls[i].2,&outcome,shared) {
@@ -4116,7 +4128,7 @@ async fn run_tools_with_speculative_inner(
         .into_iter()
         .map(|result| result.expect("every scheduled call has a result"))
         .collect();
-    (collected, paused_confirmation, bash_plan.take_terminal_proof())
+    (collected, paused_confirmation, bash_plan.take_terminal_proof(), follow)
 }
 
 // Hints are attached only to a newly produced observation. Never infer a final
@@ -7142,9 +7154,10 @@ pub(crate) mod tests {
         let mut s = terminal_test_session(String::new(), dir.path());
         s.steer.lock().unwrap().push_back(user_message("模型回复期间的新要求", &[]));
         let calls = [(LONG_NATIVE_CALL.into(), "bash".into(), terminal_contract_args(terminal_contract_command(true)))];
-        let (results, pause, proof) = run_tools_with_terminal_evidence(
+        let (results, pause, proof, follow) = run_tools_with_terminal_evidence(
             &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, true
         ).await;
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         assert!(pause.is_none() && matches!(proof, Some(None)));
         assert_eq!(results[0]["isError"], true);
         assert_eq!(terminal_launch_count(dir.path()), 0);
@@ -7282,9 +7295,10 @@ pub(crate) mod tests {
             calls.push(("read-second".into(), "read".into(), json!({"path": "read.txt"})));
         }
         let mut speculative = SpeculativePool::default();
-        let (results, pause, proof) = tokio::time::timeout(Duration::from_secs(30),
+        let (results, pause, proof, follow) = tokio::time::timeout(Duration::from_secs(30),
             run_tools_with_terminal_evidence(&mut s, &calls, &mut speculative, &mut |_| {}, true)
         ).await.unwrap();
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         // Clean up these deliberately incomplete real commands, including the
         // actual older job. The detached case might return before its first
         // byte is written, so do not use the sentinel as a scheduler clock.
@@ -7610,9 +7624,10 @@ pub(crate) mod tests {
             _ => unreachable!(),
         }
         let mut spec = SpeculativePool::default();
-        let (receipts, pause, proof) = tokio::time::timeout(Duration::from_secs(30),
+        let (receipts, pause, proof, follow) = tokio::time::timeout(Duration::from_secs(30),
             run_tools_with_terminal_evidence(&mut s, &calls, &mut spec, &mut |_| {}, mode != "failed-stream")
         ).await.unwrap();
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         crate::lyra::tools::cancel_bash(&s.session_id);
         assert!(pause.is_none() && proof.is_none(), "{mode} must not activate the new proof slot");
         assert_eq!(receipts[0]["isError"], false);
@@ -7646,7 +7661,7 @@ pub(crate) mod tests {
             let steer = s.steer.clone();
             let cancelled = s.cancelled.clone();
             let mut completed = 0;
-            let (receipts, pause, proof) = run_tools_with_terminal_evidence(
+            let (receipts, pause, proof, follow) = run_tools_with_terminal_evidence(
                 &mut s, &calls, &mut SpeculativePool::default(),
                 &mut |event| {
                     if let TurnEvent::ToolEnd { id, outcome } = event {
@@ -7664,6 +7679,7 @@ pub(crate) mod tests {
                     }
                 }, true
             ).await;
+            assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
             assert!(pause.is_none());
             assert!(!matches!(proof, Some(Some(_))));
             assert_eq!(completed, 2);
@@ -7682,9 +7698,10 @@ pub(crate) mod tests {
         let mut s = terminal_test_session(String::new(), dir.path());
         s.tools.retain(|t| t.name != "read");
         let calls = closed_guard_calls(terminal_contract_command(true));
-        let (receipts, pause, proof) = run_tools_with_terminal_evidence(
+        let (receipts, pause, proof, follow) = run_tools_with_terminal_evidence(
             &mut s, &calls, &mut SpeculativePool::default(), &mut |_| {}, true
         ).await;
+        assert!(follow.is_none(), "ordinary terminal tests must not request a follow");
         assert!(pause.is_none() && proof.is_none());
         assert!(receipts.iter().all(|r| r["isError"] == true));
         assert_eq!(terminal_launch_count(dir.path()), 0);

@@ -309,7 +309,10 @@ use tokio::io::{AsyncReadExt,AsyncWriteExt};
 // same exact phase gate as production, but does not claim a Tauri advisor
 // worker/provider/account was launched. Adapter tests separately exercise
 // typed real-worker binding and terminal event predicates.
-async fn advisor_peer(max:usize,mut reply:impl FnMut(&Value)->Value+Send+'static)->(String,Arc<Mutex<Vec<Value>>>){
+async fn advisor_peer(max:usize,reply:impl FnMut(&Value)->Value+Send+'static)->(String,Arc<Mutex<Vec<Value>>>){
+    delayed_peer(max,Duration::ZERO,reply).await
+}
+async fn delayed_peer(max:usize,delay:Duration,mut reply:impl FnMut(&Value)->Value+Send+'static)->(String,Arc<Mutex<Vec<Value>>>){
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address=listener.local_addr().unwrap();
     let captured=Arc::new(Mutex::new(Vec::new()));let requests=captured.clone();
@@ -326,6 +329,7 @@ async fn advisor_peer(max:usize,mut reply:impl FnMut(&Value)->Value+Send+'static
                 .find_map(|s|s.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok())).unwrap();
             while bytes.len()<start+length{let n=socket.read(&mut chunk).await.unwrap();assert_ne!(n,0);bytes.extend_from_slice(&chunk[..n]);}
             let request:Value=serde_json::from_slice(&bytes[start..start+length]).unwrap();
+            if request["role"]=="planner" && !delay.is_zero(){tokio::time::sleep(delay).await;}
             let response=reply(&request);requests.lock().unwrap().push(request);
             let body=response.to_string();
             let wire=format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len());
@@ -1769,3 +1773,5 @@ async fn advisor_gate_diagnostic_native_ctf_revocation_before_real_first_write_n
     assert!(receipt(&s,"tx").is_some_and(|r|r["isError"]==true));
     assert_eq!(delegate_count(&s),0);
 }
+
+mod plan_read_tests;
