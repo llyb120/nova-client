@@ -361,7 +361,7 @@ impl ContextWindow {
         } else {
             m.clone()
         };
-        if m["details"]["acpLogPreview"].is_string() {
+        if edit.is_some() || m["details"]["acpLogPreview"].is_string() {
             live::apply(&mut out, edit.filter(|_| self.state.acp.truncated.binary_search(&i).is_err()));
         }
         if has_ref {

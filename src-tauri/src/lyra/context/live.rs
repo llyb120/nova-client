@@ -203,6 +203,8 @@ fn sample_passing_rows(raw: &str, exit: i64) -> Option<String> {
         let n = s.parse::<usize>().ok()?;
         (n.to_string() == s).then_some(n)
     };
+    static DURATION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^ℹ duration_ms [0-9]+(?:\.[0-9]+)?\r?$").unwrap());
     let passed = count(2, "pass")?;
     let failed = count(3, "fail")?;
     if passed < 8
@@ -212,7 +214,15 @@ fn sample_passing_rows(raw: &str, exit: i64) -> Option<String> {
         || count(4, "cancelled")? != 0
         || count(5, "skipped")? != 0
         || count(6, "todo")? != 0
-        || !rows.get(summary + 7)?.starts_with("ℹ duration_ms ")
+        || !DURATION.is_match(rows.get(summary + 7)?)
+        || rows[summary + 8..]
+            .iter()
+            .any(|line| line.starts_with("ℹ tests "))
+        || rows[..summary]
+            .iter()
+            .filter(|line| line.starts_with("✖ "))
+            .count()
+            != failed
     {
         return None;
     }
@@ -352,6 +362,48 @@ pub(super) fn profitable(saved: usize, suffix: usize, reads: usize) -> bool {
     saved.saturating_mul(4 - reads.min(4)) > suffix.saturating_add(512)
 }
 
+// The marker replaces only a contiguous, identical filename. Keep every
+// separator, line number and byte of the matched source, including CRLF.
+pub(crate) fn compact_paths(text: &str) -> Option<String> {
+    static RECORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([A-Za-z0-9_@./-]{8,256}\.[A-Za-z0-9_]{1,12})(?::[0-9]{1,10}:|-[0-9]{1,10}-)")
+            .unwrap()
+    });
+    if !(512..=32768).contains(&text.len()) || !text.contains('/') || text.contains('\0') {
+        return None;
+    }
+    let mut saved = 0;
+    let mut prior = "";
+    let mut result = String::new();
+    let mut start = 0;
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("=:") || line.starts_with("=-") {
+            return None;
+        }
+        let path = RECORD
+            .captures(line)
+            .and_then(|c| c.get(1))
+            .map_or("", |m| m.as_str());
+        if path == prior && path.contains('/') {
+            if start == 0 {
+                result.push_str("[= repeats the preceding file path]\n");
+            }
+            result.push_str(&text[start..pos]);
+            result.push('=');
+            saved += path.len() - 1;
+            start = pos + path.len();
+        }
+        pos += line.len();
+        prior = path;
+    }
+    if saved < 256 {
+        return None;
+    }
+    result.push_str(&text[start..]);
+    Some(result)
+}
+
 // The caller supplies the start of the second subsequent closed unit. Price
 // a candidate exactly once against that prefix, independent of later appends.
 pub(super) fn edits(
@@ -361,6 +413,29 @@ pub(super) fn edits(
     arm: Arm,
 ) -> HashMap<usize, String> {
     let mut edits = HashMap::new();
+    if arm == Arm::C {
+        for (i, m) in rows.iter().enumerate().skip(from) {
+            let d = &m["details"];
+            if m["role"] != "toolResult"
+                || m["isError"] != false
+                || !matches!(m["toolName"].as_str(), Some("bash" | "bash_poll"))
+                || !d["acpLogPreview"].is_null()
+                || d["running"] == true
+                || d["killed"] == true
+                || !d["terminalContractUnavailable"].is_null()
+                || d["truncated"] == true
+            {
+                continue;
+            }
+            if let Some([part]) = m["content"].as_array().map(Vec::as_slice) {
+                if part["type"] == "text" {
+                    if let Some(text) = part["text"].as_str().and_then(compact_paths) {
+                        edits.insert(i, text);
+                    }
+                }
+            }
+        }
+    }
     if arm == Arm::A
         || !rows
             .iter()
@@ -448,7 +523,8 @@ pub(super) fn edits(
         let Some(path) = d["archivedToolOutput"].as_str() else {
             continue;
         };
-        if sample.starts_with("[Partial log, consecutive counters]")
+        if !d["acpLogPreview"].is_string()
+            || sample.starts_with("[Partial log, consecutive counters]")
             || sample.starts_with("[Partial test report,")
         {
             continue;
@@ -648,6 +724,9 @@ mod report_tests {
         assert!(sample_passing_rows(&report, 0).is_none());
         for (from, to) in [
             ("pass 8", "pass 7"),
+            ("duration_ms 50", "duration_ms ..."),
+            ("✖ failed", "other"),
+            ("expected 42", "ℹ tests 1"),
             ("skipped 0", "skipped 1"),
             ("✔ case 4", "other"),
         ] {
@@ -655,5 +734,55 @@ mod report_tests {
         }
         assert!(test_report(&report, 1, Arm::C).is_none());
         assert!(report_preview(&body, "", 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    #[test]
+    fn preserve_grep_boundaries_and_bytes() {
+        let p = "src/alpha-beta/components/File.tsx";
+        let q = "src/alpha-beta/components/Other.tsx";
+        let raw = format!(
+            "{p}:10:中文\r\n{p}-11-   \r\n--\r\n{}warning\r\n{q}:123:keep\r\n{p}:124:end",
+            (100..116)
+                .map(|i| format!("{q}:{i}:v={i}\r\n"))
+                .collect::<String>()
+        );
+        let view = compact_paths(&raw).unwrap();
+        assert!(view.contains(&format!(
+            "{p}:10:中文\r\n=-11-   \r\n--\r\n{q}:100:v=100\r\n=:101:v=101"
+        )));
+        assert!(view.ends_with(&format!("warning\r\n{q}:123:keep\r\n{p}:124:end")));
+        assert_eq!(
+            view.split_once('\n')
+                .unwrap()
+                .1
+                .replace("\n=-", &format!("\n{p}-"))
+                .replace("\n=:", &format!("\n{q}:")),
+            raw
+        );
+        for bad in [
+            format!("{raw}\n=:55:literal"),
+            format!("\0{raw}"),
+            format!("{p}:1:tiny"),
+        ] {
+            assert!(compact_paths(&bad).is_none());
+        }
+        let mut rows = vec![
+            json!({"role":"toolResult","toolName":"bash","isError":false,
+            "details":{"exitCode":0},"content":[{"type":"text","text":raw}]}),
+        ];
+        for arm in [Arm::A, Arm::B] {
+            assert!(edits(&rows, 0, &[], arm).is_empty());
+        }
+        assert_eq!(edits(&rows, 0, &[], Arm::C).get(&0), Some(&view));
+        assert!(edits(&rows, 1, &[], Arm::C).is_empty());
+        rows[0]["details"]["running"] = json!(true);
+        assert!(edits(&rows, 0, &[], Arm::C).is_empty());
+        rows[0]["details"]["running"] = json!(false);
+        rows[0]["isError"] = json!(true);
+        assert!(edits(&rows, 0, &[], Arm::C).is_empty());
     }
 }
