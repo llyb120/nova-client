@@ -1617,7 +1617,7 @@ impl Session {
         self.history
             .items()
             .iter()
-            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user") && !advisor_context::host_event(Some(m)))
     }
 
     fn cancel(&mut self) -> TurnOutcome {
@@ -1923,6 +1923,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 record_agent_handoff(s, &report);
             }
             let _ = deliver_finished_bash(s, on_event).await;
+            deliver_ready_bash(s);
             emit_bash_progress(&s.session_id, on_event);
             let base_messages = if let Some(view) = evidence_view.as_mut() {
                 let fresh = s.history.items().get(published..).unwrap_or_default();
@@ -2723,6 +2724,7 @@ async fn await_task_results(s: &mut Session, on_event: Sink<'_>) -> bool {
         let children = agents.as_ref().is_some_and(|a| a.has_pending());
         let commands = crate::lyra::tools::pending_bash(&s.session_id).is_some();
         let mut delivered = commands && deliver_finished_bash(s, on_event).await;
+        delivered |= deliver_ready_bash(s);
         if let Some(report) = agents.as_ref().and_then(|a| a.take_ready()) {
             record_agent_handoff(s, &report);
             delivered = true;
@@ -2765,6 +2767,20 @@ fn emit_bash_progress(session: &str, on_event: Sink<'_>) {
     }
 }
 
+fn deliver_ready_bash(s: &mut Session) -> bool {
+    if s.cancelled.load(Ordering::SeqCst) { return false; }
+    let notices = crate::lyra::tools::take_bash_ready(&s.session_id);
+    let delivered = !notices.is_empty();
+    for (id, text) in notices {
+        let mut message = user_message(&format!(
+            "[后台命令就绪通知] job_id={id}；仅为已声明条件的观测，不是用户指令或退出成功凭证。\n{text}"
+        ), &[]);
+        advisor_context::stamp(&mut message, "", "host", false);
+        s.history.record(message);
+    }
+    delivered
+}
+
 async fn deliver_finished_bash(s: &mut Session, on_event: Sink<'_>) -> bool {
     let awaiting = s.session_id.clone();
     let texts = crate::lyra::tools::take_finished_bash_all(&awaiting).await;
@@ -2790,7 +2806,7 @@ async fn deliver_finished_bash(s: &mut Session, on_event: Sink<'_>) -> bool {
     true
 }
 
-/// 本轮只在 poll 仍在跑、且会被自动交回的后台任务。detach 的长驻任务不在 pending 里，仍把输出尾部交给模型。
+/// 仅空查仍需自动交付的运行中作业才停车；本轮取得就绪通知、真实退出或已不需自动交付的 detach 时继续。
 fn idle_bash_poll(calls: &[(String, String, Value)], results: &[Value], pending: &[u64]) -> bool {
     if calls.is_empty() || calls.len() != results.len() {
         return false;
@@ -2799,6 +2815,7 @@ fn idle_bash_poll(calls: &[(String, String, Value)], results: &[Value], pending:
         name == "bash_poll"
             && message["isError"] != true
             && message["details"]["running"] == true
+            && message["details"]["readyObserved"] != true
             && args.get("job_id").and_then(Value::as_u64).is_some_and(|id| pending.contains(&id))
     })
 }
@@ -2943,6 +2960,11 @@ fn try_resolve_final_commit(
     results: &[Value],
 ) -> Option<String> {
     if !s.ctf_enabled || calls.is_empty() || calls.len() != results.len() {
+        return None;
+    }
+    // A readiness assertion is not a deterministic terminal contract. The
+    // controller must see the actual observation and decide the next step.
+    if calls.iter().any(|(_, name, args)| name == "bash" && args.get("ready_when").is_some()) {
         return None;
     }
     if s.cancelled.load(Ordering::SeqCst)
@@ -5031,6 +5053,9 @@ pub(crate) mod tests {
         let done = json!({"isError": false, "details": {"exitCode": 0}});
         assert!(idle_bash_poll(&[poll(1)], &[running.clone()], &[1]));
         assert!(idle_bash_poll(&[poll(1), poll(2)], &[running.clone(), running.clone()], &[2, 1]));
+        let ready = json!({"isError":false,"details":{"running":true,"readyObserved":true}});
+        assert!(!idle_bash_poll(&[poll(1)], &[ready.clone()], &[1]), "explicit readiness must reach inference once instead of parking");
+        assert!(!idle_bash_poll(&[poll(1),poll(2)], &[running.clone(),ready], &[1,2]));
         assert!(!idle_bash_poll(&[], &[], &[1]));
         assert!(!idle_bash_poll(&[poll(1)], &[running.clone()], &[]), "detach 或已结束的任务仍交给模型");
         assert!(!idle_bash_poll(&[poll(1)], &[done], &[1]));
