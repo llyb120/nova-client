@@ -846,6 +846,13 @@ async fn handle_prompt(
         if acp {
             tools.extend(acp_tools());
             system_prompt.push_str(crate::lyra::context::ACP_GUIDE);
+            if !read_only && tools.iter().any(|tool| tool.name == "bash") {
+                use crate::lyra::context::live;
+                system_prompt.push_str(live::development_guide(
+                    live::arm(),
+                    std::env::var("NOVA_ACP_WORKFLOW").ok().as_deref(),
+                ));
+            }
         }
         if minimal_scope.is_none() && mcp.is_enabled() {
             tools.push(if smart_mcp {

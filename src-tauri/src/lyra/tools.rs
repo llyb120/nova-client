@@ -897,6 +897,38 @@ pub(crate) fn compact_mcp_result(
     (rendered.len() <= max_bytes).then_some(rendered)
 }
 
+// Medium reports stay intact in storage. The model-only view requires a
+// successful archive, a complete terminal receipt and an unambiguous footer.
+fn attach_test_report(
+    details: &mut Value,
+    text: &str,
+    error: bool,
+    dir: Option<&Path>,
+    id: &str,
+    name: &str,
+) {
+    use crate::lyra::context::live;
+    if text.len() < 1536 || details["running"] == true || details["killed"] == true
+        || details["truncated"] == true || !details["terminalContractUnavailable"].is_null()
+    {
+        return;
+    }
+    let Some(exit) = details["exitCode"].as_i64().filter(|code| !error || *code != 0) else {
+        return;
+    };
+    let Some(body) = live::test_report(text, exit, live::arm()).filter(|s| s.len() <= 8192) else {
+        return;
+    };
+    let Some(path) = crate::lyra::prompt::archive_tool_text(text, dir, id, name) else {
+        return;
+    };
+    if let Some(preview) = live::report_preview(&body, &path, exit) {
+        details["archivedToolOutput"] = json!(path);
+        details["acpLogPreview"] = json!(preview);
+        details["originalBytes"] = json!(text.len());
+    }
+}
+
 pub(crate) fn govern(
     mut outcome: ToolOutcome,
     name: &str,
@@ -912,6 +944,11 @@ pub(crate) fn govern(
         TOOL_OUTPUT_CONTEXT_MAX_BYTES
     };
     if text.len() <= max_bytes {
+        if matches!(name, "bash" | "bash_poll") && outcome.content.len() == 1 && archive_dir.is_some() {
+            if let Some(details) = outcome.details.as_mut() {
+                attach_test_report(details, &text, outcome.is_error, archive_dir, call_id, name);
+            }
+        }
         if is_visual {
             outcome.details = outcome.details.map(slim_visual_details);
         }
@@ -940,6 +977,15 @@ pub(crate) fn govern(
         details = slim_visual_details(details);
     }
     if let Some(path) = archive_path {
+        if matches!(name, "bash" | "bash_poll") && outcome.content.len() == 1
+            && details["running"] != true && details["killed"] != true && details["terminalContractUnavailable"].is_null() {
+            use crate::lyra::context::live;
+            if let Some(exit) = details["exitCode"].as_i64().filter(|code| !outcome.is_error || *code != 0) {
+                if let Some(preview) = live::preview(&text, &path, exit, live::arm()) {
+                    details["acpLogPreview"] = json!(preview);
+                }
+            }
+        }
         details["archivedToolOutput"] = json!(path);
     }
     details["originalBytes"] = json!(original_bytes);
