@@ -937,6 +937,15 @@ pub(crate) fn govern(
         details = slim_visual_details(details);
     }
     if let Some(path) = archive_path {
+        if matches!(name, "bash" | "bash_poll") && outcome.content.len() == 1
+            && details["running"] != true && details["killed"] != true && details["terminalContractUnavailable"].is_null() {
+            use crate::lyra::context::live;
+            if let Some(exit) = details["exitCode"].as_i64().filter(|code| !outcome.is_error || *code != 0) {
+                if let Some(preview) = live::preview(&text, &path, exit, live::arm()) {
+                    details["acpLogPreview"] = json!(preview);
+                }
+            }
+        }
         details["archivedToolOutput"] = json!(path);
     }
     details["originalBytes"] = json!(original_bytes);

@@ -1,0 +1,267 @@
+//! Optional, reversible prompt projection for archived shell logs.
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Arm {
+    A,
+    B,
+    C,
+}
+
+pub(crate) fn arm() -> Arm {
+    match std::env::var("NOVA_ACP_EXPERIMENT").as_deref() {
+        Ok("B") => Arm::B,
+        Ok("C") => Arm::C,
+        _ => Arm::A,
+    }
+}
+
+static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:error|exception|failed|fatal|panic|traceback|TS\d+|HTTP [45]\d\d)\b|错误|失败",
+    )
+    .unwrap()
+});
+
+fn head(s: &str, size: usize) -> &str {
+    let mut i = size.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
+fn tail(s: &str, size: usize) -> &str {
+    let mut i = s.len().saturating_sub(size);
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    &s[i..]
+}
+
+pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<String> {
+    if arm == Arm::A || path.is_empty() || raw.len() <= 32768 || raw.len() > 2_000_000 {
+        return None;
+    }
+    let mut count = 0;
+    static DIGITS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[a-fA-F0-9]{6,}\b|[0-9]+").unwrap());
+    let mut shapes = HashMap::<String, (usize, String, usize, bool)>::new();
+    for line in raw.split('\n') {
+        count += 1;
+        if count > 50000 {
+            return None;
+        }
+        let hit = DIAGNOSTIC.find(line);
+        let (before, after) = line.split_at(hit.map_or(0, |m| m.start()));
+        let sample = format!("{}{}", tail(before, 120), head(after, 340));
+        let key = DIGITS.replace_all(&sample, "#").into_owned();
+        if let Some(found) = shapes.get_mut(&key) {
+            found.2 += 1;
+            continue;
+        }
+        if shapes.len() >= 128 {
+            return None;
+        }
+        shapes.insert(key, (count, sample, 1, hit.is_some()));
+    }
+    let mut ranked: Vec<_> = shapes.into_values().filter(|x| x.3 || x.2 == 1).collect();
+    if (count < 100 || ranked.len() > 6) && !ranked.iter().any(|x| x.3) {
+        return None;
+    }
+    ranked.sort_by_key(|x| (!x.3, x.2, x.0));
+    ranked.truncate(6);
+    ranked.sort_by_key(|x| x.0);
+    let mut parts = vec!["[Partial log, selected lines]".to_string()];
+    parts.extend(ranked.into_iter().map(|(i, s, _, _)| format!("L{i} {s}")));
+    parts.push("[Head]".into());
+    parts.push(head(raw, 1600).into());
+    parts.push("[Tail]".into());
+    parts.push(tail(raw, 1800).into());
+    parts.push(format!(
+        "[exit={exit} / {count} lines / read {path} for exact output]"
+    ));
+    let text = parts.join("\n");
+    (text.len() <= 8192).then_some(text)
+}
+
+pub(super) fn profitable(saved: usize, suffix: usize, reads: usize) -> bool {
+    saved.saturating_mul(4 - reads.min(4)) > suffix.saturating_add(512)
+}
+
+// The caller supplies the start of the second subsequent closed unit. Price
+// a candidate exactly once against that prefix, independent of later appends.
+pub(super) fn edits(
+    rows: &[Value],
+    from: usize,
+    boundaries: &[(usize, usize)],
+    arm: Arm,
+) -> HashMap<usize, String> {
+    let mut edits = HashMap::new();
+    if arm == Arm::A
+        || !rows
+            .iter()
+            .skip(from)
+            .any(|m| m["details"]["acpLogPreview"].is_string())
+    {
+        return edits;
+    }
+    let mut paths = HashSet::new();
+    let mut read_ids = HashSet::new();
+    let mut bytes = vec![0usize];
+    let mut reads = vec![0usize];
+    for (i, m) in rows.iter().enumerate() {
+        let d = &m["details"];
+        let name = m["toolName"].as_str().unwrap_or("");
+        let log = i >= from
+            && m["role"] == "toolResult"
+            && matches!(name, "bash" | "bash_poll")
+            && d["exitCode"].is_i64()
+            && d["running"] != true
+            && d["killed"] != true
+            && m["content"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0]["type"] == "text");
+        if log {
+            if let (Some(path), Some(sample)) = (
+                d["archivedToolOutput"].as_str(),
+                d["acpLogPreview"].as_str(),
+            ) {
+                if !path.is_empty() && sample.len() <= 8192 {
+                    paths.insert(path);
+                    edits.insert(i, sample.to_owned());
+                }
+            }
+        }
+        if m["role"] == "assistant" {
+            for part in m["content"].as_array().into_iter().flatten() {
+                if part["type"] == "toolCall"
+                    && part["name"] == "read"
+                    && part["arguments"]["path"]
+                        .as_str()
+                        .is_some_and(|p| paths.contains(p))
+                {
+                    if let Some(id) = part["id"].as_str() {
+                        read_ids.insert(id);
+                    }
+                }
+            }
+        }
+        let read = i >= from
+            && m["role"] == "toolResult"
+            && m["isError"] == false
+            && (matches!(name, "recall" | "search_context")
+                || (name == "read"
+                    && m["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| read_ids.contains(id))));
+        reads.push(reads[i] + usize::from(read));
+        let len = || match &m["content"] {
+            Value::String(s) => s.len(),
+            Value::Array(a) => a
+                .iter()
+                .map(|p| {
+                    p["text"]
+                        .as_str()
+                        .map_or_else(|| p.to_string().len(), str::len)
+                })
+                .sum(),
+            _ => 0,
+        };
+        bytes.push(bytes[i].saturating_add(edits.get(&i).map_or_else(len, String::len)));
+    }
+    for &(i, end) in boundaries {
+        let Some(sample) = edits.get(&i) else {
+            continue;
+        };
+        let m = &rows[i];
+        let d = &m["details"];
+        if m["isError"] != false
+            || d["exitCode"] != 0
+            || !d["terminalContractUnavailable"].is_null()
+        {
+            continue;
+        }
+        let Some(path) = d["archivedToolOutput"].as_str() else {
+            continue;
+        };
+        let compact = format!(
+            "{}\n[… older log, exit=0, read {path} …]\n{}",
+            sample.split("\n[Head]\n").next().unwrap_or_default(),
+            tail(sample, 640)
+        );
+        let gain = sample.len().saturating_sub(compact.len());
+        if gain >= 1024
+            && (arm == Arm::B || profitable(gain, bytes[end] - bytes[i + 1], reads[end]))
+        {
+            edits.insert(i, compact);
+        }
+    }
+    edits
+}
+
+pub(super) fn apply(m: &mut Value, edit: Option<&String>) {
+    if let Some(details) = m.get_mut("details").and_then(Value::as_object_mut) {
+        details.remove("acpLogPreview");
+    }
+    if let Some(s) = edit {
+        m["content"][0]["text"] = json!(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(suffix: usize, reread: bool) -> Vec<Value> {
+        let raw = "HTTP 503 retry\n".repeat(2000)
+            + "错误 TS2322 service.ts:96\n"
+            + &"HTTP 503 retry\n".repeat(2000);
+        let path = "archive/test.txt";
+        let sample = preview(&raw, path, 0, Arm::B).unwrap();
+        let target = if reread { path } else { "other" };
+        vec![
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"a","name":"bash","arguments":{}}]}),
+            json!({"role":"toolResult","toolName":"bash","toolCallId":"a","content":[{"type":"text","text":"baseline"}],"isError":false,
+                "details":{"exitCode":0,"archivedToolOutput":path,"acpLogPreview":sample}}),
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"b","name":"read","arguments":{"path":target}}]}),
+            json!({"role":"toolResult","toolName":"read","toolCallId":"b","isError":false,"content":[{"type":"text","text":"x".repeat(suffix)}]}),
+            json!({"role":"user","content":"continue"}),
+        ]
+    }
+    #[test]
+    fn archive_and_exact_diagnostics() {
+        let rows = fixture(0, false);
+        let b = edits(&rows, 0, &[(1, 4)], Arm::B);
+        assert!(b[&1].contains("错误 TS2322 service.ts:96"));
+        assert!(b[&1].contains("older log"));
+        assert!(b[&1].contains("archive/test.txt"));
+        assert!(edits(&rows, 0, &[(1, 4)], Arm::A).is_empty());
+        assert!(preview(&"a".repeat(40000), "", 0, Arm::C).is_none());
+        let mut projected = rows[1].clone();
+        apply(&mut projected, b.get(&1));
+        assert!(projected["details"]["acpLogPreview"].is_null());
+        assert_eq!(rows[1]["content"][0]["text"], "baseline");
+    }
+    #[test]
+    fn cold_prefix_and_reread_risk() {
+        let run = |size, read| {
+            edits(&fixture(size, read), 0, &[(1, 4)], Arm::C)[&1].contains("older log")
+        };
+        assert!(run(8500, false));
+        assert!(!run(8500, true));
+        assert!(!run(20000, false));
+    }
+    #[test]
+    fn failed_or_protected_results_remain_at_ingress_quality() {
+        let mut rows = fixture(0, false);
+        assert!(!edits(&rows, 0, &[], Arm::B)[&1].contains("older log"));
+        rows[1]["isError"] = json!(true);
+        assert!(!edits(&rows, 0, &[(1, 4)], Arm::B)[&1].contains("older log"));
+        rows[1]["details"]["archivedToolOutput"] = Value::Null;
+        assert!(edits(&rows, 0, &[(1, 4)], Arm::B).is_empty());
+    }
+}

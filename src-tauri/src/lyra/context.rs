@@ -204,6 +204,7 @@ struct Anchor {
 const STATE_VERSION: u32 = 1;
 
 mod acp;
+pub(crate) mod live;
 pub use acp::GUIDE as ACP_GUIDE;
 
 pub fn context_path(root: &Path, session_id: &str) -> PathBuf {

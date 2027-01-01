@@ -305,7 +305,23 @@ impl ContextWindow {
         let projection_len = out.len();
         let mut map = vec![0usize; canonical.len()];
         let blocks = self.live_blocks(canonical, from);
-        let refs: HashSet<usize> = units(canonical, from).iter().filter_map(|u| u.ref_at).collect();
+        let all = units(canonical, from);
+        let refs: HashSet<usize> = all.iter().filter_map(|u| u.ref_at).collect();
+        let arm = live::arm();
+        let mut boundaries = Vec::new();
+        if arm != live::Arm::A {
+            for w in all.windows(3) {
+                if w.iter().any(|u| u.open) { break; }
+                let Some(i) = w[0].ref_at else { continue };
+                let mut calls = tool_calls(&canonical[w[0].start]);
+                let Some((id, name, _)) = calls.next() else {continue};
+                if !id.is_empty() && calls.next().is_none() && i == w[0].start + 1 &&
+                    canonical[i]["toolCallId"] == id && canonical[i]["toolName"] == name {
+                    boundaries.push((i, w[2].start));
+                }
+            }
+        }
+        let edits = live::edits(canonical, from, &boundaries, arm);
         let (mut i, mut next) = (from, 0);
         while i < canonical.len() {
             if let Some(b) = blocks.get(next).filter(|b| b.start == i) {
@@ -316,7 +332,7 @@ impl ContextWindow {
                 continue;
             }
             map[i] = out.len();
-            out.push(self.render_message(i, &canonical[i], refs.contains(&i)));
+            out.push(self.render_message(i, &canonical[i], refs.contains(&i), edits.get(&i)));
             i += 1;
         }
         if self.state.acp.trim_images {
@@ -339,12 +355,15 @@ impl ContextWindow {
         (out, map)
     }
 
-    fn render_message(&self, i: usize, m: &Value, has_ref: bool) -> Value {
+    fn render_message(&self, i: usize, m: &Value, has_ref: bool, edit: Option<&String>) -> Value {
         let mut out = if role(m) == "toolResult" && self.state.acp.truncated.binary_search(&i).is_ok() {
             sketch_tool_result(m)
         } else {
             m.clone()
         };
+        if m["details"]["acpLogPreview"].is_string() {
+            live::apply(&mut out, edit.filter(|_| self.state.acp.truncated.binary_search(&i).is_err()));
+        }
         if has_ref {
             tag_ref(&mut out, i);
         }
