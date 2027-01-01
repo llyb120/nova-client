@@ -175,6 +175,80 @@ fn counter_preview(raw: &str, path: &str) -> Option<String> {
     (out.len() <= 4096).then_some(out)
 }
 
+// Keep every non-pass line and the complete spec footer. Only sample when
+// counts and the process status agree. The full report remains recoverable.
+pub(crate) fn test_report(raw: &str, exit: i64, arm: Arm) -> Option<String> {
+    if arm != Arm::C
+        || !(1536..=32768).contains(&raw.len())
+        || !raw.contains("ℹ tests ")
+        || !raw.contains("✔ ")
+    {
+        return None;
+    }
+    let body = sample_passing_rows(raw, exit)?;
+    (body.len() + 1024 <= raw.len()).then_some(body)
+}
+
+fn sample_passing_rows(raw: &str, exit: i64) -> Option<String> {
+    let rows: Vec<_> = raw.split('\n').collect();
+    let summary = rows.iter().position(|s| s.starts_with("ℹ tests "))?;
+    if summary < 8 {
+        return None;
+    }
+    let count = |i: usize, label: &str| -> Option<usize> {
+        let s = rows
+            .get(summary + i)?
+            .strip_prefix(&format!("ℹ {label} "))?;
+        let s = s.strip_suffix('\r').unwrap_or(s);
+        let n = s.parse::<usize>().ok()?;
+        (n.to_string() == s).then_some(n)
+    };
+    let passed = count(2, "pass")?;
+    let failed = count(3, "fail")?;
+    if passed < 8
+        || (failed == 0) != (exit == 0)
+        || count(0, "tests")? != passed.checked_add(failed)?
+        || count(1, "suites")? != 0
+        || count(4, "cancelled")? != 0
+        || count(5, "skipped")? != 0
+        || count(6, "todo")? != 0
+        || !rows.get(summary + 7)?.starts_with("ℹ duration_ms ")
+    {
+        return None;
+    }
+    static PASS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^✔ [^\r\n\x{2028}\x{2029}]+ \([0-9]+(?:\.[0-9]+)?ms\)\r?$").unwrap()
+    });
+    let mut seen = 0;
+    let kept: Vec<_> = rows
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            if i < summary && PASS.is_match(line) {
+                seen += 1;
+                if seen > 1 && seen < passed {
+                    return None;
+                }
+            }
+            Some(line)
+        })
+        .collect();
+    if seen != passed {
+        return None;
+    }
+    Some(kept.join("\n"))
+}
+
+pub(crate) fn report_preview(body: &str, path: &str, exit: i64) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let text = format!(
+        "[Partial test report, only passing rows omitted. Failure details retained.]\n{body}\n[exit={exit} / full list of passed tests: {path}]"
+    );
+    (text.len() <= 8192).then_some(text)
+}
+
 pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<String> {
     if arm == Arm::A || path.is_empty() || raw.len() <= 32768 || raw.len() > 2_000_000 {
         return None;
@@ -374,7 +448,9 @@ pub(super) fn edits(
         let Some(path) = d["archivedToolOutput"].as_str() else {
             continue;
         };
-        if sample.starts_with("[Partial log, consecutive counters]") {
+        if sample.starts_with("[Partial log, consecutive counters]")
+            || sample.starts_with("[Partial test report,")
+        {
             continue;
         }
         let compact = format!(
@@ -540,5 +616,44 @@ mod counter_tests {
         assert!(!preview(&raw, "log.txt", 0, Arm::B)
             .unwrap()
             .contains("consecutive counters"));
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    #[test]
+    fn require_full_and_consistent_report_and_keep_failure_evidence() {
+        let mut lines: Vec<_> = (0..8).map(|n| format!("✔ case {n} (1.2ms)")).collect();
+        lines.extend(
+            [
+                "warning: retry",
+                "✖ failed assertion",
+                "ℹ tests 9",
+                "ℹ suites 0",
+                "ℹ pass 8",
+                "ℹ fail 1",
+                "ℹ cancelled 0",
+                "ℹ skipped 0",
+                "ℹ todo 0",
+                "ℹ duration_ms 50",
+                "expected 42, got 43",
+            ]
+            .map(String::from),
+        );
+        let report = lines.join("\r\n");
+        let body = sample_passing_rows(&report, 1).unwrap();
+        assert!(body.contains("case 0") && body.contains("case 7") && !body.contains("case 3"));
+        assert!(body.ends_with(&lines[8..].join("\r\n")));
+        assert!(sample_passing_rows(&report, 0).is_none());
+        for (from, to) in [
+            ("pass 8", "pass 7"),
+            ("skipped 0", "skipped 1"),
+            ("✔ case 4", "other"),
+        ] {
+            assert!(sample_passing_rows(&report.replace(from, to), 1).is_none());
+        }
+        assert!(test_report(&report, 1, Arm::C).is_none());
+        assert!(report_preview(&body, "", 1).is_none());
     }
 }

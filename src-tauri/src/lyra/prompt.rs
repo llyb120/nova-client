@@ -69,6 +69,23 @@ fn truncate_utf8_tail(text: &str, max_bytes: usize) -> &str {
     &text[start..]
 }
 
+pub(crate) fn archive_tool_text(
+    text: &str,
+    archive_dir: Option<&Path>,
+    tool_call_id: &str,
+    tool_name: &str,
+) -> Option<String> {
+    let dir = archive_dir?;
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!(
+        "{}-{}.txt",
+        safe_segment(tool_call_id),
+        safe_segment(tool_name)
+    ));
+    std::fs::write(&path, text).ok()?;
+    Some(path.display().to_string())
+}
+
 /// 归档超限工具输出，返回稳定的首/尾占位文本（60% 头 + 40% 尾）。
 pub fn govern_tool_text(
     text: &str,
@@ -81,19 +98,7 @@ pub fn govern_tool_text(
     if original_bytes <= max_bytes {
         return (text.to_string(), None, original_bytes);
     }
-    let mut archive_path = None;
-    if let Some(dir) = archive_dir {
-        if std::fs::create_dir_all(dir).is_ok() {
-            let path = dir.join(format!(
-                "{}-{}.txt",
-                safe_segment(tool_call_id),
-                safe_segment(tool_name)
-            ));
-            if std::fs::write(&path, text).is_ok() {
-                archive_path = Some(path.display().to_string());
-            }
-        }
-    }
+    let archive_path = archive_tool_text(text, archive_dir, tool_call_id, tool_name);
     let location = archive_path
         .as_ref()
         .map(|path| format!(" archived at {path}; use read with offset/limit to inspect it"))
