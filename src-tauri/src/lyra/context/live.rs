@@ -57,7 +57,11 @@ pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<Stri
         }
         let hit = DIAGNOSTIC.find(line);
         let (before, after) = line.split_at(hit.map_or(0, |m| m.start()));
-        let sample = if after.len() <= 480 {
+        // Without a diagnostic anchor retain the complete line or keep the baseline.
+        if hit.is_none() && line.len() > 2048 {
+            return None;
+        }
+        let sample = if hit.is_none() || after.len() <= 480 {
             format!("{}{}", tail(before, 120), after)
         } else {
             format!(
@@ -269,6 +273,16 @@ mod tests {
         let sample = preview(&text, "archive", 1, Arm::C).unwrap();
         assert!(sample.contains("module p") && sample.contains("final-reference"));
         assert!(sample.len() <= 8192);
+        let middle = format!(
+            "{}{} unique-id {}",
+            "progress\n".repeat(6000),
+            "x".repeat(640),
+            "y".repeat(640)
+        );
+        assert!(preview(&middle, "archive", 0, Arm::C)
+            .unwrap()
+            .contains("unique-id"));
+        assert!(preview(&(middle + &"a".repeat(4000)), "archive", 0, Arm::C).is_none());
     }
 
     #[test]
