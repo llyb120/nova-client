@@ -106,9 +106,83 @@ fn diagnostic_storm(raw: &str, path: &str, exit: i64) -> Option<String> {
     (text.len() <= 8192).then_some(text)
 }
 
+// Collapse only reconstructible runs. Preserve all other lines, including gaps.
+// This successful log preview stays unchanged as the history grows.
+fn counter_preview(raw: &str, path: &str) -> Option<String> {
+    let mut lines = raw.split('\n').peekable();
+    let mut count = 0;
+    let mut removed = 0;
+    let mut out = String::from("[Partial log, consecutive counters]");
+    while let Some(line) = lines.next() {
+        if line.len() > 2048 {
+            return None;
+        }
+        count += 1;
+        if count > 50000 {
+            return None;
+        }
+        out.push('\n');
+        out.push_str(line);
+        if out.len() > 4096 {
+            return None;
+        }
+        let Some((prefix, tail)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        if tail.len() > 9
+            || DIAGNOSTIC.is_match(line)
+            || prefix.contains(['\r', '\u{2028}', '\u{2029}'])
+        {
+            continue;
+        }
+        let Ok(first) = tail.parse::<u32>() else {
+            continue;
+        };
+        if first.to_string() != tail {
+            continue;
+        }
+        let mut run = 1;
+        let mut last = line;
+        while lines
+            .peek()
+            .is_some_and(|s| **s == format!("{prefix} {}", first + run))
+        {
+            run += 1;
+            count += 1;
+            if count > 50000 {
+                return None;
+            }
+            last = lines.next()?;
+        }
+        if run >= 16 {
+            removed += run - 2;
+            out.push_str(&format!(
+                "\n[… {} consecutive counters omitted …]\n{last}",
+                run - 2
+            ));
+        } else {
+            for j in 1..run {
+                out.push_str(&format!("\n{prefix} {}", first + j));
+            }
+        }
+    }
+    if removed * 2 < count {
+        return None;
+    }
+    out.push_str(&format!(
+        "\n[exit=0 / {count} lines / read {path} for exact output]"
+    ));
+    (out.len() <= 4096).then_some(out)
+}
+
 pub(crate) fn preview(raw: &str, path: &str, exit: i64, arm: Arm) -> Option<String> {
     if arm == Arm::A || path.is_empty() || raw.len() <= 32768 || raw.len() > 2_000_000 {
         return None;
+    }
+    if arm == Arm::C && exit == 0 {
+        if let Some(result) = counter_preview(raw, path) {
+            return Some(result);
+        }
     }
     let mut count = 0;
     struct Shape<'a> {
@@ -300,6 +374,9 @@ pub(super) fn edits(
         let Some(path) = d["archivedToolOutput"].as_str() else {
             continue;
         };
+        if sample.starts_with("[Partial log, consecutive counters]") {
+            continue;
+        }
         let compact = format!(
             "{}\n[… older log, exit=0, read {path} …]\n{}",
             sample.split("\n[Head]\n").next().unwrap_or_default(),
@@ -437,5 +514,31 @@ mod tests {
         assert!(!edits(&rows, 0, &[(1, 4)], Arm::B)[&1].contains("older log"));
         rows[1]["details"]["archivedToolOutput"] = Value::Null;
         assert!(edits(&rows, 0, &[(1, 4)], Arm::B).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+    #[test]
+    fn compact_only_verified_successful_runs_at_ingress() {
+        let mut lines: Vec<_> = (0..1400)
+            .map(|i| format!("PASS merge status for record {i}"))
+            .collect();
+        lines[511] = "warning: skipped segment 511".into();
+        lines[750] = "PASS merge status for record 000750".into();
+        lines[801] = "ERROR unexpected delay 801".into();
+        let raw = lines.join("\n");
+        let result = preview(&raw, "log.txt", 0, Arm::C).unwrap();
+        assert!(result.len() < 1200);
+        for i in [0, 510, 511, 512, 749, 750, 751, 801, 1399] {
+            assert!(result.lines().any(|s| s == lines[i]));
+        }
+        assert!(!preview(&raw, "log.txt", 1, Arm::C)
+            .unwrap()
+            .contains("consecutive counters"));
+        assert!(!preview(&raw, "log.txt", 0, Arm::B)
+            .unwrap()
+            .contains("consecutive counters"));
     }
 }
